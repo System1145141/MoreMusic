@@ -1,0 +1,110 @@
+//! Messages the UI sends to the playback engine.
+
+use std::path::PathBuf;
+
+use crate::eq::EqSettings;
+use crate::types::{RepeatMode, Track, TrackId};
+
+/// One command for the player thread. The UI never touches audio state directly.
+#[derive(Debug, Clone)]
+pub enum PlayerCommand {
+    /// Replace the queue with a single track and start playing it.
+    Load(Track),
+    /// Replace the queue and start at `start`.
+    PlayQueue {
+        /// New queue contents.
+        tracks: Vec<Track>,
+        /// Index to start at (clamped).
+        start: usize,
+    },
+    /// Append tracks to the queue.
+    Enqueue(Vec<Track>),
+    /// Insert tracks at `index`.
+    InsertAt {
+        /// Insertion index (clamped to len).
+        index: usize,
+        /// Tracks to insert.
+        tracks: Vec<Track>,
+    },
+    /// Remove the entry at `index`.
+    RemoveAt(usize),
+    /// Move an entry from `from` to `to`.
+    Move {
+        /// Source index.
+        from: usize,
+        /// Destination index.
+        to: usize,
+    },
+    /// Drop the whole queue.
+    ClearQueue,
+    /// Jump to a queue index and play it.
+    JumpTo(usize),
+    /// Start/resume playback.
+    Play,
+    /// Pause playback.
+    Pause,
+    /// Toggle play/pause.
+    Toggle,
+    /// Stop and unload.
+    Stop,
+    /// Seek to an absolute position.
+    Seek(std::time::Duration),
+    /// Seek by a relative delta (may be negative).
+    SeekBy(i64),
+    /// Advance to the next track.
+    Next,
+    /// Go back to the previous track.
+    Prev,
+    /// Set the output volume, 0.0..=1.0 (pre-EQ, pre-limiter).
+    SetVolume(f32),
+    /// Mute/unmute.
+    SetMuted(bool),
+    /// Set the playback rate, 0.1..=5.0.
+    SetSpeed(f32),
+    /// Set the repeat mode.
+    SetRepeat(RepeatMode),
+    /// Turn shuffle on/off.
+    SetShuffle(bool),
+    /// Set the normalization gain in dB (None disables it).
+    SetNormalization(Option<f32>),
+    /// Replace the whole EQ state (cloned into the audio callback).
+    ApplyEq(Box<EqSettings>),
+    /// Enable/disable the EQ chain without losing its settings.
+    SetEqEnabled(bool),
+    /// Capture a reference spectrum from the live signal.
+    CaptureReference,
+    /// Match the current EQ against the stored reference profile.
+    MatchReference,
+    /// Select the audio output device by name.
+    SetDevice(Option<String>),
+    /// Seek within the current stream, loading a new source file if needed.
+    SwitchSource(PathBuf),
+    /// Shut the player thread down and flush state.
+    Shutdown,
+}
+
+/// Identifies a queue entry regardless of reordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct QueueEntryId(pub u64);
+
+/// Acknowledgement that a command was accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandAck {
+    /// Command accepted.
+    Ok,
+    /// Command accepted but has no effect right now.
+    NoOp,
+    /// Command was rejected (see the accompanying message).
+    Rejected,
+}
+
+/// Convenience: commands that carry a track id instead of a full track.
+impl PlayerCommand {
+    /// Track id affected by this command, when it is a removal-style command.
+    pub fn affected(&self) -> Option<TrackId> {
+        match self {
+            Self::RemoveAt(_) => None,
+            _ => None,
+        }
+    }
+}

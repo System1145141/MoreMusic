@@ -1,0 +1,231 @@
+//! Online music provider contract (Kugou today, others possible later).
+
+use crate::types::{SourceKind, Track};
+
+/// Failure modes shared by all providers.
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderError {
+    /// Transport/HTTP failure.
+    #[error("network error: {0}")]
+    Network(String),
+    /// Login required or expired.
+    #[error("authentication required: {0}")]
+    Auth(String),
+    /// The provider answered with an error code.
+    #[error("provider error {code}: {message}")]
+    Api {
+        /// Provider error code.
+        code: i64,
+        /// Provider message.
+        message: String,
+    },
+    /// Resource does not exist.
+    #[error("not found")]
+    NotFound,
+    /// The provider cannot serve this request (e.g. region locked, VIP only).
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    /// Rate limited; try later.
+    #[error("rate limited")]
+    RateLimited,
+    /// Response could not be parsed.
+    #[error("decode error: {0}")]
+    Decode(String),
+}
+
+/// Audio quality tiers, ordered from lowest to highest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum AudioQuality {
+    /// 128 kbit/s MP3.
+    #[default]
+    Standard,
+    /// 320 kbit/s MP3.
+    High,
+    /// FLAC.
+    Lossless,
+    /// 24-bit / >48 kHz FLAC.
+    HiRes,
+}
+
+impl AudioQuality {
+    /// Provider-side key.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::High => "high",
+            Self::Lossless => "lossless",
+            Self::HiRes => "hires",
+        }
+    }
+
+    /// Chinese label used in the quality picker.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "标准",
+            Self::High => "高品",
+            Self::Lossless => "无损",
+            Self::HiRes => "Hi-Res",
+        }
+    }
+}
+
+/// A track as the provider describes it (no local identity yet).
+#[derive(Debug, Clone, Default)]
+pub struct RemoteTrack {
+    /// Provider hash/id.
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_id: Option<String>,
+    pub duration_ms: u64,
+    pub cover_url: Option<String>,
+    /// Qualities the provider claims to have.
+    pub qualities: Vec<AudioQuality>,
+}
+
+/// One page of search results.
+#[derive(Debug, Clone, Default)]
+pub struct SearchPage {
+    pub items: Vec<RemoteTrack>,
+    pub total: u64,
+    pub page: u32,
+    pub has_more: bool,
+}
+
+/// Search parameters.
+#[derive(Debug, Clone)]
+pub struct SearchRequest {
+    pub query: String,
+    /// 1-based page.
+    pub page: u32,
+    pub page_size: u32,
+}
+
+impl SearchRequest {
+    /// A first page request for `query`.
+    pub fn new(query: impl Into<String>) -> Self {
+        Self { query: query.into(), page: 1, page_size: 30 }
+    }
+}
+
+/// A resolved, playable stream.
+#[derive(Debug, Clone)]
+pub struct StreamInfo {
+    pub url: String,
+    pub quality: AudioQuality,
+    pub bitrate_kbps: u32,
+    /// Container/codec hint ("mp3", "flac").
+    pub format: String,
+    /// Unix expiry timestamp when the provider signs its URLs.
+    pub expires_at: Option<i64>,
+    /// Headers the HTTP client must send (Referer, UA, ...).
+    pub headers: Vec<(String, String)>,
+}
+
+/// Lyrics as delivered by a provider (raw text; parsing lives in `mm-lyrics`).
+#[derive(Debug, Clone, Default)]
+pub struct RemoteLyric {
+    /// Plain LRC.
+    pub lrc: Option<String>,
+    /// Kugou word-level KRC (already decrypted).
+    pub krc: Option<String>,
+    /// Chinese translation, if any.
+    pub translation: Option<String>,
+}
+
+/// Album metadata plus its track list.
+#[derive(Debug, Clone, Default)]
+pub struct AlbumDetail {
+    pub id: String,
+    pub name: String,
+    pub artist: String,
+    pub cover_url: Option<String>,
+    pub release_date: Option<String>,
+    pub tracks: Vec<RemoteTrack>,
+}
+
+/// Playlist metadata plus its track list.
+#[derive(Debug, Clone, Default)]
+pub struct PlaylistDetail {
+    pub id: String,
+    pub name: String,
+    pub creator: String,
+    pub cover_url: Option<String>,
+    pub description: String,
+    pub tracks: Vec<RemoteTrack>,
+}
+
+/// A ranking board descriptor.
+#[derive(Debug, Clone, Default)]
+pub struct RankList {
+    pub id: String,
+    pub name: String,
+    pub update_frequency: String,
+    pub cover_url: Option<String>,
+}
+
+/// Login state of the provider.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderAccount {
+    pub logged_in: bool,
+    pub nickname: Option<String>,
+    pub vip: bool,
+}
+
+/// An online music source.
+pub trait MusicProvider: Send + Sync {
+    /// Stable provider key ("kugou").
+    fn id(&self) -> &'static str;
+
+    /// Human readable name.
+    fn display_name(&self) -> &'static str;
+
+    /// Search songs.
+    fn search(&self, request: &SearchRequest) -> Result<SearchPage, ProviderError>;
+
+    /// Resolve a playable URL.
+    fn stream(&self, id: &str, quality: AudioQuality) -> Result<StreamInfo, ProviderError>;
+
+    /// Fetch lyrics.
+    fn lyric(&self, id: &str) -> Result<RemoteLyric, ProviderError>;
+
+    /// Album detail.
+    fn album(&self, _id: &str) -> Result<AlbumDetail, ProviderError> {
+        Err(ProviderError::Unsupported("album".to_string()))
+    }
+
+    /// Playlist detail.
+    fn playlist(&self, _id: &str) -> Result<PlaylistDetail, ProviderError> {
+        Err(ProviderError::Unsupported("playlist".to_string()))
+    }
+
+    /// Available ranking boards.
+    fn ranks(&self) -> Result<Vec<RankList>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    /// Songs of a ranking board.
+    fn rank_songs(&self, _id: &str) -> Result<Vec<RemoteTrack>, ProviderError> {
+        Err(ProviderError::Unsupported("rank".to_string()))
+    }
+
+    /// Account info.
+    fn account(&self) -> Result<ProviderAccount, ProviderError> {
+        Ok(ProviderAccount::default())
+    }
+
+    /// Convert a provider track into the shared track model (remote source).
+    fn to_track(&self, remote: &RemoteTrack) -> Track {
+        Track {
+            source: SourceKind::Remote,
+            provider: Some(self.id().to_string()),
+            remote_id: Some(remote.id.clone()),
+            title: remote.title.clone(),
+            artist: remote.artist.clone(),
+            album: remote.album.clone(),
+            duration_ms: remote.duration_ms,
+            ..Track::default()
+        }
+    }
+}

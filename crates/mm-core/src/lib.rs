@@ -1,0 +1,51 @@
+//! Core domain types, configuration and messaging contracts for MoreMusic.
+//!
+//! Everything here is transport-agnostic: the TUI, the audio thread and the
+//! providers all agree on these types, and nothing in this crate touches the
+//! network, the filesystem beyond config/paths, or audio devices.
+#![forbid(unsafe_code)]
+
+pub mod command;
+pub mod config;
+pub mod eq;
+pub mod error;
+pub mod event;
+pub mod lyrics;
+pub mod paths;
+pub mod presets;
+pub mod provider;
+pub mod types;
+
+pub use command::{CommandAck, PlayerCommand, QueueEntryId};
+pub use config::{
+    AudioSettings, Config, LibrarySettings, LyricsSettings, PlaybackSettings, ProviderSettings,
+    SessionState, UiSettings,
+};
+pub use eq::{
+    ChannelMode, DcFilterSettings, DitherSettings, DynamicEqSettings, EQ_BAND_COUNT, EQ_FREQUENCIES,
+    EqSettings, EffectsSettings, TruePeakSettings,
+};
+pub use error::{MError, Result};
+pub use event::{PlayerEvent, SpectrumFrame};
+pub use lyrics::{LyricLine, LyricWord, Lyrics};
+pub use paths::AppPaths;
+pub use presets::{BUILTIN_PRESETS, EFFECT_CATEGORIES, EFFECT_DEFS, PresetDef};
+pub use provider::{
+    AlbumDetail, AudioQuality, MusicProvider, PlaylistDetail, ProviderAccount, ProviderError,
+    RankList, RemoteLyric, RemoteTrack, SearchPage, SearchRequest, StreamInfo,
+};
+pub use types::{
+    NowPlaying, PlaybackState, Playlist, RepeatMode, ScriptVariant, SortKey, SourceKind, Track,
+    TrackId,
+};
+
+/// Crate identity, reported by `moremusic --selftest`.
+pub const CRATE: &str = "mm-core";
+
+/// Semantic version of this crate.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// All workspace crates, used by `--selftest` to prove linkage.
+pub const WORKSPACE_CRATES: &[&str] = &[
+    "mm-core", "mm-audio", "mm-dsp", "mm-library", "mm-lyrics", "mm-provider", "mm-ui", "mm-app",
+];

@@ -1,0 +1,17 @@
+[package]
+name = "mm-ui"
+description = "ratatui user interface: screens, widgets, keymap and theme."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { workspace = true }
+ratatui = { workspace = true }
+ratatui-image = { workspace = true }
+crossterm = { workspace = true }
+image = { workspace = true }
+unicode-width = { workspace = true }
+rustfft = { workspace = true }
+tracing = { workspace = true }

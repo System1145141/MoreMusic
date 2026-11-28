@@ -1,0 +1,13 @@
+[package]
+name = "mm-dsp"
+description = "31-band EQ, effects chain and metering DSP."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { workspace = true }
+rustfft = { workspace = true }
+rand = { workspace = true }
+tracing = { workspace = true }

@@ -1,0 +1,21 @@
+[package]
+name = "mm-provider"
+description = "Music providers: local library bridge and Kugou online source."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { workspace = true }
+ureq = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }
+md-5 = { workspace = true }
+rsa = { workspace = true }
+aes = { workspace = true }
+cipher = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

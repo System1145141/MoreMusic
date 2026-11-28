@@ -1,0 +1,26 @@
+[package]
+name = "mm-app"
+description = "MoreMusic TUI music player binary."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "moremusic"
+path = "src/main.rs"
+
+[dependencies]
+mm-core = { workspace = true }
+mm-audio = { workspace = true }
+mm-dsp = { workspace = true }
+mm-library = { workspace = true }
+mm-lyrics = { workspace = true }
+mm-provider = { workspace = true }
+mm-ui = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+crossterm = { workspace = true }

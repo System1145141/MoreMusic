@@ -1,0 +1,20 @@
+[package]
+name = "mm-audio"
+description = "Audio output, decoding, resampling and the playback state machine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { workspace = true }
+cpal = { workspace = true }
+symphonia = { workspace = true }
+rubato = { workspace = true }
+lofty = { workspace = true }
+rtrb = { workspace = true }
+arc-swap = { workspace = true }
+crossbeam-channel = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,71 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mm-core",
+    "crates/mm-audio",
+    "crates/mm-dsp",
+    "crates/mm-library",
+    "crates/mm-lyrics",
+    "crates/mm-provider",
+    "crates/mm-ui",
+    "crates/mm-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.90"
+authors = ["MoreMusic contributors"]
+repository = "https://example.invalid/moremusic"
+
+[workspace.dependencies]
+mm-core = { path = "crates/mm-core" }
+mm-audio = { path = "crates/mm-audio" }
+mm-dsp = { path = "crates/mm-dsp" }
+mm-library = { path = "crates/mm-library" }
+mm-lyrics = { path = "crates/mm-lyrics" }
+mm-provider = { path = "crates/mm-provider" }
+mm-ui = { path = "crates/mm-ui" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+crossbeam-channel = "0.5"
+rtrb = "0.4"
+arc-swap = "1"
+ratatui = "0.30"
+ratatui-image = { version = "12.0.0-rc.3", default-features = false }
+crossterm = "0.29"
+cpal = "0.18"
+symphonia = { version = "0.6", features = ["mp3", "flac", "vorbis", "isomp4", "aac", "alac", "ogg", "wav", "pcm"] }
+rubato = "5.1"
+lofty = "0.25"
+rusqlite = { version = "0.43", features = ["bundled"] }
+walkdir = "2"
+notify = "9"
+rustfft = "6"
+md-5 = "0.11"
+rsa = "0.10"
+aes = "0.9"
+cipher = "0.5"
+rand = "0.9"
+ureq = { version = "3", features = ["json"] }
+url = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+unicode-width = "0.2"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1
