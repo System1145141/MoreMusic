@@ -4,7 +4,7 @@ A terminal (TUI) music player in Rust, built to cover most of **EchoMusic**'s fe
 reproduce the **MoeKoe 31-band equalizer plugin** exactly - all 31 bands, all 23 effects, all 35
 presets, the share-code format and the plugin's quirks.
 
-![status](https://img.shields.io/badge/status-M0--M5%20complete-brightgreen) ![tests](https://img.shields.io/badge/tests-362%20passing-brightgreen)
+![status](https://img.shields.io/badge/status-M0--M5%20complete-brightgreen) ![tests](https://img.shields.io/badge/tests-383%20passing-brightgreen)
 
 ## What it does
 
@@ -17,6 +17,17 @@ presets, the share-code format and the plugin's quirks.
 | Lyrics | LRC and KRC (word-level karaoke), sidecar or embedded, translation, offset, Simplified/Traditional conversion |
 | Online | Kugou search, albums, playlists, ranks, account, stream URL resolution with quality selection |
 | TUI | 10 screens, mouse-free keyboard flow, cover art (sixel/kitty/iTerm2/halfblocks), 64-bar spectrum, EQ curve, themes, configurable keys |
+
+## Verified state
+
+| Check | Result |
+| --- | --- |
+| `cargo test --workspace` | 383 passing, 0 failing (2 ignored: live-network, 5 000-track perf gate) |
+| `cargo clippy --workspace --all-targets -D warnings` | clean |
+| `scripts/smoke.sh` | indexes 2 files, EQ JSON round-trip, captures a 64-bin reference, lists devices |
+| 31-band plugin parity | 5 golden tests against the plugin's own constants (frequencies, 35 presets, 23 effects, advanced defaults, JSON keys) |
+| Local playback | 44.1 kHz WAV + 48 kHz FLAC via Bluetooth WASAPI, 0 underruns |
+| Online playback | `--play-online 晴天 --seconds 5` -> trial rendition, 0 underruns, spectrum peak 0.86 |
 
 ## Install
 
