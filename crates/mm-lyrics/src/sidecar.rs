@@ -1,0 +1,348 @@
+//! Locating lyrics for a track: embedded USLT tags and .lrc / .krc sidecar files.
+//!
+//! Selection follows [LyricsSettings]:
+//!
+//! | prefer_embedded | scan_sidecar | order |
+//! |-----------------|--------------|-------|
+//! | false | true  | sidecar .krc, sidecar .lrc, embedded |
+//! | true  | true  | embedded, sidecar .krc, sidecar .lrc |
+//! | false | false | none (no lyrics) |
+//! | true  | false | embedded |
+//!
+//! Sidecars are looked up next to the audio file as STem.krc, STem.lrc (then the
+//! upper-case variants for case-sensitive filesystems). A .krc that fails to decrypt
+//! is skipped instead of aborting the search.
+
+use std::path::{Path, PathBuf};
+
+use lofty::file::TaggedFileExt;
+use lofty::tag::ItemKey;
+use mm_core::{Lyrics, LyricsSettings, Track};
+
+use crate::krc::{decrypt_krc, parse_krc};
+use crate::lrc::parse_lrc;
+
+/// Where a lyric document came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LyricSource {
+    /// USLT (or equivalent) tag inside the audio file.
+    Embedded(String),
+    /// A sidecar file next to the audio file.
+    Sidecar {
+        /// Path of the sidecar file.
+        path: PathBuf,
+        /// Which parser the text belongs to.
+        kind: LyricKind,
+        /// Decrypted file contents.
+        text: String,
+    },
+}
+
+/// Sidecar flavours we understand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LyricKind {
+    /// Plain LRC text.
+    Lrc,
+    /// Kugou word-level lyrics (decrypted to text).
+    Krc,
+}
+
+impl LyricKind {
+    /// Lower-case label stored in [Lyrics::format].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lrc => "lrc",
+            Self::Krc => "krc",
+        }
+    }
+}
+
+impl LyricSource {
+    /// Source label ("embedded", "lrc" or "krc").
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Embedded(_) => "embedded",
+            Self::Sidecar { kind, .. } => kind.as_str(),
+        }
+    }
+
+    /// The raw lyric text.
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Embedded(text) => text,
+            Self::Sidecar { text, .. } => text,
+        }
+    }
+
+    /// Path of the sidecar file, when there is one.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Embedded(_) => None,
+            Self::Sidecar { path, .. } => Some(path.as_path()),
+        }
+    }
+
+    /// Parse this source into a [Lyrics] document.
+    pub fn parse(&self) -> Lyrics {
+        match self {
+            Self::Embedded(text) => {
+                let mut lyrics = parse_lrc(text);
+                lyrics.format = "embedded".to_string();
+                lyrics
+            }
+            Self::Sidecar {
+                kind: LyricKind::Krc,
+                text,
+                ..
+            } => parse_krc(text),
+            Self::Sidecar { text, .. } => parse_lrc(text),
+        }
+    }
+}
+
+/// Pick the lyric source for a track, following the settings matrix.
+pub fn find_lyrics(track: &Track, settings: &LyricsSettings) -> Option<LyricSource> {
+    let sidecar = if settings.scan_sidecar {
+        track
+            .path
+            .as_deref()
+            .and_then(sidecar_lyrics)
+            .map(|(path, kind, text)| LyricSource::Sidecar { path, kind, text })
+    } else {
+        None
+    };
+    let embedded = track
+        .path
+        .as_deref()
+        .and_then(embedded_lyrics)
+        .map(LyricSource::Embedded);
+    choose_source(embedded, sidecar, settings)
+}
+
+/// Pure preference rule, split out so the matrix is testable without real files.
+pub(crate) fn choose_source(
+    embedded: Option<LyricSource>,
+    sidecar: Option<LyricSource>,
+    settings: &LyricsSettings,
+) -> Option<LyricSource> {
+    let sidecar = if settings.scan_sidecar { sidecar } else { None };
+    let (first, second) = if settings.prefer_embedded {
+        (embedded, sidecar)
+    } else {
+        (sidecar, embedded)
+    };
+    first.or(second)
+}
+
+/// Convenience wrapper: locate and parse the lyrics for a track.
+pub fn load_lyrics(track: &Track, settings: &LyricsSettings) -> Option<Lyrics> {
+    find_lyrics(track, settings).map(|source| source.parse())
+}
+
+/// Read the USLT / UNSYNCEDLYRICS tag of an audio file.
+///
+/// Every tag in the file is checked, not just the primary one, so MP4 ilst, Vorbis
+/// comments and ID3v2 all work.
+pub fn embedded_lyrics(path: &Path) -> Option<String> {
+    let tagged = lofty::read_from_path(path).ok()?;
+    for tag in tagged.tags() {
+        let Some(raw) = tag.get_string(ItemKey::Lyrics) else {
+            continue;
+        };
+        // Some writers separate multiple languages with a lone NUL byte.
+        let text = raw
+            .split('\u{0}')
+            .find(|part| !part.trim().is_empty())
+            .map(str::trim)
+            .filter(|part| !part.is_empty());
+        if let Some(text) = text {
+            return Some(text.to_string());
+        }
+    }
+    None
+}
+
+/// Look for STem.krc / STem.lrc next to the audio file.
+pub fn sidecar_lyrics(audio_path: &Path) -> Option<(PathBuf, LyricKind, String)> {
+    let parent = audio_path.parent()?;
+    let stem = audio_path.file_stem()?.to_string_lossy().to_string();
+    for extension in ["krc", "lrc", "KRC", "LRC"] {
+        let candidate = parent.join(format!("{stem}.{extension}"));
+        if !candidate.is_file() {
+            continue;
+        }
+        if extension.eq_ignore_ascii_case("krc") {
+            let bytes = match std::fs::read(&candidate) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            let plain = match decrypt_krc(&bytes) {
+                Ok(plain) => plain,
+                Err(_) => continue,
+            };
+            let text = match String::from_utf8(plain) {
+                Ok(text) => text,
+                Err(_) => continue,
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            return Some((candidate, LyricKind::Krc, text));
+        }
+        match std::fs::read_to_string(&candidate) {
+            Ok(text) if !text.trim().is_empty() => {
+                return Some((candidate, LyricKind::Lrc, text));
+            }
+            _ => continue,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm_core::Track;
+    use std::fs;
+    use tempfile::tempdir;
+
+    /// Write a tiny but valid 16-bit mono PCM WAV file.
+    fn write_wav(path: &Path) {
+        let sample_rate: u32 = 8_000;
+        let channels: u16 = 1;
+        let bits: u16 = 16;
+        let frames: u32 = 800;
+        let data_len = frames * u32::from(channels) * u32::from(bits / 8);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+        bytes.extend_from_slice(&(channels * 2).to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.resize(bytes.len() + data_len as usize, 0);
+        fs::write(path, bytes).expect("write wav");
+    }
+
+    fn sidecar(path: &str, text: &str) -> LyricSource {
+        LyricSource::Sidecar {
+            path: std::path::PathBuf::from(path),
+            kind: LyricKind::Lrc,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn lrc_sidecar_is_found_and_parsed() {
+        let dir = tempdir().expect("tempdir");
+        let audio = dir.path().join("song.wav");
+        write_wav(&audio);
+        fs::write(dir.path().join("song.lrc"), "[00:01.00]hello\n").expect("lrc");
+
+        let track = Track::local(&audio);
+        let source = find_lyrics(&track, &LyricsSettings::default()).expect("sidecar lyrics");
+        assert_eq!(source.label(), "lrc");
+        assert_eq!(source.path(), Some(dir.path().join("song.lrc").as_path()));
+        let lyrics = source.parse();
+        assert_eq!(lyrics.lines.len(), 1);
+        assert_eq!(lyrics.lines[0].text, "hello");
+        assert_eq!(lyrics.format, "lrc");
+    }
+
+    #[test]
+    fn krc_sidecar_wins_over_lrc() {
+        let dir = tempdir().expect("tempdir");
+        let audio = dir.path().join("song.wav");
+        write_wav(&audio);
+        fs::write(dir.path().join("song.lrc"), "[00:01.00]plain\n").expect("lrc");
+        let krc_doc = "[00:02,000]<0,300,0>word\n";
+        fs::write(
+            dir.path().join("song.krc"),
+            crate::krc::encrypt_krc(krc_doc),
+        )
+        .expect("krc");
+
+        let track = Track::local(&audio);
+        let source = find_lyrics(&track, &LyricsSettings::default()).expect("sidecar");
+        assert_eq!(source.label(), "krc");
+        let lyrics = source.parse();
+        assert_eq!(lyrics.lines[0].text, "word");
+        assert_eq!(lyrics.format, "krc");
+        assert_eq!(lyrics.lines[0].words.len(), 1);
+    }
+
+    #[test]
+    fn broken_krc_falls_back_to_lrc() {
+        let dir = tempdir().expect("tempdir");
+        let audio = dir.path().join("song.wav");
+        write_wav(&audio);
+        fs::write(dir.path().join("song.krc"), b"not a krc payload").expect("krc");
+        fs::write(dir.path().join("song.lrc"), "[00:01.00]plain\n").expect("lrc");
+
+        let track = Track::local(&audio);
+        let source = find_lyrics(&track, &LyricsSettings::default()).expect("sidecar");
+        assert_eq!(source.label(), "lrc");
+    }
+
+    #[test]
+    fn preference_matrix() {
+        let embedded = LyricSource::Embedded("[00:01.00]tag".to_string());
+        let file = sidecar("song.lrc", "[00:01.00]file");
+        let mut settings = LyricsSettings::default();
+
+        // Default: the sidecar file wins.
+        let picked = choose_source(Some(embedded.clone()), Some(file.clone()), &settings);
+        assert_eq!(picked.map(|s| s.label()), Some("lrc"));
+
+        // prefer_embedded flips the order.
+        settings.prefer_embedded = true;
+        let picked = choose_source(Some(embedded.clone()), Some(file.clone()), &settings);
+        assert_eq!(picked.map(|s| s.label()), Some("embedded"));
+
+        // scan_sidecar = false ignores the file entirely.
+        settings.scan_sidecar = false;
+        let picked = choose_source(Some(embedded.clone()), Some(file.clone()), &settings);
+        assert_eq!(picked.map(|s| s.label()), Some("embedded"));
+        assert!(choose_source(None, Some(file.clone()), &settings).is_none());
+
+        // Only one candidate: it is used regardless of preference.
+        settings.scan_sidecar = true;
+        settings.prefer_embedded = false;
+        let picked = choose_source(Some(embedded.clone()), None, &settings);
+        assert_eq!(picked.map(|s| s.label()), Some("embedded"));
+        let picked = choose_source(None, Some(file), &settings);
+        assert_eq!(picked.map(|s| s.label()), Some("lrc"));
+
+        // Nothing at all.
+        assert!(choose_source(None, None, &settings).is_none());
+    }
+
+    #[test]
+    fn embedded_source_parses_with_its_own_label() {
+        let source = LyricSource::Embedded("[00:02.00]from the tag".to_string());
+        let lyrics = source.parse();
+        assert_eq!(lyrics.format, "embedded");
+        assert_eq!(lyrics.lines[0].text, "from the tag");
+    }
+
+    #[test]
+    fn plain_wav_has_no_embedded_lyrics() {
+        let dir = tempdir().expect("tempdir");
+        let audio = dir.path().join("plain.wav");
+        write_wav(&audio);
+        assert!(embedded_lyrics(&audio).is_none());
+        assert!(embedded_lyrics(&dir.path().join("missing.wav")).is_none());
+    }
+
+    #[test]
+    fn missing_files_yield_nothing() {
+        let track = Track::local("C:/definitely/not/here/song.flac");
+        assert!(find_lyrics(&track, &LyricsSettings::default()).is_none());
+    }
+}

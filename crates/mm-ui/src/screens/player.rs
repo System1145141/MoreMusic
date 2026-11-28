@@ -1,0 +1,171 @@
+//! Player screen: large cover art, transport, spectrum and karaoke line.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::state::AppState;
+use crate::widgets::{self, cover, progress, spectrum, text};
+
+use super::{hsplit_pct, pane, vsplit, vsplit_bottom};
+
+/// Draw the player screen.
+pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let theme = state.theme;
+    let (main, foot) = vsplit_bottom(area, 1.min(area.height));
+    let (cover_area, info_area) = if main.width >= 96 {
+        hsplit_pct(main, 42)
+    } else {
+        (Rect::new(main.x, main.y, 0, 0), main)
+    };
+    if cover_area.width > 0 && cover_area.height > 0 {
+        let picker = state.picker.as_ref();
+        cover::render(
+            frame,
+            cover_area,
+            &mut state.cover,
+            picker,
+            &theme,
+            "正在播放",
+        );
+    }
+    render_info(frame, info_area, state);
+    let hints = [
+        widgets::Hint {
+            key: "空格",
+            label: "播放/暂停",
+        },
+        widgets::Hint {
+            key: "←/→",
+            label: "快退/快进 5s",
+        },
+        widgets::Hint {
+            key: "Shift+←/→",
+            label: "30s",
+        },
+        widgets::Hint {
+            key: "l",
+            label: "歌词",
+        },
+        widgets::Hint {
+            key: "c",
+            label: "队列",
+        },
+    ];
+    let mut spans = vec![Span::styled(" ", Style::default())];
+    spans.extend(widgets::hint_spans(&hints, &theme));
+    frame.render_widget(Paragraph::new(Line::from(spans)), foot);
+}
+
+fn render_info(frame: &mut Frame, area: Rect, state: &AppState) {
+    let theme = state.theme;
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (head, rest) = vsplit(area, 6.min(area.height));
+    let inner = pane(frame, head, "正在播放", true, &theme);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let track = state.now.track.as_ref();
+    let title = track
+        .map(|item| item.title.clone())
+        .unwrap_or_else(|| "未在播放".to_string());
+    let artist = track.map(|item| item.artist.clone()).unwrap_or_default();
+    let album = track.map(|item| item.album.clone()).unwrap_or_default();
+    let (glyph, label) = widgets::status_bar::state_label(&state.now);
+    let lines = vec![
+        Line::from(Span::styled(
+            text::truncate(&title, usize::from(inner.width)),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            text::truncate(&artist, usize::from(inner.width)),
+            Style::default().fg(theme.fg),
+        )),
+        Line::from(Span::styled(
+            text::truncate(&album, usize::from(inner.width)),
+            theme.dim_style(),
+        )),
+        Line::from(vec![
+            Span::styled(format!("{glyph} {label}"), theme.dim_style()),
+            Span::styled(
+                format!(
+                    "   {} / {}",
+                    text::duration(state.now.position_ms),
+                    text::duration(state.now.duration_ms)
+                ),
+                theme.dim_style(),
+            ),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+    let (prog, rest) = vsplit(rest, 1.min(rest.height));
+    progress::render(frame, prog, &state.now, &theme);
+    if rest.height == 0 {
+        return;
+    }
+    let (karaoke, spec) = vsplit_bottom(rest, 3.min(rest.height));
+    let gains = state.eq.curve_gains();
+    spectrum::render(
+        frame,
+        spec,
+        &state.spectrum,
+        &gains,
+        &theme,
+        state.eq_curve && state.eq.settings.enabled,
+    );
+    let lines = vec![karaoke_line(state), karaoke_translation(state)];
+    frame.render_widget(Paragraph::new(lines), karaoke);
+}
+
+fn karaoke_line(state: &AppState) -> Line<'static> {
+    let theme = state.theme;
+    let position = state.now.position_ms;
+    let Some(index) = state.lyrics.active_index(position) else {
+        return Line::from(Span::styled("暂无歌词 · 按 l 打开歌词", theme.dim_style()));
+    };
+    let Some(line) = state.lyrics.lines.get(index) else {
+        return Line::from(Span::raw(""));
+    };
+    let highlighted = line.highlight_chars(position);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (index, ch) in line.text.chars().enumerate() {
+        let style = if index < highlighted {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        spans.push(Span::styled(ch.to_string(), style));
+    }
+    Line::from(spans)
+}
+
+fn karaoke_translation(state: &AppState) -> Line<'static> {
+    let theme = state.theme;
+    if !state.show_translation {
+        return Line::from(Span::raw(""));
+    }
+    let position = state.now.position_ms;
+    let Some(index) = state.lyrics.active_index(position) else {
+        return Line::from(Span::raw(""));
+    };
+    match state
+        .lyrics
+        .lines
+        .get(index)
+        .and_then(|line| line.translation.clone())
+    {
+        Some(translation) => Line::from(Span::styled(translation, theme.dim_style())),
+        None => Line::from(Span::raw("")),
+    }
+}

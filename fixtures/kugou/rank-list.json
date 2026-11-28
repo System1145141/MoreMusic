@@ -1,0 +1,42 @@
+{
+  "data": {
+    "timestamp": 1795883460,
+    "total": 57,
+    "show_line": 2,
+    "info": [
+      {
+        "rankid": 8888,
+        "rank_cid": 196528,
+        "rankname": "TOP500",
+        "update_frequency_type": 1,
+        "img_9": "http://imge.kugou.com/mcommon/{size}/20241219/20241219164221229666.png",
+        "imgurl": "http://imge.kugou.com/mcommon/{size}/20241219/20241219164209670219.png",
+        "base_img": "",
+        "intro": "数据来源：全曲库歌曲\r\n排序方式：按照歌曲产生的完整播放，收藏和分享数据综合进行排名\r\n更新频率：每天"
+      },
+      {
+        "rankid": 90379,
+        "rank_cid": 0,
+        "rankname": "星曜星光榜",
+        "update_frequency_type": 12,
+        "img_9": "http://imge.kugou.com/mcommon/{size}/20250423/20250423155056453089.png",
+        "imgurl": "http://imge.kugou.com/mcommon/{size}/20250423/20250423155048465527.png",
+        "base_img": "",
+        "intro": "按歌曲热度总量排序"
+      },
+      {
+        "rankid": 31308,
+        "rank_cid": 194941,
+        "rankname": "内地榜",
+        "update_frequency_type": 0,
+        "img_9": "http://imge.kugou.com/mcommon/{size}/20241211/20241211192156257611.png",
+        "imgurl": "http://imge.kugou.com/mcommon/{size}/20241211/20241211192146592398.png",
+        "base_img": "",
+        "intro": "数据来源：30天内发行的内地新歌\r\n排序方式：酷狗音乐的喜爱用户数和发行时间等综合评分排序取前100名\r\n更新频率：每周"
+      }
+    ]
+  },
+  "errcode": 0,
+  "status": 1,
+  "error": ""
+}

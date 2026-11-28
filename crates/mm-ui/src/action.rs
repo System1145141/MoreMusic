@@ -1,0 +1,241 @@
+//! User intent: what `mm-app` must execute after a key press.
+//!
+//! `mm-ui` never touches the player, the library, the database or the network.
+//! Every key that needs a side effect emits one of these [`Action`] values;
+//! view-only changes (tabs, selections, scrolling) are applied to
+//! [`AppState`](crate::state::AppState) directly and need no action.
+
+use std::path::PathBuf;
+
+use mm_core::{PlayerCommand, RemoteTrack, TrackId};
+
+use crate::state::Screen;
+
+/// Everything the UI asks the application to do.
+#[derive(Debug)]
+pub enum Action {
+    /// Send a command to the player thread.
+    Player(PlayerCommand),
+    /// Touch the library database.
+    Library(LibraryAction),
+    /// Ask the online provider for data.
+    Provider(ProviderAction),
+    /// Persist a setting.
+    Settings(SettingsEdit),
+    /// Push the current screen and show a new one.
+    Navigate(Screen),
+    /// Pop the screen stack (or go home when empty).
+    Back,
+    /// Accept the current dialog (the dialog has already updated `AppState`).
+    Confirm,
+    /// Toggle the help overlay.
+    ToggleHelp,
+    /// Switch the colour theme and persist it under this key.
+    SwitchTheme(String),
+    /// Leave the application (quit dialog accepted).
+    Quit,
+    /// Rescan the configured library roots.
+    Rescan,
+    /// Reload the current view from the database / provider.
+    Refresh,
+    /// Encode the current EQ as a `MEQ:2.0:` share code and put it into
+    /// [`EqPanel::share_buffer`](crate::state::EqPanel::share_buffer).
+    ExportShareCode,
+    /// Decode this `MEQ:2.0:` share code and apply it (the dialog is open).
+    ImportShareCode(String),
+    /// Nothing to do (a view-only key was handled).
+    None,
+}
+
+impl Action {
+    /// `true` for [`Action::None`].
+    pub fn is_none(&self) -> bool {
+        matches!(self, Action::None)
+    }
+}
+
+impl From<PlayerCommand> for Action {
+    fn from(cmd: PlayerCommand) -> Self {
+        Action::Player(cmd)
+    }
+}
+
+/// Database mutations requested by the UI.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LibraryAction {
+    /// Reload the playlist list.
+    LoadPlaylists,
+    /// Create an empty playlist with this name.
+    CreatePlaylist(String),
+    /// Append a track to a playlist.
+    AddToPlaylist { track: TrackId, playlist: i64 },
+    /// Remove a track from a playlist (the track itself stays in the library).
+    RemoveFromPlaylist { track: TrackId, playlist: i64 },
+    /// Toggle the favourite flag and return the new state via `Track` events.
+    ToggleFavorite(TrackId),
+    /// Delete a playlist (the dialog has already asked for confirmation).
+    DeletePlaylist(i64),
+    /// Set the star rating, 0..=5.
+    SetRating { track: TrackId, stars: u8 },
+    /// Write a JSON backup of the library.
+    ExportBackup,
+    /// Restore a JSON backup from this path.
+    ImportBackup(PathBuf),
+}
+
+/// Online-provider requests.
+#[derive(Debug, Clone)]
+pub enum ProviderAction {
+    /// Run a search for this query (first page).
+    Search(String),
+    /// Resolve a stream URL and play this remote track.
+    PlayTrack(RemoteTrack),
+    /// Load an album detail page by id.
+    LoadAlbum(String),
+    /// Load a playlist detail page by id.
+    LoadPlaylist(String),
+    /// Load the rank (排行榜) list.
+    LoadRanks,
+    /// Request the next result page of the current query.
+    NextPage,
+}
+
+/// Persisted setting mutations.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingsEdit {
+    /// Write one value (already formatted as a config string).
+    Set(SettingsKey, String),
+    /// Reset the current section to its defaults.
+    Reset,
+    /// Write `config.toml` now.
+    Save,
+}
+
+/// One settable key, addressed independently of the config struct layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsKey {
+    OutputDevice,
+    SampleRate,
+    BufferMs,
+    Exclusive,
+    CrossfadeMs,
+    Gapless,
+    DitherOutput,
+    NormalizationGain,
+    Speed,
+    Repeat,
+    Shuffle,
+    ResumeOnStart,
+    RememberPosition,
+    StopAfterQueue,
+    SleepTimerMin,
+    ScanRoots,
+    Watch,
+    ScanOnStart,
+    FollowSymlinks,
+    IgnoreHidden,
+    MinDurationSecs,
+    IndexEmbeddedLyrics,
+    Theme,
+    TickMs,
+    Spectrum,
+    CoverMode,
+    ShowHints,
+    ScrollLines,
+    RestoreScreen,
+    EqCurve,
+    StartScreen,
+    LyricsOffsetMs,
+    LyricsScript,
+    ShowTranslation,
+    Karaoke,
+    PreferEmbedded,
+    ScanSidecar,
+    ProviderEnabled,
+    ProviderQuality,
+    ProviderPageSize,
+    ProviderTimeoutSecs,
+    StreamCacheSecs,
+    ProviderCookie,
+    ProviderProxy,
+    /// A key-binding override; the string is the action id (`playPause`, ...).
+    Key(String),
+}
+
+impl SettingsKey {
+    /// Dotted config path (`audio.bufferMs`, `keys.playPause`), the key the
+    /// settings file uses.
+    pub fn as_str(&self) -> String {
+        let path = match self {
+            SettingsKey::OutputDevice => "audio.device",
+            SettingsKey::SampleRate => "audio.sampleRate",
+            SettingsKey::BufferMs => "audio.bufferMs",
+            SettingsKey::Exclusive => "audio.exclusive",
+            SettingsKey::CrossfadeMs => "audio.crossfadeMs",
+            SettingsKey::Gapless => "audio.gapless",
+            SettingsKey::DitherOutput => "audio.ditherOutput",
+            SettingsKey::NormalizationGain => "audio.normalizationGain",
+            SettingsKey::Speed => "playback.speed",
+            SettingsKey::Repeat => "playback.repeat",
+            SettingsKey::Shuffle => "playback.shuffle",
+            SettingsKey::ResumeOnStart => "playback.resumeOnStart",
+            SettingsKey::RememberPosition => "playback.rememberPosition",
+            SettingsKey::StopAfterQueue => "playback.stopAfterQueue",
+            SettingsKey::SleepTimerMin => "playback.sleepTimerMin",
+            SettingsKey::ScanRoots => "library.roots",
+            SettingsKey::Watch => "library.watch",
+            SettingsKey::ScanOnStart => "library.scanOnStart",
+            SettingsKey::FollowSymlinks => "library.followSymlinks",
+            SettingsKey::IgnoreHidden => "library.ignoreHidden",
+            SettingsKey::MinDurationSecs => "library.minDurationSecs",
+            SettingsKey::IndexEmbeddedLyrics => "library.indexEmbeddedLyrics",
+            SettingsKey::Theme => "ui.theme",
+            SettingsKey::TickMs => "ui.tickMs",
+            SettingsKey::Spectrum => "ui.spectrum",
+            SettingsKey::CoverMode => "ui.coverMode",
+            SettingsKey::ShowHints => "ui.showHints",
+            SettingsKey::ScrollLines => "ui.scrollLines",
+            SettingsKey::RestoreScreen => "ui.restoreScreen",
+            SettingsKey::EqCurve => "ui.eqCurve",
+            SettingsKey::StartScreen => "ui.startScreen",
+            SettingsKey::LyricsOffsetMs => "lyrics.offsetMs",
+            SettingsKey::LyricsScript => "lyrics.script",
+            SettingsKey::ShowTranslation => "lyrics.showTranslation",
+            SettingsKey::Karaoke => "lyrics.karaoke",
+            SettingsKey::PreferEmbedded => "lyrics.preferEmbedded",
+            SettingsKey::ScanSidecar => "lyrics.scanSidecar",
+            SettingsKey::ProviderEnabled => "provider.enabled",
+            SettingsKey::ProviderQuality => "provider.quality",
+            SettingsKey::ProviderPageSize => "provider.pageSize",
+            SettingsKey::ProviderTimeoutSecs => "provider.timeoutSecs",
+            SettingsKey::StreamCacheSecs => "provider.streamCacheSecs",
+            SettingsKey::ProviderCookie => "provider.cookie",
+            SettingsKey::ProviderProxy => "provider.proxy",
+            SettingsKey::Key(action) => return format!("keys.{action}"),
+        };
+        path.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_key_paths() {
+        assert_eq!(SettingsKey::Theme.as_str(), "ui.theme");
+        assert_eq!(
+            SettingsKey::Key("playPause".into()).as_str(),
+            "keys.playPause"
+        );
+        assert_eq!(SettingsKey::LyricsOffsetMs.as_str(), "lyrics.offsetMs");
+    }
+
+    #[test]
+    fn action_helpers() {
+        assert!(Action::None.is_none());
+        assert!(!Action::Refresh.is_none());
+        let cmd = Action::from(PlayerCommand::Toggle);
+        assert!(matches!(cmd, Action::Player(PlayerCommand::Toggle)));
+    }
+}

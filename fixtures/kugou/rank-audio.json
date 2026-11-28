@@ -1,0 +1,69 @@
+{
+  "total": 500,
+  "error_code": 0,
+  "data": {
+    "total": 500,
+    "songlist": [
+      {
+        "songname": "慌啥子嘛",
+        "author_name": "赵本山",
+        "album_id": 214831420,
+        "album_audio_id": 986124019,
+        "audio_info": {
+          "hash_320": "582D91DA7660049133AB9BFE73E29F46",
+          "hash_flac": "54F67DC7084DE3525E02D5B7986F6D59",
+          "hash_super": "",
+          "hash_high": "3AE90492A99FF908448C226FE4AE05FD",
+          "extname": "mp3",
+          "bitrate": 128
+        },
+        "album_info": {
+          "album_name": "慌啥子嘛 (赵本山版)"
+        },
+        "rank_cid": 196528
+      },
+      {
+        "songname": "白日梦醒",
+        "author_name": "周太初",
+        "album_id": 216090078,
+        "album_audio_id": 990486083,
+        "audio_info": {
+          "hash_320": "B5E343C27A064BDC20B3617F9CFCFC2A",
+          "hash_flac": "B95729B9AD06BF9D8FF95F57715D8BAA",
+          "hash_super": "",
+          "hash_high": "",
+          "extname": "mp3",
+          "bitrate": 128
+        },
+        "album_info": {
+          "album_name": "白日梦醒"
+        },
+        "rank_cid": 196528
+      }
+    ]
+  },
+  "extra": {
+    "resp": {
+      "scheduled_release_conf": {
+        "scheduled_release_time": "10:00:00",
+        "latest_rank_cid": 196528,
+        "latest_rank_cid_publish_date": "2026-11-28 08:30:01"
+      },
+      "five_year_total": 217,
+      "new_total": 12,
+      "enjoy_total": 0,
+      "recent_year_total": 185,
+      "follow_total": 0,
+      "all_total": 500,
+      "vip_total": 0,
+      "rank_tag": [
+        {
+          "desc": "有12首上新",
+          "type": 3
+        }
+      ]
+    }
+  },
+  "status": 1,
+  "errmsg": ""
+}

@@ -1,8 +1,229 @@
-//! ratatui user interface: screens, widgets, keymap and theme.
 #![forbid(unsafe_code)]
+//! MoreMusic terminal user interface: state, key handling and rendering.
+//!
+//! The crate owns no I/O. mm-app feeds it events through AppState and drives
+//! the returned Actions; this crate turns the state into ratatui frames.
 
-/// Crate identity, useful in `--selftest` output.
+pub mod action;
+pub mod keymap;
+pub mod screens;
+pub mod state;
+pub mod theme;
+pub mod widgets;
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph};
+use ratatui_image::picker::Picker;
+
+pub use action::{Action, LibraryAction, ProviderAction, SettingsEdit, SettingsKey};
+pub use keymap::{DEFAULT_BINDINGS, KeyChord, Keymap, handle_key};
+pub use state::{
+    AdvancedItem, AdvancedKey, AppState, DialogKind, DialogState, EqPanel, EqTab, LibraryTab,
+    LibraryView, OnlineTab, OnlineView, QUICK_ACTIONS, ScanPhase, ScanProgress, Screen, SearchTab,
+    SearchView, SettingsSection, SettingsView, TextEdit, clamp_index, scroll_window,
+};
+pub use theme::{StatusKind, THEME_KEYS, THEME_NAMES, Theme};
+pub use widgets::cover::CoverState;
+
+/// Crate name.
 pub const CRATE: &str = "mm-ui";
-
-/// Semantic version of this crate.
+/// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Query the terminal for its image protocol, falling back to half blocks.
+///
+/// Call this once before entering the event loop; the query reads stdin and
+/// must not run while keys are being consumed.
+pub fn init_picker() -> Picker {
+    match Picker::from_query_stdio() {
+        Ok(picker) => picker,
+        Err(_) => Picker::halfblocks(),
+    }
+}
+
+/// Draw one frame: body, sidebar, now-playing pane, status bar and overlays.
+pub fn render(frame: &mut Frame, state: &mut AppState) {
+    let area = frame.area();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    frame.render_widget(Paragraph::new("").style(state.theme.base()), area);
+    if area.width < 30 || area.height < 8 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "终端太小 · 请放大到至少 80x24",
+                state.theme.dim_style(),
+            ))),
+            area,
+        );
+        return;
+    }
+    let (body_area, bar_area) = split_bottom(area, 2.min(area.height));
+    let mut body = body_area;
+    let theme = state.theme;
+    if state.show_sidebar && body.width >= 88 {
+        let (side, rest) = split_left(body, widgets::sidebar::WIDTH.min(body.width / 4));
+        widgets::sidebar::render(frame, side, state);
+        body = rest;
+    }
+    if state.show_spectrum && body.width >= 120 {
+        let (main, aside) = split_right(body, 38.min(body.width / 3));
+        screens::render(frame, main, state);
+        widgets::now_playing::render(frame, aside, state);
+    } else {
+        screens::render(frame, body, state);
+    }
+    if let Some((message, _)) = state.toast.clone() {
+        render_toast(frame, body_area, &message, &theme);
+    }
+    if state.help_visible {
+        let groups = screens::help::groups(&screens::help::bindings(state));
+        widgets::help::overlay(frame, body_area, &groups, &theme, VERSION);
+    }
+    if let Some(dialog) = state.dialog.as_ref() {
+        widgets::dialog::render(frame, area, dialog, &theme);
+    }
+    widgets::status_bar::render(frame, bar_area, state);
+}
+
+fn render_toast(frame: &mut Frame, area: Rect, message: &str, theme: &Theme) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let width = (widgets::text::width(message) as u16 + 4).min(area.width);
+    let rect = Rect::new(
+        area.right().saturating_sub(width),
+        area.bottom().saturating_sub(1),
+        width,
+        1,
+    );
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(
+                " {} ",
+                widgets::text::truncate(message, usize::from(width.saturating_sub(2)))
+            ),
+            Style::default()
+                .fg(theme.highlight_fg)
+                .bg(theme.highlight_bg),
+        )))
+        .style(theme.base()),
+        rect,
+    );
+}
+
+fn split_bottom(area: Rect, bottom: u16) -> (Rect, Rect) {
+    let bottom = bottom.min(area.height);
+    let top = area.height - bottom;
+    (
+        Rect::new(area.x, area.y, area.width, top),
+        Rect::new(area.x, area.y + top, area.width, bottom),
+    )
+}
+
+fn split_left(area: Rect, left: u16) -> (Rect, Rect) {
+    let left = left.min(area.width);
+    (
+        Rect::new(area.x, area.y, left, area.height),
+        Rect::new(area.x + left, area.y, area.width - left, area.height),
+    )
+}
+
+fn split_right(area: Rect, right: u16) -> (Rect, Rect) {
+    let right = right.min(area.width);
+    let left = area.width - right;
+    (
+        Rect::new(area.x, area.y, left, area.height),
+        Rect::new(area.x + left, area.y, right, area.height),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn painted(state: &mut AppState, width: u16, height: u16) -> usize {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, state))
+            .expect("draw frame");
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .iter()
+            .filter(|cell| {
+                let symbol = cell.symbol();
+                !symbol.is_empty() && symbol != " " && symbol != "\u{0}"
+            })
+            .count()
+    }
+
+    fn assert_renders(state: &mut AppState, width: u16, height: u16, label: &str) {
+        let cells = painted(state, width, height);
+        assert!(
+            cells > 10,
+            "{label} at {width}x{height} painted only {cells}"
+        );
+    }
+
+    #[test]
+    fn every_screen_renders_at_80x24_and_160x48() {
+        for screen in Screen::ALL {
+            for (width, height) in [(80u16, 24u16), (160, 48)] {
+                let mut state = AppState::demo();
+                state.navigate(screen);
+                assert_renders(&mut state, width, height, screen.title());
+            }
+        }
+    }
+
+    #[test]
+    fn eq_tabs_render_at_both_sizes() {
+        for tab in EqTab::ALL {
+            for (width, height) in [(80u16, 24u16), (160, 48)] {
+                let mut state = AppState::demo();
+                state.navigate(Screen::Eq);
+                state.eq.tab = tab;
+                assert_renders(&mut state, width, height, tab.title());
+            }
+        }
+    }
+
+    #[test]
+    fn overlays_render_above_the_screen() {
+        let mut state = AppState::demo();
+        state.help_visible = true;
+        assert_renders(&mut state, 80, 24, "help overlay");
+        state.help_visible = false;
+        state.open_dialog(DialogState::quit());
+        assert_renders(&mut state, 80, 24, "quit dialog");
+        state.close_dialog();
+        state.eq.share_buffer = Some("MEQ:2.0:abc".to_string());
+        state.navigate(Screen::Eq);
+        assert_renders(&mut state, 80, 24, "share modal");
+        state.set_toast("已加入播放队列");
+        assert_renders(&mut state, 80, 24, "toast");
+    }
+
+    #[test]
+    fn tiny_terminal_does_not_panic() {
+        let mut state = AppState::demo();
+        for (width, height) in [(0u16, 0u16), (10, 3), (29, 7), (30, 8)] {
+            let backend = TestBackend::new(
+                if width == 0 { 1 } else { width },
+                if height == 0 { 1 } else { height },
+            );
+            let mut terminal = Terminal::new(backend).expect("terminal");
+            terminal
+                .draw(|frame| render(frame, &mut state))
+                .expect("draw tiny frame");
+        }
+    }
+}

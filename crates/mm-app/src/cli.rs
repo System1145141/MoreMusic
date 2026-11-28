@@ -1,0 +1,183 @@
+//! Command line parsing. Hand-rolled so help/version work before any subsystem loads.
+
+use std::path::PathBuf;
+
+/// What the user asked moremusic to do.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Cli {
+    /// Files or directories to open/enqueue at startup.
+    pub paths: Vec<PathBuf>,
+    /// Override the config/data directory.
+    pub config_dir: Option<PathBuf>,
+    /// Ignore the saved session.
+    pub no_restore: bool,
+    /// Override the theme.
+    pub theme: Option<String>,
+    /// Override the audio device name.
+    pub device: Option<String>,
+    /// Print the available output devices and exit.
+    pub list_devices: bool,
+    /// Scan library roots then exit.
+    pub scan: bool,
+    /// Export EQ settings to this file then exit.
+    pub export_eq: Option<PathBuf>,
+    /// Import EQ settings from this file then exit.
+    pub import_eq: Option<PathBuf>,
+    /// Capture a reference spectrum then exit.
+    pub capture: bool,
+    /// Run headless diagnostics and exit.
+    pub selftest: bool,
+    /// Log level (error|warn|info|debug|trace).
+    pub log_level: Option<String>,
+    /// Print help.
+    pub help: bool,
+    /// Print version.
+    pub version: bool,
+}
+
+/// CLI parse failure.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CliError {
+    /// Unknown option.
+    UnknownOption(String),
+    /// Option needs a value but none followed.
+    MissingValue(String),
+    /// Value is not acceptable.
+    InvalidValue {
+        /// Option name.
+        option: String,
+        /// Rejected value.
+        value: String,
+    },
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownOption(o) => write!(f, "unknown option '{o}' (try --help)"),
+            Self::MissingValue(o) => write!(f, "option '{o}' needs a value"),
+            Self::InvalidValue { option, value } => {
+                write!(f, "invalid value '{value}' for '{option}'")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+fn value<I: Iterator<Item = String>>(it: &mut I, option: &str) -> Result<String, CliError> {
+    it.next().ok_or_else(|| CliError::MissingValue(option.to_string()))
+}
+
+/// Parse command line arguments (without the program name).
+pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
+    let mut cli = Cli::default();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => cli.help = true,
+            "-V" | "--version" => cli.version = true,
+            "--selftest" => cli.selftest = true,
+            "--no-restore" => cli.no_restore = true,
+            "--scan" => cli.scan = true,
+            "--capture" => cli.capture = true,
+            "--list-devices" => cli.list_devices = true,
+            "--config-dir" => {
+                cli.config_dir = Some(PathBuf::from(value(&mut it, "--config-dir")?));
+            }
+            "--theme" => cli.theme = Some(value(&mut it, "--theme")?),
+            "--device" => cli.device = Some(value(&mut it, "--device")?),
+            "--export-eq" => cli.export_eq = Some(PathBuf::from(value(&mut it, "--export-eq")?)),
+            "--import-eq" => cli.import_eq = Some(PathBuf::from(value(&mut it, "--import-eq")?)),
+            "--log-level" => {
+                let v = value(&mut it, "--log-level")?;
+                match v.as_str() {
+                    "error" | "warn" | "info" | "debug" | "trace" => cli.log_level = Some(v),
+                    _ => {
+                        return Err(CliError::InvalidValue { option: "--log-level".into(), value: v });
+                    }
+                }
+            }
+            other if other.starts_with('-') && other.len() > 1 => {
+                return Err(CliError::UnknownOption(other.to_string()));
+            }
+            other => cli.paths.push(PathBuf::from(other)),
+        }
+    }
+    Ok(cli)
+}
+
+/// Help text printed for --help.
+pub const HELP: &str = "\
+moremusic - a terminal music player with a 31-band parametric equalizer
+
+USAGE:
+    moremusic [OPTIONS] [FILES_OR_DIRS...]
+
+OPTIONS:
+    -h, --help              show this help
+    -V, --version           show version
+        --selftest          verify crates, config dir, presets, then exit
+        --config-dir DIR    use DIR instead of %APPDATA%\\MoreMusic
+        --device NAME       use this audio output device
+        --list-devices      list audio output devices and exit
+        --theme NAME        default|light|moekoe|mono
+        --no-restore        ignore the saved queue/position
+        --scan              scan library roots, report, then exit
+        --export-eq FILE    write EQ settings (plugin-compatible JSON) to FILE
+        --import-eq FILE    load EQ settings from FILE and save them
+        --capture           capture a reference spectrum, then exit
+        --log-level LEVEL   error|warn|info|debug|trace (default: warn)
+
+KEYS (inside the TUI):
+    space   play/pause        arrows  navigate / seek
+    /       search            e       equalizer
+    l       lyrics            1-9     jump to screen
+    ?       help              q       quit
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(v: &[&str]) -> Result<Cli, CliError> {
+        parse(v.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn empty_is_default() {
+        assert_eq!(p(&[]).unwrap(), Cli::default());
+    }
+
+    #[test]
+    fn paths_and_flags() {
+        let c = p(&["--no-restore", "C:/music", "a.flac"]).unwrap();
+        assert!(c.no_restore);
+        assert_eq!(c.paths.len(), 2);
+        assert_eq!(c.paths[1], PathBuf::from("a.flac"));
+    }
+
+    #[test]
+    fn valued_options() {
+        let c = p(&["--config-dir", "C:/tmp/mm", "--theme", "light", "--export-eq", "x.json"]).unwrap();
+        assert_eq!(c.config_dir, Some(PathBuf::from("C:/tmp/mm")));
+        assert_eq!(c.theme.as_deref(), Some("light"));
+        assert_eq!(c.export_eq, Some(PathBuf::from("x.json")));
+    }
+
+    #[test]
+    fn errors() {
+        assert_eq!(p(&["--nope"]).unwrap_err(), CliError::UnknownOption("--nope".into()));
+        assert_eq!(p(&["--theme"]).unwrap_err(), CliError::MissingValue("--theme".into()));
+        assert!(matches!(
+            p(&["--log-level", "loud"]).unwrap_err(),
+            CliError::InvalidValue { .. }
+        ));
+    }
+
+    #[test]
+    fn single_dash_is_a_path() {
+        let c = p(&["-"]).unwrap();
+        assert_eq!(c.paths, vec![PathBuf::from("-")]);
+    }
+}

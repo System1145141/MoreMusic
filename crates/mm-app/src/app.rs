@@ -1,0 +1,1072 @@
+//! Application wiring: the event loop, action dispatch and background tasks.
+//!
+//! Every long running job (library database, HTTP searches, stream downloads)
+//! lives in its own thread and reports back through a channel; the UI thread
+//! only ever drains those channels and redraws.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use crossbeam_channel::Receiver as CbReceiver;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use crossterm::event::{self, Event, KeyEventKind};
+use mm_audio::dsp::{AudioChain, Meters};
+use mm_audio::PlayerHandle;
+use mm_core::MusicProvider as _;
+use mm_core::{
+    AlbumDetail, AppPaths, AudioQuality, Config, EqSettings, Lyrics, PlayerCommand, PlayerEvent,
+    PlaylistDetail, ProviderAccount, RankList, RepeatMode, SearchPage, SearchRequest, SessionState,
+    Track,
+};
+use mm_library::actor::{LibEvent, LibraryHandle, LibraryWorker};
+use mm_library::TrackQuery;
+use mm_provider::KugouProvider;
+use mm_ui::state::{DetailKind, OnlineDetail};
+use mm_ui::{Action, AppState, Keymap, LibraryAction, ProviderAction, SettingsEdit, SettingsKey};
+
+use crate::cli::Cli;
+use crate::ipc::{try_send, IpcReply, IpcRequest, IpcServer};
+use crate::session;
+use crate::stream_cache::{spawn_fetch, FetchEvent, StreamCache};
+use crate::term::TermGuard;
+/// Adapter that plugs the DSP chain into the audio feeder thread.
+struct DspAdapter {
+    chain: mm_dsp::Chain,
+}
+
+impl DspAdapter {
+    fn new(sample_rate: u32) -> Self {
+        Self { chain: mm_dsp::Chain::new(sample_rate) }
+    }
+}
+
+fn db_to_linear(db: f32) -> f32 {
+    if db <= -120.0 { 0.0 } else { 10f32.powf(db / 20.0) }
+}
+
+impl AudioChain for DspAdapter {
+    fn process(&mut self, buffer: &mut [f32], sample_rate: u32) {
+        self.chain.process(buffer, sample_rate);
+    }
+
+    fn set_settings(&mut self, eq: &EqSettings) {
+        self.chain.set_settings(eq);
+    }
+
+    fn meters(&self) -> Meters {
+        let inner = self.chain.meters();
+        Meters {
+            peak: [db_to_linear(inner.peak_l_db), db_to_linear(inner.peak_r_db)],
+            rms: [db_to_linear(inner.rms_db), db_to_linear(inner.rms_db)],
+            gain_reduction_db: inner.gain_reduction_db,
+            pre: inner.pre,
+            post: inner.post,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.chain.reset();
+    }
+
+    fn latency_frames(&self, sample_rate: u32) -> u32 {
+        self.chain.latency_frames(sample_rate)
+    }
+}
+/// Replies from the detached provider/search threads.
+enum ProviderEvent {
+    Search { page: SearchPage, append: bool },
+    Album(Box<AlbumDetail>),
+    Playlist(Box<PlaylistDetail>),
+    Ranks(Vec<RankList>),
+    Account(Box<ProviderAccount>),
+    Lyrics(Box<Lyrics>),
+    Error(String),
+}
+
+/// Everything the application owns.
+pub struct App {
+    paths: AppPaths,
+    config: Config,
+    session: SessionState,
+    state: AppState,
+    keymap: Keymap,
+    player: PlayerHandle,
+    player_events: CbReceiver<PlayerEvent>,
+    library: LibraryHandle,
+    lib_events: CbReceiver<LibEvent>,
+    provider: Option<Arc<KugouProvider>>,
+    provider_events: Receiver<ProviderEvent>,
+    provider_tx: Sender<ProviderEvent>,
+    cache: Arc<StreamCache>,
+    fetch_events: CbReceiver<FetchEvent>,
+    fetch_tx: crossbeam_channel::Sender<FetchEvent>,
+    ipc: Option<IpcServer>,
+    ipc_events: Option<CbReceiver<IpcRequest>>,
+    pending_remote: Option<(String, Track)>,
+    remote_now: Option<Track>,
+    search_page: u32,
+    search_query: String,
+    eq: EqSettings,
+    initial_paths: Vec<PathBuf>,
+    scan_started: Option<u64>,
+    quit: bool,
+}
+
+impl App {
+    /// Build every subsystem. The terminal must already be in raw mode and the
+    /// picker created, because both need the real terminal.
+    pub fn new(
+        cli: &Cli,
+        state: AppState,
+        paths: AppPaths,
+        config: Config,
+        eq: EqSettings,
+    ) -> anyhow::Result<Self> {
+        let session = if cli.no_restore { SessionState::default() } else { session::load(&paths) };
+        let (library, lib_events) = LibraryWorker::spawn(&paths, config.library.clone())
+            .context("cannot start the library worker")?;
+        let (player, player_events) = mm_audio::spawn_with_chain(
+            paths.clone(),
+            config.audio.clone(),
+            eq.clone(),
+            Box::new(DspAdapter::new(48_000)),
+        );
+        let cache = Arc::new(StreamCache::new(&paths));
+        let (fetch_tx, fetch_events) = crossbeam_channel::unbounded();
+        let (provider_tx, provider_events) = mpsc::channel();
+        let provider = config.provider.enabled.then(|| Arc::new(mm_provider::kugou(&config.provider)));
+        let (ipc, ipc_events) = match IpcServer::start(&paths) {
+            Ok((server, rx)) => (Some(server), Some(rx)),
+            Err(err) => {
+                tracing::warn!("single-instance server unavailable: {err}");
+                (None, None)
+            }
+        };
+        let keymap = Keymap::from_config(&config.keys);
+        Ok(Self {
+            paths,
+            config,
+            session,
+            state,
+            keymap,
+            player,
+            player_events,
+            library,
+            lib_events,
+            provider,
+            provider_events,
+            provider_tx,
+            cache,
+            fetch_events,
+            fetch_tx,
+            ipc,
+            ipc_events,
+            pending_remote: None,
+            remote_now: None,
+            search_page: 1,
+            search_query: String::new(),
+            eq,
+            quit: false,
+            initial_paths: cli.paths.clone(),
+            scan_started: None,
+        })
+    }
+
+    /// The main loop: draw, poll input, drain channels, tick.
+    pub fn run(
+        mut self,
+        terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    ) -> anyhow::Result<()> {
+        self.restore_session();
+        let tick = Duration::from_millis(self.state.tick_ms().max(16));
+        while !self.quit && !self.state.should_quit {
+            terminal.draw(|frame| mm_ui::render(frame, &mut self.state))?;
+            if event::poll(tick)? {
+                match event::read()? {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        self.debug_key(key);
+                        let actions = mm_ui::handle_key(&mut self.state, key, &self.keymap);
+                        for action in actions {
+                            self.dispatch(action);
+                        }
+                    }
+                    Event::Resize(_, _) => {}
+                    _ => {}
+                }
+            }
+            self.pump();
+            self.state.tick();
+            self.state.expire_toast();
+        }
+        self.shutdown();
+        Ok(())
+    }
+
+    /// When MOREMUSIC_DEBUG_KEYS names a file, append every key event for troubleshooting.
+    fn debug_key(&self, key: crossterm::event::KeyEvent) {
+        let Some(path) = std::env::var_os("MOREMUSIC_DEBUG_KEYS") else {
+            return;
+        };
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{key:?}");
+        }
+    }
+
+    fn restore_session(&mut self) {
+        let tracks = self.library.tracks(self.query()).unwrap_or_default();
+        self.state.set_tracks(tracks);
+        if let Ok(playlists) = self.library.playlists() {
+            self.state.library.playlists = playlists;
+        }
+        if let Some(provider) = self.provider.as_ref() {
+            let name = provider_display_name(provider.as_ref());
+            self.state.provider_name = name;
+        }
+        self.player.set_volume(self.config.audio.volume);
+        self.player.set_speed(self.config.playback.speed);
+        self.player.set_repeat(self.config.playback.repeat);
+        self.player.set_shuffle(self.config.playback.shuffle);
+        self.player.apply_eq(self.eq.clone());
+        if self.config.library.scan_on_start {
+            self.library.scan(self.config.library.roots.clone());
+        }
+        if self.config.library.watch && !self.config.library.roots.is_empty()
+            && let Err(err) = self.library.start_watch(self.config.library.roots.clone()) {
+                self.state.set_toast(format!("目录监视未启动：{err}"));
+            }
+        self.state.set_now_track(None);
+        if !self.initial_paths.is_empty() {
+            let paths = std::mem::take(&mut self.initial_paths);
+            self.enqueue_paths(paths, true);
+        }
+        self.state.now.volume = self.config.audio.volume;
+        self.state.now.speed = self.config.playback.speed;
+        self.state.repeat = self.config.playback.repeat;
+        self.state.shuffle = self.config.playback.shuffle;
+    }
+
+    fn query(&self) -> TrackQuery {
+        TrackQuery::new().sort(self.config.ui.sort)
+    }
+
+    /// Drain every channel that may have produced work since the last frame.
+    fn pump(&mut self) {
+        while let Ok(event) = self.player_events.try_recv() {
+            self.on_player_event(event);
+        }
+        while let Ok(event) = self.lib_events.try_recv() {
+            self.on_library_event(event);
+        }
+        while let Ok(event) = self.provider_events.try_recv() {
+            self.on_provider_event(event);
+        }
+        while let Ok(event) = self.fetch_events.try_recv() {
+            self.on_fetch_event(event);
+        }
+        let mut requests = Vec::new();
+        if let Some(rx) = &self.ipc_events {
+            while let Ok(request) = rx.try_recv() {
+                requests.push(request);
+            }
+        }
+        for request in requests {
+            self.on_ipc(request);
+        }
+    }
+
+    fn on_player_event(&mut self, event: PlayerEvent) {
+        if let PlayerEvent::Track(Some(track)) = &event {
+            if let Some(remote) = self.remote_now.clone()
+                && remote.path == track.path {
+                    self.state.apply_event(PlayerEvent::Track(Some(remote.clone())));
+                    self.after_track_change(&remote);
+                    return;
+                }
+            self.remote_now = None;
+            let track = track.clone();
+            self.after_track_change(&track);
+        }
+        if let PlayerEvent::Eof = event {
+            self.state.apply_event(PlayerEvent::Eof);
+            return;
+        }
+        self.state.apply_event(event);
+    }
+
+    fn after_track_change(&mut self, track: &Track) {
+        if track.source == mm_core::SourceKind::Local {
+            if let Some(lyrics) = mm_lyrics::load_lyrics(track, &self.config.lyrics) {
+                self.state.set_lyrics(lyrics);
+            } else {
+                self.state.set_lyrics(Lyrics::default());
+            }
+            if let Some(cover) = &track.cover
+                && let Ok(bytes) = std::fs::read(cover) {
+                    self.state.set_cover_bytes(&bytes);
+                }
+            if track.id.is_persisted() {
+                let _ = self.library.record_play(track.id);
+            }
+        }
+        self.persist_session();
+    }
+
+    fn on_library_event(&mut self, event: LibEvent) {
+        match event {
+            LibEvent::Scan(progress) => {
+                let now = mm_library::now_ms() as u64;
+                let started = *self.scan_started.get_or_insert(now);
+                let phase = if progress.current.is_some() {
+                    mm_ui::ScanPhase::Reading
+                } else {
+                    mm_ui::ScanPhase::Walking
+                };
+                let current = progress
+                    .current
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                self.state.scan = Some(mm_ui::ScanProgress {
+                    phase,
+                    current,
+                    found: progress.seen as usize,
+                    processed: progress.indexed as usize,
+                    total: 0,
+                    errors: progress.errors as usize,
+                    started_ms: started,
+                    updated_ms: now,
+                    finished_ms: None,
+                });
+            }
+            LibEvent::ScanDone(report) => {
+                self.state.set_toast(format!(
+                    "扫描完成：索引 {} 首，跳过 {}，错误 {}",
+                    report.indexed,
+                    report.skipped,
+                    report.errors.len()
+                ));
+                self.state.scan = None;
+                self.scan_started = None;
+                self.reload_library();
+            }
+            LibEvent::Watch(_) => self.reload_library(),
+            LibEvent::Error(message) => {
+                self.state.last_error = Some(message.clone());
+                self.state.set_toast(message);
+            }
+        }
+    }
+
+    fn on_provider_event(&mut self, event: ProviderEvent) {
+        match event {
+            ProviderEvent::Search { page, append } => {
+                self.search_page = page.page;
+                self.state.online.message = None;
+                self.state.set_online_results(page, append);
+            }
+            ProviderEvent::Album(detail) => {
+                self.state.online.message = None;
+                let mut view = OnlineDetail::new(DetailKind::Album, detail.name.clone(), detail.artist.clone());
+                view.description = detail.release_date.clone().unwrap_or_default();
+                view.tracks = detail.tracks.clone();
+                self.state.online.detail = Some(view);
+            }
+            ProviderEvent::Playlist(detail) => {
+                self.state.online.message = None;
+                let mut view =
+                    OnlineDetail::new(DetailKind::Playlist, detail.name.clone(), detail.creator.clone());
+                view.description = detail.description.clone();
+                view.tracks = detail.tracks.clone();
+                self.state.online.detail = Some(view);
+            }
+            ProviderEvent::Ranks(ranks) => {
+                self.state.online.message = None;
+                self.state.set_ranks(ranks);
+            }
+            ProviderEvent::Account(account) => self.state.set_account(*account),
+            ProviderEvent::Lyrics(lyrics) => self.state.set_lyrics(*lyrics),
+            ProviderEvent::Error(message) => {
+                self.state.online.loading = false;
+                self.state.online.message = Some(message.clone());
+                self.state.set_toast(message);
+            }
+        }
+    }
+
+    fn on_fetch_event(&mut self, event: FetchEvent) {
+        match event {
+            FetchEvent::Progress { received, total, .. } => {
+                let text = if total > 0 {
+                    format!("缓冲中 {:.0}%", received as f64 * 100.0 / total as f64)
+                } else {
+                    format!("缓冲中 {:.1} MB", received as f64 / 1_048_576.0)
+                };
+                self.state.online.message = Some(text.clone());
+                self.state.set_toast(text);
+            }
+            FetchEvent::Done { key, path } => {
+                let pending = self.pending_remote.take();
+                let Some((pending_key, mut track)) = pending else { return };
+                if pending_key != key {
+                    self.pending_remote = Some((pending_key, track));
+                    return;
+                }
+                track.path = Some(path.clone());
+                self.remote_now = Some(track.clone());
+                self.state.online.message = None;
+                self.player.load(track.clone());
+                self.player.play();
+                self.state.set_now_track(Some(track));
+                self.state.set_toast("正在播放在线曲目");
+            }
+            FetchEvent::Failed { key, message } => {
+                if self.pending_remote.as_ref().map(|(k, _)| k == &key).unwrap_or(false) {
+                    self.pending_remote = None;
+                }
+                self.state.set_toast(message);
+            }
+        }
+    }
+
+    fn on_ipc(&mut self, request: IpcRequest) {
+        match request {
+            IpcRequest::Enqueue { paths, play } => self.enqueue_paths(paths, play),
+            IpcRequest::PlayPause => {
+                self.player.toggle();
+            }
+            IpcRequest::Next => {
+                self.player.next();
+            }
+            IpcRequest::Prev => {
+                self.player.prev();
+            }
+            IpcRequest::Status => {}
+            IpcRequest::Quit => self.quit = true,
+        }
+    }
+
+    fn dispatch(&mut self, action: Action) {
+        match action {
+            Action::Player(command) => self.on_player_command(command),
+            Action::Library(action) => self.on_library_action(action),
+            Action::Provider(action) => self.on_provider_action(action),
+            Action::Settings(edit) => self.on_settings_edit(edit),
+            Action::SwitchTheme(name) => {
+                self.state.set_theme(&name);
+                self.config.ui.theme = name;
+                self.save_config();
+            }
+            Action::Rescan => {
+                self.library.scan(self.config.library.roots.clone());
+                self.state.set_toast("开始扫描音乐库");
+            }
+            Action::Refresh => self.refresh(),
+            Action::ExportShareCode => self.export_share_code(),
+            Action::ImportShareCode(code) => self.import_share_code(&code),
+            Action::Navigate(screen) => self.on_navigate(screen),
+            Action::Back | Action::Confirm | Action::ToggleHelp | Action::None => {}
+            Action::Quit => self.quit = true,
+        }
+    }
+
+    fn on_navigate(&mut self, screen: mm_ui::Screen) {
+        match screen {
+            mm_ui::Screen::Library | mm_ui::Screen::Home => self.reload_library(),
+            mm_ui::Screen::Online => {
+                if self.state.online.ranks.is_empty() {
+                    self.load_ranks();
+                }
+            }
+            mm_ui::Screen::Search => self.state.set_search_results(self.library.search("", 50).unwrap_or_default()),
+            mm_ui::Screen::Settings => {}
+            _ => {}
+        }
+    }
+
+    fn on_player_command(&mut self, command: PlayerCommand) {
+        match command {
+            PlayerCommand::ApplyEq(settings) => {
+                self.eq = *settings.clone();
+                self.state.eq.settings = *settings.clone();
+                self.player.apply_eq(*settings);
+                self.persist_eq();
+            }
+            PlayerCommand::SwitchSource(path) => {
+                self.library.scan(vec![path]);
+                self.state.set_toast("正在切换曲库目录");
+            }
+            PlayerCommand::Load(track) => {
+                self.remote_now = None;
+                self.player.load(track);
+            }
+            other => {
+                self.player.send(other);
+            }
+        }
+    }
+
+    fn on_library_action(&mut self, action: LibraryAction) {
+        match action {
+            LibraryAction::LoadPlaylists => self.reload_playlists(),
+            LibraryAction::CreatePlaylist(name) => {
+                match self.library.create_playlist(&name) {
+                    Ok(_) => {
+                        self.state.set_toast(format!("已创建歌单：{name}"));
+                        self.reload_playlists();
+                    }
+                    Err(err) => self.state.set_toast(format!("创建歌单失败：{err}")),
+                }
+            }
+            LibraryAction::AddToPlaylist { track, playlist } => {
+                match self.library.add_to_playlist(playlist, track) {
+                    Ok(()) => self.state.set_toast("已加入歌单"),
+                    Err(err) => self.state.set_toast(format!("加入歌单失败：{err}")),
+                }
+            }
+            LibraryAction::RemoveFromPlaylist { track, playlist } => {
+                match self.library.remove_from_playlist(playlist, track) {
+                    Ok(()) => {
+                        self.state.set_toast("已从歌单移除");
+                        self.reload_playlists();
+                    }
+                    Err(err) => self.state.set_toast(format!("移除失败：{err}")),
+                }
+            }
+            LibraryAction::ToggleFavorite(track) => match self.library.toggle_favorite(track) {
+                Ok(state) => {
+                    self.state.set_toast(if state { "已收藏" } else { "已取消收藏" });
+                    self.reload_library();
+                }
+                Err(err) => self.state.set_toast(format!("收藏失败：{err}")),
+            },
+            LibraryAction::DeletePlaylist(id) => match self.library.delete_playlist(id) {
+                Ok(()) => {
+                    self.state.set_toast("歌单已删除");
+                    self.reload_playlists();
+                }
+                Err(err) => self.state.set_toast(format!("删除歌单失败：{err}")),
+            },
+            LibraryAction::SetRating { track, stars } => {
+                if let Err(err) = self.library.set_rating(track, stars) {
+                    self.state.set_toast(format!("评分失败：{err}"));
+                }
+            }
+            LibraryAction::ExportBackup => match self.library.backup() {
+                Ok(path) => self.state.set_toast(format!("备份已写入 {}", path.display())),
+                Err(err) => self.state.set_toast(format!("备份失败：{err}")),
+            },
+            LibraryAction::ImportBackup(path) => match self.library.restore(path) {
+                Ok(report) => {
+                    self.state.set_toast(format!("恢复完成：{} 首曲目", report.tracks_linked));
+                    self.reload_library();
+                }
+                Err(err) => self.state.set_toast(format!("恢复失败：{err}")),
+            },
+        }
+    }
+
+    fn on_provider_action(&mut self, action: ProviderAction) {
+        match action {
+            ProviderAction::Search(query) => self.provider_search(query, 1, false),
+            ProviderAction::PlayTrack(track) => self.play_remote(track),
+            ProviderAction::LoadAlbum(id) => self.load_album(id),
+            ProviderAction::LoadPlaylist(id) => self.load_playlist(id),
+            ProviderAction::LoadRanks => self.load_ranks(),
+            ProviderAction::NextPage => {
+                if !self.search_query.is_empty() {
+                    let page = self.search_page + 1;
+                    let query = self.search_query.clone();
+                    self.provider_search(query, page, true);
+                }
+            }
+        }
+    }
+
+    fn on_settings_edit(&mut self, edit: SettingsEdit) {
+        match edit {
+            SettingsEdit::Set(key, value) => self.apply_setting(key, &value),
+            SettingsEdit::Reset => {
+                self.config = Config::default();
+                self.state.apply_config(&self.config);
+                self.player.set_volume(self.config.audio.volume);
+                self.player.set_speed(self.config.playback.speed);
+                self.player.set_repeat(self.config.playback.repeat);
+                self.player.set_shuffle(self.config.playback.shuffle);
+                self.save_config();
+                self.state.set_toast("设置已重置");
+            }
+            SettingsEdit::Save => {
+                self.save_config();
+                self.persist_eq();
+                self.state.set_toast("设置已保存");
+            }
+        }
+    }
+
+    fn apply_setting(&mut self, key: SettingsKey, value: &str) {
+        match key {
+            SettingsKey::OutputDevice => {
+                let device = if value.trim().is_empty() { None } else { Some(value.trim().to_string()) };
+                self.config.audio.device = device.clone();
+                self.player.set_device(device);
+            }
+            SettingsKey::SampleRate => {
+                self.config.audio.sample_rate = Some(num_u32(value, self.config.audio.sample_rate.unwrap_or(48_000)).clamp(8_000, 384_000));
+            }
+            SettingsKey::BufferMs => self.config.audio.buffer_ms = num_u32(value, self.config.audio.buffer_ms).clamp(10, 500),
+            SettingsKey::Exclusive => self.config.audio.exclusive = truthy(value),
+            SettingsKey::CrossfadeMs => self.config.audio.crossfade_ms = num_u32(value, self.config.audio.crossfade_ms),
+            SettingsKey::Gapless => self.config.audio.gapless = truthy(value),
+            SettingsKey::DitherOutput => self.config.audio.dither_output = truthy(value),
+            SettingsKey::NormalizationGain => {
+                self.config.audio.normalization_gain = value.trim().parse().ok();
+            }
+            SettingsKey::Speed => {
+                let speed = num_f32(value, self.config.playback.speed).clamp(0.1, 5.0);
+                self.config.playback.speed = speed;
+                self.player.set_speed(speed);
+            }
+            SettingsKey::Repeat => {
+                let mode = parse_repeat(value);
+                self.config.playback.repeat = mode;
+                self.player.set_repeat(mode);
+            }
+            SettingsKey::Shuffle => {
+                self.config.playback.shuffle = truthy(value);
+                self.player.set_shuffle(self.config.playback.shuffle);
+            }
+            SettingsKey::ResumeOnStart => self.config.playback.resume_on_start = truthy(value),
+            SettingsKey::RememberPosition => self.config.playback.remember_position = truthy(value),
+            SettingsKey::StopAfterQueue => self.config.playback.stop_after_queue = truthy(value),
+            SettingsKey::SleepTimerMin => {
+                self.config.playback.sleep_timer_min = num_u32(value, self.config.playback.sleep_timer_min)
+            }
+            SettingsKey::ScanRoots => {
+                self.config.library.roots = value
+                    .split([';', ','])
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+            }
+            SettingsKey::Watch => self.config.library.watch = truthy(value),
+            SettingsKey::ScanOnStart => self.config.library.scan_on_start = truthy(value),
+            SettingsKey::FollowSymlinks => self.config.library.follow_symlinks = truthy(value),
+            SettingsKey::IgnoreHidden => self.config.library.ignore_hidden = truthy(value),
+            SettingsKey::MinDurationSecs => {
+                self.config.library.min_duration_secs = num_u32(value, self.config.library.min_duration_secs)
+            }
+            SettingsKey::IndexEmbeddedLyrics => self.config.library.index_embedded_lyrics = truthy(value),
+            SettingsKey::Theme => {
+                self.state.set_theme(value);
+                self.config.ui.theme = value.to_string();
+            }
+            SettingsKey::TickMs => self.config.ui.tick_ms = num_u64(value, self.config.ui.tick_ms).max(16),
+            SettingsKey::Spectrum => self.config.ui.spectrum = truthy(value),
+            SettingsKey::CoverMode => self.config.ui.cover_mode = value.to_string(),
+            SettingsKey::ShowHints => self.config.ui.show_hints = truthy(value),
+            SettingsKey::ScrollLines => self.config.ui.scroll_lines = num_u64(value, self.config.ui.scroll_lines as u64).max(1) as usize,
+            SettingsKey::RestoreScreen => self.config.ui.restore_screen = truthy(value),
+            SettingsKey::EqCurve => self.config.ui.eq_curve = truthy(value),
+            SettingsKey::StartScreen => self.config.ui.start_screen = value.to_string(),
+            SettingsKey::LyricsOffsetMs => self.config.lyrics.offset_ms = num_i64(value, i64::from(self.config.lyrics.offset_ms)) as i32,
+            SettingsKey::LyricsScript => self.config.lyrics.script = parse_script(value),
+            SettingsKey::ShowTranslation => self.config.lyrics.show_translation = truthy(value),
+            SettingsKey::Karaoke => self.config.lyrics.karaoke = truthy(value),
+            SettingsKey::PreferEmbedded => self.config.lyrics.prefer_embedded = truthy(value),
+            SettingsKey::ScanSidecar => self.config.lyrics.scan_sidecar = truthy(value),
+            SettingsKey::ProviderEnabled => {
+                self.config.provider.enabled = truthy(value);
+                if self.config.provider.enabled && self.provider.is_none() {
+                    self.provider = Some(Arc::new(mm_provider::kugou(&self.config.provider)));
+                }
+            }
+            SettingsKey::ProviderQuality => self.config.provider.quality = value.to_string(),
+            SettingsKey::ProviderPageSize => {
+                self.config.provider.page_size = num_u32(value, self.config.provider.page_size).clamp(1, 100)
+            }
+            SettingsKey::ProviderTimeoutSecs => {
+                self.config.provider.timeout_secs = num_u64(value, self.config.provider.timeout_secs).clamp(1, 120)
+            }
+            SettingsKey::StreamCacheSecs => {
+                self.config.provider.stream_cache_secs = num_u64(value, self.config.provider.stream_cache_secs)
+            }
+            SettingsKey::ProviderCookie => {
+                self.config.provider.cookie = (!value.trim().is_empty()).then(|| value.trim().to_string());
+            }
+            SettingsKey::ProviderProxy => {
+                self.config.provider.proxy = (!value.trim().is_empty()).then(|| value.trim().to_string());
+            }
+            SettingsKey::Key(action) => {
+                self.config.keys.insert(action, value.to_string());
+                self.keymap = Keymap::from_config(&self.config.keys);
+            }
+        }
+        self.state.config = self.config.clone();
+        self.save_config();
+    }
+
+    fn save_config(&mut self) {
+        if let Err(err) = self.config.save(&self.paths) {
+            self.state.last_error = Some(format!("配置保存失败：{err}"));
+        }
+    }
+
+    fn persist_eq(&mut self) {
+        self.eq = self.state.eq.settings.clone();
+        let preset = self.state.eq.current_preset().map(|def| def.key.to_string());
+        self.config.eq_preset = preset;
+        if let Err(err) = session::save_eq(&self.paths.eq_file(), &self.eq) {
+            self.state.set_toast(format!("均衡器保存失败：{err}"));
+        }
+    }
+
+    fn persist_session(&mut self) {
+        let session = SessionState {
+            queue: self.state.queue.iter().map(|track| track.id.0).collect(),
+            index: self
+                .state
+                .now
+                .track
+                .as_ref()
+                .and_then(|current| self.state.queue.iter().position(|track| track.id == current.id))
+                .unwrap_or(0),
+            position_ms: self.state.now.position_ms,
+            screen: Some(self.state.screen.key().to_string()),
+            volume: Some(self.state.now.volume),
+        };
+        self.session = session.clone();
+        if let Err(err) = session::save(&self.paths, &session) {
+            tracing::warn!("cannot save session: {err}");
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.reload_library();
+        self.reload_playlists();
+        if self.state.screen == mm_ui::Screen::Online && self.state.online.ranks.is_empty() {
+            self.load_ranks();
+        }
+    }
+
+    fn reload_library(&mut self) {
+        let mut query = self.query();
+        let filter = self.state.library.filter.trim().to_string();
+        if !filter.is_empty() {
+            query = query.text(filter);
+        }
+        match self.library.tracks(query) {
+            Ok(tracks) => self.state.set_tracks(tracks),
+            Err(err) => self.state.set_toast(format!("读取音乐库失败：{err}")),
+        }
+    }
+
+    fn reload_playlists(&mut self) {
+        match self.library.playlists() {
+            Ok(playlists) => self.state.library.playlists = playlists,
+            Err(err) => self.state.set_toast(format!("读取歌单失败：{err}")),
+        }
+    }
+
+    fn provider_search(&mut self, query: String, page: u32, append: bool) {
+        let Some(provider) = self.provider.clone() else {
+            self.state.set_toast("在线音乐未启用");
+            return;
+        };
+        let query = query.trim().to_string();
+        if query.is_empty() {
+            self.state.set_toast("请输入搜索关键词");
+            return;
+        }
+        self.search_query = query.clone();
+        self.search_page = page;
+        self.state.online.loading = true;
+        self.state.online.message = Some("搜索中…".to_string());
+        let tx = self.provider_tx.clone();
+        let page_size = self.config.provider.page_size;
+        std::thread::spawn(move || {
+            let request = SearchRequest { query, page, page_size };
+            match provider.search(&request) {
+                Ok(results) => {
+                    let _ = tx.send(ProviderEvent::Search { page: results, append });
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::Error(format!("搜索失败：{err}")));
+                }
+            }
+        });
+    }
+
+    fn play_remote(&mut self, remote: mm_core::RemoteTrack) {
+        let Some(provider) = self.provider.clone() else {
+            self.state.set_toast("在线音乐未启用");
+            return;
+        };
+        let quality = parse_quality(&self.config.provider.quality);
+        let key = format!("{}-{}", remote.id, quality_key(quality));
+        let mut track = provider.to_track(&remote);
+        track.source = mm_core::SourceKind::Remote;
+        self.pending_remote = Some((key.clone(), track));
+        self.remote_now = None;
+        self.state.set_toast(format!("正在解析：{}", remote.title));
+        self.state.online.message = Some("解析播放地址…".to_string());
+        let tx = self.provider_tx.clone();
+        let fetch_tx = self.fetch_tx.clone();
+        let cache = self.cache.clone();
+        let id = remote.id.clone();
+        std::thread::spawn(move || match provider.stream(&id, quality) {
+            Ok(info) => {
+                if let Err(err) = spawn_fetch(cache, key, info, fetch_tx) {
+                    let _ = tx.send(ProviderEvent::Error(format!("下载失败：{err}")));
+                }
+                if let Ok(lyric) = provider.lyric(&id)
+                    && let Some(parsed) = remote_lyrics(&lyric) {
+                        let _ = tx.send(ProviderEvent::Lyrics(Box::new(parsed)));
+                    }
+            }
+            Err(err) => {
+                let _ = tx.send(ProviderEvent::Error(format!("无法播放：{err}")));
+            }
+        });
+    }
+
+    fn load_album(&mut self, id: String) {
+        let Some(provider) = self.provider.clone() else {
+            self.state.set_toast("在线音乐未启用");
+            return;
+        };
+        let tx = self.provider_tx.clone();
+        self.state.online.loading = true;
+        std::thread::spawn(move || match provider.album(&id) {
+            Ok(detail) => {
+                let _ = tx.send(ProviderEvent::Album(Box::new(detail)));
+            }
+            Err(err) => {
+                let _ = tx.send(ProviderEvent::Error(format!("专辑加载失败：{err}")));
+            }
+        });
+    }
+
+    fn load_playlist(&mut self, id: String) {
+        let Some(provider) = self.provider.clone() else {
+            self.state.set_toast("在线音乐未启用");
+            return;
+        };
+        let tx = self.provider_tx.clone();
+        self.state.online.loading = true;
+        std::thread::spawn(move || match provider.playlist(&id) {
+            Ok(detail) => {
+                let _ = tx.send(ProviderEvent::Playlist(Box::new(detail)));
+            }
+            Err(err) => {
+                let _ = tx.send(ProviderEvent::Error(format!("歌单加载失败：{err}")));
+            }
+        });
+    }
+
+    fn load_ranks(&mut self) {
+        let Some(provider) = self.provider.clone() else { return };
+        let tx = self.provider_tx.clone();
+        self.state.online.loading = true;
+        std::thread::spawn(move || {
+            if let Ok(ranks) = provider.ranks() {
+                let _ = tx.send(ProviderEvent::Ranks(ranks));
+            }
+            if let Ok(account) = provider.account() {
+                let _ = tx.send(ProviderEvent::Account(Box::new(account)));
+            }
+        });
+    }
+
+    fn enqueue_paths(&mut self, paths: Vec<PathBuf>, play: bool) {
+        let covers = self.paths.covers_dir();
+        let mut tracks = Vec::new();
+        let mut dirs = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            match mm_library::scanner::read_track(&path, &covers) {
+                Ok(mut track) => {
+                    if let Ok(id) = self.library.upsert(track.clone()) {
+                        track.id = id;
+                    }
+                    tracks.push(track);
+                }
+                Err(err) => {
+                    self.state.set_toast(format!("读取失败：{} ({err})", path.display()));
+                }
+            }
+        }
+        if !dirs.is_empty() {
+            self.library.scan(dirs);
+        }
+        if tracks.is_empty() {
+            return;
+        }
+        let queued = tracks.clone();
+        if play {
+            self.player.play_queue(tracks, 0);
+        } else {
+            self.player.enqueue(tracks);
+        }
+        for track in &queued {
+            self.state.queue.push(track.clone());
+        }
+        self.state.set_queue(self.state.queue.clone());
+        self.reload_library();
+    }
+
+    fn export_share_code(&mut self) {
+        let code = mm_dsp::encode(&self.state.eq.settings, &mm_dsp::ALL_SHARE_GROUPS);
+        self.state.eq.share_buffer = Some(code);
+        self.state.eq.share_import = false;
+        self.state.set_toast("分享码已生成");
+    }
+
+    fn import_share_code(&mut self, code: &str) {
+        match mm_dsp::decode(code) {
+            Ok(settings) => {
+                self.state.eq.settings = settings.clone();
+                self.state.eq.share_buffer = None;
+                self.eq = settings.clone();
+                self.player.apply_eq(settings);
+                self.persist_eq();
+                self.state.set_toast("分享码已导入");
+            }
+            Err(err) => {
+                self.state.eq.message = Some(format!("导入失败：{err}"));
+                self.state.set_toast(format!("导入失败：{err}"));
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.persist_session();
+        self.save_config();
+        self.persist_eq();
+        self.player.shutdown();
+        self.library.shutdown();
+        self.ipc = None;
+    }
+}
+
+fn provider_display_name(provider: &KugouProvider) -> String {
+    use mm_core::MusicProvider as _;
+    provider.display_name().to_string()
+}
+
+fn remote_lyrics(lyric: &mm_core::RemoteLyric) -> Option<Lyrics> {
+    if let Some(krc) = &lyric.krc {
+        let parsed = mm_lyrics::parse_krc(krc);
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+    if let Some(lrc) = &lyric.lrc {
+        let parsed = mm_lyrics::parse_lrc(lrc);
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn parse_quality(value: &str) -> AudioQuality {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "high" | "320" | "高清" => AudioQuality::High,
+        "lossless" | "flac" | "无损" => AudioQuality::Lossless,
+        "hires" | "hi-res" | "超高" => AudioQuality::HiRes,
+        _ => AudioQuality::Standard,
+    }
+}
+
+fn quality_key(quality: AudioQuality) -> &'static str {
+    match quality {
+        AudioQuality::Standard => "128",
+        AudioQuality::High => "320",
+        AudioQuality::Lossless => "flac",
+        AudioQuality::HiRes => "hires",
+    }
+}
+
+fn parse_script(value: &str) -> mm_core::ScriptVariant {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "simplified" | "简体" => mm_core::ScriptVariant::Simplified,
+        "traditional" | "繁体" => mm_core::ScriptVariant::Traditional,
+        _ => mm_core::ScriptVariant::Original,
+    }
+}
+
+fn parse_repeat(value: &str) -> RepeatMode {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "all" | "列表循环" => RepeatMode::All,
+        "one" | "单曲循环" => RepeatMode::One,
+        _ => RepeatMode::Off,
+    }
+}
+
+fn truthy(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes" | "是")
+}
+
+fn num_u32(value: &str, fallback: u32) -> u32 {
+    value.trim().parse().unwrap_or(fallback)
+}
+
+fn num_u64(value: &str, fallback: u64) -> u64 {
+    value.trim().parse().unwrap_or(fallback)
+}
+
+fn num_i64(value: &str, fallback: i64) -> i64 {
+    value.trim().parse().unwrap_or(fallback)
+}
+
+fn num_f32(value: &str, fallback: f32) -> f32 {
+    value.trim().parse().unwrap_or(fallback)
+}
+
+/// Entry point shared by main: build the config, then run the TUI.
+pub fn run(cli: Cli) -> anyhow::Result<()> {
+    let paths = match &cli.config_dir {
+        Some(dir) => AppPaths::at(dir.clone()),
+        None => AppPaths::discover(),
+    };
+    paths.ensure().context("cannot create the config directory")?;
+
+    let request = if cli.paths.is_empty() {
+        IpcRequest::Status
+    } else {
+        IpcRequest::Enqueue { paths: cli.paths.clone(), play: true }
+    };
+    if let Some(IpcReply { message, .. }) = try_send(&paths, &request).context("cannot reach the running instance")? {
+        println!("{message}");
+        return Ok(());
+    }
+
+    let (mut config, config_error) = Config::load_or_default(&paths);
+    session::apply_overrides(&mut config, &cli);
+    let eq = session::load_eq(&paths.eq_file()).unwrap_or_default();
+
+    let mut guard = TermGuard::enter(true)?;
+    let picker = mm_ui::init_picker();
+    let state = AppState::with_config(Some(picker), &config);
+    let app = match App::new(&cli, state, paths, config, eq) {
+        Ok(app) => app,
+        Err(err) => {
+            guard.restore();
+            return Err(err);
+        }
+    };
+    if let Some(message) = config_error {
+        let _ = message;
+    }
+    let terminal = guard.terminal();
+    let result = app.run(terminal);
+    guard.restore();
+    result
+}

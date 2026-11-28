@@ -1,8 +1,69 @@
 //! Audio output, decoding, resampling and the playback state machine.
+//!
+//! The crate is split into six layers:
+//!
+//! - [`device`] — enumerate output devices and open the CPAL stream (f32 stereo,
+//!   ring-buffered, opened once and never restarted for gapless playback).
+//! - [`decode`] — Symphonia-backed decoding into interleaved f32 stereo, with
+//!   accurate seeking.
+//! - [`resample`] — Rubato-backed rate conversion, also used for playback speed.
+//! - [`queue`] — pure queue/shuffle/repeat logic (no audio, fully unit tested).
+//! - [`player`] — the player thread that ties them together and serves
+//!   [`PlayerCommand`]s as [`PlayerEvent`]s.
+//!
+//! [`dsp`] holds the [`AudioChain`] boundary: the application plugs
+//! the 31-band EQ in through it, so this crate never depends on a concrete DSP implementation.
+//!
+//! ## Queue logic
+//!
+//! ```
+//! use mm_audio::queue::{shuffle_order, Queue};
+//! use mm_core::types::Track;
+//!
+//! let mut queue = Queue::with_seed(7);
+//! queue.replace(vec![Track::local("a.flac"), Track::local("b.flac")]);
+//! assert_eq!(queue.len(), 2);
+//! assert_eq!(queue.jump(0), Some(0));
+//! assert_eq!(queue.next_index(), Some(1));
+//! assert_eq!(shuffle_order(2, 7), shuffle_order(2, 7));
+//! ```
+//!
+//! ## Playing something
+//!
+//! ```no_run
+//! use mm_audio::spawn;
+//! use mm_core::{AppPaths, AudioSettings, EqSettings, PlaybackState, PlayerEvent};
+//!
+//! let (handle, events) = spawn(AppPaths::default(), AudioSettings::default(), EqSettings::default());
+//! handle.play();
+//! while let Ok(event) = events.try_recv() {
+//!     if let PlayerEvent::State(PlaybackState::Playing) = event {
+//!         break;
+//!     }
+//! }
+//! handle.shutdown();
+//! ```
 #![forbid(unsafe_code)]
+
+pub mod decode;
+pub mod device;
+pub mod dsp;
+pub mod player;
+pub mod queue;
+pub mod resample;
 
 /// Crate identity, useful in `--selftest` output.
 pub const CRATE: &str = "mm-audio";
 
 /// Semantic version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub use decode::{to_stereo, Decoder};
+pub use device::{
+    default_device_name, find_output_device, list_output_devices, open_output_stream, DeviceInfo,
+    OpenOutcome, OutputConfig, OutputStream,
+};
+pub use dsp::{AudioChain, Meters, PassthroughChain, SPECTRUM_BINS};
+pub use player::{crossfade_gains, frames_to_ms, spawn, spawn_with_chain, PlayerHandle};
+pub use queue::{shuffle_order, Queue, DEFAULT_SEED};
+pub use resample::{Resampler, MAX_SPEED, MIN_SPEED};

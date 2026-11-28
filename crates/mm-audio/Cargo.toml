@@ -18,3 +18,4 @@ crossbeam-channel = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tempfile = { workspace = true }
+rand = { workspace = true }

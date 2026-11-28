@@ -1,0 +1,110 @@
+{
+  "status": 200,
+  "info": "OK",
+  "errcode": 200,
+  "errmsg": "OK",
+  "keyword": "周杰伦 - 发如雪",
+  "proposal": "164610279",
+  "has_complete_right": 0,
+  "companys": "",
+  "ugc": 0,
+  "ugccount": 0,
+  "expire": 7200,
+  "candidates": [
+    {
+      "id": "164610279",
+      "accesskey": "93CFCA13C75BBF76970A149EB984E70F",
+      "song": "发如雪",
+      "singer": "周杰伦",
+      "duration": 299423
+    }
+  ],
+  "ugccandidates": [],
+  "artists": [
+    {
+      "identity": 1,
+      "base": {
+        "author_id": 3520,
+        "author_name": "周杰伦",
+        "is_publish": 1,
+        "avatar": "http://singerimg.kugou.com/uploadpic/softhead/{size}/20260324/20260324203006202058.jpg",
+        "identity": 1135,
+        "type": 1,
+        "country": "中国",
+        "birthday": "1979-01-18",
+        "language": "华语"
+      }
+    },
+    {
+      "identity": 2,
+      "base": {
+        "author_id": 551411,
+        "author_name": "方文山",
+        "is_publish": 1,
+        "avatar": "http://singerimg.kugou.com/uploadpic/softhead/{size}/20160711/20160711142948276046.jpg",
+        "identity": 10,
+        "type": 1,
+        "country": "中国",
+        "birthday": "1969-01-26",
+        "language": "华语"
+      }
+    },
+    {
+      "identity": 7,
+      "base": {
+        "author_id": 3520,
+        "author_name": "周杰伦",
+        "is_publish": 1,
+        "avatar": "http://singerimg.kugou.com/uploadpic/softhead/{size}/20260324/20260324203006202058.jpg",
+        "identity": 1135,
+        "type": 1,
+        "country": "中国",
+        "birthday": "1979-01-18",
+        "language": "华语"
+      }
+    },
+    {
+      "identity": 21,
+      "base": {
+        "author_id": 3520,
+        "author_name": "周杰伦",
+        "is_publish": 1,
+        "avatar": "http://singerimg.kugou.com/uploadpic/softhead/{size}/20260324/20260324203006202058.jpg",
+        "identity": 1135,
+        "type": 1,
+        "country": "中国",
+        "birthday": "1979-01-18",
+        "language": "华语"
+      }
+    },
+    {
+      "identity": 8,
+      "base": {
+        "author_id": 175109,
+        "author_name": "林迈可",
+        "is_publish": 1,
+        "avatar": "http://singerimg.kugou.com/uploadpic/softhead/{size}/20201221/20201221150525424.jpg",
+        "identity": 1511,
+        "type": 1,
+        "country": "美国",
+        "birthday": "1971-07-02",
+        "language": "华语"
+      }
+    },
+    {
+      "identity": 20,
+      "base": {
+        "author_id": 551411,
+        "author_name": "方文山",
+        "is_publish": 1,
+        "avatar": "http://singerimg.kugou.com/uploadpic/softhead/{size}/20160711/20160711142948276046.jpg",
+        "identity": 10,
+        "type": 1,
+        "country": "中国",
+        "birthday": "1969-01-26",
+        "language": "华语"
+      }
+    }
+  ],
+  "ai_candidates": []
+}

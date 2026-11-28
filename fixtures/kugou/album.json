@@ -1,0 +1,32 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "errcode": 0,
+  "errmsg": "",
+  "data": [
+    {
+      "trans_param": {
+        "special_tag": "56918016"
+      },
+      "language": "国语",
+      "intro": "⊙今年迟了一点 但是 感觉多了一点…\n\n周杰伦2005最新国语专辑「11月的萧邦」\n\n§浪漫古典因子谱出音乐新诗篇§\n\n每年夏天，大家似乎都很习惯有周杰伦的音乐",
+      "heat": "2499843",
+      "sizable_cover": "http://imge.kugou.com/stdmusic/{size}/20250125/20250125121901851911.jpg",
+      "cover": "20250125121901851911.jpg",
+      "album_name": "十一月的萧邦",
+      "type": "录音室专辑",
+      "quality": "2",
+      "author_name": "周杰伦",
+      "publish_date": "2005-11-01",
+      "album_id": "958909",
+      "exclusive": "0",
+      "is_publish": "1",
+      "authors": [
+        {
+          "author_id": "3520",
+          "author_name": "周杰伦"
+        }
+      ]
+    }
+  ]
+}

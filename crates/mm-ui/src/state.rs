@@ -1,0 +1,3459 @@
+//! All view state owned by the TUI thread.
+//!
+//! Nothing here performs I/O: mm-app fills these structures from the database,
+//! the player thread and the provider, then calls crate::render and
+//! crate::handle_key.
+
+use std::path::PathBuf;
+
+use mm_core::eq::{GAIN_MAX, GAIN_MIN, GAIN_STEP, Q_MAX, Q_MIN, Q_STEP};
+use mm_core::presets::preset_by_key;
+use mm_core::{
+    AlbumDetail, AppPaths, BUILTIN_PRESETS, ChannelMode, Config, DcFilterSettings, DitherSettings,
+    DynamicEqSettings, EFFECT_DEFS, EQ_BAND_COUNT, EQ_FREQUENCIES, EffectsSettings, EqSettings,
+    LyricLine, LyricWord, Lyrics, NowPlaying, PlaybackState, PlayerCommand, PlayerEvent, Playlist,
+    PlaylistDetail, ProviderAccount, RankList, RemoteTrack, RepeatMode, ScriptVariant, SearchPage,
+    SortKey, SpectrumFrame, Track, TrackId, TruePeakSettings,
+};
+use ratatui_image::picker::Picker;
+
+use crate::action::{Action, SettingsEdit, SettingsKey};
+use crate::theme::{THEME_KEYS, Theme};
+use crate::widgets::cover::CoverState;
+
+/// How long a toast stays visible, in ticks (250 ms/tick => about 3 s).
+pub const TOAST_TICKS: u64 = 12;
+
+/// A screen the UI can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Screen {
+    /// Landing page with recent tracks and quick actions.
+    #[default]
+    Home,
+    /// The music library (tabs + detail pane).
+    Library,
+    /// Local + online search.
+    Search,
+    /// The play queue.
+    Queue,
+    /// Big cover, spectrum and the karaoke line.
+    Player,
+    /// Synced lyrics.
+    Lyrics,
+    /// The 31-band equalizer.
+    Eq,
+    /// Online music: ranks, playlists, albums, account.
+    Online,
+    /// Settings sections.
+    Settings,
+    /// Key binding reference (overlay).
+    Help,
+    /// Library scan progress (overlay).
+    Scan,
+}
+
+impl Screen {
+    /// The nine navigable screens, in sidebar/digit order.
+    pub const ALL: [Screen; 9] = [
+        Screen::Home,
+        Screen::Library,
+        Screen::Search,
+        Screen::Queue,
+        Screen::Player,
+        Screen::Lyrics,
+        Screen::Eq,
+        Screen::Online,
+        Screen::Settings,
+    ];
+
+    /// Stable key used by config/session files.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Screen::Home => "home",
+            Screen::Library => "library",
+            Screen::Search => "search",
+            Screen::Queue => "queue",
+            Screen::Player => "player",
+            Screen::Lyrics => "lyrics",
+            Screen::Eq => "eq",
+            Screen::Online => "online",
+            Screen::Settings => "settings",
+            Screen::Help => "help",
+            Screen::Scan => "scan",
+        }
+    }
+
+    /// Chinese title shown in the sidebar and panel borders.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Screen::Home => "主页",
+            Screen::Library => "音乐库",
+            Screen::Search => "搜索",
+            Screen::Queue => "播放队列",
+            Screen::Player => "正在播放",
+            Screen::Lyrics => "歌词",
+            Screen::Eq => "均衡器",
+            Screen::Online => "在线音乐",
+            Screen::Settings => "设置",
+            Screen::Help => "帮助",
+            Screen::Scan => "扫描",
+        }
+    }
+
+    /// One-cell glyph for the sidebar.
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Screen::Home => "⌂",
+            Screen::Library => "▤",
+            Screen::Search => "⌕",
+            Screen::Queue => "≡",
+            Screen::Player => "▶",
+            Screen::Lyrics => "❝",
+            Screen::Eq => "≋",
+            Screen::Online => "☁",
+            Screen::Settings => "⚙",
+            Screen::Help => "?",
+            Screen::Scan => "…",
+        }
+    }
+
+    /// Digit shortcut (1..=9) for this screen, when it has one.
+    pub fn digit(self) -> Option<u8> {
+        Self::ALL
+            .iter()
+            .position(|s| *s == self)
+            .map(|i| i as u8 + 1)
+    }
+
+    /// Screen for a digit shortcut.
+    pub fn from_digit(d: u8) -> Option<Screen> {
+        if (1..=9).contains(&d) {
+            Some(Self::ALL[usize::from(d) - 1])
+        } else {
+            None
+        }
+    }
+
+    /// Screen for a config key ("home", "eq", ...).
+    pub fn from_key(key: &str) -> Option<Screen> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "home" => Some(Screen::Home),
+            "library" => Some(Screen::Library),
+            "search" => Some(Screen::Search),
+            "queue" => Some(Screen::Queue),
+            "player" => Some(Screen::Player),
+            "lyrics" => Some(Screen::Lyrics),
+            "eq" => Some(Screen::Eq),
+            "online" => Some(Screen::Online),
+            "settings" => Some(Screen::Settings),
+            "help" => Some(Screen::Help),
+            "scan" => Some(Screen::Scan),
+            _ => None,
+        }
+    }
+
+    /// Overlays are drawn on top of the current screen and are not pushed.
+    pub const fn is_overlay(self) -> bool {
+        matches!(self, Screen::Help | Screen::Scan)
+    }
+
+    /// Next screen in sidebar order (wraps).
+    pub fn next(self) -> Screen {
+        let list = Self::ALL;
+        match list.iter().position(|s| *s == self) {
+            Some(i) => list[(i + 1) % list.len()],
+            None => Screen::Home,
+        }
+    }
+
+    /// Previous screen in sidebar order (wraps).
+    pub fn prev(self) -> Screen {
+        let list = Self::ALL;
+        match list.iter().position(|s| *s == self) {
+            Some(0) => list[list.len() - 1],
+            Some(i) => list[i - 1],
+            None => Screen::Home,
+        }
+    }
+}
+
+/// Clamp a selection index into 0..len (0 when empty).
+pub fn clamp_index(selection: usize, len: usize) -> usize {
+    if len == 0 { 0 } else { selection.min(len - 1) }
+}
+
+/// Keep a selection visible inside a window of "visible" rows starting at
+/// "offset"; returns the (possibly unchanged) offset.
+///
+/// One row of context is kept above and below when there is room, so moving
+/// the cursor never glues it to an edge.
+pub fn scroll_window(offset: usize, selection: usize, visible: usize, len: usize) -> usize {
+    if visible == 0 || len == 0 {
+        return 0;
+    }
+    let max_offset = len.saturating_sub(visible);
+    let mut offset = offset.min(max_offset);
+    let context = if visible > 4 { 1 } else { 0 };
+    if selection < offset + context {
+        offset = selection.saturating_sub(context);
+    } else if selection + context >= offset + visible {
+        offset = (selection + context + 1).saturating_sub(visible);
+    }
+    offset.min(max_offset)
+}
+
+/// Sort indicator glyph for a column header.
+pub fn sort_glyph(active: bool, desc: bool) -> &'static str {
+    match (active, desc) {
+        (true, false) => "▲",
+        (true, true) => "▼",
+        _ => " ",
+    }
+}
+
+/// Library tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibraryTab {
+    /// Flat track list.
+    #[default]
+    Tracks,
+    /// Grouped albums.
+    Albums,
+    /// Grouped artists.
+    Artists,
+    /// Saved playlists.
+    Playlists,
+    /// Folder tree.
+    Folders,
+}
+
+impl LibraryTab {
+    /// All tabs in display order.
+    pub const ALL: [LibraryTab; 5] = [
+        LibraryTab::Tracks,
+        LibraryTab::Albums,
+        LibraryTab::Artists,
+        LibraryTab::Playlists,
+        LibraryTab::Folders,
+    ];
+
+    /// Tab title.
+    pub const fn title(self) -> &'static str {
+        match self {
+            LibraryTab::Tracks => "曲目",
+            LibraryTab::Albums => "专辑",
+            LibraryTab::Artists => "艺术家",
+            LibraryTab::Playlists => "播放列表",
+            LibraryTab::Folders => "文件夹",
+        }
+    }
+
+    /// Next tab (wraps).
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    /// Previous tab (wraps).
+    pub fn prev(self) -> Self {
+        let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+/// One album row derived from the track list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlbumRow {
+    /// Album title.
+    pub name: String,
+    /// Album artist (or the first track artist when unknown).
+    pub artist: String,
+    /// Release year, when tagged.
+    pub year: Option<i32>,
+    /// Tracks in this album.
+    pub track_count: usize,
+    /// Total duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// One artist row derived from the track list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArtistRow {
+    /// Artist name.
+    pub name: String,
+    /// Distinct albums.
+    pub album_count: usize,
+    /// Tracks credited to the artist.
+    pub track_count: usize,
+}
+
+/// One folder row derived from track paths.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolderRow {
+    /// Directory path.
+    pub path: String,
+    /// Tracks in that directory.
+    pub track_count: usize,
+}
+
+/// The library screen's view state.
+#[derive(Debug, Clone, Default)]
+pub struct LibraryView {
+    /// Tracks currently loaded (a view copy; sorting does not touch the DB).
+    pub tracks: Vec<Track>,
+    /// Selected row within the current tab.
+    pub selection: usize,
+    /// First visible row (kept consistent by scroll_window).
+    pub offset: usize,
+    /// Active sort key.
+    pub sort: SortKey,
+    /// Descending sort.
+    pub sort_desc: bool,
+    /// Case-insensitive filter text.
+    pub filter: String,
+    /// True while the filter prompt owns the keyboard.
+    pub filtering: bool,
+    /// Active tab.
+    pub tab: LibraryTab,
+    /// Playlists (loaded by mm-app).
+    pub playlists: Vec<Playlist>,
+}
+
+impl LibraryView {
+    /// Does a track match the current filter?
+    pub fn matches(track: &Track, filter: &str) -> bool {
+        if filter.is_empty() {
+            return true;
+        }
+        let needle = filter.to_lowercase();
+        track.title.to_lowercase().contains(&needle)
+            || track.artist.to_lowercase().contains(&needle)
+            || track.album.to_lowercase().contains(&needle)
+    }
+
+    /// Filtered tracks in stored order.
+    pub fn filtered(&self) -> impl Iterator<Item = &Track> {
+        let filter = self.filter.as_str();
+        self.tracks
+            .iter()
+            .filter(move |t| LibraryView::matches(t, filter))
+    }
+
+    /// Number of rows in the current tab.
+    pub fn visible_len(&self) -> usize {
+        match self.tab {
+            LibraryTab::Tracks => self.filtered().count(),
+            LibraryTab::Albums => self.albums().len(),
+            LibraryTab::Artists => self.artists().len(),
+            LibraryTab::Playlists => self.playlists.len(),
+            LibraryTab::Folders => self.folders().len(),
+        }
+    }
+
+    /// The selected track when the Tracks tab is active.
+    pub fn selected_track(&self) -> Option<&Track> {
+        if self.tab != LibraryTab::Tracks {
+            return None;
+        }
+        self.filtered().nth(self.selection)
+    }
+
+    /// The selected track in the current tab: album rows resolve to their first
+    /// track so Enter still plays something sensible.
+    pub fn selected_track_or_first(&self) -> Option<&Track> {
+        match self.tab {
+            LibraryTab::Tracks => self.selected_track(),
+            LibraryTab::Albums => {
+                let albums = self.albums();
+                let album = albums.get(self.selection)?;
+                self.tracks
+                    .iter()
+                    .find(|t| t.album == album.name && t.artist == album.artist)
+            }
+            LibraryTab::Artists => {
+                let artists = self.artists();
+                let artist = artists.get(self.selection)?;
+                self.tracks.iter().find(|t| t.artist == artist.name)
+            }
+            LibraryTab::Folders => {
+                let folders = self.folders();
+                let folder = folders.get(self.selection)?;
+                self.tracks.iter().find(|t| {
+                    t.path
+                        .as_deref()
+                        .and_then(|p| p.parent())
+                        .map(|p| p.to_string_lossy() == folder.path)
+                        .unwrap_or(false)
+                })
+            }
+            LibraryTab::Playlists => None,
+        }
+    }
+
+    /// Clamp the selection to the current tab length.
+    pub fn clamp(&mut self) {
+        self.selection = clamp_index(self.selection, self.visible_len());
+    }
+
+    /// Group the filtered tracks into albums, sorted by name.
+    pub fn albums(&self) -> Vec<AlbumRow> {
+        let mut out: Vec<AlbumRow> = Vec::new();
+        for track in self.filtered() {
+            let artist = if track.album_artist.is_empty() {
+                track.artist.clone()
+            } else {
+                track.album_artist.clone()
+            };
+            match out
+                .iter_mut()
+                .find(|a| a.name == track.album && a.artist == artist)
+            {
+                Some(row) => {
+                    row.track_count += 1;
+                    row.duration_ms += track.duration_ms;
+                }
+                None => out.push(AlbumRow {
+                    name: track.album.clone(),
+                    artist,
+                    year: track.year,
+                    track_count: 1,
+                    duration_ms: track.duration_ms,
+                }),
+            }
+        }
+        out.sort_by_key(|a| a.name.to_lowercase());
+        out
+    }
+
+    /// Group the filtered tracks into artists, sorted by name.
+    pub fn artists(&self) -> Vec<ArtistRow> {
+        let mut out: Vec<ArtistRow> = Vec::new();
+        for track in self.filtered() {
+            match out.iter_mut().find(|a| a.name == track.artist) {
+                Some(row) => row.track_count += 1,
+                None => out.push(ArtistRow {
+                    name: track.artist.clone(),
+                    album_count: 1,
+                    track_count: 1,
+                }),
+            }
+        }
+        let albums: Vec<(String, String)> = self
+            .filtered()
+            .map(|t| (t.artist.clone(), t.album.clone()))
+            .collect();
+        for row in out.iter_mut() {
+            let mut mine: Vec<&String> = albums
+                .iter()
+                .filter(|(artist, _)| *artist == row.name)
+                .map(|(_, album)| album)
+                .collect();
+            mine.sort();
+            mine.dedup();
+            row.album_count = mine.len();
+        }
+        out.sort_by_key(|a| a.name.to_lowercase());
+        out
+    }
+
+    /// Group the filtered tracks by parent directory, sorted by path.
+    pub fn folders(&self) -> Vec<FolderRow> {
+        let mut out: Vec<FolderRow> = Vec::new();
+        for track in self.filtered() {
+            let Some(parent) = track.path.as_deref().and_then(|p| p.parent()) else {
+                continue;
+            };
+            let path = parent.to_string_lossy().to_string();
+            match out.iter_mut().find(|f| f.path == path) {
+                Some(row) => row.track_count += 1,
+                None => out.push(FolderRow {
+                    path,
+                    track_count: 1,
+                }),
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out
+    }
+
+    /// Sort the tracks in place by the active key.
+    pub fn apply_sort(&mut self) {
+        let key = self.sort;
+        let desc = self.sort_desc;
+        self.tracks.sort_by(|a, b| {
+            let ord = match key {
+                SortKey::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+                SortKey::Artist => a
+                    .artist
+                    .to_lowercase()
+                    .cmp(&b.artist.to_lowercase())
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+                SortKey::Album => a
+                    .album
+                    .to_lowercase()
+                    .cmp(&b.album.to_lowercase())
+                    .then_with(|| a.track_no.unwrap_or(0).cmp(&b.track_no.unwrap_or(0)))
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+                SortKey::Duration => a.duration_ms.cmp(&b.duration_ms),
+                SortKey::Modified => a.added_at.cmp(&b.added_at),
+                SortKey::Added => a.added_at.cmp(&b.added_at),
+                SortKey::Plays => a.play_count.cmp(&b.play_count),
+            };
+            if desc { ord.reverse() } else { ord }
+        });
+    }
+
+    /// Cycle the sort key; selecting the active key flips the direction.
+    pub fn next_sort(&mut self) {
+        const ORDER: [SortKey; 7] = [
+            SortKey::Artist,
+            SortKey::Title,
+            SortKey::Album,
+            SortKey::Duration,
+            SortKey::Added,
+            SortKey::Plays,
+            SortKey::Modified,
+        ];
+        let i = ORDER.iter().position(|k| *k == self.sort);
+        match i {
+            Some(i) if i + 1 == ORDER.len() => {
+                if self.sort_desc {
+                    self.sort = ORDER[0];
+                    self.sort_desc = false;
+                } else {
+                    self.sort_desc = true;
+                }
+            }
+            Some(i) => self.sort = ORDER[i + 1],
+            None => self.sort = ORDER[0],
+        }
+        self.apply_sort();
+    }
+
+    /// Library-wide totals (unfiltered).
+    pub fn stats(&self) -> LibraryStats {
+        let mut albums: Vec<(&str, &str)> = Vec::new();
+        let mut artists: Vec<&str> = Vec::new();
+        let mut duration = 0u64;
+        for t in &self.tracks {
+            albums.push((t.album.as_str(), t.artist.as_str()));
+            if !artists.contains(&t.artist.as_str()) {
+                artists.push(t.artist.as_str());
+            }
+            duration += t.duration_ms;
+        }
+        albums.sort_unstable();
+        albums.dedup();
+        LibraryStats {
+            tracks: self.tracks.len(),
+            albums: albums.len(),
+            artists: artists.len(),
+            playtime_ms: duration,
+        }
+    }
+}
+
+/// Aggregate library numbers shown on the home screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LibraryStats {
+    /// Total tracks.
+    pub tracks: usize,
+    /// Distinct albums.
+    pub albums: usize,
+    /// Distinct artists.
+    pub artists: usize,
+    /// Total playtime in milliseconds.
+    pub playtime_ms: u64,
+}
+
+/// Quick actions listed on the home screen (label, target screen key).
+pub const QUICK_ACTIONS: &[(&str, &str)] = &[
+    ("开始扫描音乐库", "scan"),
+    ("打开均衡器", "eq"),
+    ("搜索在线音乐", "online"),
+    ("查看快捷键", "help"),
+];
+
+/// Home screen state.
+#[derive(Debug, Clone, Default)]
+pub struct HomeView {
+    /// Recently played tracks.
+    pub recent: Vec<Track>,
+    /// Favourited tracks.
+    pub favourites: Vec<Track>,
+    /// Selected quick-action row.
+    pub selection: usize,
+    /// Greeting line.
+    pub greeting: String,
+}
+
+impl HomeView {
+    /// Number of navigable rows (quick actions only).
+    pub fn rows(&self) -> usize {
+        QUICK_ACTIONS.len()
+    }
+}
+
+/// Search tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchTab {
+    /// Hits from the local library.
+    #[default]
+    Local,
+    /// Hits from the online provider.
+    Online,
+}
+
+impl SearchTab {
+    /// Tab title.
+    pub const fn title(self) -> &'static str {
+        match self {
+            SearchTab::Local => "本地",
+            SearchTab::Online => "在线",
+        }
+    }
+
+    /// Toggle.
+    pub fn toggle(self) -> Self {
+        match self {
+            SearchTab::Local => SearchTab::Online,
+            SearchTab::Online => SearchTab::Local,
+        }
+    }
+}
+
+/// Search screen state.
+#[derive(Debug, Clone, Default)]
+pub struct SearchView {
+    /// Text in the search box.
+    pub query: String,
+    /// True while the box owns the keyboard.
+    pub editing: bool,
+    /// Active tab.
+    pub tab: SearchTab,
+    /// Local hits.
+    pub results: Vec<Track>,
+    /// Online hits (mirrored from OnlineView by mm-app).
+    pub online: Vec<RemoteTrack>,
+    /// Selected row.
+    pub selection: usize,
+    /// Scroll offset.
+    pub offset: usize,
+    /// Total online hits.
+    pub total: u64,
+    /// Current online page.
+    pub page: u32,
+    /// More online pages available.
+    pub has_more: bool,
+    /// A request is in flight.
+    pub loading: bool,
+}
+
+impl SearchView {
+    /// Rows in the active tab.
+    pub fn visible_len(&self) -> usize {
+        match self.tab {
+            SearchTab::Local => self.results.len(),
+            SearchTab::Online => self.online.len(),
+        }
+    }
+
+    /// Clamp the selection.
+    pub fn clamp(&mut self) {
+        self.selection = clamp_index(self.selection, self.visible_len());
+    }
+}
+
+/// Online screen tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnlineTab {
+    /// Rank lists (排行榜).
+    #[default]
+    Ranks,
+    /// Playlists (歌单).
+    Playlists,
+    /// Albums (专辑).
+    Albums,
+    /// Account (账号).
+    Account,
+}
+
+impl OnlineTab {
+    /// All tabs in order.
+    pub const ALL: [OnlineTab; 4] = [
+        OnlineTab::Ranks,
+        OnlineTab::Playlists,
+        OnlineTab::Albums,
+        OnlineTab::Account,
+    ];
+
+    /// Tab title.
+    pub const fn title(self) -> &'static str {
+        match self {
+            OnlineTab::Ranks => "排行榜",
+            OnlineTab::Playlists => "歌单",
+            OnlineTab::Albums => "专辑",
+            OnlineTab::Account => "账号",
+        }
+    }
+
+    /// Next tab (wraps).
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// What an online detail pane is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailKind {
+    /// A search result page.
+    Search,
+    /// An album.
+    Album,
+    /// A playlist.
+    Playlist,
+    /// A rank list.
+    Rank,
+}
+
+/// An opened album/playlist/rank.
+#[derive(Debug, Clone)]
+pub struct OnlineDetail {
+    /// What this is.
+    pub kind: DetailKind,
+    /// Title shown in the border.
+    pub title: String,
+    /// Subtitle (artist/creator/update frequency).
+    pub subtitle: String,
+    /// Tracks.
+    pub tracks: Vec<RemoteTrack>,
+    /// Selected row.
+    pub selection: usize,
+    /// Scroll offset.
+    pub offset: usize,
+    /// Free-form description.
+    pub description: String,
+}
+
+impl OnlineDetail {
+    /// Build an empty detail view.
+    pub fn new(kind: DetailKind, title: impl Into<String>, subtitle: impl Into<String>) -> Self {
+        Self {
+            kind,
+            title: title.into(),
+            subtitle: subtitle.into(),
+            tracks: Vec::new(),
+            selection: 0,
+            offset: 0,
+            description: String::new(),
+        }
+    }
+
+    /// Selected remote track.
+    pub fn selected(&self) -> Option<&RemoteTrack> {
+        self.tracks.get(self.selection)
+    }
+}
+
+/// Online music screen state.
+#[derive(Debug, Clone, Default)]
+pub struct OnlineView {
+    /// Search text.
+    pub query: String,
+    /// True while the search box owns the keyboard.
+    pub editing: bool,
+    /// Search results.
+    pub results: Vec<RemoteTrack>,
+    /// Selected plain list row.
+    pub selection: usize,
+    /// Scroll offset of the plain list.
+    pub offset: usize,
+    /// Current result page.
+    pub page: u32,
+    /// A request is in flight.
+    pub loading: bool,
+    /// More pages available.
+    pub has_more: bool,
+    /// Total hits.
+    pub total: u64,
+    /// Active tab.
+    pub tab: OnlineTab,
+    /// Rank lists.
+    pub ranks: Vec<RankList>,
+    /// Playlists from the provider.
+    pub playlists: Vec<PlaylistDetail>,
+    /// Albums from the provider.
+    pub albums: Vec<AlbumDetail>,
+    /// Opened detail pane.
+    pub detail: Option<OnlineDetail>,
+    /// Signed-in account, when the provider reports one.
+    pub account: ProviderAccount,
+    /// Player-facing message ("解析中…", "该曲目无版权").
+    pub message: Option<String>,
+}
+
+impl OnlineView {
+    /// Rows available in the current tab (excluding the detail pane).
+    pub fn list_len(&self) -> usize {
+        match self.tab {
+            OnlineTab::Ranks => self.ranks.len(),
+            OnlineTab::Playlists => self.playlists.len(),
+            OnlineTab::Albums => self.albums.len(),
+            OnlineTab::Account => 0,
+        }
+    }
+
+    /// Clamp the list selection.
+    pub fn clamp(&mut self) {
+        self.selection = clamp_index(self.selection, self.list_len());
+    }
+}
+
+/// Equalizer tabs, mirroring the plugin (均衡器/音效增强/高级功能).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EqTab {
+    /// 31 band sliders.
+    #[default]
+    Bands,
+    /// The 23 effect sliders.
+    Effects,
+    /// Advanced routing options.
+    Advanced,
+}
+
+impl EqTab {
+    /// All tabs in display order.
+    pub const ALL: [EqTab; 3] = [EqTab::Bands, EqTab::Effects, EqTab::Advanced];
+
+    /// Tab title.
+    pub const fn title(self) -> &'static str {
+        match self {
+            EqTab::Bands => "均衡器",
+            EqTab::Effects => "音效增强",
+            EqTab::Advanced => "高级功能",
+        }
+    }
+
+    /// Tab for a digit 1..=3.
+    pub fn from_digit(d: u8) -> Option<Self> {
+        match d {
+            1 => Some(EqTab::Bands),
+            2 => Some(EqTab::Effects),
+            3 => Some(EqTab::Advanced),
+            _ => None,
+        }
+    }
+}
+
+/// One row of the advanced tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvancedKey {
+    /// Master EQ switch.
+    EqEnabled,
+    /// Channel routing mode.
+    ChannelMode,
+    /// Effect section switch.
+    EffectsEnabled,
+    /// Dynamic EQ switch.
+    DynamicEq,
+    /// Dynamic EQ threshold.
+    DynThreshold,
+    /// Dynamic EQ ratio.
+    DynRatio,
+    /// Dynamic EQ attack.
+    DynAttack,
+    /// Dynamic EQ release.
+    DynRelease,
+    /// Mid/side processing switch.
+    MidSide,
+    /// Linear-phase switch.
+    LinearPhase,
+    /// Reference profile status.
+    Reference,
+    /// Dither switch.
+    Dither,
+    /// Dither target bits.
+    DitherBits,
+    /// Noise shaping switch.
+    NoiseShaping,
+    /// True-peak limiter switch.
+    TruePeak,
+    /// True-peak threshold.
+    TpThreshold,
+    /// True-peak ceiling.
+    TpCeiling,
+    /// True-peak release.
+    TpRelease,
+    /// DC filter switch.
+    DcFilter,
+    /// DC cutoff frequency.
+    DcCutoff,
+    /// DC filter Q.
+    DcQ,
+    /// Loudness compensation toggle.
+    LoudnessComp,
+    /// Export the settings as a share code.
+    ShareExport,
+    /// Import a share code.
+    ShareImport,
+    /// Reset everything to defaults.
+    ResetAll,
+}
+
+impl AdvancedKey {
+    /// Display order.
+    pub const ALL: [AdvancedKey; 25] = [
+        AdvancedKey::EqEnabled,
+        AdvancedKey::ChannelMode,
+        AdvancedKey::EffectsEnabled,
+        AdvancedKey::DynamicEq,
+        AdvancedKey::DynThreshold,
+        AdvancedKey::DynRatio,
+        AdvancedKey::DynAttack,
+        AdvancedKey::DynRelease,
+        AdvancedKey::MidSide,
+        AdvancedKey::LinearPhase,
+        AdvancedKey::Reference,
+        AdvancedKey::Dither,
+        AdvancedKey::DitherBits,
+        AdvancedKey::NoiseShaping,
+        AdvancedKey::TruePeak,
+        AdvancedKey::TpThreshold,
+        AdvancedKey::TpCeiling,
+        AdvancedKey::TpRelease,
+        AdvancedKey::DcFilter,
+        AdvancedKey::DcCutoff,
+        AdvancedKey::DcQ,
+        AdvancedKey::LoudnessComp,
+        AdvancedKey::ShareExport,
+        AdvancedKey::ShareImport,
+        AdvancedKey::ResetAll,
+    ];
+
+    /// Row label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            AdvancedKey::EqEnabled => "均衡器开关",
+            AdvancedKey::ChannelMode => "声道模式",
+            AdvancedKey::EffectsEnabled => "音效段开关",
+            AdvancedKey::DynamicEq => "动态均衡",
+            AdvancedKey::DynThreshold => "  动态阈值",
+            AdvancedKey::DynRatio => "  压缩比",
+            AdvancedKey::DynAttack => "  启动时间",
+            AdvancedKey::DynRelease => "  释放时间",
+            AdvancedKey::MidSide => "中/侧处理",
+            AdvancedKey::LinearPhase => "线性相位模式",
+            AdvancedKey::Reference => "参考曲线",
+            AdvancedKey::Dither => "抖动输出",
+            AdvancedKey::DitherBits => "  目标位深",
+            AdvancedKey::NoiseShaping => "  噪声整形",
+            AdvancedKey::TruePeak => "真峰值限制",
+            AdvancedKey::TpThreshold => "  阈值",
+            AdvancedKey::TpCeiling => "  上限",
+            AdvancedKey::TpRelease => "  释放",
+            AdvancedKey::DcFilter => "低切滤波",
+            AdvancedKey::DcCutoff => "  低切频率",
+            AdvancedKey::DcQ => "  低切 Q",
+            AdvancedKey::LoudnessComp => "响度补偿",
+            AdvancedKey::ShareExport => "导出分享码",
+            AdvancedKey::ShareImport => "导入分享码",
+            AdvancedKey::ResetAll => "全部重置",
+        }
+    }
+
+    /// Is this row an action button instead of a value?
+    pub const fn is_action(self) -> bool {
+        matches!(
+            self,
+            AdvancedKey::ShareExport | AdvancedKey::ShareImport | AdvancedKey::ResetAll
+        )
+    }
+}
+
+/// One rendered row of the advanced tab.
+#[derive(Debug, Clone)]
+pub struct AdvancedItem {
+    /// Stable key.
+    pub key: AdvancedKey,
+    /// Label.
+    pub label: &'static str,
+    /// Formatted value ("开启", "-30.0 dB", "已捕获", "▸").
+    pub value: String,
+}
+
+/// Equalizer panel state: everything the plugin's three tabs need.
+#[derive(Debug, Clone)]
+pub struct EqPanel {
+    /// The live settings snapshot.
+    pub settings: EqSettings,
+    /// Active tab.
+    pub tab: EqTab,
+    /// Focused band (0..31).
+    pub band: usize,
+    /// Focused effect slider index into EFFECT_DEFS.
+    pub effects_index: usize,
+    /// Focused advanced row.
+    pub advanced_index: usize,
+    /// Preset name being edited, when the preset chip row is in edit mode.
+    pub editing_preset: Option<String>,
+    /// Share code modal text: Some while the modal is open.
+    pub share_buffer: Option<String>,
+    /// True when the share modal is collecting an import code.
+    pub share_import: bool,
+    /// Transient feedback line ("已应用预设：摇滚").
+    pub message: Option<String>,
+    /// Preset chip cursor into BUILTIN_PRESETS.
+    pub preset_index: usize,
+    /// Which channel the sliders edit in Left/Right/Independent modes.
+    pub editing_channel: usize,
+}
+
+impl Default for EqPanel {
+    fn default() -> Self {
+        Self {
+            settings: EqSettings::default(),
+            tab: EqTab::Bands,
+            band: 15,
+            effects_index: 0,
+            advanced_index: 0,
+            editing_preset: None,
+            share_buffer: None,
+            share_import: false,
+            message: None,
+            preset_index: 0,
+            editing_channel: 0,
+        }
+    }
+}
+
+impl EqPanel {
+    /// Slider array for the channel currently being edited.
+    pub fn gains_mut(&mut self) -> &mut [f32; EQ_BAND_COUNT] {
+        match self.settings.channel_mode {
+            ChannelMode::Stereo => &mut self.settings.gains,
+            ChannelMode::Left => &mut self.settings.left_gains,
+            ChannelMode::Right => &mut self.settings.right_gains,
+            ChannelMode::Independent => {
+                if self.editing_channel == 0 {
+                    &mut self.settings.left_gains
+                } else {
+                    &mut self.settings.right_gains
+                }
+            }
+        }
+    }
+
+    /// Q array for the channel currently being edited.
+    pub fn qs_mut(&mut self) -> &mut [f32; EQ_BAND_COUNT] {
+        match self.settings.channel_mode {
+            ChannelMode::Stereo => &mut self.settings.q_values,
+            ChannelMode::Left => &mut self.settings.left_q_values,
+            ChannelMode::Right => &mut self.settings.right_q_values,
+            ChannelMode::Independent => {
+                if self.editing_channel == 0 {
+                    &mut self.settings.left_q_values
+                } else {
+                    &mut self.settings.right_q_values
+                }
+            }
+        }
+    }
+
+    /// Gain of a band on the edited channel (dB).
+    pub fn band_gain(&self, band: usize) -> f32 {
+        let gains = self.settings.active_gains();
+        gains.get(band).copied().unwrap_or(0.0)
+    }
+
+    /// Q of a band on the edited channel.
+    pub fn band_q(&self, band: usize) -> f32 {
+        match self.settings.channel_mode {
+            ChannelMode::Stereo => self.settings.q_values[band % EQ_BAND_COUNT],
+            ChannelMode::Left => self.settings.left_q_values[band % EQ_BAND_COUNT],
+            ChannelMode::Right => self.settings.right_q_values[band % EQ_BAND_COUNT],
+            ChannelMode::Independent => {
+                if self.editing_channel == 0 {
+                    self.settings.left_q_values[band % EQ_BAND_COUNT]
+                } else {
+                    self.settings.right_q_values[band % EQ_BAND_COUNT]
+                }
+            }
+        }
+    }
+
+    /// The 31 gains used to draw the response curve.
+    pub fn curve_gains(&self) -> [f32; EQ_BAND_COUNT] {
+        self.settings.active_gains()
+    }
+
+    /// Move the band cursor by delta (saturating, wrapping at the ends is off).
+    pub fn move_band(&mut self, delta: i32) {
+        let last = EQ_BAND_COUNT as i32 - 1;
+        let next = (self.band as i32 + delta).clamp(0, last);
+        self.band = next as usize;
+    }
+
+    /// Move the effect cursor by delta.
+    pub fn move_effect(&mut self, delta: i32) {
+        let last = EFFECT_DEFS.len().saturating_sub(1) as i32;
+        let next = (self.effects_index as i32 + delta).clamp(0, last);
+        self.effects_index = next as usize;
+    }
+
+    /// Move the advanced cursor by delta.
+    pub fn move_advanced(&mut self, delta: i32) {
+        let last = AdvancedKey::ALL.len() as i32 - 1;
+        let next = (self.advanced_index as i32 + delta).clamp(0, last);
+        self.advanced_index = next as usize;
+    }
+
+    /// Nudge the focused band in GAIN_STEP units, clamped to +/-6 dB.
+    pub fn nudge_gain(&mut self, steps: i32) -> f32 {
+        let band = self.band.min(EQ_BAND_COUNT - 1);
+        let current = self.gains_mut()[band];
+        let next = (current + steps as f32 * GAIN_STEP).clamp(GAIN_MIN, GAIN_MAX);
+        let next = mm_core::eq::quantise_gain(next);
+        self.gains_mut()[band] = next;
+        next
+    }
+
+    /// Nudge the focused band's Q in Q_STEP units, clamped to 0.1..18.
+    pub fn nudge_q(&mut self, steps: i32) -> f32 {
+        let band = self.band.min(EQ_BAND_COUNT - 1);
+        let current = self.qs_mut()[band];
+        let next = (current + steps as f32 * Q_STEP).clamp(Q_MIN, Q_MAX);
+        let next = mm_core::eq::quantise_q(next);
+        self.qs_mut()[band] = next;
+        next
+    }
+
+    /// Set one band's gain.
+    pub fn set_gain(&mut self, band: usize, gain: f32) {
+        let band = band.min(EQ_BAND_COUNT - 1);
+        self.gains_mut()[band] = mm_core::eq::quantise_gain(gain.clamp(GAIN_MIN, GAIN_MAX));
+    }
+
+    /// Reset the focused band to 0 dB.
+    pub fn reset_band(&mut self) {
+        self.set_gain(self.band, 0.0);
+    }
+
+    /// Reset every band to 0 dB and every Q to the default.
+    pub fn reset_bands(&mut self) {
+        self.settings.reset_bands();
+        self.message = Some("已重置全部频段".to_string());
+    }
+
+    /// Cycle the channel routing mode.
+    pub fn cycle_channel_mode(&mut self) {
+        self.settings.channel_mode = match self.settings.channel_mode {
+            ChannelMode::Stereo => ChannelMode::Left,
+            ChannelMode::Left => ChannelMode::Right,
+            ChannelMode::Right => ChannelMode::Independent,
+            ChannelMode::Independent => ChannelMode::Stereo,
+        };
+    }
+
+    /// Switch the edited channel in independent mode.
+    pub fn cycle_editing_channel(&mut self) {
+        self.editing_channel = if self.editing_channel == 0 { 1 } else { 0 };
+    }
+
+    /// Move the preset chip cursor.
+    pub fn cycle_preset(&mut self, delta: i32) {
+        if BUILTIN_PRESETS.is_empty() {
+            return;
+        }
+        let len = BUILTIN_PRESETS.len() as i32;
+        let next = (self.preset_index as i32 + delta).rem_euclid(len);
+        self.preset_index = next as usize;
+    }
+
+    /// The preset under the chip cursor.
+    pub fn current_preset(&self) -> Option<&'static mm_core::presets::PresetDef> {
+        BUILTIN_PRESETS.get(self.preset_index)
+    }
+
+    /// Apply a preset by key, returning whether it was found.
+    pub fn apply_preset(&mut self, key: &str) -> bool {
+        if !self.settings.apply_preset(key) {
+            return false;
+        }
+        self.preset_index = BUILTIN_PRESETS
+            .iter()
+            .position(|p| p.key == key)
+            .unwrap_or(self.preset_index);
+        let name = preset_by_key(key).map(|p| p.name).unwrap_or("自定义");
+        self.message = Some(format!("已应用预设：{name}"));
+        true
+    }
+
+    /// Apply the preset under the chip cursor.
+    pub fn apply_current_preset(&mut self) -> bool {
+        let Some(preset) = self.current_preset() else {
+            return false;
+        };
+        let key = preset.key;
+        self.apply_preset(key)
+    }
+
+    /// Display name of a preset key.
+    pub fn preset_name(key: &str) -> &'static str {
+        preset_by_key(key).map(|p| p.name).unwrap_or("自定义")
+    }
+
+    /// Current value of one effect slider (0..100).
+    pub fn effect_value(&self, key: &str) -> f32 {
+        self.settings.effects().get(key).unwrap_or(0.0)
+    }
+
+    /// The effect definition under the cursor.
+    pub fn current_effect(&self) -> Option<&'static mm_core::presets::EffectDef> {
+        EFFECT_DEFS.get(self.effects_index)
+    }
+
+    /// Nudge the focused effect slider by delta points.
+    pub fn nudge_effect(&mut self, delta: f32) -> Option<f32> {
+        let def = self.current_effect()?;
+        let key = def.key;
+        let mut effects = self.settings.effects();
+        let current = effects.get(key).unwrap_or(def.default_value);
+        let next = (current + delta).clamp(0.0, def.max);
+        if !effects.set(key, next) {
+            return None;
+        }
+        self.settings.effects_enabled = true;
+        self.settings.effects = Some(effects);
+        Some(next)
+    }
+
+    /// Reset all effect sliders to their defaults.
+    pub fn reset_effects(&mut self) {
+        self.settings.effects = Some(EffectsSettings::default());
+        self.message = Some("已重置全部音效".to_string());
+    }
+
+    /// Visible rows of the advanced tab.
+    pub fn advanced_items(&self) -> Vec<AdvancedItem> {
+        AdvancedKey::ALL
+            .iter()
+            .copied()
+            .map(|key| AdvancedItem {
+                key,
+                label: key.label(),
+                value: self.advanced_value(key),
+            })
+            .collect()
+    }
+
+    /// The advanced tab's focused row.
+    pub fn advanced_key(&self) -> AdvancedKey {
+        let idx = self.advanced_index.min(AdvancedKey::ALL.len() - 1);
+        AdvancedKey::ALL[idx]
+    }
+
+    /// Formatted value for one advanced row.
+    pub fn advanced_value(&self, key: AdvancedKey) -> String {
+        let s = &self.settings;
+        match key {
+            AdvancedKey::EqEnabled => on_off(s.enabled),
+            AdvancedKey::ChannelMode => match s.channel_mode {
+                ChannelMode::Stereo => "立体声",
+                ChannelMode::Left => "仅左声道",
+                ChannelMode::Right => "仅右声道",
+                ChannelMode::Independent => "独立左右",
+            }
+            .to_string(),
+            AdvancedKey::EffectsEnabled => on_off(s.effects_enabled),
+            AdvancedKey::DynamicEq => on_off(s.dynamic_eq().enabled),
+            AdvancedKey::DynThreshold => format!("{:.1} dB", s.dynamic_eq().threshold),
+            AdvancedKey::DynRatio => format!("{:.1} : 1", s.dynamic_eq().ratio),
+            AdvancedKey::DynAttack => format!("{:.0} ms", s.dynamic_eq().attack * 1000.0),
+            AdvancedKey::DynRelease => format!("{:.0} ms", s.dynamic_eq().release * 1000.0),
+            AdvancedKey::MidSide => on_off(s.mid_side_enabled),
+            AdvancedKey::LinearPhase => on_off(s.linear_phase_enabled),
+            AdvancedKey::Reference => match &s.reference_profile {
+                Some(p) => format!("已捕获 {} 帧 / {} Hz", p.frame_count, p.sample_rate),
+                None => "未捕获".to_string(),
+            },
+            AdvancedKey::Dither => on_off(s.dither().enabled),
+            AdvancedKey::DitherBits => format!("{} bit", s.dither().target_bits),
+            AdvancedKey::NoiseShaping => on_off(s.dither().noise_shaping),
+            AdvancedKey::TruePeak => on_off(s.true_peak().enabled),
+            AdvancedKey::TpThreshold => format!("{:.1} dBTP", s.true_peak().threshold),
+            AdvancedKey::TpCeiling => format!("{:.1} dBTP", s.true_peak().ceiling),
+            AdvancedKey::TpRelease => format!("{:.0} ms", s.true_peak().release * 1000.0),
+            AdvancedKey::DcFilter => on_off(s.dc_filter().enabled),
+            AdvancedKey::DcCutoff => format!("{:.0} Hz", s.dc_filter().cutoff_freq),
+            AdvancedKey::DcQ => format!("Q {:.2}", s.dc_filter().q),
+            AdvancedKey::LoudnessComp => on_off(s.effects_active()),
+            AdvancedKey::ShareExport => "导出 ▸".to_string(),
+            AdvancedKey::ShareImport => "导入 ▸".to_string(),
+            AdvancedKey::ResetAll => "重置 ▸".to_string(),
+        }
+    }
+
+    /// Nudge the focused advanced row by delta (in its natural step).
+    pub fn nudge_advanced(&mut self, delta: i32) -> Option<Action> {
+        let key = self.advanced_key();
+        match key {
+            AdvancedKey::EqEnabled => self.settings.enabled = !self.settings.enabled,
+            AdvancedKey::EffectsEnabled => {
+                self.settings.effects_enabled = !self.settings.effects_enabled
+            }
+            AdvancedKey::MidSide => {
+                self.settings.mid_side_enabled = !self.settings.mid_side_enabled
+            }
+            AdvancedKey::LinearPhase => {
+                self.settings.linear_phase_enabled = !self.settings.linear_phase_enabled;
+            }
+            AdvancedKey::ChannelMode => self.cycle_channel_mode(),
+            AdvancedKey::DynamicEq => {
+                self.with_dynamic_eq(|d| d.enabled = !d.enabled);
+            }
+            AdvancedKey::DynThreshold => {
+                self.with_dynamic_eq(|d| {
+                    d.threshold = (d.threshold + delta as f32).clamp(-60.0, 0.0)
+                });
+            }
+            AdvancedKey::DynRatio => {
+                self.with_dynamic_eq(|d| d.ratio = (d.ratio + delta as f32).clamp(1.0, 20.0));
+            }
+            AdvancedKey::DynAttack => {
+                self.with_dynamic_eq(|d| {
+                    d.attack = (d.attack + delta as f32 * 0.01).clamp(0.001, 0.5);
+                });
+            }
+            AdvancedKey::DynRelease => {
+                self.with_dynamic_eq(|d| {
+                    d.release = (d.release + delta as f32 * 0.01).clamp(0.01, 2.0);
+                });
+            }
+            AdvancedKey::Dither => self.with_dither(|d| d.enabled = !d.enabled),
+            AdvancedKey::DitherBits => {
+                self.with_dither(|d| d.target_bits = adjust_bits(d.target_bits, delta));
+            }
+            AdvancedKey::NoiseShaping => self.with_dither(|d| d.noise_shaping = !d.noise_shaping),
+            AdvancedKey::TruePeak => self.with_true_peak(|t| t.enabled = !t.enabled),
+            AdvancedKey::TpThreshold => {
+                self.with_true_peak(|t| {
+                    t.threshold = (t.threshold + delta as f32 * 0.1).clamp(-6.0, 0.0)
+                });
+            }
+            AdvancedKey::TpCeiling => {
+                self.with_true_peak(|t| {
+                    t.ceiling = (t.ceiling + delta as f32 * 0.1).clamp(-6.0, 0.0)
+                });
+            }
+            AdvancedKey::TpRelease => {
+                self.with_true_peak(|t| {
+                    t.release = (t.release + delta as f32 * 0.01).clamp(0.01, 1.0)
+                });
+            }
+            AdvancedKey::DcFilter => self.with_dc_filter(|d| d.enabled = !d.enabled),
+            AdvancedKey::DcCutoff => {
+                self.with_dc_filter(|d| {
+                    d.cutoff_freq = (d.cutoff_freq + delta as f32).clamp(1.0, 200.0)
+                });
+            }
+            AdvancedKey::DcQ => {
+                self.with_dc_filter(|d| d.q = (d.q + delta as f32 * 0.05).clamp(0.1, 2.0));
+            }
+            AdvancedKey::LoudnessComp => {
+                self.settings.effects_enabled = !self.settings.effects_enabled;
+            }
+            AdvancedKey::Reference
+            | AdvancedKey::ShareExport
+            | AdvancedKey::ShareImport
+            | AdvancedKey::ResetAll => {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Enter on an advanced row: toggles, opens a modal, or resets.
+    pub fn activate_advanced(&mut self) -> Option<Action> {
+        let key = self.advanced_key();
+        match key {
+            AdvancedKey::ShareExport => {
+                self.share_import = false;
+                self.share_buffer = Some(String::new());
+                Some(Action::ExportShareCode)
+            }
+            AdvancedKey::ShareImport => {
+                self.share_import = true;
+                self.share_buffer = Some(String::new());
+                None
+            }
+            AdvancedKey::ResetAll => {
+                self.settings = EqSettings::default();
+                self.message = Some("已恢复默认设置".to_string());
+                None
+            }
+            AdvancedKey::Reference => None,
+            other => self.nudge_advanced(1).map(|_| Action::None).or_else(|| {
+                let _ = other;
+                None
+            }),
+        }
+    }
+
+    fn with_dynamic_eq(&mut self, f: impl FnOnce(&mut DynamicEqSettings)) {
+        let mut d = self.settings.dynamic_eq();
+        f(&mut d);
+        self.settings.dynamic_eq = Some(d);
+    }
+
+    fn with_dither(&mut self, f: impl FnOnce(&mut DitherSettings)) {
+        let mut d = self.settings.dither();
+        f(&mut d);
+        self.settings.dither = Some(d);
+    }
+
+    fn with_true_peak(&mut self, f: impl FnOnce(&mut TruePeakSettings)) {
+        let mut t = self.settings.true_peak();
+        f(&mut t);
+        self.settings.true_peak_limiter = Some(t);
+    }
+
+    fn with_dc_filter(&mut self, f: impl FnOnce(&mut DcFilterSettings)) {
+        let mut d = self.settings.dc_filter();
+        f(&mut d);
+        self.settings.dc_filter = Some(d);
+    }
+
+    /// Toggle the plugin bypass switch.
+    pub fn toggle_bypass(&mut self) {
+        self.settings.enabled = !self.settings.enabled;
+        let state = if self.settings.enabled {
+            "开启"
+        } else {
+            "旁路"
+        };
+        self.message = Some(format!("均衡器{state}"));
+    }
+
+    /// Text for the share-code modal body.
+    pub fn set_share_code(&mut self, code: impl Into<String>) {
+        self.share_buffer = Some(code.into());
+    }
+
+    /// Close the share-code modal.
+    pub fn close_share(&mut self) {
+        self.share_buffer = None;
+        self.share_import = false;
+    }
+
+    /// The frequency label for a band, mirroring the plugin's tick labels.
+    pub fn frequency_label(band: usize) -> String {
+        let f = EQ_FREQUENCIES[band.min(EQ_BAND_COUNT - 1)];
+        if f >= 1000.0 {
+            let k = f / 1000.0;
+            if (k - k.round()).abs() < 0.01 {
+                format!("{:.0}k", k)
+            } else {
+                format!("{k:.1}k")
+            }
+        } else {
+            format!("{f:.0}")
+        }
+    }
+
+    /// Which bands get a printed label under the slider row (every third).
+    pub fn labelled(band: usize) -> bool {
+        band.is_multiple_of(3) || band == EQ_BAND_COUNT - 1
+    }
+}
+
+fn on_off(value: bool) -> String {
+    if value {
+        "开启".to_string()
+    } else {
+        "关闭".to_string()
+    }
+}
+
+fn adjust_bits(bits: u8, delta: i32) -> u8 {
+    let next = bits as i32 + delta.signum();
+    match next {
+        i if i <= 16 => 16,
+        i if i >= 32 => 32,
+        i => i as u8,
+    }
+}
+
+/// Settings sections, mirroring the reference app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    /// Device, sample rate, buffer.
+    #[default]
+    Audio,
+    /// Speed, repeat, shuffle.
+    Playback,
+    /// Roots, scanning.
+    Library,
+    /// Theme, tick rate, spectrum.
+    Ui,
+    /// Lyrics options.
+    Lyrics,
+    /// Provider options.
+    Provider,
+    /// Key bindings.
+    Keys,
+    /// Version and credits.
+    About,
+}
+
+impl SettingsSection {
+    /// Sections in order.
+    pub const ALL: [SettingsSection; 8] = [
+        SettingsSection::Audio,
+        SettingsSection::Playback,
+        SettingsSection::Library,
+        SettingsSection::Ui,
+        SettingsSection::Lyrics,
+        SettingsSection::Provider,
+        SettingsSection::Keys,
+        SettingsSection::About,
+    ];
+
+    /// Sidebar label.
+    pub const fn title(self) -> &'static str {
+        match self {
+            SettingsSection::Audio => "音频",
+            SettingsSection::Playback => "播放",
+            SettingsSection::Library => "音乐库",
+            SettingsSection::Ui => "界面",
+            SettingsSection::Lyrics => "歌词",
+            SettingsSection::Provider => "在线服务",
+            SettingsSection::Keys => "快捷键",
+            SettingsSection::About => "关于",
+        }
+    }
+
+    /// Next section (wraps).
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    /// Previous section (wraps).
+    pub fn prev(self) -> Self {
+        let i = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+/// How a settings row is edited.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingKind {
+    /// Boolean toggle.
+    Toggle,
+    /// Fixed set of choices.
+    Choice(Vec<String>),
+    /// Numeric value with step.
+    Number {
+        /// Minimum.
+        min: f64,
+        /// Maximum.
+        max: f64,
+        /// Step per key press.
+        step: f64,
+    },
+    /// Free text.
+    Text,
+    /// Read-only information row.
+    Info,
+    /// Immediate action row.
+    Action,
+}
+
+/// One settings row.
+#[derive(Debug, Clone)]
+pub struct SettingItem {
+    /// Which config value this row edits.
+    pub key: SettingsKey,
+    /// Display label.
+    pub label: String,
+    /// Edit kind.
+    pub kind: SettingKind,
+    /// Current value rendered as text.
+    pub value: String,
+    /// One-line help.
+    pub hint: String,
+}
+
+/// A single-line text editor used by settings rows, dialogs and playlist names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEdit {
+    /// Setting this edit will commit to, when it belongs to a settings row.
+    pub key: Option<SettingsKey>,
+    /// Field label.
+    pub label: String,
+    /// Current contents.
+    pub buffer: String,
+    /// Caret position as a char index into `buffer` (never splits a glyph).
+    pub cursor: usize,
+}
+
+impl TextEdit {
+    /// Start editing with the caret at the end.
+    pub fn new(
+        key: Option<SettingsKey>,
+        label: impl Into<String>,
+        buffer: impl Into<String>,
+    ) -> Self {
+        let buffer = buffer.into();
+        let cursor = buffer.chars().count();
+        Self {
+            key,
+            label: label.into(),
+            buffer,
+            cursor,
+        }
+    }
+
+    /// Byte offset of the caret.
+    pub fn cursor_byte(&self) -> usize {
+        self.buffer
+            .char_indices()
+            .nth(self.cursor)
+            .map(|(i, _)| i)
+            .unwrap_or(self.buffer.len())
+    }
+
+    /// Insert one character at the caret.
+    pub fn push(&mut self, ch: char) {
+        let at = self.cursor_byte();
+        self.buffer.insert(at, ch);
+        self.cursor += 1;
+    }
+
+    /// Insert a string at the caret.
+    pub fn insert_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.push(ch);
+        }
+    }
+
+    /// Delete the character before the caret.
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let at = self.cursor_byte();
+        if let Some(prev) = self.buffer[..at].chars().next_back() {
+            let start = at - prev.len_utf8();
+            self.buffer.replace_range(start..at, "");
+            self.cursor -= 1;
+        }
+    }
+
+    /// Delete the character after the caret.
+    pub fn delete(&mut self) {
+        let at = self.cursor_byte();
+        if at >= self.buffer.len() {
+            return;
+        }
+        if let Some(next) = self.buffer[at..].chars().next() {
+            self.buffer.replace_range(at..at + next.len_utf8(), "");
+        }
+    }
+
+    /// Move the caret left.
+    pub fn left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    /// Move the caret right.
+    pub fn right(&mut self) {
+        let len = self.buffer.chars().count();
+        if self.cursor < len {
+            self.cursor += 1;
+        }
+    }
+
+    /// Empty the buffer.
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.cursor = 0;
+    }
+
+    /// True when the buffer holds no characters.
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+}
+
+/// Format a float the way the settings file does (no trailing zeros).
+pub fn format_number(value: f64) -> String {
+    if (value - value.round()).abs() < 1e-9 {
+        format!("{}", value.round() as i64)
+    } else {
+        let s = format!("{value:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Parse a repeat mode from its config string.
+pub fn repeat_str(mode: RepeatMode) -> &'static str {
+    match mode {
+        RepeatMode::Off => "off",
+        RepeatMode::All => "all",
+        RepeatMode::One => "one",
+    }
+}
+
+/// Parse a repeat mode config string, falling back to `off`.
+pub fn repeat_from_str(value: &str) -> RepeatMode {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "all" | "playlist" => RepeatMode::All,
+        "one" | "track" | "single" => RepeatMode::One,
+        _ => RepeatMode::Off,
+    }
+}
+
+/// The Chinese label of a repeat mode.
+pub fn repeat_label(mode: RepeatMode) -> &'static str {
+    match mode {
+        RepeatMode::Off => "顺序播放",
+        RepeatMode::All => "列表循环",
+        RepeatMode::One => "单曲循环",
+    }
+}
+
+/// Script variant config string.
+pub fn script_str(script: ScriptVariant) -> &'static str {
+    match script {
+        ScriptVariant::Original => "original",
+        ScriptVariant::Simplified => "simplified",
+        ScriptVariant::Traditional => "traditional",
+    }
+}
+
+/// Parse a script variant config string.
+pub fn script_from_str(value: &str) -> ScriptVariant {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "simplified" | "zh-cn" | "cn" => ScriptVariant::Simplified,
+        "traditional" | "zh-tw" | "tw" | "hk" => ScriptVariant::Traditional,
+        _ => ScriptVariant::Original,
+    }
+}
+
+/// Chinese label for a script variant.
+pub fn script_label(script: ScriptVariant) -> &'static str {
+    match script {
+        ScriptVariant::Original => "原始",
+        ScriptVariant::Simplified => "简体",
+        ScriptVariant::Traditional => "繁体",
+    }
+}
+
+/// Settings screen state: the active section and its rows.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsView {
+    /// Active section.
+    pub section: SettingsSection,
+    /// Cursor row.
+    pub row: usize,
+    /// Rows for the active section.
+    pub items: Vec<SettingItem>,
+    /// Inline text editor, when a text row is being edited.
+    pub editing: Option<TextEdit>,
+}
+
+impl SettingsView {
+    /// Rebuild the rows for the active section.
+    pub fn rebuild(&mut self, config: &Config, keys: &std::collections::BTreeMap<String, String>) {
+        self.items = build_section(self.section, config, keys);
+        self.row = clamp_index(self.row, self.items.len());
+        self.editing = None;
+    }
+
+    /// The focused row.
+    pub fn current(&self) -> Option<&SettingItem> {
+        self.items.get(self.row)
+    }
+
+    /// Move the cursor by `delta` rows.
+    pub fn move_row(&mut self, delta: i32) {
+        let next = (self.row as i64 + i64::from(delta)).max(0) as usize;
+        self.row = clamp_index(next, self.items.len());
+    }
+
+    /// Apply a left/right value change; returns the edit mm-app must persist.
+    pub fn cycle_value(&mut self, delta: i32) -> Option<SettingsEdit> {
+        let item = self.items.get_mut(self.row)?;
+        let key = item.key.clone();
+        match item.kind.clone() {
+            SettingKind::Toggle => {
+                let on = item.value == "开启";
+                item.value = if on { "关闭" } else { "开启" }.to_string();
+                Some(SettingsEdit::Set(
+                    key,
+                    if on { "false" } else { "true" }.to_string(),
+                ))
+            }
+            SettingKind::Choice(options) => {
+                if options.is_empty() {
+                    return None;
+                }
+                let index = options
+                    .iter()
+                    .position(|option| *option == item.value)
+                    .unwrap_or(0) as i32;
+                let len = options.len() as i32;
+                let next = (index + delta).rem_euclid(len) as usize;
+                let value = options[next].clone();
+                item.value = value.clone();
+                Some(SettingsEdit::Set(key, value))
+            }
+            SettingKind::Number { min, max, step } => {
+                let current = item.value.parse::<f64>().unwrap_or(min);
+                let mut value = current + f64::from(delta) * step;
+                if value < min {
+                    value = min;
+                }
+                if value > max {
+                    value = max;
+                }
+                let text = format_number(value);
+                item.value = text.clone();
+                Some(SettingsEdit::Set(key, text))
+            }
+            _ => None,
+        }
+    }
+
+    /// Start editing the focused row when it is free text.
+    pub fn begin_edit(&mut self) {
+        let Some(item) = self.items.get(self.row) else {
+            return;
+        };
+        if !matches!(item.kind, SettingKind::Text) {
+            return;
+        }
+        self.editing = Some(TextEdit::new(
+            Some(item.key.clone()),
+            item.label.clone(),
+            item.value.clone(),
+        ));
+    }
+
+    /// Commit the inline editor, returning the value to persist.
+    pub fn commit_edit(&mut self) -> Option<SettingsEdit> {
+        let edit = self.editing.take()?;
+        let key = edit.key.clone()?;
+        if let Some(item) = self.items.iter_mut().find(|item| item.key == key) {
+            item.value = edit.buffer.clone();
+        }
+        Some(SettingsEdit::Set(key, edit.buffer))
+    }
+
+    /// Abandon the inline editor.
+    pub fn cancel_edit(&mut self) {
+        self.editing = None;
+    }
+
+    /// True while a text row is being edited.
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+}
+
+/// Build every row of one settings section from a config snapshot.
+pub fn build_section(
+    section: SettingsSection,
+    config: &Config,
+    keys: &std::collections::BTreeMap<String, String>,
+) -> Vec<SettingItem> {
+    let mut items = Vec::new();
+    let mut push = |key: SettingsKey, label: &str, kind: SettingKind, value: String, hint: &str| {
+        items.push(SettingItem {
+            key,
+            label: label.to_string(),
+            kind,
+            value,
+            hint: hint.to_string(),
+        });
+    };
+    match section {
+        SettingsSection::Audio => {
+            push(
+                SettingsKey::OutputDevice,
+                "输出设备",
+                SettingKind::Text,
+                config
+                    .audio
+                    .device
+                    .clone()
+                    .unwrap_or_else(|| "自动".to_string()),
+                "留空表示跟随系统默认设备",
+            );
+            push(
+                SettingsKey::SampleRate,
+                "采样率",
+                SettingKind::Choice(vec![
+                    "自动".to_string(),
+                    "44100".to_string(),
+                    "48000".to_string(),
+                    "96000".to_string(),
+                    "192000".to_string(),
+                ]),
+                config
+                    .audio
+                    .sample_rate
+                    .map(|rate| rate.to_string())
+                    .unwrap_or_else(|| "自动".to_string()),
+                "设备不支持时自动回退",
+            );
+            push(
+                SettingsKey::BufferMs,
+                "缓冲 (ms)",
+                SettingKind::Number {
+                    min: 5.0,
+                    max: 500.0,
+                    step: 5.0,
+                },
+                config.audio.buffer_ms.to_string(),
+                "越小延迟越低，越容易爆音",
+            );
+            push(
+                SettingsKey::Exclusive,
+                "独占模式",
+                SettingKind::Toggle,
+                on_off(config.audio.exclusive),
+                "绕过系统混音器",
+            );
+            push(
+                SettingsKey::CrossfadeMs,
+                "淡入淡出 (ms)",
+                SettingKind::Number {
+                    min: 0.0,
+                    max: 12000.0,
+                    step: 100.0,
+                },
+                config.audio.crossfade_ms.to_string(),
+                "0 表示关闭",
+            );
+            push(
+                SettingsKey::Gapless,
+                "无缝播放",
+                SettingKind::Toggle,
+                on_off(config.audio.gapless),
+                "专辑内曲目连续播放",
+            );
+            push(
+                SettingsKey::DitherOutput,
+                "输出抖动",
+                SettingKind::Toggle,
+                on_off(config.audio.dither_output),
+                "位深转换时加入抖动",
+            );
+            push(
+                SettingsKey::NormalizationGain,
+                "音量归一 (dB)",
+                SettingKind::Number {
+                    min: -24.0,
+                    max: 24.0,
+                    step: 0.5,
+                },
+                format_number(f64::from(config.audio.normalization_gain.unwrap_or(0.0))),
+                "0 表示关闭",
+            );
+        }
+        SettingsSection::Playback => {
+            push(
+                SettingsKey::Speed,
+                "播放速度",
+                SettingKind::Number {
+                    min: 0.5,
+                    max: 3.0,
+                    step: 0.05,
+                },
+                format_number(f64::from(config.playback.speed)),
+                "不变调变速",
+            );
+            push(
+                SettingsKey::Repeat,
+                "循环模式",
+                SettingKind::Choice(vec![
+                    "off".to_string(),
+                    "all".to_string(),
+                    "one".to_string(),
+                ]),
+                repeat_str(config.playback.repeat).to_string(),
+                "顺序 / 列表 / 单曲",
+            );
+            push(
+                SettingsKey::Shuffle,
+                "随机播放",
+                SettingKind::Toggle,
+                on_off(config.playback.shuffle),
+                "打乱队列顺序",
+            );
+            push(
+                SettingsKey::ResumeOnStart,
+                "启动时继续",
+                SettingKind::Toggle,
+                on_off(config.playback.resume_on_start),
+                "恢复上次队列",
+            );
+            push(
+                SettingsKey::RememberPosition,
+                "记住进度",
+                SettingKind::Toggle,
+                on_off(config.playback.remember_position),
+                "下次从断点继续",
+            );
+            push(
+                SettingsKey::StopAfterQueue,
+                "队列结束停止",
+                SettingKind::Toggle,
+                on_off(config.playback.stop_after_queue),
+                "播放完队列后停止",
+            );
+            push(
+                SettingsKey::SleepTimerMin,
+                "定时停止 (分)",
+                SettingKind::Number {
+                    min: 0.0,
+                    max: 180.0,
+                    step: 5.0,
+                },
+                config.playback.sleep_timer_min.to_string(),
+                "0 表示关闭",
+            );
+        }
+        SettingsSection::Library => {
+            let roots = config
+                .library
+                .roots
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            push(
+                SettingsKey::ScanRoots,
+                "音乐目录",
+                SettingKind::Text,
+                if roots.is_empty() {
+                    String::new()
+                } else {
+                    roots
+                },
+                "多个目录用 ; 分隔",
+            );
+            push(
+                SettingsKey::Watch,
+                "监视目录",
+                SettingKind::Toggle,
+                on_off(config.library.watch),
+                "文件变化时增量更新",
+            );
+            push(
+                SettingsKey::ScanOnStart,
+                "启动时扫描",
+                SettingKind::Toggle,
+                on_off(config.library.scan_on_start),
+                "打开程序即扫描",
+            );
+            push(
+                SettingsKey::FollowSymlinks,
+                "跟随符号链接",
+                SettingKind::Toggle,
+                on_off(config.library.follow_symlinks),
+                "可能造成循环",
+            );
+            push(
+                SettingsKey::IgnoreHidden,
+                "忽略隐藏文件",
+                SettingKind::Toggle,
+                on_off(config.library.ignore_hidden),
+                "以点开头的文件和目录",
+            );
+            push(
+                SettingsKey::MinDurationSecs,
+                "最短时长 (秒)",
+                SettingKind::Number {
+                    min: 0.0,
+                    max: 600.0,
+                    step: 5.0,
+                },
+                config.library.min_duration_secs.to_string(),
+                "过滤提示音等短音频",
+            );
+            push(
+                SettingsKey::IndexEmbeddedLyrics,
+                "索引内嵌歌词",
+                SettingKind::Toggle,
+                on_off(config.library.index_embedded_lyrics),
+                "从标签读取歌词",
+            );
+            push(
+                SettingsKey::Key("action.rescan".to_string()),
+                "立即扫描",
+                SettingKind::Action,
+                "▸".to_string(),
+                "Enter 开始扫描音乐库",
+            );
+        }
+        SettingsSection::Ui => {
+            push(
+                SettingsKey::Theme,
+                "主题",
+                SettingKind::Choice(THEME_KEYS.iter().map(|key| (*key).to_string()).collect()),
+                config.ui.theme.clone(),
+                "default / light / moekoe / mono",
+            );
+            push(
+                SettingsKey::TickMs,
+                "刷新间隔 (ms)",
+                SettingKind::Number {
+                    min: 50.0,
+                    max: 1000.0,
+                    step: 50.0,
+                },
+                config.ui.tick_ms.to_string(),
+                "越小越流畅，CPU 越高",
+            );
+            push(
+                SettingsKey::Spectrum,
+                "频谱显示",
+                SettingKind::Toggle,
+                on_off(config.ui.spectrum),
+                "实时频谱柱",
+            );
+            push(
+                SettingsKey::CoverMode,
+                "封面渲染",
+                SettingKind::Choice(vec![
+                    "auto".to_string(),
+                    "halfblocks".to_string(),
+                    "sixel".to_string(),
+                    "kitty".to_string(),
+                ]),
+                config.ui.cover_mode.clone(),
+                "auto 自动探测终端能力",
+            );
+            push(
+                SettingsKey::ShowHints,
+                "显示快捷键",
+                SettingKind::Toggle,
+                on_off(config.ui.show_hints),
+                "底部操作提示",
+            );
+            push(
+                SettingsKey::ScrollLines,
+                "滚动行数",
+                SettingKind::Number {
+                    min: 0.0,
+                    max: 20.0,
+                    step: 1.0,
+                },
+                config.ui.scroll_lines.to_string(),
+                "列表冗余滚动",
+            );
+            push(
+                SettingsKey::RestoreScreen,
+                "恢复上次界面",
+                SettingKind::Toggle,
+                on_off(config.ui.restore_screen),
+                "启动时回到上次屏幕",
+            );
+            push(
+                SettingsKey::EqCurve,
+                "EQ 曲线叠加",
+                SettingKind::Toggle,
+                on_off(config.ui.eq_curve),
+                "在频谱上绘制均衡曲线",
+            );
+            push(
+                SettingsKey::StartScreen,
+                "启动界面",
+                SettingKind::Choice(Screen::ALL.iter().map(|s| s.key().to_string()).collect()),
+                config.ui.start_screen.clone(),
+                "home / library / ...",
+            );
+        }
+        SettingsSection::Lyrics => {
+            push(
+                SettingsKey::LyricsOffsetMs,
+                "歌词偏移 (ms)",
+                SettingKind::Number {
+                    min: -5000.0,
+                    max: 5000.0,
+                    step: 50.0,
+                },
+                config.lyrics.offset_ms.to_string(),
+                "正值让歌词提前",
+            );
+            push(
+                SettingsKey::LyricsScript,
+                "歌词字形",
+                SettingKind::Choice(vec![
+                    "original".to_string(),
+                    "simplified".to_string(),
+                    "traditional".to_string(),
+                ]),
+                script_str(config.lyrics.script).to_string(),
+                "原始 / 简体 / 繁体",
+            );
+            push(
+                SettingsKey::ShowTranslation,
+                "显示翻译",
+                SettingKind::Toggle,
+                on_off(config.lyrics.show_translation),
+                "双语歌词第二行",
+            );
+            push(
+                SettingsKey::Karaoke,
+                "逐字高亮",
+                SettingKind::Toggle,
+                on_off(config.lyrics.karaoke),
+                "KRC 逐字效果",
+            );
+            push(
+                SettingsKey::PreferEmbedded,
+                "优先内嵌歌词",
+                SettingKind::Toggle,
+                on_off(config.lyrics.prefer_embedded),
+                "标签优先于在线歌词",
+            );
+            push(
+                SettingsKey::ScanSidecar,
+                "扫描同目录歌词",
+                SettingKind::Toggle,
+                on_off(config.lyrics.scan_sidecar),
+                "lrc 文件",
+            );
+        }
+        SettingsSection::Provider => {
+            push(
+                SettingsKey::ProviderEnabled,
+                "启用在线音乐",
+                SettingKind::Toggle,
+                on_off(config.provider.enabled),
+                "搜索、排行与歌单",
+            );
+            push(
+                SettingsKey::ProviderQuality,
+                "音质",
+                SettingKind::Choice(vec![
+                    "standard".to_string(),
+                    "high".to_string(),
+                    "lossless".to_string(),
+                    "hires".to_string(),
+                ]),
+                config.provider.quality.clone(),
+                "标准 / 高品 / 无损 / Hi-Res",
+            );
+            push(
+                SettingsKey::ProviderPageSize,
+                "每页数量",
+                SettingKind::Number {
+                    min: 10.0,
+                    max: 100.0,
+                    step: 10.0,
+                },
+                config.provider.page_size.to_string(),
+                "搜索结果分页大小",
+            );
+            push(
+                SettingsKey::ProviderTimeoutSecs,
+                "超时 (秒)",
+                SettingKind::Number {
+                    min: 5.0,
+                    max: 60.0,
+                    step: 5.0,
+                },
+                config.provider.timeout_secs.to_string(),
+                "网络请求超时",
+            );
+            push(
+                SettingsKey::StreamCacheSecs,
+                "流缓存 (秒)",
+                SettingKind::Number {
+                    min: 60.0,
+                    max: 3600.0,
+                    step: 60.0,
+                },
+                config.provider.stream_cache_secs.to_string(),
+                "直链有效期缓存",
+            );
+            push(
+                SettingsKey::ProviderCookie,
+                "Cookie",
+                SettingKind::Text,
+                config.provider.cookie.clone().unwrap_or_default(),
+                "登录态，留空为游客",
+            );
+            push(
+                SettingsKey::ProviderProxy,
+                "代理",
+                SettingKind::Text,
+                config.provider.proxy.clone().unwrap_or_default(),
+                "http://127.0.0.1:7890",
+            );
+        }
+        SettingsSection::Keys => {
+            for (action, key) in keys {
+                push(
+                    SettingsKey::Key(action.clone()),
+                    action,
+                    SettingKind::Text,
+                    key.clone(),
+                    "Enter 编辑，支持 Ctrl/Shift 组合",
+                );
+            }
+            if keys.is_empty() {
+                push(
+                    SettingsKey::Key("keys".to_string()),
+                    "暂时没有可编辑的绑定",
+                    SettingKind::Info,
+                    "默认".to_string(),
+                    "在 config.toml 的 [keys] 中添加",
+                );
+            }
+        }
+        SettingsSection::About => {
+            push(
+                SettingsKey::Key("about.version".to_string()),
+                "版本",
+                SettingKind::Info,
+                env!("CARGO_PKG_VERSION").to_string(),
+                "",
+            );
+            push(
+                SettingsKey::Key("about.engine".to_string()),
+                "音频引擎",
+                SettingKind::Info,
+                "mm-audio (cpal + symphonia)".to_string(),
+                "",
+            );
+            push(
+                SettingsKey::Key("about.dsp".to_string()),
+                "DSP",
+                SettingKind::Info,
+                "31 段均衡器 + 23 项音效".to_string(),
+                "",
+            );
+            push(
+                SettingsKey::Key("about.license".to_string()),
+                "许可",
+                SettingKind::Info,
+                "MIT".to_string(),
+                "",
+            );
+        }
+    }
+    items
+}
+
+/// What a modal dialog is asking about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogKind {
+    /// Leave the player.
+    Quit,
+    /// Empty the play queue.
+    ClearQueue,
+    /// Delete one playlist by id.
+    DeletePlaylist(i64),
+    /// Remove one track from the current playlist.
+    RemoveTrack(i64),
+    /// Start a library rescan.
+    Rescan,
+    /// Import a backup archive (mm-app performs the file read).
+    ImportBackup,
+    /// Create a playlist from a typed name.
+    CreatePlaylist,
+    /// EQ share code import/export.
+    ShareCode,
+    /// Non-fatal error report.
+    Error,
+    /// Plain information.
+    Info,
+}
+
+/// A modal dialog with focusable buttons and an optional text field.
+#[derive(Debug, Clone)]
+pub struct DialogState {
+    /// What the dialog asks about.
+    pub kind: DialogKind,
+    /// Window title.
+    pub title: String,
+    /// Body text (may contain newlines).
+    pub message: String,
+    /// Button labels, last one is the confirming button.
+    pub buttons: Vec<String>,
+    /// Focused button index.
+    pub focus: usize,
+    /// Optional text field shown above the buttons.
+    pub input: Option<TextEdit>,
+}
+
+impl DialogState {
+    /// Build a dialog from raw parts.
+    pub fn new(
+        kind: DialogKind,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        buttons: Vec<String>,
+    ) -> Self {
+        Self {
+            kind,
+            title: title.into(),
+            message: message.into(),
+            buttons,
+            focus: 0,
+            input: None,
+        }
+    }
+
+    /// A cancel/confirm dialog with the confirm button focused last.
+    pub fn confirm(title: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(
+            DialogKind::Info,
+            title,
+            message,
+            vec!["取消".to_string(), "确定".to_string()],
+        )
+    }
+
+    /// The quit confirmation.
+    pub fn quit() -> Self {
+        Self::new(
+            DialogKind::Quit,
+            "退出 MoreMusic",
+            "确定要退出播放器吗？播放进度会被保存。",
+            vec!["取消".to_string(), "退出".to_string()],
+        )
+    }
+
+    /// The clear-queue confirmation.
+    pub fn clear_queue() -> Self {
+        Self::new(
+            DialogKind::ClearQueue,
+            "清空队列",
+            "队列中的曲目会被移除，正在播放的曲目不会停止。",
+            vec!["取消".to_string(), "清空".to_string()],
+        )
+    }
+
+    /// The playlist deletion confirmation.
+    pub fn delete_playlist(id: i64, name: &str) -> Self {
+        Self::new(
+            DialogKind::DeletePlaylist(id),
+            "删除播放列表",
+            format!("确定删除「{name}」吗？其中的曲目不会被删除。"),
+            vec!["取消".to_string(), "删除".to_string()],
+        )
+    }
+
+    /// The track removal confirmation.
+    pub fn remove_track(id: i64, title: &str) -> Self {
+        Self::new(
+            DialogKind::RemoveTrack(id),
+            "移出播放列表",
+            format!("将「{title}」移出当前播放列表？"),
+            vec!["取消".to_string(), "移出".to_string()],
+        )
+    }
+
+    /// The rescan confirmation.
+    pub fn rescan() -> Self {
+        Self::new(
+            DialogKind::Rescan,
+            "重新扫描",
+            "扫描期间界面仍可操作，已存在的曲目会增量更新。",
+            vec!["取消".to_string(), "开始扫描".to_string()],
+        )
+    }
+
+    /// The backup import prompt.
+    pub fn import_backup() -> Self {
+        let mut dialog = Self::new(
+            DialogKind::ImportBackup,
+            "导入备份",
+            "输入备份文件路径，播放列表与设置会合并到当前资料库。",
+            vec!["取消".to_string(), "导入".to_string()],
+        );
+        dialog.input = Some(TextEdit::new(None, "备份文件", ""));
+        dialog
+    }
+
+    /// Create-playlist dialog with a name field.
+    pub fn create_playlist() -> Self {
+        let mut dialog = Self::new(
+            DialogKind::CreatePlaylist,
+            "新建播放列表",
+            "输入名称后回车创建。",
+            vec!["取消".to_string(), "创建".to_string()],
+        );
+        dialog.input = Some(TextEdit::new(None, "名称", ""));
+        dialog
+    }
+
+    /// Share-code dialog: export shows the code, import asks for one.
+    pub fn share_code(import: bool) -> Self {
+        let mut dialog = if import {
+            Self::new(
+                DialogKind::ShareCode,
+                "导入均衡器分享码",
+                "粘贴以 MEQ:2.0: 开头的分享码，回车确认。",
+                vec!["取消".to_string(), "导入".to_string()],
+            )
+        } else {
+            Self::new(
+                DialogKind::ShareCode,
+                "导出均衡器分享码",
+                "把下面的分享码复制到 MoeKoe 插件或另一台设备。",
+                vec!["关闭".to_string()],
+            )
+        };
+        if import {
+            dialog.input = Some(TextEdit::new(None, "分享码", "MEQ:2.0:"));
+        }
+        dialog
+    }
+
+    /// An error report with a single button.
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::new(DialogKind::Error, "出错了", message, vec!["好".to_string()])
+    }
+
+    /// An information dialog with a single button.
+    pub fn info(title: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(DialogKind::Info, title, message, vec!["好".to_string()])
+    }
+
+    /// Number of buttons.
+    pub fn button_count(&self) -> usize {
+        self.buttons.len()
+    }
+
+    /// Move focus to the next button (wrapping).
+    pub fn focus_next(&mut self) {
+        if self.buttons.is_empty() {
+            return;
+        }
+        self.focus = (self.focus + 1) % self.buttons.len();
+    }
+
+    /// Move focus to the previous button (wrapping).
+    pub fn focus_prev(&mut self) {
+        if self.buttons.is_empty() {
+            return;
+        }
+        self.focus = (self.focus + self.buttons.len() - 1) % self.buttons.len();
+    }
+
+    /// True when the confirming (last) button is focused.
+    pub fn is_confirm(&self) -> bool {
+        !self.buttons.is_empty() && self.focus + 1 == self.buttons.len()
+    }
+
+    /// The focused button label.
+    pub fn focused_button(&self) -> &str {
+        self.buttons
+            .get(self.focus)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+}
+
+/// Phase of a library scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScanPhase {
+    /// No scan running.
+    #[default]
+    Idle,
+    /// Walking the directory tree.
+    Walking,
+    /// Reading tags.
+    Reading,
+    /// Finished successfully.
+    Done,
+    /// Finished with an error.
+    Failed,
+}
+
+impl ScanPhase {
+    /// Chinese label.
+    pub fn label(self) -> &'static str {
+        match self {
+            ScanPhase::Idle => "空闲",
+            ScanPhase::Walking => "遍历目录",
+            ScanPhase::Reading => "读取标签",
+            ScanPhase::Done => "扫描完成",
+            ScanPhase::Failed => "扫描失败",
+        }
+    }
+
+    /// True while work is in flight.
+    pub fn is_busy(self) -> bool {
+        matches!(self, ScanPhase::Walking | ScanPhase::Reading)
+    }
+}
+
+/// Progress of a library scan, as reported by mm-library.
+///
+/// mm-core has no scan type yet, so mm-ui owns this view model and mm-app maps
+/// library scan events into it through the setters below.
+#[derive(Debug, Clone, Default)]
+pub struct ScanProgress {
+    /// Current phase.
+    pub phase: ScanPhase,
+    /// File currently being processed.
+    pub current: String,
+    /// Files discovered so far.
+    pub found: usize,
+    /// Files fully indexed so far.
+    pub processed: usize,
+    /// Total files when known (0 while walking).
+    pub total: usize,
+    /// Errors collected.
+    pub errors: usize,
+    /// Millisecond timestamp the scan started.
+    pub started_ms: u64,
+    /// Millisecond timestamp of the last update.
+    pub updated_ms: u64,
+    /// Millisecond timestamp the scan finished.
+    pub finished_ms: Option<u64>,
+}
+
+impl ScanProgress {
+    /// Start a scan now.
+    pub fn started(now_ms: u64) -> Self {
+        Self {
+            phase: ScanPhase::Walking,
+            started_ms: now_ms,
+            updated_ms: now_ms,
+            ..Self::default()
+        }
+    }
+
+    /// Percent complete, 0..=100.
+    pub fn percent(&self) -> u8 {
+        if matches!(self.phase, ScanPhase::Done) {
+            return 100;
+        }
+        if self.total == 0 {
+            return 0;
+        }
+        let value = (self.processed.min(self.total) * 100) / self.total;
+        value as u8
+    }
+
+    /// True while the scan runs.
+    pub fn is_busy(&self) -> bool {
+        self.phase.is_busy()
+    }
+
+    /// Elapsed milliseconds of the scan.
+    pub fn elapsed_ms(&self) -> u64 {
+        let end = self.finished_ms.unwrap_or(self.updated_ms);
+        end.saturating_sub(self.started_ms)
+    }
+
+    /// Mark the scan finished.
+    pub fn finish(&mut self, now_ms: u64, errors: usize) {
+        self.updated_ms = now_ms;
+        self.finished_ms = Some(now_ms);
+        self.errors = errors;
+        self.processed = self.processed.max(self.found);
+        self.phase = if errors > 0 && self.processed == 0 {
+            ScanPhase::Failed
+        } else {
+            ScanPhase::Done
+        };
+    }
+
+    /// Report a newly found file.
+    pub fn found_file(&mut self, name: impl Into<String>) {
+        self.current = name.into();
+        self.found += 1;
+        self.updated_ms = now_ms();
+    }
+
+    /// Report a newly indexed file.
+    pub fn processed_file(&mut self, name: impl Into<String>) {
+        self.current = name.into();
+        self.processed += 1;
+        self.updated_ms = now_ms();
+    }
+}
+
+/// Milliseconds since the unix epoch, saturating to 0 for clock errors.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The whole user interface state.
+#[derive(Default)]
+pub struct AppState {
+    /// Active screen.
+    pub screen: Screen,
+    /// Screens previously visited (Esc pops).
+    pub screen_stack: Vec<Screen>,
+    /// Set when the user confirmed quitting.
+    pub should_quit: bool,
+    /// Music library browser.
+    pub library: LibraryView,
+    /// Play queue.
+    pub queue: Vec<Track>,
+    /// Queue cursor.
+    pub queue_selection: usize,
+    /// First visible queue row.
+    pub queue_offset: usize,
+    /// Playback head.
+    pub now: NowPlaying,
+    /// Lyrics for the current track.
+    pub lyrics: Lyrics,
+    /// Lyrics cursor (browsing mode).
+    pub lyrics_selection: usize,
+    /// Show the translation line.
+    pub show_translation: bool,
+    /// Equalizer panel.
+    pub eq: EqPanel,
+    /// Online provider browser.
+    pub online: OnlineView,
+    /// Search screen.
+    pub search: SearchView,
+    /// Settings screen.
+    pub settings: SettingsView,
+    /// Latest spectrum frame.
+    pub spectrum: SpectrumFrame,
+    /// Home screen landing data.
+    pub home: HomeView,
+    /// Output device name.
+    pub device: Option<String>,
+    /// Short status line.
+    pub status: String,
+    /// Running scan, when any.
+    pub scan: Option<ScanProgress>,
+    /// Help overlay visible.
+    pub help_visible: bool,
+    /// Cover art of the current track.
+    pub cover: Option<CoverState>,
+    /// Active theme.
+    pub theme: Theme,
+    /// Active theme key.
+    pub theme_name: String,
+    /// Frame counter.
+    pub tick: u64,
+    /// Transient message and the tick it expires at.
+    pub toast: Option<(String, u64)>,
+    /// Repeat mode.
+    pub repeat: RepeatMode,
+    /// Shuffle enabled.
+    pub shuffle: bool,
+    /// Display name of the active provider.
+    pub provider_name: String,
+    /// Config snapshot driving the settings screen.
+    pub config: Config,
+    /// Pending modal dialog.
+    pub dialog: Option<DialogState>,
+    /// Terminal image picker (owned here so mm-ui stays I/O free at render time).
+    pub picker: Option<Picker>,
+    /// Sidebar visible.
+    pub show_sidebar: bool,
+    /// Spectrum visible.
+    pub show_spectrum: bool,
+    /// Hint bar visible.
+    pub show_hints: bool,
+    /// Overlay the EQ curve on the spectrum.
+    pub eq_curve: bool,
+    /// Cover rendering mode key.
+    pub cover_mode: String,
+    /// Resolved app paths, shown on the About section.
+    pub paths: Option<AppPaths>,
+    /// Last error message.
+    pub last_error: Option<String>,
+    /// Effective key bindings, for the help overlay.
+    pub key_bindings: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("screen", &self.screen)
+            .field("stack", &self.screen_stack)
+            .field("should_quit", &self.should_quit)
+            .field("tracks", &self.library.tracks.len())
+            .field("queue", &self.queue.len())
+            .field("theme", &self.theme_name)
+            .field("dialog", &self.dialog.as_ref().map(|d| &d.kind))
+            .finish_non_exhaustive()
+    }
+}
+
+impl AppState {
+    /// Build a state from a config snapshot and an optional image picker.
+    #[allow(clippy::field_reassign_with_default)]
+    pub fn with_config(picker: Option<Picker>, config: &Config) -> Self {
+        let mut state = Self::default();
+        state.picker = picker;
+        state.apply_config(config);
+        state.status = "就绪".to_string();
+        state
+    }
+
+    /// Apply a config snapshot to the UI (theme, toggles, settings rows).
+    pub fn apply_config(&mut self, config: &Config) {
+        self.config = config.clone();
+        self.theme_name = config.ui.theme.clone();
+        self.theme = Theme::load(&self.theme_name);
+        self.show_spectrum = config.ui.spectrum;
+        self.show_hints = config.ui.show_hints;
+        self.eq_curve = config.ui.eq_curve;
+        self.cover_mode = config.ui.cover_mode.clone();
+        self.repeat = config.playback.repeat;
+        self.shuffle = config.playback.shuffle;
+        self.show_translation = config.lyrics.show_translation;
+        self.lyrics.offset_ms = config.lyrics.offset_ms;
+        self.lyrics.script = config.lyrics.script;
+        self.eq.settings.preset = config.eq_preset.clone().unwrap_or_default();
+        self.settings.rebuild(&self.config, &self.config.keys);
+        self.key_bindings = self
+            .config
+            .keys
+            .iter()
+            .map(|(action, key)| (action.clone(), key.clone()))
+            .collect();
+    }
+
+    /// Switch the theme by key.
+    pub fn set_theme(&mut self, key: &str) {
+        self.theme = Theme::load(key);
+        self.theme_name = key.to_string();
+        self.config.ui.theme = key.to_string();
+    }
+
+    /// Show a transient toast.
+    pub fn set_toast(&mut self, message: impl Into<String>) {
+        self.toast = Some((message.into(), self.tick + TOAST_TICKS));
+    }
+
+    /// Drop the toast once it expires.
+    pub fn expire_toast(&mut self) {
+        if let Some((_, expires)) = &self.toast
+            && self.tick >= *expires
+        {
+            self.toast = None;
+        }
+    }
+
+    /// Configured tick interval in milliseconds.
+    pub fn tick_ms(&self) -> u64 {
+        self.config.ui.tick_ms.max(16)
+    }
+
+    /// Advance one frame.
+    pub fn tick(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        self.expire_toast();
+    }
+
+    /// Go to a screen, remembering where we came from.
+    pub fn navigate(&mut self, screen: Screen) {
+        if screen != self.screen {
+            self.screen_stack.push(self.screen);
+            if self.screen_stack.len() > 16 {
+                self.screen_stack.remove(0);
+            }
+            self.screen = screen;
+            if screen == Screen::Library {
+                self.library.clamp();
+            }
+        }
+    }
+
+    /// Go back one screen; returns false when already at the root.
+    pub fn back(&mut self) -> bool {
+        if let Some(previous) = self.screen_stack.pop() {
+            self.screen = previous;
+            return true;
+        }
+        if self.screen != Screen::Home {
+            self.screen = Screen::Home;
+            return true;
+        }
+        false
+    }
+
+    /// Toggle the help overlay.
+    pub fn toggle_help(&mut self) {
+        self.help_visible = !self.help_visible;
+    }
+
+    /// Open a modal dialog.
+    pub fn open_dialog(&mut self, dialog: DialogState) {
+        self.dialog = Some(dialog);
+    }
+
+    /// Close the modal dialog.
+    pub fn close_dialog(&mut self) {
+        self.dialog = None;
+    }
+
+    /// True when a modal dialog owns the keyboard.
+    pub fn has_dialog(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    /// The selected library track.
+    pub fn selected_track(&self) -> Option<Track> {
+        self.library.selected_track().cloned()
+    }
+
+    /// The track loaded in the player.
+    pub fn current_track(&self) -> Option<&Track> {
+        self.now.track.as_ref()
+    }
+
+    /// True while playing.
+    pub fn is_playing(&self) -> bool {
+        self.now.state.is_playing()
+    }
+
+    /// Playback progress 0..=1.
+    pub fn progress(&self) -> f64 {
+        self.now.progress()
+    }
+
+    /// Replace the library tracks.
+    pub fn set_tracks(&mut self, tracks: Vec<Track>) {
+        self.library.tracks = tracks;
+        self.library.apply_sort();
+        self.library.clamp();
+        self.refresh_home();
+        self.status = format!("音乐库 {} 首", self.library.tracks.len());
+    }
+
+    /// Replace the play queue.
+    pub fn set_queue(&mut self, tracks: Vec<Track>) {
+        self.queue = tracks;
+        self.queue_selection = clamp_index(self.queue_selection, self.queue.len());
+    }
+
+    /// Set the playing track and reset the lyric cursor.
+    pub fn set_now_track(&mut self, track: Option<Track>) {
+        self.now.track = track;
+        self.now.duration_ms = self.now.track.as_ref().map(|t| t.duration_ms).unwrap_or(0);
+        self.now.position_ms = 0;
+        self.lyrics_selection = 0;
+        self.lyrics = Lyrics::default();
+    }
+
+    /// Replace the lyrics.
+    pub fn set_lyrics(&mut self, lyrics: Lyrics) {
+        self.lyrics = lyrics;
+        self.lyrics_selection = 0;
+    }
+
+    /// Decode cover bytes into the state; returns false when the image is invalid.
+    pub fn set_cover_bytes(&mut self, bytes: &[u8]) -> bool {
+        match image::load_from_memory(bytes) {
+            Ok(image) => {
+                self.cover = Some(CoverState::new(image));
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format!("封面解码失败: {err}"));
+                false
+            }
+        }
+    }
+
+    /// Drop the cover (new track without art).
+    pub fn clear_cover(&mut self) {
+        self.cover = None;
+    }
+
+    /// Install the terminal image picker.
+    pub fn set_picker(&mut self, picker: Picker) {
+        self.picker = Some(picker);
+    }
+
+    /// Merge a provider search page into the online view.
+    pub fn set_online_results(&mut self, page: SearchPage, append: bool) {
+        if !append {
+            self.online.results.clear();
+            self.online.selection = 0;
+            self.online.offset = 0;
+        }
+        self.online.results.extend(page.items);
+        self.online.total = page.total;
+        self.online.page = page.page;
+        self.online.has_more = page.has_more;
+        self.online.loading = false;
+        self.online.clamp();
+    }
+
+    /// Replace the rank list.
+    pub fn set_ranks(&mut self, ranks: Vec<RankList>) {
+        self.online.ranks = ranks;
+        self.online.loading = false;
+        self.online.clamp();
+    }
+
+    /// Replace the provider account.
+    pub fn set_account(&mut self, account: ProviderAccount) {
+        self.online.account = account;
+    }
+
+    /// Replace the local search results.
+    pub fn set_search_results(&mut self, tracks: Vec<Track>) {
+        self.search.total = tracks.len() as u64;
+        self.search.results = tracks;
+        self.search.clamp();
+    }
+
+    /// Recompute the home screen shelves.
+    pub fn refresh_home(&mut self) {
+        self.home.recent = self
+            .library
+            .tracks
+            .iter()
+            .rev()
+            .take(12)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.home.favourites = self
+            .library
+            .tracks
+            .iter()
+            .filter(|track| track.rating >= 4)
+            .take(12)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.home.selection = clamp_index(self.home.selection, self.home.rows());
+        if self.home.greeting.is_empty() {
+            self.home.greeting = greeting_for_hour(20).to_string();
+        }
+    }
+
+    /// The action that pushes the current EQ settings into the audio engine.
+    pub fn eq_action(&self) -> Action {
+        Action::Player(PlayerCommand::ApplyEq(Box::new(self.eq.settings.clone())))
+    }
+
+    /// Fold one player event into the UI state.
+    pub fn apply_event(&mut self, event: PlayerEvent) {
+        match event {
+            PlayerEvent::State(state) => self.now.state = state,
+            PlayerEvent::Track(track) => {
+                let duration = track.as_ref().map(|t| t.duration_ms).unwrap_or(0);
+                self.now.track = track;
+                self.now.duration_ms = duration;
+                self.now.position_ms = 0;
+                self.lyrics = Lyrics::default();
+                self.lyrics_selection = 0;
+                self.cover = None;
+            }
+            PlayerEvent::Position {
+                position_ms,
+                duration_ms,
+            } => {
+                self.now.position_ms = position_ms;
+                if duration_ms > 0 {
+                    self.now.duration_ms = duration_ms;
+                }
+            }
+            PlayerEvent::Queue(tracks) => self.set_queue(tracks),
+            PlayerEvent::Volume(volume) => self.now.volume = volume,
+            PlayerEvent::Muted(muted) => self.now.muted = muted,
+            PlayerEvent::Speed(speed) => self.now.speed = speed,
+            PlayerEvent::Mode { repeat, shuffle } => {
+                self.repeat = repeat;
+                self.shuffle = shuffle;
+            }
+            PlayerEvent::Eq(settings) => {
+                self.eq.settings = *settings;
+                self.eq.message = Some("均衡器设置已更新".to_string());
+            }
+            PlayerEvent::ReferenceCaptured => {
+                self.eq.message = Some("参考曲线已采集".to_string());
+                self.set_toast("参考曲线已采集");
+            }
+            PlayerEvent::Spectrum(frame) => self.spectrum = frame,
+            PlayerEvent::Device(device) => self.device = device,
+            PlayerEvent::Eof => self.now.state = PlaybackState::Stopped,
+            PlayerEvent::Warning(message) => {
+                self.status = message.clone();
+                self.set_toast(message);
+            }
+            PlayerEvent::Error(message) => {
+                self.status = message.clone();
+                self.last_error = Some(message.clone());
+                self.set_toast(message);
+            }
+        }
+    }
+
+    /// A populated state used by the storybook demos and the render tests.
+    #[allow(clippy::field_reassign_with_default)]
+    pub fn demo() -> Self {
+        let mut state = Self::default();
+        state.theme = Theme::load("moekoe");
+        state.theme_name = "moekoe".to_string();
+        state.provider_name = "MoeKoe Music".to_string();
+        state.device = Some("WASAPI · 扬声器 (Realtek)".to_string());
+        state.status = "正在播放 · 无损".to_string();
+        let tracks = demo_tracks();
+        state.library.tracks = tracks.clone();
+        state.library.apply_sort();
+        state.set_queue(tracks.clone());
+        state.now.track = tracks.first().cloned();
+        state.now.state = PlaybackState::Playing;
+        state.now.position_ms = 78_000;
+        state.now.duration_ms = tracks.first().map(|t| t.duration_ms).unwrap_or(0);
+        state.now.volume = 0.72;
+        state.lyrics = sample_lyrics();
+        state.spectrum = SpectrumFrame {
+            input: vec![0.1; 1024],
+            output: vec![0.1; 1024],
+            sample_rate: 48_000,
+        };
+        state.home.greeting = greeting_for_hour(21).to_string();
+        state.scan = Some(ScanProgress {
+            phase: ScanPhase::Reading,
+            current: "D:/Music/无损/宇多田ヒカル - First Love.flac".to_string(),
+            found: 1_842,
+            processed: 1_206,
+            total: 1_842,
+            errors: 2,
+            started_ms: 0,
+            updated_ms: 42_000,
+            finished_ms: None,
+        });
+        let _ = state.eq.apply_preset("flat");
+        state.eq.band = 15;
+        state.refresh_home();
+        state
+    }
+}
+
+/// Greeting for a 24h hour.
+pub fn greeting_for_hour(hour: u32) -> &'static str {
+    match hour {
+        0..=4 => "夜深了",
+        5..=8 => "早上好",
+        9..=11 => "上午好",
+        12..=13 => "中午好",
+        14..=17 => "下午好",
+        18..=22 => "晚上好",
+        _ => "夜深了",
+    }
+}
+
+fn demo_tracks() -> Vec<Track> {
+    let rows: [(&str, &str, &str, u64, u8); 10] = [
+        ("First Love", "宇多田ヒカル", "First Love", 257_000, 5),
+        ("夜に駆ける", "YOASOBI", "THE BOOK", 261_000, 5),
+        ("晴天", "周杰伦", "叶惠美", 269_000, 4),
+        ("Lemon", "米津玄師", "STRAY SHEEP", 255_000, 5),
+        ("起风了", "买辣椒也用券", "起风了", 325_000, 4),
+        ("NIGHT DANCER", "imase", "NIGHT DANCER", 210_000, 3),
+        ("富士山下", "陈奕迅", "What's Going On...?", 259_000, 4),
+        ("花に亡霊", "ヨルシカ", "盗作", 240_000, 5),
+        ("漠河舞厅", "柳爽", "漠河舞厅", 283_000, 3),
+        ("Idol", "YOASOBI", "アイドル", 213_000, 5),
+    ];
+    rows.iter()
+        .enumerate()
+        .map(|(index, (title, artist, album, duration, rating))| Track {
+            id: TrackId(index as i64 + 1),
+            title: (*title).to_string(),
+            artist: (*artist).to_string(),
+            album: (*album).to_string(),
+            album_artist: (*artist).to_string(),
+            duration_ms: *duration,
+            track_no: Some(index as u32 + 1),
+            rating: *rating,
+            play_count: (index as u32) * 3,
+            path: Some(PathBuf::from(format!("D:/Music/{artist} - {title}.flac"))),
+            ..Track::default()
+        })
+        .collect()
+}
+
+/// Five bilingual lyric lines with per-character timings.
+pub fn sample_lyrics() -> Lyrics {
+    let rows: [(&str, &str); 5] = [
+        ("たとえどんなに悲しいことがあっても", "无论多么悲伤的事情"),
+        ("君のそばにいるよ", "我都会陪在你身边"),
+        ("夜が明けるまで歌うよ", "唱到天亮为止"),
+        ("この声が届くなら", "如果这份声音能传达"),
+        ("ずっと一緒にいよう", "就一直在一起吧"),
+    ];
+    let mut lines = Vec::new();
+    for (index, (text, translation)) in rows.iter().enumerate() {
+        let start_ms = index as u64 * 4_000;
+        let end_ms = start_ms + 3_800;
+        let chars = text.chars().count().max(1) as u64;
+        let step = (end_ms - start_ms) / chars.max(1);
+        let words = text
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| LyricWord {
+                start_ms: start_ms + i as u64 * step,
+                end_ms: start_ms + (i as u64 + 1) * step,
+                text: ch.to_string(),
+            })
+            .collect();
+        lines.push(LyricLine {
+            start_ms,
+            end_ms,
+            text: (*text).to_string(),
+            words,
+            translation: Some((*translation).to_string()),
+        });
+    }
+    Lyrics {
+        lines,
+        format: "krc".to_string(),
+        offset_ms: 0,
+        script: ScriptVariant::Original,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn dialog_focus_cycles() {
+        let mut dialog = DialogState::confirm("标题", "内容");
+        assert_eq!(dialog.button_count(), 2);
+        assert!(!dialog.is_confirm());
+        dialog.focus_next();
+        assert!(dialog.is_confirm());
+        assert_eq!(dialog.focused_button(), "确定");
+        dialog.focus_next();
+        assert_eq!(dialog.focus, 0);
+        dialog.focus_prev();
+        assert_eq!(dialog.focus, 1);
+    }
+
+    #[test]
+    fn delete_playlist_dialog_carries_id() {
+        let dialog = DialogState::delete_playlist(7, "深夜循环");
+        assert_eq!(dialog.kind, DialogKind::DeletePlaylist(7));
+        assert!(dialog.message.contains("深夜循环"));
+        assert_eq!(dialog.buttons.last().map(String::as_str), Some("删除"));
+    }
+
+    #[test]
+    fn scan_progress_percent_and_finish() {
+        let mut scan = ScanProgress::started(1_000);
+        assert_eq!(scan.percent(), 0);
+        scan.total = 200;
+        scan.processed = 50;
+        assert_eq!(scan.percent(), 25);
+        assert!(scan.is_busy());
+        scan.updated_ms = 3_500;
+        assert_eq!(scan.elapsed_ms(), 2_500);
+        scan.finish(4_000, 0);
+        assert_eq!(scan.percent(), 100);
+        assert!(!scan.is_busy());
+        assert_eq!(scan.phase, ScanPhase::Done);
+    }
+
+    #[test]
+    fn app_state_defaults_are_sane() {
+        let state = AppState::default();
+        assert_eq!(state.screen, Screen::Home);
+        assert!(!state.should_quit);
+        assert_eq!(state.theme.name, "default");
+        assert!(state.queue.is_empty());
+        assert!(state.dialog.is_none());
+        assert_eq!(state.tick_ms(), 250);
+    }
+
+    #[test]
+    fn apply_event_updates_player_and_queue() {
+        let mut state = AppState::default();
+        let tracks = demo_tracks();
+        state.apply_event(PlayerEvent::Queue(tracks.clone()));
+        assert_eq!(state.queue.len(), tracks.len());
+        state.apply_event(PlayerEvent::Track(Some(tracks[0].clone())));
+        assert_eq!(
+            state.current_track().map(|t| t.title.as_str()),
+            Some("First Love")
+        );
+        state.apply_event(PlayerEvent::Position {
+            position_ms: 1_000,
+            duration_ms: 2_000,
+        });
+        assert!((state.progress() - 0.5).abs() < 1e-6);
+        state.apply_event(PlayerEvent::Volume(0.3));
+        assert!((state.now.volume - 0.3).abs() < 1e-6);
+        state.apply_event(PlayerEvent::Mode {
+            repeat: RepeatMode::One,
+            shuffle: true,
+        });
+        assert_eq!(state.repeat, RepeatMode::One);
+        assert!(state.shuffle);
+        state.apply_event(PlayerEvent::Error("解码失败".to_string()));
+        assert_eq!(state.last_error.as_deref(), Some("解码失败"));
+        assert!(state.toast.is_some());
+    }
+
+    #[test]
+    fn apply_eq_event_replaces_settings() {
+        let mut state = AppState::default();
+        let mut settings = EqSettings::default();
+        settings.gains[0] = 3.0;
+        settings.preset = "rock".to_string();
+        state.apply_event(PlayerEvent::Eq(Box::new(settings)));
+        assert!((state.eq.settings.gains[0] - 3.0).abs() < 1e-6);
+        assert_eq!(state.eq.settings.preset, "rock");
+        match state.eq_action() {
+            Action::Player(PlayerCommand::ApplyEq(settings)) => {
+                assert!((settings.gains[0] - 3.0).abs() < 1e-6);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn navigation_pushes_and_pops() {
+        let mut state = AppState::default();
+        state.navigate(Screen::Library);
+        state.navigate(Screen::Eq);
+        assert_eq!(state.screen, Screen::Eq);
+        assert_eq!(state.screen_stack, vec![Screen::Home, Screen::Library]);
+        assert!(state.back());
+        assert_eq!(state.screen, Screen::Library);
+        assert!(state.back());
+        assert_eq!(state.screen, Screen::Home);
+        assert!(!state.back());
+    }
+
+    #[test]
+    fn toast_expires_after_tick_budget() {
+        let mut state = AppState::default();
+        state.set_toast("已保存");
+        assert!(state.toast.is_some());
+        for _ in 0..TOAST_TICKS {
+            state.tick();
+        }
+        assert!(state.toast.is_none());
+    }
+
+    #[test]
+    fn set_tracks_sorts_and_refreshes_home() {
+        let mut state = AppState::default();
+        state.set_tracks(demo_tracks());
+        assert_eq!(state.library.tracks.len(), 10);
+        assert!(!state.home.recent.is_empty());
+        assert!(!state.home.favourites.is_empty());
+        assert!(state.home.favourites.iter().all(|t| t.rating >= 4));
+    }
+
+    #[test]
+    fn online_results_append_or_replace() {
+        let mut state = AppState::default();
+        let track = RemoteTrack {
+            id: "1".to_string(),
+            title: "Lemon".to_string(),
+            artist: "米津玄師".to_string(),
+            ..RemoteTrack::default()
+        };
+        let page = SearchPage {
+            items: vec![track.clone()],
+            total: 1,
+            page: 1,
+            has_more: false,
+        };
+        state.set_online_results(page.clone(), false);
+        assert_eq!(state.online.results.len(), 1);
+        assert!(!state.online.loading);
+        state.set_online_results(page, true);
+        assert_eq!(state.online.results.len(), 2);
+    }
+
+    #[test]
+    fn cover_bytes_roundtrip_and_invalid_input() {
+        let mut state = AppState::default();
+        assert!(!state.set_cover_bytes(b"not an image"));
+        assert!(state.cover.is_none());
+        assert!(state.last_error.is_some());
+    }
+
+    #[test]
+    fn demo_is_populated() {
+        let state = AppState::demo();
+        assert_eq!(state.library.tracks.len(), 10);
+        assert!(!state.lyrics.lines.is_empty());
+        assert!(state.now.track.is_some());
+        assert!(state.scan.is_some());
+        assert!(!state.queue.is_empty());
+    }
+
+    #[test]
+    fn greeting_covers_the_clock() {
+        assert_eq!(greeting_for_hour(3), "夜深了");
+        assert_eq!(greeting_for_hour(7), "早上好");
+        assert_eq!(greeting_for_hour(15), "下午好");
+        assert_eq!(greeting_for_hour(21), "晚上好");
+    }
+
+    #[test]
+    fn share_code_dialog_has_input() {
+        let dialog = DialogState::share_code(true);
+        assert_eq!(dialog.kind, DialogKind::ShareCode);
+        let input = dialog.input.as_ref().expect("input");
+        assert_eq!(input.buffer, "MEQ:2.0:");
+        let export = DialogState::share_code(false);
+        assert!(export.input.is_none());
+    }
+
+    #[test]
+    fn settings_view_cycles_values() {
+        let config = Config::default();
+        let mut view = SettingsView::default();
+        view.section = SettingsSection::Ui;
+        view.rebuild(&config, &config.keys);
+        assert!(!view.items.is_empty());
+        let edit = view.cycle_value(1);
+        assert!(matches!(edit, Some(SettingsEdit::Set(_, _))));
+        view.move_row(1);
+        assert_eq!(view.row, 1);
+        view.begin_edit();
+        assert!(
+            view.is_editing()
+                || view
+                    .current()
+                    .map(|i| !matches!(i.kind, SettingKind::Text))
+                    .unwrap_or(true)
+        );
+        view.cancel_edit();
+        assert!(!view.is_editing());
+    }
+
+    #[test]
+    fn theme_switch_updates_state() {
+        let mut state = AppState::default();
+        state.set_theme("moekoe");
+        assert_eq!(state.theme_name, "moekoe");
+        assert_eq!(state.config.ui.theme, "moekoe");
+    }
+
+    #[test]
+    fn queue_selection_clamps_on_shrink() {
+        let mut state = AppState::default();
+        state.set_queue(demo_tracks());
+        state.queue_selection = 9;
+        state.set_queue(demo_tracks().into_iter().take(3).collect());
+        assert_eq!(state.queue_selection, 2);
+    }
+}

@@ -1,0 +1,614 @@
+//! The library database: tracks, albums, artists, search and scan orchestration.
+
+use std::path::{Path, PathBuf};
+
+use mm_core::{AppPaths, LibrarySettings, MError, Result, Track, TrackId};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+
+use crate::query::{
+    AlbumEntry, ArtistEntry, LibraryStats, ScanRecord, StoredStat, TrackQuery, build_filter,
+    fts_query, map_track, order_clause,
+};
+use crate::schema::{self, TRACK_COLUMNS};
+use crate::time;
+use crate::{backup, scanner};
+
+/// Maximum number of play-history rows kept; older plays are trimmed.
+pub const HISTORY_CAP: usize = 1000;
+
+/// Handle to `library.db`.
+///
+/// All methods are synchronous and take `&self` unless they mutate; `mm-app` owns the
+/// handle on its library thread and hands the UI read-only snapshots.
+pub struct Library {
+    /// Open connection, one per handle.
+    pub(crate) conn: Connection,
+    /// Where the database and cover cache live.
+    paths: AppPaths,
+    /// Scanner settings, applied by [Library::scan].
+    settings: LibrarySettings,
+}
+
+impl Library {
+    /// Open (creating and migrating if needed) the database under `paths`.
+    pub fn open(paths: &AppPaths) -> Result<Self> {
+        paths.ensure()?;
+        let conn = schema::open(&paths.db_file())?;
+        Ok(Self {
+            conn,
+            paths: paths.clone(),
+            settings: LibrarySettings::default(),
+        })
+    }
+
+    /// Open a throw-away in-memory library (tests, `--selftest`).
+    pub fn open_in_memory(paths: AppPaths) -> Result<Self> {
+        let conn = schema::open_in_memory()?;
+        Ok(Self {
+            conn,
+            paths,
+            settings: LibrarySettings::default(),
+        })
+    }
+
+    /// Paths this handle was opened with.
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    /// Scanner settings currently in effect.
+    pub fn settings(&self) -> &LibrarySettings {
+        &self.settings
+    }
+
+    /// Install a new settings snapshot (roots, extensions, filters...).
+    pub fn set_settings(&mut self, settings: LibrarySettings) {
+        self.settings = settings;
+    }
+
+    /// Schema version of the open database.
+    pub fn schema_version(&self) -> Result<u32> {
+        schema::version(&self.conn)
+    }
+
+    /// Borrow the connection (crate-internal: scanner, backup, watcher).
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Mutably borrow the connection for multi-statement work.
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    // ---------------------------------------------------------------- tracks
+
+    /// Insert or update a local track, keyed by its absolute path.
+    ///
+    /// User-owned columns (rating, play count, date added) are preserved on update;
+    /// `track.id`, `track.added_at`, `track.rating` and `track.play_count` are filled
+    /// in from the database afterwards.
+    pub fn upsert_track(&mut self, track: &mut Track) -> Result<TrackId> {
+        let now = time::now_ms();
+        let tx = self.conn.transaction().map_err(schema::db)?;
+        let id = upsert_conn(&tx, track, now)?;
+        tx.commit().map_err(schema::db)?;
+        Ok(id)
+    }
+
+    /// Fetch one track by id.
+    pub fn get_track(&self, id: TrackId) -> Result<Option<Track>> {
+        let sql = format!("SELECT {TRACK_COLUMNS} FROM tracks t WHERE t.id = ?1");
+        self.conn
+            .query_row(&sql, params![id.0], map_track)
+            .optional()
+            .map_err(schema::db)
+    }
+
+    /// Fetch one track by its file path.
+    pub fn track_by_path(&self, path: &Path) -> Result<Option<Track>> {
+        let key = path.to_string_lossy();
+        let sql = format!("SELECT {TRACK_COLUMNS} FROM tracks t WHERE t.path = ?1");
+        self.conn
+            .query_row(&sql, params![key.as_ref()], map_track)
+            .optional()
+            .map_err(schema::db)
+    }
+
+    /// Remove a track (playlist entries, favorite and history rows cascade).
+    pub fn delete_track(&mut self, id: TrackId) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM tracks WHERE id = ?1", params![id.0])
+            .map_err(schema::db)?;
+        Ok(n > 0)
+    }
+
+    /// Run a structured query.
+    pub fn tracks(&self, q: &TrackQuery) -> Result<Vec<Track>> {
+        let filter = build_filter(q);
+        let mut sql = format!("SELECT {TRACK_COLUMNS}");
+        sql.push_str(&filter.from);
+        sql.push_str(&filter.where_clause());
+        sql.push_str(&order_clause(q.sort, q.descending));
+        sql.push_str(" LIMIT ? OFFSET ?");
+        let mut args = filter.args;
+        args.push(rusqlite::types::Value::Integer(
+            q.limit.map_or(-1, |l| l as i64),
+        ));
+        args.push(rusqlite::types::Value::Integer(q.offset as i64));
+        let mut stmt = self.conn.prepare(&sql).map_err(schema::db)?;
+        let rows = stmt
+            .query_map(params_from_iter(args.iter()), map_track)
+            .map_err(schema::db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(schema::db)?);
+        }
+        Ok(out)
+    }
+
+    /// Number of rows a query would return (ignoring `limit`/`offset`).
+    pub fn count_matching(&self, q: &TrackQuery) -> Result<u64> {
+        let filter = build_filter(q);
+        let mut sql = String::from("SELECT count(*)");
+        sql.push_str(&filter.from);
+        sql.push_str(&filter.where_clause());
+        let count: i64 = self
+            .conn
+            .query_row(&sql, params_from_iter(filter.args.iter()), |row| row.get(0))
+            .map_err(schema::db)?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Total number of indexed tracks.
+    pub fn count_tracks(&self) -> Result<u64> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM tracks", [], |row| row.get(0))
+            .map_err(schema::db)?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Full-text search over title/artist/album.
+    ///
+    /// Uses the FTS5 index with prefix matching; if the index is missing or the
+    /// expression is rejected the query degrades to a `LIKE` scan, so search never
+    /// fails silently with an empty list.
+    pub fn search(&self, text: &str, limit: usize) -> Result<Vec<Track>> {
+        let Some(fts) = fts_query(text) else {
+            return Ok(Vec::new());
+        };
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks t \
+             JOIN tracks_fts ON tracks_fts.rowid = t.id \
+             WHERE tracks_fts MATCH ?1 ORDER BY bm25(tracks_fts), t.id LIMIT ?2"
+        );
+        match self.conn.prepare(&sql) {
+            Ok(mut stmt) => {
+                let rows = stmt
+                    .query_map(params![fts, limit as i64], map_track)
+                    .map_err(schema::db)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(schema::db)?);
+                }
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "fts5 search unavailable, using LIKE");
+            }
+        }
+        self.tracks(&TrackQuery::new().text(text).take(limit))
+    }
+
+    // ------------------------------------------------------- albums/artists
+
+    /// Every album, with track counts, ordered by artist then name.
+    pub fn albums(&self) -> Result<Vec<AlbumEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT al.id, al.name, al.artist, al.year, al.cover_path, \
+                        count(t.id), COALESCE(sum(t.duration_ms), 0) \
+                 FROM albums al LEFT JOIN tracks t \
+                      ON t.album = al.name AND t.artist = al.artist \
+                 GROUP BY al.id ORDER BY al.artist COLLATE NOCASE, al.name COLLATE NOCASE",
+            )
+            .map_err(schema::db)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(AlbumEntry {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    artist: row.get(2)?,
+                    year: row
+                        .get::<_, Option<i64>>(3)?
+                        .and_then(|v| i32::try_from(v).ok()),
+                    cover: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                    track_count: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                    duration_ms: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+                })
+            })
+            .map_err(schema::db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(schema::db)?);
+        }
+        Ok(out)
+    }
+
+    /// Tracks of one album row, in disc/track order.
+    pub fn album_tracks(&self, album_id: i64) -> Result<Vec<Track>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {TRACK_COLUMNS} FROM tracks t \
+                 JOIN albums al ON t.album = al.name AND t.artist = al.artist \
+                 WHERE al.id = ?1 \
+                 ORDER BY t.disc_no, t.track_no, t.title COLLATE NOCASE, t.id"
+            ))
+            .map_err(schema::db)?;
+        let rows = stmt
+            .query_map(params![album_id], map_track)
+            .map_err(schema::db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(schema::db)?);
+        }
+        Ok(out)
+    }
+
+    /// Every artist with track and album counts.
+    pub fn artists(&self) -> Result<Vec<ArtistEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT ar.id, ar.name, \
+                        (SELECT count(*) FROM tracks t WHERE t.artist = ar.name), \
+                        (SELECT count(DISTINCT t.album) FROM tracks t WHERE t.artist = ar.name) \
+                 FROM artists ar ORDER BY ar.name COLLATE NOCASE",
+            )
+            .map_err(schema::db)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ArtistEntry {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    track_count: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                    album_count: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                })
+            })
+            .map_err(schema::db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(schema::db)?);
+        }
+        Ok(out)
+    }
+
+    /// Tracks credited to one artist row (by artist, not album artist).
+    pub fn artist_tracks(&self, artist_id: i64) -> Result<Vec<Track>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {TRACK_COLUMNS} FROM tracks t \
+                 JOIN artists ar ON t.artist = ar.name \
+                 WHERE ar.id = ?1 \
+                 ORDER BY t.album COLLATE NOCASE, t.disc_no, t.track_no, t.id"
+            ))
+            .map_err(schema::db)?;
+        let rows = stmt
+            .query_map(params![artist_id], map_track)
+            .map_err(schema::db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(schema::db)?);
+        }
+        Ok(out)
+    }
+
+    // ---------------------------------------------------------------- stats
+
+    /// Counters for the home screen.
+    pub fn stats(&self) -> Result<LibraryStats> {
+        let mut stats = LibraryStats {
+            tracks: self.count_tracks()?,
+            ..LibraryStats::default()
+        };
+        let (artists, albums, playlists, favorites, history) = (
+            count_of(&self.conn, "artists")?,
+            count_of(&self.conn, "albums")?,
+            count_of(&self.conn, "playlists")?,
+            count_of(&self.conn, "favorites")?,
+            count_of(&self.conn, "history")?,
+        );
+        stats.artists = artists;
+        stats.albums = albums;
+        stats.playlists = playlists;
+        stats.favorites = favorites;
+        stats.history = history;
+        if let Ok((duration, size)) = self.conn.query_row(
+            "SELECT COALESCE(sum(duration_ms), 0), COALESCE(sum(file_size), 0) FROM tracks",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ) {
+            stats.total_duration_ms = u64::try_from(duration).unwrap_or(0);
+            stats.total_size_bytes = u64::try_from(size).unwrap_or(0);
+        }
+        stats.last_scan = self
+            .conn
+            .query_row(
+                "SELECT id, root, started_at, finished_at, files_seen, files_indexed, errors \
+                 FROM scans ORDER BY id DESC LIMIT 1",
+                [],
+                |row| {
+                    Ok(ScanRecord {
+                        id: row.get(0)?,
+                        root: PathBuf::from(row.get::<_, String>(1)?),
+                        started_at: row.get(2)?,
+                        finished_at: row.get(3)?,
+                        files_seen: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                        files_indexed: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                        errors: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+                    })
+                },
+            )
+            .optional()
+            .map_err(schema::db)?;
+        Ok(stats)
+    }
+
+    // ------------------------------------------------------------------- kv
+
+    /// Read a small key/value pair (schema markers, UI preferences).
+    pub fn kv_get(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(schema::db)
+    }
+
+    /// Write a small key/value pair.
+    pub fn kv_set(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO kv (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(schema::db)?;
+        Ok(())
+    }
+
+    /// Remove a key.
+    pub fn kv_delete(&mut self, key: &str) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM kv WHERE key = ?1", params![key])
+            .map_err(schema::db)?;
+        Ok(n > 0)
+    }
+
+    // --------------------------------------------------------- scan/backup
+
+    /// Index `roots` (or the configured roots when empty), reporting progress.
+    pub fn scan(
+        &mut self,
+        roots: &[PathBuf],
+        progress: &dyn Fn(scanner::ScanProgress),
+    ) -> Result<scanner::ScanReport> {
+        let settings = self.settings.clone();
+        scanner::scan(self, roots, &settings, progress)
+    }
+
+    /// Write a JSON backup into `dir`; returns the file that was written.
+    pub fn backup_to(&self, dir: &Path) -> Result<PathBuf> {
+        backup::backup(self, dir)
+    }
+
+    /// Merge a backup file back into this library.
+    pub fn restore_from(&mut self, file: &Path) -> Result<backup::RestoreReport> {
+        backup::restore(self, file)
+    }
+}
+
+/// Count the rows of a table (name is a crate constant, never user input).
+pub(crate) fn count_of(conn: &Connection, table: &str) -> Result<u64> {
+    let count: i64 = conn
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .map_err(schema::db)?;
+    Ok(u64::try_from(count).unwrap_or(0))
+}
+
+/// Insert or update a track inside an existing transaction.
+pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Result<TrackId> {
+    let path = track.path.as_ref().ok_or_else(|| {
+        MError::Unsupported("only local tracks can be stored in the library".to_string())
+    })?;
+    let key = path.to_string_lossy().to_string();
+    let cover = track
+        .cover
+        .as_ref()
+        .map(|c| c.to_string_lossy().to_string());
+    let format = track.format.clone().map(|f| f.to_lowercase());
+
+    let existing: Option<(i64, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT id, added_at, rating, play_count FROM tracks WHERE path = ?1",
+            params![key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(schema::db)?;
+
+    if let Some((id, added_at, rating, play_count)) = existing {
+        conn.execute(
+            "UPDATE tracks SET title = ?2, artist = ?3, album_artist = ?4, album = ?5, \
+                    duration_ms = ?6, track_no = ?7, disc_no = ?8, year = ?9, genre = ?10, \
+                    sample_rate = ?11, channels = ?12, bitrate_kbps = ?13, format = ?14, \
+                    cover_path = COALESCE(?15, cover_path), file_size = ?16, mtime_ns = ?17, \
+                    updated_at = ?18, source = ?19 \
+             WHERE id = ?1",
+            params![
+                id,
+                track.title,
+                track.artist,
+                track.album_artist,
+                track.album,
+                track.duration_ms as i64,
+                track.track_no.map(i64::from),
+                track.disc_no.map(i64::from),
+                track.year.map(i64::from),
+                track.genre,
+                track.sample_rate.map(i64::from),
+                track.channels.map(i64::from),
+                track.bitrate_kbps.map(i64::from),
+                format,
+                cover,
+                file_size(track),
+                mtime_ns(track),
+                now,
+                source_label(track),
+            ],
+        )
+        .map_err(schema::db)?;
+        track.id = TrackId(id);
+        track.added_at = added_at;
+        track.rating = u8::try_from(rating).unwrap_or(0).min(5);
+        track.play_count = u32::try_from(play_count).unwrap_or(0);
+        link_album_artist(conn, track)?;
+        return Ok(TrackId(id));
+    }
+
+    conn.execute(
+        "INSERT INTO tracks (path, title, artist, album_artist, album, duration_ms, track_no, \
+                disc_no, year, genre, sample_rate, channels, bitrate_kbps, format, cover_path, \
+                file_size, mtime_ns, added_at, updated_at, play_count, rating, source) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+                ?18, ?18, ?19, ?20, ?21)",
+        params![
+            key,
+            track.title,
+            track.artist,
+            track.album_artist,
+            track.album,
+            track.duration_ms as i64,
+            track.track_no.map(i64::from),
+            track.disc_no.map(i64::from),
+            track.year.map(i64::from),
+            track.genre,
+            track.sample_rate.map(i64::from),
+            track.channels.map(i64::from),
+            track.bitrate_kbps.map(i64::from),
+            format,
+            cover,
+            file_size(track),
+            mtime_ns(track),
+            now,
+            track.play_count as i64,
+            track.rating.min(5) as i64,
+            source_label(track),
+        ],
+    )
+    .map_err(schema::db)?;
+    let id = conn.last_insert_rowid();
+    track.id = TrackId(id);
+    track.added_at = now;
+    link_album_artist(conn, track)?;
+    Ok(TrackId(id))
+}
+
+/// Maintain the `albums` and `artists` browse tables for one track.
+fn link_album_artist(conn: &Connection, track: &Track) -> Result<()> {
+    if !track.album.trim().is_empty() {
+        conn.execute(
+            "INSERT INTO albums (name, artist, year, cover_path) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (name, artist) DO UPDATE SET \
+                 year = COALESCE(albums.year, excluded.year), \
+                 cover_path = COALESCE(albums.cover_path, excluded.cover_path)",
+            params![
+                track.album,
+                track.artist,
+                track.year.map(i64::from),
+                track
+                    .cover
+                    .as_ref()
+                    .map(|c| c.to_string_lossy().to_string()),
+            ],
+        )
+        .map_err(schema::db)?;
+    }
+    for name in [track.artist.as_str(), track.album_artist.as_str()] {
+        if !name.trim().is_empty() {
+            conn.execute(
+                "INSERT OR IGNORE INTO artists (name) VALUES (?1)",
+                params![name],
+            )
+            .map_err(schema::db)?;
+        }
+    }
+    Ok(())
+}
+
+/// `source` column value.
+fn source_label(track: &Track) -> &'static str {
+    match track.source {
+        mm_core::SourceKind::Local => "local",
+        mm_core::SourceKind::Remote => "remote",
+    }
+}
+
+/// File size as stored in the database (filled by the scanner).
+fn file_size(track: &Track) -> i64 {
+    track
+        .path
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or(0, |m| i64::try_from(m.len()).unwrap_or(0))
+}
+
+/// Modification time in nanoseconds as stored in the database.
+fn mtime_ns(track: &Track) -> i64 {
+    track
+        .path
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as i64)
+}
+
+/// Stored `(file_size, mtime_ns)` for a path, used for incremental scans.
+pub(crate) fn stored_stat(conn: &Connection, path: &str) -> Result<Option<StoredStat>> {
+    conn.query_row(
+        "SELECT file_size, mtime_ns FROM tracks WHERE path = ?1",
+        params![path],
+        |row| {
+            Ok(StoredStat {
+                file_size: row.get(0)?,
+                mtime_ns: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(schema::db)
+}
+
+/// Look up a track id by absolute path.
+pub(crate) fn track_id_by_path(conn: &Connection, path: &str) -> Result<Option<TrackId>> {
+    conn.query_row(
+        "SELECT id FROM tracks WHERE path = ?1",
+        params![path],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .map(|opt| opt.map(TrackId))
+    .map_err(schema::db)
+}

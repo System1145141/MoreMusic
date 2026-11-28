@@ -13,9 +13,15 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true }
 md-5 = { workspace = true }
-rsa = { workspace = true }
+rsa = { workspace = true, features = ["pkcs1v15"] }
 aes = { workspace = true }
 cipher = { workspace = true }
 rand = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+base64 = "0.23"
+getrandom = "0.3"
+flate2 = "1.1"
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -1,0 +1,313 @@
+//! SQLite schema, connection setup and versioned migrations.
+//!
+//! Version tracking uses `PRAGMA user_version`; each entry in [MIGRATIONS] upgrades
+//! exactly one version inside its own transaction, so a half-applied upgrade can
+//! never be observed. Foreign keys are enforced, the database is opened in WAL mode
+//! and every write is serialised through a busy timeout instead of failing.
+
+use std::path::Path;
+
+use mm_core::{MError, Result};
+use rusqlite::Connection;
+
+/// Schema version this crate produces.
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// Column list of `tracks`, in the order [crate::library] maps rows.
+pub(crate) const TRACK_COLUMNS: &str = "t.id, t.path, t.title, t.artist, t.album_artist, \
+     t.album, t.duration_ms, t.track_no, t.disc_no, t.year, t.genre, t.sample_rate, \
+     t.channels, t.bitrate_kbps, t.format, t.cover_path, t.file_size, t.mtime_ns, \
+     t.added_at, t.updated_at, t.play_count, t.rating, t.source";
+
+/// Version 1: the whole domain model plus the FTS index.
+const V1: &str = "
+CREATE TABLE IF NOT EXISTS tracks (
+    id            INTEGER PRIMARY KEY,
+    path          TEXT    NOT NULL UNIQUE,
+    title         TEXT    NOT NULL DEFAULT '',
+    artist        TEXT    NOT NULL DEFAULT '',
+    album_artist  TEXT    NOT NULL DEFAULT '',
+    album         TEXT    NOT NULL DEFAULT '',
+    duration_ms   INTEGER NOT NULL DEFAULT 0,
+    track_no      INTEGER,
+    disc_no       INTEGER,
+    year          INTEGER,
+    genre         TEXT,
+    sample_rate   INTEGER,
+    channels      INTEGER,
+    bitrate_kbps  INTEGER,
+    format        TEXT,
+    cover_path    TEXT,
+    file_size     INTEGER NOT NULL DEFAULT 0,
+    mtime_ns      INTEGER NOT NULL DEFAULT 0,
+    added_at      INTEGER NOT NULL DEFAULT 0,
+    updated_at    INTEGER NOT NULL DEFAULT 0,
+    play_count    INTEGER NOT NULL DEFAULT 0,
+    rating        INTEGER NOT NULL DEFAULT 0,
+    source        TEXT    NOT NULL DEFAULT 'local'
+);
+
+CREATE TABLE IF NOT EXISTS albums (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT    NOT NULL,
+    artist     TEXT    NOT NULL DEFAULT '',
+    year       INTEGER,
+    cover_path TEXT,
+    UNIQUE (name, artist)
+);
+
+CREATE TABLE IF NOT EXISTS artists (
+    id   INTEGER PRIMARY KEY,
+    name TEXT    NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT    NOT NULL UNIQUE,
+    description TEXT    NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL DEFAULT 0,
+    updated_at  INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS playlist_items (
+    playlist_id INTEGER NOT NULL REFERENCES playlists (id) ON DELETE CASCADE,
+    track_id    INTEGER NOT NULL REFERENCES tracks (id)    ON DELETE CASCADE,
+    position    INTEGER NOT NULL,
+    added_at    INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (playlist_id, track_id)
+);
+
+CREATE TABLE IF NOT EXISTS favorites (
+    track_id INTEGER PRIMARY KEY REFERENCES tracks (id) ON DELETE CASCADE,
+    added_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS history (
+    id        INTEGER PRIMARY KEY,
+    track_id  INTEGER NOT NULL REFERENCES tracks (id) ON DELETE CASCADE,
+    played_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scans (
+    id            INTEGER PRIMARY KEY,
+    root          TEXT    NOT NULL,
+    started_at    INTEGER NOT NULL,
+    finished_at   INTEGER,
+    files_seen    INTEGER NOT NULL DEFAULT 0,
+    files_indexed INTEGER NOT NULL DEFAULT 0,
+    errors        INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS kv (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5 (
+    title,
+    artist,
+    album,
+    content = 'tracks',
+    content_rowid = 'id',
+    tokenize = 'unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS tracks_ai AFTER INSERT ON tracks BEGIN
+    INSERT INTO tracks_fts (rowid, title, artist, album)
+    VALUES (new.id, new.title, new.artist, new.album);
+END;
+
+CREATE TRIGGER IF NOT EXISTS tracks_ad AFTER DELETE ON tracks BEGIN
+    INSERT INTO tracks_fts (tracks_fts, rowid, title, artist, album)
+    VALUES ('delete', old.id, old.title, old.artist, old.album);
+END;
+
+CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE ON tracks BEGIN
+    INSERT INTO tracks_fts (tracks_fts, rowid, title, artist, album)
+    VALUES ('delete', old.id, old.title, old.artist, old.album);
+    INSERT INTO tracks_fts (rowid, title, artist, album)
+    VALUES (new.id, new.title, new.artist, new.album);
+END;
+";
+
+/// Version 2: the indexes the browse and history screens depend on.
+const V2: &str = "
+CREATE INDEX IF NOT EXISTS idx_tracks_album   ON tracks (album COLLATE NOCASE, artist COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_tracks_artist  ON tracks (artist COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_tracks_added   ON tracks (added_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tracks_plays   ON tracks (play_count DESC);
+CREATE INDEX IF NOT EXISTS idx_history_track  ON history (track_id);
+CREATE INDEX IF NOT EXISTS idx_history_played ON history (played_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_items_position ON playlist_items (playlist_id, position);
+CREATE INDEX IF NOT EXISTS idx_favorites_at   ON favorites (added_at DESC);
+";
+
+/// All migrations, in order. Index `i` upgrades version `i` to `i + 1`.
+const MIGRATIONS: &[&str] = &[V1, V2];
+
+/// Open (creating if needed) the database at `path` and bring it up to date.
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    let conn = Connection::open(path).map_err(db)?;
+    configure(&conn)?;
+    migrate(&conn)?;
+    Ok(conn)
+}
+
+/// Open an in-memory database with the same pragmas (tests, `--selftest`).
+pub fn open_in_memory() -> Result<Connection> {
+    let conn = Connection::open_in_memory().map_err(db)?;
+    configure(&conn)?;
+    migrate(&conn)?;
+    Ok(conn)
+}
+
+/// Apply the connection pragmas every handle must share.
+pub fn configure(conn: &Connection) -> Result<()> {
+    // `journal_mode` returns a row, so it cannot go through `execute`.
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(db)?;
+    if !mode.eq_ignore_ascii_case("wal") && !mode.eq_ignore_ascii_case("memory") {
+        tracing::warn!(mode = %mode, "sqlite journal mode is not WAL");
+    }
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
+        .map_err(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(db)?;
+    Ok(())
+}
+
+/// Current `user_version`.
+pub fn version(conn: &Connection) -> Result<u32> {
+    let v: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(db)?;
+    Ok(u32::try_from(v).unwrap_or(0))
+}
+
+/// Run every pending migration. Calling this on an up-to-date database is a no-op.
+pub fn migrate(conn: &Connection) -> Result<u32> {
+    let mut current = version(conn)?;
+    while (current as usize) < MIGRATIONS.len() {
+        let target = current + 1;
+        let sql = MIGRATIONS[current as usize];
+        let tx = conn.unchecked_transaction().map_err(db)?;
+        tx.execute_batch(sql).map_err(db)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {target};"))
+            .map_err(db)?;
+        tx.commit().map_err(db)?;
+        tracing::info!(version = target, "applied library migration");
+        current = target;
+    }
+    Ok(current)
+}
+
+/// Wrap a rusqlite error as the crate-wide database error.
+pub(crate) fn db(err: rusqlite::Error) -> MError {
+    MError::Db(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table_names(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .expect("prepare");
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query");
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    #[test]
+    fn creates_every_documented_table() {
+        let conn = open_in_memory().expect("open");
+        assert_eq!(version(&conn).expect("version"), SCHEMA_VERSION);
+        let tables = table_names(&conn);
+        for expected in [
+            "albums",
+            "artists",
+            "favorites",
+            "history",
+            "kv",
+            "playlist_items",
+            "playlists",
+            "scans",
+            "tracks",
+        ] {
+            assert!(tables.iter().any(|t| t == expected), "missing {expected}");
+        }
+        let fts: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'tracks_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fts count");
+        assert_eq!(fts, 1, "tracks_fts must exist");
+    }
+
+    #[test]
+    fn migration_is_idempotent() {
+        let conn = open_in_memory().expect("open");
+        let first = version(&conn).expect("version");
+        // Re-running every migration must leave the version alone.
+        assert_eq!(migrate(&conn).expect("migrate"), first);
+        assert_eq!(version(&conn).expect("version"), first);
+        // And a fresh handle on the same schema must also be a no-op.
+        migrate(&conn).expect("migrate again");
+        assert_eq!(
+            table_names(&conn)
+                .iter()
+                .filter(|t| t.as_str() == "tracks")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn foreign_keys_are_enforced() {
+        let conn = open_in_memory().expect("open");
+        let err = conn
+            .execute(
+                "INSERT INTO playlist_items (playlist_id, track_id, position) VALUES (7, 7, 0)",
+                [],
+            )
+            .expect_err("dangling reference must be rejected");
+        assert!(err.to_string().contains("FOREIGN KEY"), "got: {err}");
+    }
+
+    #[test]
+    fn wal_is_active_on_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = open(&dir.path().join("library.db")).expect("open");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal mode");
+        assert!(mode.eq_ignore_ascii_case("wal"), "mode = {mode}");
+    }
+
+    #[test]
+    fn upgrades_an_old_database() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(V1).expect("v1");
+        conn.execute_batch("PRAGMA user_version = 1;")
+            .expect("stamp");
+        assert_eq!(version(&conn).expect("version"), 1);
+        assert_eq!(migrate(&conn).expect("migrate"), SCHEMA_VERSION);
+        let idx: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("index count");
+        assert!(idx >= 6, "expected the v2 indexes, got {idx}");
+    }
+}

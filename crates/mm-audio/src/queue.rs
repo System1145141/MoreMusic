@@ -1,0 +1,498 @@
+//! The playback queue: pure ordering logic, no audio and no I/O.
+//!
+//! The queue owns the track list, the RepeatMode, the shuffle order and a history stack so
+//! that [`Queue::prev_index`] can walk back over tracks that were actually played (which is
+//! not the same as `current - 1` when shuffle is on).
+//!
+//! Shuffle is a Fisher-Yates shuffle driven by [`rand::rngs::StdRng`] seeded with
+//! [`Queue::seed`], so a given seed always produces the same order on every platform. The seed
+//! is stored in the queue (and echoed in the session file by the application), which makes the
+//! order reproducible across restarts.
+
+use mm_core::{RepeatMode, Track};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
+/// Seed used by [`Queue::new`]; mirrored in the session file so the order survives a restart.
+pub const DEFAULT_SEED: u64 = 0x4D4D_4155_4449_4F01;
+
+/// Deterministic Fisher-Yates permutation of `0..len` for `seed`.
+pub fn shuffle_order(len: usize, seed: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    let mut rng = StdRng::seed_from_u64(seed);
+    for i in (1..len).rev() {
+        let j = rng.random_range(0..=i);
+        order.swap(i, j);
+    }
+    order
+}
+
+/// The play queue.
+#[derive(Debug, Clone)]
+pub struct Queue {
+    tracks: Vec<Track>,
+    current: Option<usize>,
+    repeat: RepeatMode,
+    shuffle: bool,
+    seed: u64,
+    order: Vec<usize>,
+    history: Vec<usize>,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Queue {
+    /// An empty queue with [`DEFAULT_SEED`], repeat Off and shuffle off.
+    pub fn new() -> Self {
+        Self::with_seed(DEFAULT_SEED)
+    }
+
+    /// An empty queue whose shuffle order is derived from `seed`.
+    pub fn with_seed(seed: u64) -> Self {
+        Self {
+            tracks: Vec::new(),
+            current: None,
+            repeat: RepeatMode::Off,
+            shuffle: false,
+            seed,
+            order: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+
+    /// Number of entries.
+    pub fn len(&self) -> usize {
+        self.tracks.len()
+    }
+
+    /// True when there is nothing queued.
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    /// The tracks in queue order.
+    pub fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+
+    /// Index of the current entry.
+    pub fn current_index(&self) -> Option<usize> {
+        self.current
+    }
+
+    /// The current track.
+    pub fn current(&self) -> Option<&Track> {
+        self.current.and_then(|i| self.tracks.get(i))
+    }
+
+    /// Index of `id` in the queue.
+    pub fn index_of(&self, id: mm_core::types::TrackId) -> Option<usize> {
+        self.tracks.iter().position(|t| t.id == id)
+    }
+
+    /// The shuffle seed.
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// Reshuffle with a new seed (turning shuffle on does this automatically with the stored
+    /// seed, so re-seeding is the only way to get a genuinely different order).
+    pub fn reseed(&mut self, seed: u64) {
+        self.seed = seed;
+        self.reshuffle();
+    }
+
+    /// Rebuild the shuffle order from the current seed.
+    pub fn reshuffle(&mut self) {
+        self.order = shuffle_order(self.tracks.len(), self.seed);
+    }
+
+    /// The shuffle order (a permutation of `0..len`).
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+
+    /// Indices visited before the current one, oldest first.
+    pub fn history(&self) -> &[usize] {
+        &self.history
+    }
+
+    /// Current repeat mode.
+    pub fn repeat(&self) -> RepeatMode {
+        self.repeat
+    }
+
+    /// Set the repeat mode.
+    pub fn set_repeat(&mut self, repeat: RepeatMode) {
+        self.repeat = repeat;
+    }
+
+    /// Whether shuffle is on.
+    pub fn shuffle(&self) -> bool {
+        self.shuffle
+    }
+
+    /// Turn shuffle on (reshuffles with the stored seed) or off (order is kept but ignored).
+    pub fn set_shuffle(&mut self, shuffle: bool) {
+        if shuffle && !self.shuffle {
+            self.reshuffle();
+        }
+        self.shuffle = shuffle;
+    }
+
+    /// Replace the whole queue; the current entry becomes `None`.
+    pub fn replace(&mut self, tracks: Vec<Track>) {
+        self.tracks = tracks;
+        self.current = None;
+        self.history.clear();
+        self.reshuffle();
+    }
+
+    /// Drop every entry but keep repeat/shuffle/seed (so the UI mode does not reset).
+    pub fn clear(&mut self) {
+        self.tracks.clear();
+        self.current = None;
+        self.history.clear();
+        self.order.clear();
+    }
+
+    /// Append one track. It also becomes current when the queue was empty.
+    pub fn push(&mut self, track: Track) {
+        let index = self.tracks.len();
+        self.tracks.push(track);
+        self.order.push(index);
+        if self.current.is_none() {
+            self.current = Some(index);
+        }
+    }
+
+    /// Append several tracks.
+    pub fn extend<I: IntoIterator<Item = Track>>(&mut self, tracks: I) {
+        for track in tracks {
+            self.push(track);
+        }
+    }
+
+    /// Insert tracks at `index` (clamped). Inserted entries are appended to the shuffle order.
+    pub fn insert_at(&mut self, index: usize, tracks: Vec<Track>) {
+        if tracks.is_empty() {
+            return;
+        }
+        let at = index.min(self.tracks.len());
+        let count = tracks.len();
+        for slot in self.order.iter_mut() {
+            if *slot >= at {
+                *slot += count;
+            }
+        }
+        for offset in 0..count {
+            self.order.push(at + offset);
+        }
+        for slot in self.history.iter_mut() {
+            if *slot >= at {
+                *slot += count;
+            }
+        }
+        if let Some(cur) = self.current
+            && cur >= at
+        {
+            self.current = Some(cur + count);
+        }
+        let mut rest = self.tracks.split_off(at);
+        self.tracks.append(&mut tracks.into_iter().collect());
+        self.tracks.append(&mut rest);
+        if self.current.is_none() {
+            self.current = Some(at);
+        }
+    }
+
+    /// Remove the entry at `index`.
+    ///
+    /// When the removed entry was current, the following entry (now at the same index) becomes
+    /// current; removing the last entry of the queue stops playback (current becomes `None`).
+    pub fn remove_at(&mut self, index: usize) -> Option<Track> {
+        if index >= self.tracks.len() {
+            return None;
+        }
+        let removed = self.tracks.remove(index);
+        self.order.retain(|slot| *slot != index);
+        for slot in self.order.iter_mut() {
+            if *slot > index {
+                *slot -= 1;
+            }
+        }
+        self.history.retain(|slot| *slot != index);
+        for slot in self.history.iter_mut() {
+            if *slot > index {
+                *slot -= 1;
+            }
+        }
+        match self.current {
+            Some(cur) if cur == index => {
+                self.current = if index < self.tracks.len() { Some(index) } else { None };
+            }
+            Some(cur) if cur > index => self.current = Some(cur - 1),
+            _ => {}
+        }
+        Some(removed)
+    }
+
+    /// Move the entry at `from` so that it ends up at `to` (both clamped to the queue length).
+    pub fn move_entry(&mut self, from: usize, to: usize) -> bool {
+        let len = self.tracks.len();
+        if from >= len || to >= len {
+            return false;
+        }
+        if from != to {
+            let track = self.tracks.remove(from);
+            self.tracks.insert(to, track);
+            let remap = |index: usize| -> usize {
+                if index == from {
+                    to
+                } else if from < to && index > from && index <= to {
+                    index - 1
+                } else if to < from && index >= to && index < from {
+                    index + 1
+                } else {
+                    index
+                }
+            };
+            for slot in self.order.iter_mut() {
+                *slot = remap(*slot);
+            }
+            for slot in self.history.iter_mut() {
+                *slot = remap(*slot);
+            }
+            self.current = self.current.map(remap);
+        }
+        true
+    }
+
+    /// Jump to `index` (clamped), remembering the previous entry for [`Queue::prev_index`].
+    pub fn jump(&mut self, index: usize) -> Option<usize> {
+        if self.tracks.is_empty() {
+            return None;
+        }
+        let index = index.min(self.tracks.len() - 1);
+        if let Some(cur) = self.current
+            && cur != index
+        {
+            self.history.push(cur);
+        }
+        self.current = Some(index);
+        Some(index)
+    }
+
+    /// The index that should play after the current one, honouring repeat and shuffle.
+    pub fn next_index(&self) -> Option<usize> {
+        let cur = self.current?;
+        if self.tracks.is_empty() {
+            return None;
+        }
+        if self.repeat == RepeatMode::One {
+            return Some(cur.min(self.tracks.len() - 1));
+        }
+        if self.shuffle {
+            let pos = self.order.iter().position(|slot| *slot == cur)?;
+            if let Some(next) = self.order.get(pos + 1) {
+                return Some(*next);
+            }
+            return match self.repeat {
+                RepeatMode::All => self.order.first().copied(),
+                _ => None,
+            };
+        }
+        let after = cur + 1;
+        if after < self.tracks.len() {
+            Some(after)
+        } else if self.repeat == RepeatMode::All {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// The index that should play before the current one, honouring the history stack.
+    ///
+    /// Returns `None` when there is nothing to go back to; the player then restarts the current
+    /// track from the beginning (the behaviour of the reference app).
+    pub fn prev_index(&mut self) -> Option<usize> {
+        while let Some(previous) = self.history.pop() {
+            if previous < self.tracks.len() {
+                self.current = Some(previous);
+                return Some(previous);
+            }
+        }
+        let cur = self.current?;
+        if self.tracks.is_empty() {
+            return None;
+        }
+        if self.shuffle {
+            let pos = self.order.iter().position(|slot| *slot == cur)?;
+            if pos > 0 {
+                let target = *self.order.get(pos - 1)?;
+                self.current = Some(target);
+                return Some(target);
+            }
+            if self.repeat == RepeatMode::All {
+                let target = *self.order.last()?;
+                self.current = Some(target);
+                return Some(target);
+            }
+            None
+        } else if cur > 0 {
+            let target = cur - 1;
+            self.current = Some(target);
+            Some(target)
+        } else if self.repeat == RepeatMode::All {
+            let target = self.tracks.len() - 1;
+            self.current = Some(target);
+            Some(target)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm_core::types::TrackId;
+
+    fn track(n: i64) -> Track {
+        let mut track = Track::local(format!("/music/{n}.flac"));
+        track.id = TrackId(n);
+        track.title = format!("Track {n}");
+        track
+    }
+
+    fn queue_of(count: i64) -> Queue {
+        let mut queue = Queue::new();
+        queue.extend((0..count).map(track));
+        queue
+    }
+
+    #[test]
+    fn repeat_off_stops_at_the_end() {
+        let mut queue = queue_of(3);
+        queue.jump(0);
+        assert_eq!(queue.current_index(), Some(0));
+        assert_eq!(queue.next_index(), Some(1));
+        queue.jump(1);
+        assert_eq!(queue.next_index(), Some(2));
+        queue.jump(2);
+        assert_eq!(queue.next_index(), None, "repeat off must stop after the last entry");
+    }
+
+    #[test]
+    fn repeat_all_wraps_to_the_first_entry() {
+        let mut queue = queue_of(3);
+        queue.set_repeat(RepeatMode::All);
+        queue.jump(2);
+        assert_eq!(queue.next_index(), Some(0));
+        queue.set_repeat(RepeatMode::Off);
+        assert_eq!(queue.next_index(), None);
+    }
+
+    #[test]
+    fn repeat_one_stays_on_the_current_entry() {
+        let mut queue = queue_of(3);
+        queue.set_repeat(RepeatMode::One);
+        queue.jump(1);
+        assert_eq!(queue.next_index(), Some(1));
+        queue.jump(2);
+        assert_eq!(queue.next_index(), Some(2));
+        // repeat one also overrides shuffle
+        queue.set_shuffle(true);
+        assert_eq!(queue.next_index(), Some(2));
+    }
+
+    #[test]
+    fn shuffle_is_deterministic_for_a_seed() {
+        let mut a = queue_of(16);
+        let mut b = queue_of(16);
+        a.set_shuffle(true);
+        b.set_shuffle(true);
+        assert_eq!(a.order(), b.order(), "same seed must reproduce the same order");
+        let mut seen: Vec<usize> = a.order().to_vec();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..16).collect::<Vec<_>>(), "order must be a permutation");
+
+        let mut c = queue_of(16);
+        c.reseed(0xDEAD_BEEF);
+        c.set_shuffle(true);
+        assert_ne!(a.order(), c.order(), "a different seed should reorder the queue");
+
+        // next_index walks the shuffle order, wrapping under repeat All.
+        a.set_repeat(RepeatMode::All);
+        a.jump(0);
+        let order = a.order().to_vec();
+        let pos = order.iter().position(|slot| *slot == 0).unwrap_or_default();
+        let expected = order[(pos + 1) % order.len()];
+        assert_eq!(a.next_index(), Some(expected));
+    }
+
+    #[test]
+    fn prev_returns_to_the_previously_played_entry() {
+        let mut queue = queue_of(5);
+        queue.jump(0);
+        assert_eq!(queue.prev_index(), None, "nothing played yet");
+        queue.jump(3);
+        queue.jump(4);
+        assert_eq!(queue.prev_index(), Some(3));
+        assert_eq!(queue.current_index(), Some(3));
+        assert_eq!(queue.prev_index(), Some(0));
+        assert_eq!(queue.prev_index(), None);
+    }
+
+    #[test]
+    fn removing_the_current_entry_plays_the_next_one() {
+        let mut queue = queue_of(4);
+        queue.jump(1);
+        let removed = queue.remove_at(1);
+        assert_eq!(removed.map(|t| t.title), Some("Track 1".to_string()));
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue.current_index(), Some(1));
+        assert_eq!(queue.current().map(|t| t.title.clone()), Some("Track 2".to_string()));
+
+        // Removing the last entry leaves nothing to play.
+        let mut queue = queue_of(2);
+        queue.jump(1);
+        queue.remove_at(1);
+        assert_eq!(queue.current_index(), None);
+        assert_eq!(queue.next_index(), None);
+    }
+
+    #[test]
+    fn moving_entry_follows_the_current_track() {
+        let mut queue = queue_of(4);
+        queue.jump(1);
+        assert!(queue.move_entry(1, 3));
+        assert_eq!(queue.current_index(), Some(3));
+        assert_eq!(queue.current().map(|t| t.title.clone()), Some("Track 1".to_string()));
+        let titles: Vec<String> = queue.tracks().iter().map(|t| t.title.clone()).collect();
+        assert_eq!(titles, vec!["Track 0", "Track 2", "Track 3", "Track 1"]);
+        assert!(!queue.move_entry(0, 9), "out of range moves are rejected");
+    }
+
+    #[test]
+    fn history_and_order_survive_structural_edits() {
+        let mut queue = queue_of(3);
+        queue.jump(0);
+        queue.jump(1);
+        queue.insert_at(0, vec![track(99)]);
+        assert_eq!(queue.len(), 4);
+        assert_eq!(queue.current_index(), Some(2), "current follows the inserted entries");
+        assert_eq!(queue.current().map(|t| t.title.clone()), Some("Track 1".to_string()));
+        let mut order = queue.order().to_vec();
+        order.sort_unstable();
+        assert_eq!(order, (0..4).collect::<Vec<_>>());
+        assert_eq!(queue.history(), &[1], "history indices shift with the insert");
+        assert_eq!(queue.prev_index(), Some(1));
+        assert_eq!(queue.current().map(|t| t.title.clone()), Some("Track 0".to_string()));
+    }
+}

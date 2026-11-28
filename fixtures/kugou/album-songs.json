@@ -1,0 +1,292 @@
+{
+  "total": 12,
+  "error_code": 0,
+  "data": {
+    "total": 12,
+    "songs": [
+      {
+        "mvdata": [
+          {
+            "typ": 0,
+            "trk": "3",
+            "hash": "14F783AB3068B2CFB40B64F7A79763C8",
+            "id": "596344"
+          }
+        ],
+        "extend": {
+          "has_obbligato": 1,
+          "cd_name": "",
+          "disc": 1,
+          "sort": 1
+        },
+        "trans_param": {
+          "cpy_grade": 6,
+          "classmap": {
+            "attr0": 234881032
+          },
+          "language": "国语",
+          "cpy_attr0": 58727552,
+          "musicpack_advance": 1,
+          "display": 0,
+          "display_rate": 0,
+          "flags": {},
+          "ogg_320_hash": "192BD53487B102A005373B7C73896A43",
+          "cpy_map": "2",
+          "union_cover": "http://imge.kugou.com/stdmusic/{size}/20250125/20250125121901851911.jpg",
+          "ogg_320_filesize": 9759467,
+          "qualitymap": {
+            "bits": "28fffc0db411ffffff3fc034",
+            "attr0": 2134884404,
+            "attr1": 1747189759
+          },
+          "is_original": 1,
+          "ogg_128_filesize": 2830091,
+          "cid": 2556384,
+          "ogg_128_hash": "6BA1B707B7DF8399A26B606B781BD717",
+          "pay_block_tpl": 1,
+          "ipmap": {
+            "attr0": 2475008462880,
+            "bits": "10024042001020"
+          },
+          "hash_offset": {
+            "clip_hash": "A510094EAE0A9BE9B1EFC769EBCE2D58",
+            "start_byte": 0,
+            "end_ms": 60000,
+            "end_byte": 960121,
+            "file_type": 0,
+            "start_ms": 0,
+            "offset_hash": "53056BD37FCD1A3632BC1EA05851F2BB"
+          },
+          "appid_block": "3124",
+          "hash_multitrack": "ABE07BA981B9BB2C9B3FB9B8EBF774B7",
+          "cpy_level": 1
+        },
+        "copyright": {
+          "audition": {
+            "clip_hash": "A510094EAE0A9BE9B1EFC769EBCE2D58",
+            "start_byte": 0,
+            "end_ms": 60000,
+            "end_byte": 960121,
+            "file_type": 0,
+            "start_ms": 0,
+            "offset_hash": "53056BD37FCD1A3632BC1EA05851F2BB"
+          },
+          "privilege_flac": 10,
+          "sale_mode_128_download": 4,
+          "viponly_tag": 1,
+          "privilege_128": 10,
+          "album_sale_url": "",
+          "privilege": 10,
+          "sale_mode_flac_download": 4,
+          "privilege_320": 10,
+          "sale_mode_320_download": 4,
+          "sale_mode_download": 4
+        },
+        "audio_info": {
+          "hash": "16C8AB298231370293D16BCF9E5FF9B6",
+          "bitrate": 128,
+          "duration_flac": 226827,
+          "filesize_320": 9076031,
+          "filesize_flac": 26691277,
+          "duration_320": 226873,
+          "filesize_high": 0,
+          "hash_320": "9A8AAD4E01CC443812DC48B7DA5BA101",
+          "duration": 226873,
+          "duration_high": 0,
+          "hash_high": "",
+          "hash_super": "",
+          "filesize": 3630591,
+          "hash_128": "16C8AB298231370293D16BCF9E5FF9B6",
+          "bitrate_high": 0,
+          "hash_flac": "A527C2F783886AFBEF99640F8A28A3C2",
+          "filesize_128": 3630591,
+          "duration_super": 0,
+          "bitrate_super": 0,
+          "filesize_super": 0,
+          "extname": "mp3",
+          "duration_128": 226873,
+          "extname_super": ""
+        },
+        "base": {
+          "is_publish": 1,
+          "album_id": 958909,
+          "author_name": "周杰伦",
+          "audio_id": 338638,
+          "audio_name": "夜曲",
+          "album_audio_id": 32029511
+        },
+        "album_info": {
+          "album_name": "十一月的萧邦",
+          "cover": "http://imge.kugou.com/stdmusic/{size}/20250125/20250125121901851911.jpg"
+        },
+        "extra": {
+          "remark": ""
+        },
+        "deprecated": {
+          "cpy_grade": 6,
+          "video_hash": "14F783AB3068B2CFB40B64F7A79763C8",
+          "old_cpy": 0,
+          "pkg_price": 1,
+          "cid": 2556384,
+          "price": 200,
+          "display_rate": 0,
+          "hash_multitrack": "ABE07BA981B9BB2C9B3FB9B8EBF774B7",
+          "pay_type": 3,
+          "pay_block_tpl": 1,
+          "display": 0,
+          "type": "audio"
+        },
+        "authors": [
+          {
+            "author_name": "周杰伦",
+            "author_id": 3520
+          }
+        ]
+      },
+      {
+        "mvdata": [
+          {
+            "typ": 0,
+            "trk": "3",
+            "hash": "9385C5931E472EC2F07C6A8C286B43EC",
+            "id": "603779"
+          }
+        ],
+        "extend": {
+          "has_obbligato": 1,
+          "cd_name": "",
+          "disc": 1,
+          "sort": 2
+        },
+        "trans_param": {
+          "cpy_grade": 5,
+          "classmap": {
+            "attr0": 234881032
+          },
+          "language": "国语",
+          "cpy_attr0": 58727552,
+          "musicpack_advance": 1,
+          "display": 0,
+          "display_rate": 0,
+          "flags": {},
+          "ogg_320_hash": "AD131BFA2D8025E321A58C49F8EC1035",
+          "cpy_map": "2",
+          "union_cover": "http://imge.kugou.com/stdmusic/{size}/20250125/20250125121901851911.jpg",
+          "ogg_320_filesize": 11534806,
+          "qualitymap": {
+            "bits": "2800000db411fefeff3fc074",
+            "attr0": 2134884468,
+            "attr1": 1747189245
+          },
+          "is_original": 1,
+          "ogg_128_filesize": 3256553,
+          "cid": 2556385,
+          "ogg_128_hash": "7A472B360D5A5A623C512E6942435BD3",
+          "pay_block_tpl": 1,
+          "ipmap": {
+            "attr0": 2200130564128,
+            "bits": "10020042003020"
+          },
+          "hash_offset": {
+            "clip_hash": "327EA2128EA906CBC86B853FE581D091",
+            "start_byte": 0,
+            "end_ms": 60000,
+            "end_byte": 960125,
+            "file_type": 0,
+            "start_ms": 0,
+            "offset_hash": "05C16622B732CC507F7A1BE7A993B78B"
+          },
+          "appid_block": "3124",
+          "hash_multitrack": "E7EF8B0FBB50C3D6D39A030B9577CE2C",
+          "cpy_level": 1
+        },
+        "copyright": {
+          "audition": {
+            "clip_hash": "327EA2128EA906CBC86B853FE581D091",
+            "start_byte": 0,
+            "end_ms": 60000,
+            "end_byte": 960125,
+            "file_type": 0,
+            "start_ms": 0,
+            "offset_hash": "05C16622B732CC507F7A1BE7A993B78B"
+          },
+          "privilege_flac": 10,
+          "sale_mode_128_download": 4,
+          "viponly_tag": 1,
+          "privilege_128": 10,
+          "album_sale_url": "",
+          "privilege": 10,
+          "sale_mode_flac_download": 4,
+          "privilege_320": 10,
+          "sale_mode_320_download": 4,
+          "sale_mode_download": 4
+        },
+        "audio_info": {
+          "hash": "4777FE8D56BEAD9EDE9FDDA55F60BB23",
+          "bitrate": 128,
+          "duration_flac": 287853,
+          "filesize_320": 11517067,
+          "filesize_flac": 37075828,
+          "duration_320": 287895,
+          "filesize_high": 38263429,
+          "hash_320": "FF4D2EE0427E2BB64B712D0EFC6CFDB0",
+          "duration": 287895,
+          "duration_high": 287853,
+          "hash_high": "9A83DEDF41C9A59C1774D80A7775053F",
+          "hash_super": "",
+          "filesize": 4606948,
+          "hash_128": "4777FE8D56BEAD9EDE9FDDA55F60BB23",
+          "bitrate_high": 1063,
+          "hash_flac": "C1E6ED08E02C92D823FD9A32C205AED6",
+          "filesize_128": 4606948,
+          "duration_super": 0,
+          "bitrate_super": 0,
+          "filesize_super": 0,
+          "extname": "mp3",
+          "duration_128": 287895,
+          "extname_super": ""
+        },
+        "base": {
+          "is_publish": 1,
+          "album_id": 958909,
+          "author_name": "周杰伦",
+          "audio_id": 227398,
+          "audio_name": "蓝色风暴",
+          "album_audio_id": 32029512
+        },
+        "album_info": {
+          "album_name": "十一月的萧邦",
+          "cover": "http://imge.kugou.com/stdmusic/{size}/20250125/20250125121901851911.jpg"
+        },
+        "extra": {
+          "remark": ""
+        },
+        "deprecated": {
+          "cpy_grade": 5,
+          "video_hash": "9385C5931E472EC2F07C6A8C286B43EC",
+          "old_cpy": 0,
+          "pkg_price": 1,
+          "cid": 2556385,
+          "price": 200,
+          "display_rate": 0,
+          "hash_multitrack": "E7EF8B0FBB50C3D6D39A030B9577CE2C",
+          "pay_type": 3,
+          "pay_block_tpl": 1,
+          "display": 0,
+          "type": "audio"
+        },
+        "authors": [
+          {
+            "author_name": "周杰伦",
+            "author_id": 3520
+          }
+        ]
+      }
+    ]
+  },
+  "extra": {
+    "disc_cnt": 1
+  },
+  "status": 1,
+  "errmsg": ""
+}

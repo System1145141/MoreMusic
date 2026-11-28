@@ -7,6 +7,7 @@ use crate::types::{RepeatMode, Track, TrackId};
 
 /// One command for the player thread. The UI never touches audio state directly.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum PlayerCommand {
     /// Replace the queue with a single track and start playing it.
     Load(Track),

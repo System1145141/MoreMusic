@@ -1,0 +1,65 @@
+{
+  "hash_token_query": "time=202611290031&st=8549b3f7fa2cddd0eb164b1469377b13",
+  "extName": "mp3",
+  "classmap": {
+    "attr0": 234881032
+  },
+  "status": 1,
+  "volume": -12.7,
+  "std_hash_time": 255164,
+  "backupUrl": [
+    "http://fsmobile.tx.kugou.com/202611290031/f142b99fa522b2c1addd3821f0606e13/v3/b529ac4852b0262f39e2a3332e3be436/yp/full/ap1005_mi308741372901437977228425563242293240765_pi2_mx0_qu128_pa151369488_ct440300_s2078554916.mp3"
+  ],
+  "url": [
+    "http://fsandroid.kugou.com/202611290031/b0a0ad5d5d072d42430b21f04b3a6f57/v3/b529ac4852b0262f39e2a3332e3be436/yp/full/ap1005_mi308741372901437977228425563242293240765_pi2_mx0_qu128_pa151369488_ct440300_s2078554916.mp3",
+    "http://fsmobile.tx.kugou.com/202611290031/f142b99fa522b2c1addd3821f0606e13/v3/b529ac4852b0262f39e2a3332e3be436/yp/full/ap1005_mi308741372901437977228425563242293240765_pi2_mx0_qu128_pa151369488_ct440300_s2078554916.mp3"
+  ],
+  "std_hash": "b529ac4852b0262f39e2a3332e3be436",
+  "volume_peak": -0.2,
+  "tracker_through": {
+    "identity_block": 0,
+    "cpy_grade": 0,
+    "musicpack_advance": 0,
+    "all_quality_free": 0,
+    "cpy_level": 0
+  },
+  "trans_param": {
+    "pay_block_tpl": 1,
+    "classmap": {
+      "attr0": 234881032
+    },
+    "language": "国语",
+    "cpy_attr0": 50331648,
+    "display": 0,
+    "display_rate": 0,
+    "cpy_map": "2",
+    "qualitymap": {
+      "bits": "2801fc0db410807fbf3fc075",
+      "attr0": 1061142645,
+      "attr1": 1746993407
+    },
+    "is_original": 1,
+    "flags": [],
+    "ogg_128_hash": "CF88FC7595BAB4E07BEFEE0199DCCAAB",
+    "ogg_128_filesize": 2793460,
+    "hash_multitrack": "0C28FDF1BBB3B836426B551507C72C95",
+    "ogg_320_hash": "A525FA17B073D169619B318911EF799C",
+    "ipmap": {
+      "attr0": 17213427712,
+      "bits": "10000402001000"
+    },
+    "union_cover": "http://imge.kugou.com/stdmusic/{size}/20251205/20251205144354686496.jpg",
+    "ogg_320_filesize": 9870171
+  },
+  "fileHead": 100,
+  "auth_through": [],
+  "timeLength": 255,
+  "bitRate": 128000,
+  "priv_status": 1,
+  "hash_token": "8549b3f7fa2cddd0eb164b1469377b13",
+  "volume_gain": 0,
+  "q": 0,
+  "fileName": "这一生关于你的风景",
+  "fileSize": 4083257,
+  "hash": "B529AC4852B0262F39E2A3332E3BE436"
+}

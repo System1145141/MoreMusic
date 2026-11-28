@@ -7,11 +7,10 @@ pub const APP_ID: &str = "MoreMusic";
 
 /// Root of the per-user data directory.
 pub fn app_root() -> PathBuf {
-    if let Some(dir) = std::env::var_os("MOREMUSIC_HOME") {
-        if !dir.is_empty() {
+    if let Some(dir) = std::env::var_os("MOREMUSIC_HOME")
+        && !dir.is_empty() {
             return PathBuf::from(dir);
         }
-    }
     #[cfg(windows)]
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {

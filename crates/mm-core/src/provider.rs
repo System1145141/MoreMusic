@@ -110,7 +110,7 @@ impl SearchRequest {
 }
 
 /// A resolved, playable stream.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StreamInfo {
     pub url: String,
     pub quality: AudioQuality,

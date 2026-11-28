@@ -15,6 +15,7 @@ pub struct SpectrumFrame {
 
 /// Everything the player reports to the UI.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum PlayerEvent {
     /// Transport state changed.
     State(PlaybackState),

@@ -287,6 +287,7 @@ impl Default for TruePeakSettings {
 /// Reference spectrum captured from the current playback, used for matching.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
 pub struct ReferenceProfile {
     pub sample_rate: u32,
     pub fft_size: u32,
@@ -297,11 +298,6 @@ pub struct ReferenceProfile {
     pub frame_count: u32,
 }
 
-impl Default for ReferenceProfile {
-    fn default() -> Self {
-        Self { sample_rate: 0, fft_size: 0, frequency_data: Vec::new(), timestamp: 0, frame_count: 0 }
-    }
-}
 
 /// Complete equalizer state — the 24 keys of `DEFAULT_SETTINGS`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
