@@ -37,6 +37,9 @@ pub fn groups(bindings: &[(String, String)]) -> Vec<Group> {
             ("x / X".to_string(), "重置频段 / 全部".to_string()),
             ("b".to_string(), "旁路".to_string()),
             ("s / i".to_string(), "分享码导出 / 导入".to_string()),
+            (", / .".to_string(), "选择自定义预设".to_string()),
+            ("F2 / F5".to_string(), "保存 / 重命名自定义预设".to_string()),
+            ("F3 / F4".to_string(), "应用 / 删除自定义预设".to_string()),
         ],
     });
     groups.push(Group {
@@ -48,6 +51,10 @@ pub fn groups(bindings: &[(String, String)]) -> Vec<Group> {
             ("m".to_string(), "静音".to_string()),
             ("s / r".to_string(), "随机 / 循环".to_string()),
             ("←/→".to_string(), "快退 / 快进".to_string()),
+            (
+                "设置 · 播放".to_string(),
+                "睡眠定时 / 队列结束即停".to_string(),
+            ),
         ],
     });
     groups

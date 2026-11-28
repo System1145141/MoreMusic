@@ -27,6 +27,10 @@ pub struct Cli {
     pub capture: bool,
     /// Run headless diagnostics and exit.
     pub selftest: bool,
+    /// Search the online provider, play the first hit headlessly, then exit.
+    pub play_online: Option<String>,
+    /// Seconds to keep the headless online probe running (default 8).
+    pub seconds: Option<u32>,
     /// Log level (error|warn|info|debug|trace).
     pub log_level: Option<String>,
     /// Print help.
@@ -66,7 +70,8 @@ impl std::fmt::Display for CliError {
 impl std::error::Error for CliError {}
 
 fn value<I: Iterator<Item = String>>(it: &mut I, option: &str) -> Result<String, CliError> {
-    it.next().ok_or_else(|| CliError::MissingValue(option.to_string()))
+    it.next()
+        .ok_or_else(|| CliError::MissingValue(option.to_string()))
 }
 
 /// Parse command line arguments (without the program name).
@@ -81,6 +86,21 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
             "--no-restore" => cli.no_restore = true,
             "--scan" => cli.scan = true,
             "--capture" => cli.capture = true,
+            "--play-online" => {
+                cli.play_online = Some(value(&mut it, "--play-online")?);
+            }
+            "--seconds" => {
+                let v = value(&mut it, "--seconds")?;
+                match v.parse::<u32>() {
+                    Ok(n) if (1..=600).contains(&n) => cli.seconds = Some(n),
+                    _ => {
+                        return Err(CliError::InvalidValue {
+                            option: "--seconds".into(),
+                            value: v,
+                        });
+                    }
+                }
+            }
             "--list-devices" => cli.list_devices = true,
             "--config-dir" => {
                 cli.config_dir = Some(PathBuf::from(value(&mut it, "--config-dir")?));
@@ -94,7 +114,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
                 match v.as_str() {
                     "error" | "warn" | "info" | "debug" | "trace" => cli.log_level = Some(v),
                     _ => {
-                        return Err(CliError::InvalidValue { option: "--log-level".into(), value: v });
+                        return Err(CliError::InvalidValue {
+                            option: "--log-level".into(),
+                            value: v,
+                        });
                     }
                 }
             }
@@ -127,6 +150,8 @@ OPTIONS:
         --export-eq FILE    write EQ settings (plugin-compatible JSON) to FILE
         --import-eq FILE    load EQ settings from FILE and save them
         --capture           capture a reference spectrum, then exit
+        --play-online WORD  play the first online search hit headlessly, then exit
+        --seconds N         how long the headless probe plays (default 8)
         --log-level LEVEL   error|warn|info|debug|trace (default: warn)
 
 KEYS (inside the TUI):
@@ -159,7 +184,15 @@ mod tests {
 
     #[test]
     fn valued_options() {
-        let c = p(&["--config-dir", "C:/tmp/mm", "--theme", "light", "--export-eq", "x.json"]).unwrap();
+        let c = p(&[
+            "--config-dir",
+            "C:/tmp/mm",
+            "--theme",
+            "light",
+            "--export-eq",
+            "x.json",
+        ])
+        .unwrap();
         assert_eq!(c.config_dir, Some(PathBuf::from("C:/tmp/mm")));
         assert_eq!(c.theme.as_deref(), Some("light"));
         assert_eq!(c.export_eq, Some(PathBuf::from("x.json")));
@@ -167,8 +200,14 @@ mod tests {
 
     #[test]
     fn errors() {
-        assert_eq!(p(&["--nope"]).unwrap_err(), CliError::UnknownOption("--nope".into()));
-        assert_eq!(p(&["--theme"]).unwrap_err(), CliError::MissingValue("--theme".into()));
+        assert_eq!(
+            p(&["--nope"]).unwrap_err(),
+            CliError::UnknownOption("--nope".into())
+        );
+        assert_eq!(
+            p(&["--theme"]).unwrap_err(),
+            CliError::MissingValue("--theme".into())
+        );
         assert!(matches!(
             p(&["--log-level", "loud"]).unwrap_err(),
             CliError::InvalidValue { .. }

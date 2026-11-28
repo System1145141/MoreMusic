@@ -4,32 +4,32 @@
 //! lives in its own thread and reports back through a channel; the UI thread
 //! only ever drains those channels and redraws.
 
+use crossbeam_channel::Receiver as CbReceiver;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use crossbeam_channel::Receiver as CbReceiver;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use crossterm::event::{self, Event, KeyEventKind};
-use mm_audio::dsp::{AudioChain, Meters};
 use mm_audio::PlayerHandle;
+use mm_audio::dsp::{AudioChain, Meters};
 use mm_core::MusicProvider as _;
 use mm_core::{
     AlbumDetail, AppPaths, AudioQuality, Config, EqSettings, Lyrics, PlayerCommand, PlayerEvent,
     PlaylistDetail, ProviderAccount, RankList, RepeatMode, SearchPage, SearchRequest, SessionState,
     Track,
 };
-use mm_library::actor::{LibEvent, LibraryHandle, LibraryWorker};
 use mm_library::TrackQuery;
+use mm_library::actor::{LibEvent, LibraryHandle, LibraryWorker};
 use mm_provider::KugouProvider;
 use mm_ui::state::{DetailKind, OnlineDetail};
 use mm_ui::{Action, AppState, Keymap, LibraryAction, ProviderAction, SettingsEdit, SettingsKey};
 
 use crate::cli::Cli;
-use crate::ipc::{try_send, IpcReply, IpcRequest, IpcServer};
+use crate::ipc::{IpcReply, IpcRequest, IpcServer, try_send};
 use crate::session;
-use crate::stream_cache::{spawn_fetch, FetchEvent, StreamCache};
+use crate::stream_cache::{FetchEvent, StreamCache, spawn_fetch};
 use crate::term::TermGuard;
 /// Adapter that plugs the DSP chain into the audio feeder thread.
 struct DspAdapter {
@@ -38,12 +38,26 @@ struct DspAdapter {
 
 impl DspAdapter {
     fn new(sample_rate: u32) -> Self {
-        Self { chain: mm_dsp::Chain::new(sample_rate) }
+        Self {
+            chain: mm_dsp::Chain::new(sample_rate),
+        }
     }
 }
 
 fn db_to_linear(db: f32) -> f32 {
-    if db <= -120.0 { 0.0 } else { 10f32.powf(db / 20.0) }
+    if db <= -120.0 {
+        0.0
+    } else {
+        10f32.powf(db / 20.0)
+    }
+}
+
+/// Milliseconds since the Unix epoch, used for timers and progress displays.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl AudioChain for DspAdapter {
@@ -108,9 +122,12 @@ pub struct App {
     remote_now: Option<Track>,
     search_page: u32,
     search_query: String,
+    /// True once a shorter-than-advertised remote rendition was announced.
+    trial_warned: bool,
     eq: EqSettings,
     initial_paths: Vec<PathBuf>,
     scan_started: Option<u64>,
+    presets: mm_dsp::PresetStore,
     quit: bool,
 }
 
@@ -124,7 +141,18 @@ impl App {
         config: Config,
         eq: EqSettings,
     ) -> anyhow::Result<Self> {
-        let session = if cli.no_restore { SessionState::default() } else { session::load(&paths) };
+        let mut state = state;
+        let presets = mm_dsp::PresetStore::open(&paths);
+        state.eq.custom_presets = presets
+            .presets()
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        let session = if cli.no_restore {
+            SessionState::default()
+        } else {
+            session::load(&paths)
+        };
         let (library, lib_events) = LibraryWorker::spawn(&paths, config.library.clone())
             .context("cannot start the library worker")?;
         let (player, player_events) = mm_audio::spawn_with_chain(
@@ -136,7 +164,10 @@ impl App {
         let cache = Arc::new(StreamCache::new(&paths));
         let (fetch_tx, fetch_events) = crossbeam_channel::unbounded();
         let (provider_tx, provider_events) = mpsc::channel();
-        let provider = config.provider.enabled.then(|| Arc::new(mm_provider::kugou(&config.provider)));
+        let provider = config
+            .provider
+            .enabled
+            .then(|| Arc::new(mm_provider::kugou(&config.provider)));
         let (ipc, ipc_events) = match IpcServer::start(&paths) {
             Ok((server, rx)) => (Some(server), Some(rx)),
             Err(err) => {
@@ -167,10 +198,12 @@ impl App {
             remote_now: None,
             search_page: 1,
             search_query: String::new(),
+            trial_warned: false,
             eq,
             quit: false,
             initial_paths: cli.paths.clone(),
             scan_started: None,
+            presets,
         })
     }
 
@@ -210,7 +243,11 @@ impl App {
             return;
         };
         use std::io::Write as _;
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
             let _ = writeln!(file, "{key:?}");
         }
     }
@@ -221,6 +258,7 @@ impl App {
         if let Ok(playlists) = self.library.playlists() {
             self.state.library.playlists = playlists;
         }
+        self.refresh_collections();
         if let Some(provider) = self.provider.as_ref() {
             let name = provider_display_name(provider.as_ref());
             self.state.provider_name = name;
@@ -233,10 +271,12 @@ impl App {
         if self.config.library.scan_on_start {
             self.library.scan(self.config.library.roots.clone());
         }
-        if self.config.library.watch && !self.config.library.roots.is_empty()
-            && let Err(err) = self.library.start_watch(self.config.library.roots.clone()) {
-                self.state.set_toast(format!("目录监视未启动：{err}"));
-            }
+        if self.config.library.watch
+            && !self.config.library.roots.is_empty()
+            && let Err(err) = self.library.start_watch(self.config.library.roots.clone())
+        {
+            self.state.set_toast(format!("目录监视未启动：{err}"));
+        }
         self.state.set_now_track(None);
         if !self.initial_paths.is_empty() {
             let paths = std::mem::take(&mut self.initial_paths);
@@ -275,22 +315,134 @@ impl App {
         for request in requests {
             self.on_ipc(request);
         }
+        self.enforce_sleep_timer();
+    }
+
+    /// Arm or clear the sleep timer, mirroring it into the config file.
+    fn set_sleep_timer(&mut self, minutes: Option<u32>) {
+        self.state.set_sleep_timer(minutes);
+        self.config.playback.sleep_timer_min = minutes.unwrap_or(0);
+        self.state.set_toast(match minutes {
+            Some(0) | None => "睡眠定时已取消".to_string(),
+            Some(minutes) => format!("睡眠定时：{minutes} 分钟后暂停"),
+        });
+        self.save_config();
+    }
+
+    /// Pause once the armed sleep timer elapses.
+    fn enforce_sleep_timer(&mut self) {
+        let Some(deadline) = self.state.sleep_deadline_ms else {
+            return;
+        };
+        if now_ms() < deadline {
+            return;
+        }
+        self.state.clear_sleep_timer();
+        self.config.playback.sleep_timer_min = 0;
+        if self.state.is_playing() {
+            self.player.pause();
+        }
+        self.state.set_toast("睡眠定时已到，已暂停播放");
+        self.save_config();
+    }
+
+    fn save_custom_preset(&mut self, name: &str) {
+        let gains = self.state.eq.settings.gains;
+        let qs = self.state.eq.settings.q_values;
+        let effects = self.state.eq.settings.effects.clone();
+        match self.presets.create(name, gains, qs, effects) {
+            Ok(preset) => {
+                self.refresh_custom_presets();
+                self.state
+                    .set_toast(format!("已保存自定义预设：{}", preset.name));
+            }
+            Err(err) => self.state.set_toast(format!("保存预设失败：{err}")),
+        }
+    }
+
+    fn apply_custom_preset(&mut self, id: &str) {
+        let mut settings = self.state.eq.settings.clone();
+        match self.presets.apply(id, &mut settings) {
+            Ok(()) => {
+                let name = settings.preset.clone();
+                self.player.apply_eq(settings.clone());
+                self.state.eq.settings = settings.clone();
+                self.eq = settings;
+                self.persist_eq();
+                self.state.set_toast(format!("已套用预设：{name}"));
+            }
+            Err(err) => self.state.set_toast(format!("套用预设失败：{err}")),
+        }
+    }
+
+    fn delete_custom_preset(&mut self, id: &str) {
+        match self.presets.delete(id) {
+            Ok(preset) => {
+                self.refresh_custom_presets();
+                self.state.set_toast(format!("已删除预设：{}", preset.name));
+            }
+            Err(err) => self.state.set_toast(format!("删除预设失败：{err}")),
+        }
+    }
+
+    fn rename_custom_preset(&mut self, name: &str) {
+        let Some(id) = self.state.eq.current_custom_id().map(str::to_string) else {
+            self.state.set_toast("没有选中的自定义预设");
+            return;
+        };
+        match self.presets.rename(&id, name) {
+            Ok(()) => {
+                self.refresh_custom_presets();
+                self.state.set_toast(format!("预设已重命名为：{name}"));
+            }
+            Err(err) => self.state.set_toast(format!("重命名失败：{err}")),
+        }
     }
 
     fn on_player_event(&mut self, event: PlayerEvent) {
         if let PlayerEvent::Track(Some(track)) = &event {
             if let Some(remote) = self.remote_now.clone()
-                && remote.path == track.path {
-                    self.state.apply_event(PlayerEvent::Track(Some(remote.clone())));
-                    self.after_track_change(&remote);
-                    return;
-                }
+                && remote.path == track.path
+            {
+                self.state
+                    .apply_event(PlayerEvent::Track(Some(remote.clone())));
+                self.after_track_change(&remote);
+                return;
+            }
             self.remote_now = None;
             let track = track.clone();
             self.after_track_change(&track);
         }
+        if let PlayerEvent::Position {
+            position_ms,
+            duration_ms,
+        } = event
+        {
+            if let Some(remote) = self.remote_now.clone()
+                && !self.trial_warned
+                && duration_ms > 0
+                && remote.duration_ms > duration_ms + 5_000
+            {
+                self.trial_warned = true;
+                self.state.set_toast(format!(
+                    "试听片段（{} 秒）· 完整版需要会员",
+                    duration_ms / 1000
+                ));
+            }
+            self.state.apply_event(PlayerEvent::Position {
+                position_ms,
+                duration_ms,
+            });
+            return;
+        }
         if let PlayerEvent::Eof = event {
             self.state.apply_event(PlayerEvent::Eof);
+            if self.config.playback.sleep_stop_after_current {
+                self.config.playback.sleep_stop_after_current = false;
+                self.player.pause();
+                self.state.set_toast("已在曲末停止");
+                self.save_config();
+            }
             return;
         }
         self.state.apply_event(event);
@@ -304,9 +456,10 @@ impl App {
                 self.state.set_lyrics(Lyrics::default());
             }
             if let Some(cover) = &track.cover
-                && let Ok(bytes) = std::fs::read(cover) {
-                    self.state.set_cover_bytes(&bytes);
-                }
+                && let Ok(bytes) = std::fs::read(cover)
+            {
+                self.state.set_cover_bytes(&bytes);
+            }
             if track.id.is_persisted() {
                 let _ = self.library.record_play(track.id);
             }
@@ -365,19 +518,38 @@ impl App {
             ProviderEvent::Search { page, append } => {
                 self.search_page = page.page;
                 self.state.online.message = None;
+                // Mirror into the search screen before the page is consumed.
+                self.state.search.loading = false;
+                self.state.search.page = page.page;
+                self.state.search.total = page.total;
+                self.state.search.has_more = page.has_more;
+                if append {
+                    self.state.search.online.extend(page.items.iter().cloned());
+                } else {
+                    self.state.search.online = page.items.clone();
+                    self.state.search.selection = 0;
+                    self.state.search.offset = 0;
+                }
                 self.state.set_online_results(page, append);
             }
             ProviderEvent::Album(detail) => {
                 self.state.online.message = None;
-                let mut view = OnlineDetail::new(DetailKind::Album, detail.name.clone(), detail.artist.clone());
+                let mut view = OnlineDetail::new(
+                    DetailKind::Album,
+                    detail.name.clone(),
+                    detail.artist.clone(),
+                );
                 view.description = detail.release_date.clone().unwrap_or_default();
                 view.tracks = detail.tracks.clone();
                 self.state.online.detail = Some(view);
             }
             ProviderEvent::Playlist(detail) => {
                 self.state.online.message = None;
-                let mut view =
-                    OnlineDetail::new(DetailKind::Playlist, detail.name.clone(), detail.creator.clone());
+                let mut view = OnlineDetail::new(
+                    DetailKind::Playlist,
+                    detail.name.clone(),
+                    detail.creator.clone(),
+                );
                 view.description = detail.description.clone();
                 view.tracks = detail.tracks.clone();
                 self.state.online.detail = Some(view);
@@ -390,6 +562,7 @@ impl App {
             ProviderEvent::Lyrics(lyrics) => self.state.set_lyrics(*lyrics),
             ProviderEvent::Error(message) => {
                 self.state.online.loading = false;
+                self.state.search.loading = false;
                 self.state.online.message = Some(message.clone());
                 self.state.set_toast(message);
             }
@@ -398,7 +571,9 @@ impl App {
 
     fn on_fetch_event(&mut self, event: FetchEvent) {
         match event {
-            FetchEvent::Progress { received, total, .. } => {
+            FetchEvent::Progress {
+                received, total, ..
+            } => {
                 let text = if total > 0 {
                     format!("缓冲中 {:.0}%", received as f64 * 100.0 / total as f64)
                 } else {
@@ -409,13 +584,16 @@ impl App {
             }
             FetchEvent::Done { key, path } => {
                 let pending = self.pending_remote.take();
-                let Some((pending_key, mut track)) = pending else { return };
+                let Some((pending_key, mut track)) = pending else {
+                    return;
+                };
                 if pending_key != key {
                     self.pending_remote = Some((pending_key, track));
                     return;
                 }
                 track.path = Some(path.clone());
                 self.remote_now = Some(track.clone());
+                self.trial_warned = false;
                 self.state.online.message = None;
                 self.player.load(track.clone());
                 self.player.play();
@@ -423,7 +601,12 @@ impl App {
                 self.state.set_toast("正在播放在线曲目");
             }
             FetchEvent::Failed { key, message } => {
-                if self.pending_remote.as_ref().map(|(k, _)| k == &key).unwrap_or(false) {
+                if self
+                    .pending_remote
+                    .as_ref()
+                    .map(|(k, _)| k == &key)
+                    .unwrap_or(false)
+                {
                     self.pending_remote = None;
                 }
                 self.state.set_toast(message);
@@ -466,6 +649,27 @@ impl App {
             Action::Refresh => self.refresh(),
             Action::ExportShareCode => self.export_share_code(),
             Action::ImportShareCode(code) => self.import_share_code(&code),
+            Action::SetSleepTimer(minutes) => self.set_sleep_timer(minutes),
+            Action::ToggleStopAfterQueue => {
+                // The settings editor already wrote the new value into the state snapshot.
+                let enabled = self.state.config.playback.stop_after_queue;
+                self.config.playback.stop_after_queue = enabled;
+                if enabled && self.config.playback.repeat != RepeatMode::Off {
+                    self.config.playback.repeat = RepeatMode::Off;
+                    self.player.set_repeat(RepeatMode::Off);
+                    self.state.repeat = RepeatMode::Off;
+                }
+                self.state.set_toast(if enabled {
+                    "队列结束即停：开（循环已关闭）"
+                } else {
+                    "队列结束即停：关"
+                });
+                self.save_config();
+            }
+            Action::SaveCustomPreset(name) => self.save_custom_preset(&name),
+            Action::ApplyCustomPreset(id) => self.apply_custom_preset(&id),
+            Action::DeleteCustomPreset(id) => self.delete_custom_preset(&id),
+            Action::RenameCustomPreset(name) => self.rename_custom_preset(&name),
             Action::Navigate(screen) => self.on_navigate(screen),
             Action::Back | Action::Confirm | Action::ToggleHelp | Action::None => {}
             Action::Quit => self.quit = true,
@@ -480,7 +684,9 @@ impl App {
                     self.load_ranks();
                 }
             }
-            mm_ui::Screen::Search => self.state.set_search_results(self.library.search("", 50).unwrap_or_default()),
+            mm_ui::Screen::Search => self
+                .state
+                .set_search_results(self.library.search("", 50).unwrap_or_default()),
             mm_ui::Screen::Settings => {}
             _ => {}
         }
@@ -511,15 +717,13 @@ impl App {
     fn on_library_action(&mut self, action: LibraryAction) {
         match action {
             LibraryAction::LoadPlaylists => self.reload_playlists(),
-            LibraryAction::CreatePlaylist(name) => {
-                match self.library.create_playlist(&name) {
-                    Ok(_) => {
-                        self.state.set_toast(format!("已创建歌单：{name}"));
-                        self.reload_playlists();
-                    }
-                    Err(err) => self.state.set_toast(format!("创建歌单失败：{err}")),
+            LibraryAction::CreatePlaylist(name) => match self.library.create_playlist(&name) {
+                Ok(_) => {
+                    self.state.set_toast(format!("已创建歌单：{name}"));
+                    self.reload_playlists();
                 }
-            }
+                Err(err) => self.state.set_toast(format!("创建歌单失败：{err}")),
+            },
             LibraryAction::AddToPlaylist { track, playlist } => {
                 match self.library.add_to_playlist(playlist, track) {
                     Ok(()) => self.state.set_toast("已加入歌单"),
@@ -537,7 +741,11 @@ impl App {
             }
             LibraryAction::ToggleFavorite(track) => match self.library.toggle_favorite(track) {
                 Ok(state) => {
-                    self.state.set_toast(if state { "已收藏" } else { "已取消收藏" });
+                    self.state.set_toast(if state {
+                        "已收藏"
+                    } else {
+                        "已取消收藏"
+                    });
                     self.reload_library();
                 }
                 Err(err) => self.state.set_toast(format!("收藏失败：{err}")),
@@ -555,12 +763,15 @@ impl App {
                 }
             }
             LibraryAction::ExportBackup => match self.library.backup() {
-                Ok(path) => self.state.set_toast(format!("备份已写入 {}", path.display())),
+                Ok(path) => self
+                    .state
+                    .set_toast(format!("备份已写入 {}", path.display())),
                 Err(err) => self.state.set_toast(format!("备份失败：{err}")),
             },
             LibraryAction::ImportBackup(path) => match self.library.restore(path) {
                 Ok(report) => {
-                    self.state.set_toast(format!("恢复完成：{} 首曲目", report.tracks_linked));
+                    self.state
+                        .set_toast(format!("恢复完成：{} 首曲目", report.tracks_linked));
                     self.reload_library();
                 }
                 Err(err) => self.state.set_toast(format!("恢复失败：{err}")),
@@ -609,16 +820,28 @@ impl App {
     fn apply_setting(&mut self, key: SettingsKey, value: &str) {
         match key {
             SettingsKey::OutputDevice => {
-                let device = if value.trim().is_empty() { None } else { Some(value.trim().to_string()) };
+                let device = if value.trim().is_empty() {
+                    None
+                } else {
+                    Some(value.trim().to_string())
+                };
                 self.config.audio.device = device.clone();
                 self.player.set_device(device);
             }
             SettingsKey::SampleRate => {
-                self.config.audio.sample_rate = Some(num_u32(value, self.config.audio.sample_rate.unwrap_or(48_000)).clamp(8_000, 384_000));
+                self.config.audio.sample_rate = Some(
+                    num_u32(value, self.config.audio.sample_rate.unwrap_or(48_000))
+                        .clamp(8_000, 384_000),
+                );
             }
-            SettingsKey::BufferMs => self.config.audio.buffer_ms = num_u32(value, self.config.audio.buffer_ms).clamp(10, 500),
+            SettingsKey::BufferMs => {
+                self.config.audio.buffer_ms =
+                    num_u32(value, self.config.audio.buffer_ms).clamp(10, 500)
+            }
             SettingsKey::Exclusive => self.config.audio.exclusive = truthy(value),
-            SettingsKey::CrossfadeMs => self.config.audio.crossfade_ms = num_u32(value, self.config.audio.crossfade_ms),
+            SettingsKey::CrossfadeMs => {
+                self.config.audio.crossfade_ms = num_u32(value, self.config.audio.crossfade_ms)
+            }
             SettingsKey::Gapless => self.config.audio.gapless = truthy(value),
             SettingsKey::DitherOutput => self.config.audio.dither_output = truthy(value),
             SettingsKey::NormalizationGain => {
@@ -642,7 +865,9 @@ impl App {
             SettingsKey::RememberPosition => self.config.playback.remember_position = truthy(value),
             SettingsKey::StopAfterQueue => self.config.playback.stop_after_queue = truthy(value),
             SettingsKey::SleepTimerMin => {
-                self.config.playback.sleep_timer_min = num_u32(value, self.config.playback.sleep_timer_min)
+                let minutes = num_u32(value, self.config.playback.sleep_timer_min);
+                self.config.playback.sleep_timer_min = minutes;
+                self.state.set_sleep_timer((minutes > 0).then_some(minutes));
             }
             SettingsKey::ScanRoots => {
                 self.config.library.roots = value
@@ -657,22 +882,33 @@ impl App {
             SettingsKey::FollowSymlinks => self.config.library.follow_symlinks = truthy(value),
             SettingsKey::IgnoreHidden => self.config.library.ignore_hidden = truthy(value),
             SettingsKey::MinDurationSecs => {
-                self.config.library.min_duration_secs = num_u32(value, self.config.library.min_duration_secs)
+                self.config.library.min_duration_secs =
+                    num_u32(value, self.config.library.min_duration_secs)
             }
-            SettingsKey::IndexEmbeddedLyrics => self.config.library.index_embedded_lyrics = truthy(value),
+            SettingsKey::IndexEmbeddedLyrics => {
+                self.config.library.index_embedded_lyrics = truthy(value)
+            }
             SettingsKey::Theme => {
                 self.state.set_theme(value);
                 self.config.ui.theme = value.to_string();
             }
-            SettingsKey::TickMs => self.config.ui.tick_ms = num_u64(value, self.config.ui.tick_ms).max(16),
+            SettingsKey::TickMs => {
+                self.config.ui.tick_ms = num_u64(value, self.config.ui.tick_ms).max(16)
+            }
             SettingsKey::Spectrum => self.config.ui.spectrum = truthy(value),
             SettingsKey::CoverMode => self.config.ui.cover_mode = value.to_string(),
             SettingsKey::ShowHints => self.config.ui.show_hints = truthy(value),
-            SettingsKey::ScrollLines => self.config.ui.scroll_lines = num_u64(value, self.config.ui.scroll_lines as u64).max(1) as usize,
+            SettingsKey::ScrollLines => {
+                self.config.ui.scroll_lines =
+                    num_u64(value, self.config.ui.scroll_lines as u64).max(1) as usize
+            }
             SettingsKey::RestoreScreen => self.config.ui.restore_screen = truthy(value),
             SettingsKey::EqCurve => self.config.ui.eq_curve = truthy(value),
             SettingsKey::StartScreen => self.config.ui.start_screen = value.to_string(),
-            SettingsKey::LyricsOffsetMs => self.config.lyrics.offset_ms = num_i64(value, i64::from(self.config.lyrics.offset_ms)) as i32,
+            SettingsKey::LyricsOffsetMs => {
+                self.config.lyrics.offset_ms =
+                    num_i64(value, i64::from(self.config.lyrics.offset_ms)) as i32
+            }
             SettingsKey::LyricsScript => self.config.lyrics.script = parse_script(value),
             SettingsKey::ShowTranslation => self.config.lyrics.show_translation = truthy(value),
             SettingsKey::Karaoke => self.config.lyrics.karaoke = truthy(value),
@@ -686,19 +922,24 @@ impl App {
             }
             SettingsKey::ProviderQuality => self.config.provider.quality = value.to_string(),
             SettingsKey::ProviderPageSize => {
-                self.config.provider.page_size = num_u32(value, self.config.provider.page_size).clamp(1, 100)
+                self.config.provider.page_size =
+                    num_u32(value, self.config.provider.page_size).clamp(1, 100)
             }
             SettingsKey::ProviderTimeoutSecs => {
-                self.config.provider.timeout_secs = num_u64(value, self.config.provider.timeout_secs).clamp(1, 120)
+                self.config.provider.timeout_secs =
+                    num_u64(value, self.config.provider.timeout_secs).clamp(1, 120)
             }
             SettingsKey::StreamCacheSecs => {
-                self.config.provider.stream_cache_secs = num_u64(value, self.config.provider.stream_cache_secs)
+                self.config.provider.stream_cache_secs =
+                    num_u64(value, self.config.provider.stream_cache_secs)
             }
             SettingsKey::ProviderCookie => {
-                self.config.provider.cookie = (!value.trim().is_empty()).then(|| value.trim().to_string());
+                self.config.provider.cookie =
+                    (!value.trim().is_empty()).then(|| value.trim().to_string());
             }
             SettingsKey::ProviderProxy => {
-                self.config.provider.proxy = (!value.trim().is_empty()).then(|| value.trim().to_string());
+                self.config.provider.proxy =
+                    (!value.trim().is_empty()).then(|| value.trim().to_string());
             }
             SettingsKey::Key(action) => {
                 self.config.keys.insert(action, value.to_string());
@@ -717,7 +958,11 @@ impl App {
 
     fn persist_eq(&mut self) {
         self.eq = self.state.eq.settings.clone();
-        let preset = self.state.eq.current_preset().map(|def| def.key.to_string());
+        let preset = self
+            .state
+            .eq
+            .current_preset()
+            .map(|def| def.key.to_string());
         self.config.eq_preset = preset;
         if let Err(err) = session::save_eq(&self.paths.eq_file(), &self.eq) {
             self.state.set_toast(format!("均衡器保存失败：{err}"));
@@ -732,7 +977,12 @@ impl App {
                 .now
                 .track
                 .as_ref()
-                .and_then(|current| self.state.queue.iter().position(|track| track.id == current.id))
+                .and_then(|current| {
+                    self.state
+                        .queue
+                        .iter()
+                        .position(|track| track.id == current.id)
+                })
                 .unwrap_or(0),
             position_ms: self.state.now.position_ms,
             screen: Some(self.state.screen.key().to_string()),
@@ -762,6 +1012,33 @@ impl App {
             Ok(tracks) => self.state.set_tracks(tracks),
             Err(err) => self.state.set_toast(format!("读取音乐库失败：{err}")),
         }
+        self.refresh_collections();
+    }
+
+    /// Reload the 收藏 / 历史 panes.
+    fn refresh_collections(&mut self) {
+        let favorites = TrackQuery::new().favorites().take(1000);
+        match self.library.tracks(favorites) {
+            Ok(tracks) => self.state.library.favorites = tracks,
+            Err(err) => tracing::warn!("cannot load favorites: {err}"),
+        }
+        match self.library.history(500) {
+            Ok(tracks) => self.state.library.history = tracks,
+            Err(err) => tracing::warn!("cannot load history: {err}"),
+        }
+    }
+
+    /// Rebuild the custom preset list the EQ panel renders.
+    fn refresh_custom_presets(&mut self) {
+        self.state.eq.custom_presets = self
+            .presets
+            .presets()
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        if self.state.eq.custom_index >= self.state.eq.custom_presets.len() {
+            self.state.eq.custom_index = 0;
+        }
     }
 
     fn reload_playlists(&mut self) {
@@ -788,10 +1065,17 @@ impl App {
         let tx = self.provider_tx.clone();
         let page_size = self.config.provider.page_size;
         std::thread::spawn(move || {
-            let request = SearchRequest { query, page, page_size };
+            let request = SearchRequest {
+                query,
+                page,
+                page_size,
+            };
             match provider.search(&request) {
                 Ok(results) => {
-                    let _ = tx.send(ProviderEvent::Search { page: results, append });
+                    let _ = tx.send(ProviderEvent::Search {
+                        page: results,
+                        append,
+                    });
                 }
                 Err(err) => {
                     let _ = tx.send(ProviderEvent::Error(format!("搜索失败：{err}")));
@@ -823,9 +1107,10 @@ impl App {
                     let _ = tx.send(ProviderEvent::Error(format!("下载失败：{err}")));
                 }
                 if let Ok(lyric) = provider.lyric(&id)
-                    && let Some(parsed) = remote_lyrics(&lyric) {
-                        let _ = tx.send(ProviderEvent::Lyrics(Box::new(parsed)));
-                    }
+                    && let Some(parsed) = remote_lyrics(&lyric)
+                {
+                    let _ = tx.send(ProviderEvent::Lyrics(Box::new(parsed)));
+                }
             }
             Err(err) => {
                 let _ = tx.send(ProviderEvent::Error(format!("无法播放：{err}")));
@@ -868,7 +1153,9 @@ impl App {
     }
 
     fn load_ranks(&mut self) {
-        let Some(provider) = self.provider.clone() else { return };
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
         let tx = self.provider_tx.clone();
         self.state.online.loading = true;
         std::thread::spawn(move || {
@@ -898,7 +1185,8 @@ impl App {
                     tracks.push(track);
                 }
                 Err(err) => {
-                    self.state.set_toast(format!("读取失败：{} ({err})", path.display()));
+                    self.state
+                        .set_toast(format!("读取失败：{} ({err})", path.display()));
                 }
             }
         }
@@ -1011,7 +1299,10 @@ fn parse_repeat(value: &str) -> RepeatMode {
 }
 
 fn truthy(value: &str) -> bool {
-    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes" | "是")
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes" | "是"
+    )
 }
 
 fn num_u32(value: &str, fallback: u32) -> u32 {
@@ -1036,14 +1327,21 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Some(dir) => AppPaths::at(dir.clone()),
         None => AppPaths::discover(),
     };
-    paths.ensure().context("cannot create the config directory")?;
+    paths
+        .ensure()
+        .context("cannot create the config directory")?;
 
     let request = if cli.paths.is_empty() {
         IpcRequest::Status
     } else {
-        IpcRequest::Enqueue { paths: cli.paths.clone(), play: true }
+        IpcRequest::Enqueue {
+            paths: cli.paths.clone(),
+            play: true,
+        }
     };
-    if let Some(IpcReply { message, .. }) = try_send(&paths, &request).context("cannot reach the running instance")? {
+    if let Some(IpcReply { message, .. }) =
+        try_send(&paths, &request).context("cannot reach the running instance")?
+    {
         println!("{message}");
         return Ok(());
     }

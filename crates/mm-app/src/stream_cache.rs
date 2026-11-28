@@ -15,7 +15,11 @@ use mm_core::{AppPaths, StreamInfo};
 #[derive(Debug, Clone, PartialEq)]
 pub enum FetchEvent {
     /// Bytes written so far (total is 0 when the server sent no length).
-    Progress { key: String, received: u64, total: u64 },
+    Progress {
+        key: String,
+        received: u64,
+        total: u64,
+    },
     /// Download finished; the file is ready for the decoder.
     Done { key: String, path: PathBuf },
     /// Download failed; the message is user facing.
@@ -125,7 +129,9 @@ impl StreamCache {
         };
         for entry in entries.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
-            let Ok(modified) = meta.modified() else { continue };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
             if modified.elapsed().map(|age| age > max_age).unwrap_or(false)
                 && std::fs::remove_file(entry.path()).is_ok()
             {
@@ -193,29 +199,31 @@ pub fn spawn_fetch(
     tx: Sender<FetchEvent>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let key_for_thread = key.clone();
-    std::thread::Builder::new().name(format!("fetch-{key_for_thread}")).spawn(move || {
-        let progress_tx = tx.clone();
-        let progress_key = key.clone();
-        let mut last = 0u64;
-        let result = cache.fetch_with(&key, &info, &mut |received, total| {
-            if received.saturating_sub(last) >= 256 * 1024 || received == total {
-                last = received;
-                let _ = progress_tx.try_send(FetchEvent::Progress {
-                    key: progress_key.clone(),
-                    received,
-                    total,
-                });
+    std::thread::Builder::new()
+        .name(format!("fetch-{key_for_thread}"))
+        .spawn(move || {
+            let progress_tx = tx.clone();
+            let progress_key = key.clone();
+            let mut last = 0u64;
+            let result = cache.fetch_with(&key, &info, &mut |received, total| {
+                if received.saturating_sub(last) >= 256 * 1024 || received == total {
+                    last = received;
+                    let _ = progress_tx.try_send(FetchEvent::Progress {
+                        key: progress_key.clone(),
+                        received,
+                        total,
+                    });
+                }
+            });
+            match result {
+                Ok(path) => {
+                    let _ = tx.send(FetchEvent::Done { key, path });
+                }
+                Err(message) => {
+                    let _ = tx.send(FetchEvent::Failed { key, message });
+                }
             }
-        });
-        match result {
-            Ok(path) => {
-                let _ = tx.send(FetchEvent::Done { key, path });
-            }
-            Err(message) => {
-                let _ = tx.send(FetchEvent::Failed { key, message });
-            }
-        }
-    })
+        })
 }
 
 #[cfg(test)]
@@ -225,7 +233,10 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
-    fn serve_once(body: &'static [u8], expect_ua: &'static str) -> (String, std::thread::JoinHandle<String>) {
+    fn serve_once(
+        body: &'static [u8],
+        expect_ua: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
@@ -274,13 +285,20 @@ mod tests {
         info.format = "mp3".into();
         info.headers = vec![("Referer".into(), "https://www.kugou.com/".into())];
         let mut updates = Vec::new();
-        let path = cache.fetch_with("kugou:abc", &info, &mut |r, t| updates.push((r, t))).unwrap();
+        let path = cache
+            .fetch_with("kugou:abc", &info, &mut |r, t| updates.push((r, t)))
+            .unwrap();
         let seen = server.join().unwrap();
         assert!(seen.contains("MoreMusic"));
         assert_eq!(std::fs::read(&path).unwrap(), b"ID3-fake-mp3-bytes");
         assert_eq!(updates.last().copied(), Some((18, 18)));
         assert_eq!(cache.cached("kugou:abc").as_deref(), Some(path.as_path()));
-        assert_eq!(cache.fetch_with("kugou:abc", &info, &mut |_, _| {}).unwrap(), path);
+        assert_eq!(
+            cache
+                .fetch_with("kugou:abc", &info, &mut |_, _| {})
+                .unwrap(),
+            path
+        );
     }
 
     #[test]

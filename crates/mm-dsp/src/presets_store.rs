@@ -182,9 +182,10 @@ impl PresetStore {
     /// Persist the store atomically. Creates the parent directory.
     pub fn save(&self) -> Result<(), PresetError> {
         if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| PresetError::Io(e.to_string()))?;
-            }
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| PresetError::Io(e.to_string()))?;
+        }
         let json = serde_json::to_string_pretty(&self.presets)
             .map_err(|e| PresetError::Json(e.to_string()))?;
         let tmp = self.path.with_extension("json.tmp");

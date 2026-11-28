@@ -293,7 +293,11 @@ mod tests {
         assert!(resampler.is_bypass());
         let input = sine_interleaved(1_000, 48_000, 440.0);
         let output = resampler.process(&input);
-        assert_eq!(output.len(), input.len(), "bypass must not change the frame count");
+        assert_eq!(
+            output.len(),
+            input.len(),
+            "bypass must not change the frame count"
+        );
         assert_eq!(output, input, "bypass must be bit exact");
         assert!(resampler.flush().is_empty());
     }
@@ -308,14 +312,20 @@ mod tests {
         let out_frames = out.len() / 2;
         let expected = input_frames * 2;
         let error = (out_frames as f64 - expected as f64).abs() / expected as f64;
-        assert!(error < 0.05, "expected about {expected} frames, got {out_frames}");
+        assert!(
+            error < 0.05,
+            "expected about {expected} frames, got {out_frames}"
+        );
     }
 
     #[test]
     fn speed_change_scales_the_frame_count() {
         let mut resampler = Resampler::new(48_000, 48_000, 2).expect("resampler");
         resampler.set_speed(2.0).expect("speed");
-        assert!(!resampler.is_bypass(), "speed change must engage the resampler");
+        assert!(
+            !resampler.is_bypass(),
+            "speed change must engage the resampler"
+        );
         assert!((resampler.ratio() - 0.5).abs() < 1e-9);
         let input_frames = 8_192;
         let input = sine_interleaved(input_frames, 48_000, 440.0);
@@ -324,10 +334,16 @@ mod tests {
         let out_frames = out.len() / 2;
         let expected = input_frames / 2;
         let error = (out_frames as f64 - expected as f64).abs() / expected as f64;
-        assert!(error < 0.05, "2x speed should halve the frame count, got {out_frames}");
+        assert!(
+            error < 0.05,
+            "2x speed should halve the frame count, got {out_frames}"
+        );
 
         resampler.set_speed(0.0).expect("clamped");
-        assert!((resampler.speed() - MIN_SPEED).abs() < f32::EPSILON, "speed is clamped");
+        assert!(
+            (resampler.speed() - MIN_SPEED).abs() < f32::EPSILON,
+            "speed is clamped"
+        );
         resampler.set_speed(99.0).expect("clamped");
         assert!((resampler.speed() - MAX_SPEED).abs() < f32::EPSILON);
     }
@@ -369,6 +385,9 @@ mod tests {
         assert_eq!(resampler.pending_frames(), 0, "flush drains the buffer");
         let expected = (3_000.0 / 1.5) as usize;
         let error = (produced as f64 - expected as f64).abs() / expected as f64;
-        assert!(error < 0.1, "expected about {expected} frames, got {produced}");
+        assert!(
+            error < 0.1,
+            "expected about {expected} frames, got {produced}"
+        );
     }
 }

@@ -1,10 +1,10 @@
 //! moremusic - a terminal music player with a 31-band parametric equalizer.
 #![forbid(unsafe_code)]
 
+mod app;
 mod cli;
 mod ipc;
 mod session;
-mod app;
 mod stream_cache;
 mod term;
 
@@ -73,7 +73,11 @@ fn run() -> anyhow::Result<ExitCode> {
     if cli.list_devices {
         let default = mm_audio::device::default_device_name();
         for device in mm_audio::device::list_output_devices() {
-            let mark = if Some(&device.name) == default.as_ref() { "*" } else { " " };
+            let mark = if Some(&device.name) == default.as_ref() {
+                "*"
+            } else {
+                " "
+            };
             println!("{mark} {}", device.name);
         }
         return Ok(ExitCode::SUCCESS);
@@ -83,7 +87,128 @@ fn run() -> anyhow::Result<ExitCode> {
         return scan_only(&paths, &config, &cli);
     }
 
+    if cli.capture {
+        return capture_only(&paths, &config, &cli);
+    }
+
+    if let Some(query) = cli.play_online.clone() {
+        return play_online(&paths, &config, &cli, &query);
+    }
+
     app::run(cli)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn play_online(
+    paths: &AppPaths,
+    config: &Config,
+    cli: &cli::Cli,
+    query: &str,
+) -> anyhow::Result<ExitCode> {
+    use mm_core::{AudioQuality, MusicProvider, PlayerEvent, SearchRequest, Track};
+
+    let provider = mm_provider::kugou(&config.provider);
+    let request = SearchRequest {
+        query: query.to_string(),
+        page: 1,
+        page_size: 5,
+    };
+    let bare_hash = query.len() == 32 && query.chars().all(|c| c.is_ascii_hexdigit());
+    let remote = if bare_hash {
+        mm_core::RemoteTrack {
+            id: query.to_ascii_lowercase(),
+            title: format!("hash {query}"),
+            artist: String::new(),
+            duration_ms: 0,
+            ..Default::default()
+        }
+    } else {
+        let page = provider.search(&request)?;
+        let Some(remote) = page.items.first().cloned() else {
+            eprintln!("no online results for {query}");
+            return Ok(ExitCode::FAILURE);
+        };
+        println!(
+            "found: {} — {} ({} ms, id {})",
+            remote.title, remote.artist, remote.duration_ms, remote.id
+        );
+        remote
+    };
+    let mut stream = None;
+    for quality in [
+        AudioQuality::HiRes,
+        AudioQuality::Lossless,
+        AudioQuality::High,
+        AudioQuality::Standard,
+    ] {
+        match provider.stream(&remote.id, quality) {
+            Ok(info) => {
+                println!(
+                    "stream: requested {quality:?} · delivered {:?} {} kbps {} {}",
+                    info.quality, info.bitrate_kbps, info.format, info.url
+                );
+                stream = Some(info);
+                break;
+            }
+            Err(e) => println!("  {quality:?} unavailable: {e}"),
+        }
+    }
+    let Some(info) = stream else {
+        eprintln!("no playable stream for {}", remote.title);
+        return Ok(ExitCode::FAILURE);
+    };
+
+    let cache = stream_cache::StreamCache::new(paths);
+    let key = format!("{}-probe", remote.id);
+    let file = match cache.fetch(&key, &info) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    println!(
+        "cached: {} ({} bytes)",
+        file.display(),
+        std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0)
+    );
+
+    let eq = session::load_eq(&paths.eq_file()).unwrap_or_default();
+    let (player, events) = mm_audio::spawn(paths.clone(), config.audio.clone(), eq);
+    let mut track = Track::local(file);
+    track.title = remote.title.clone();
+    track.artist = remote.artist.clone();
+    track.duration_ms = remote.duration_ms;
+    player.load(track);
+    player.play();
+
+    let seconds = cli.seconds.unwrap_or(8);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(u64::from(seconds));
+    let mut spectra = 0u32;
+    let mut last_pos = 0u64;
+    let mut peak = 0f32;
+    while std::time::Instant::now() < deadline {
+        match events.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok(PlayerEvent::Position { position_ms, .. }) => last_pos = position_ms,
+            Ok(PlayerEvent::Spectrum(frame)) => {
+                spectra += 1;
+                for value in frame.output.iter() {
+                    peak = peak.max(*value);
+                }
+            }
+            Ok(PlayerEvent::State(state)) => println!("state: {state:?}"),
+            Ok(PlayerEvent::Error(e)) => eprintln!("audio error: {e}"),
+            Ok(PlayerEvent::Warning(w)) => println!("warning: {w}"),
+            Ok(_) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    println!(
+        "played {seconds}s · position {last_pos} ms · {spectra} spectrum frames · spectrum peak {peak:.3} · underruns {}",
+        player.underruns()
+    );
+    player.shutdown();
     Ok(ExitCode::SUCCESS)
 }
 
@@ -121,6 +246,64 @@ fn scan_only(paths: &AppPaths, config: &Config, cli: &cli::Cli) -> anyhow::Resul
     }
     println!("library now holds {} tracks", library.count_tracks()?);
     Ok(ExitCode::SUCCESS)
+}
+
+fn capture_only(paths: &AppPaths, config: &Config, cli: &cli::Cli) -> anyhow::Result<ExitCode> {
+    use mm_core::{PlayerEvent, Track};
+    use std::time::{Duration, Instant};
+
+    let Some(source) = cli.paths.first() else {
+        println!("--capture 需要一个音频文件路径");
+        return Ok(ExitCode::from(2));
+    };
+    let eq = match paths.eq_file().exists() {
+        true => session::load_eq(&paths.eq_file())?,
+        false => mm_core::EqSettings::default(),
+    };
+    let (player, events) = mm_audio::spawn(paths.clone(), config.audio.clone(), eq);
+    player.load(Track::local(source.clone()));
+    player.play();
+    println!("capturing a reference spectrum from {}", source.display());
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut requested = false;
+    let mut saved: Option<mm_core::EqSettings> = None;
+    let mut played = false;
+    while Instant::now() < deadline && saved.is_none() {
+        match events.recv_timeout(Duration::from_millis(100)) {
+            Ok(PlayerEvent::Position { position_ms, .. }) => {
+                if !requested && (position_ms >= 800 || played) {
+                    requested = true;
+                    player.capture_reference();
+                }
+                played = true;
+            }
+            Ok(PlayerEvent::ReferenceCaptured) => {}
+            Ok(PlayerEvent::Eq(settings)) if requested => saved = Some(*settings),
+            Ok(PlayerEvent::Warning(message)) => eprintln!("warning: {message}"),
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    let _ = player.shutdown();
+    match saved {
+        Some(settings) => {
+            session::save_eq(&paths.eq_file(), &settings)?;
+            let profile = settings.reference_profile.as_ref();
+            println!(
+                "captured {} bins at {} Hz (fft {}) -> {}",
+                profile.map(|p| p.frequency_data.len()).unwrap_or(0),
+                profile.map(|p| p.sample_rate).unwrap_or(0),
+                profile.map(|p| p.fft_size).unwrap_or(0),
+                paths.eq_file().display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            println!("no reference captured (is audio playing? try a longer file)");
+            Ok(ExitCode::from(1))
+        }
+    }
 }
 
 fn selftest(paths: &AppPaths, config: &Config, cli: &cli::Cli) -> anyhow::Result<ExitCode> {

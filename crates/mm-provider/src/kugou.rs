@@ -140,39 +140,32 @@ impl KugouProvider {
         }
     }
 
-    /// Resolve one rendition into a playable stream.
-    fn resolve_stream(
+    /// Signed /v5/url call for one rendition hash.
+    fn request_url(
         &self,
-        id: &TrackId,
-        candidate: &QualityCandidate,
-    ) -> Result<StreamInfo, ProviderError> {
-        let hash = candidate.hash.to_ascii_lowercase();
-        let album_audio_id = if id.album_audio_id.is_empty() {
-            "0".to_string()
-        } else {
-            id.album_audio_id.clone()
-        };
-        let album_id = if id.album_id.is_empty() {
-            "0".to_string()
-        } else {
-            id.album_id.clone()
-        };
-        let key = signing::sign_key(&hash, DEFAULT_MID, 0, APPID);
-        let quality = wire_quality(candidate.quality);
+        hash: &str,
+        album_audio_id: &str,
+        album_id: &str,
+        quality: AudioQuality,
+        free_part: bool,
+    ) -> Result<UrlItem, ProviderError> {
+        let key = signing::sign_key(hash, DEFAULT_MID, 0, APPID);
+        let free = if free_part { "1" } else { "0" };
+        let wire = wire_quality(quality);
         let extra = [
-            ("album_id", album_id.as_str()),
+            ("album_id", album_id),
             ("area_code", "1"),
-            ("hash", hash.as_str()),
+            ("hash", hash),
             ("ssa_flag", "is_fromtrack"),
             ("version", "11430"),
             ("page_id", URL_PAGE_ID),
-            ("quality", quality),
-            ("album_audio_id", album_audio_id.as_str()),
+            ("quality", wire),
+            ("album_audio_id", album_audio_id),
             ("behavior", "play"),
             ("pid", "2"),
             ("cmd", "26"),
             ("pidversion", "3001"),
-            ("IsFreePart", "0"),
+            ("IsFreePart", free),
             ("ppage_id", URL_PPAGE_ID),
             ("cdnBackup", "1"),
             ("module", ""),
@@ -183,7 +176,41 @@ impl KugouProvider {
             .client
             .signed_url(&format!("{HOST_GATEWAY}/v5/url"), &extra, b"");
         let value = self.client.get_json(&url, Some(ROUTER_TRACKER))?;
-        let item: UrlItem = serde_json::from_value(value).map_err(decode_error)?;
+        serde_json::from_value(value).map_err(decode_error)
+    }
+
+    /// Resolve one rendition into a playable stream.
+    fn resolve_stream(
+        &self,
+        id: &TrackId,
+        candidate: &QualityCandidate,
+    ) -> Result<StreamInfo, ProviderError> {
+        let hash = candidate.hash.to_ascii_lowercase();
+        let album_audio_id = if id.album_audio_id.is_empty() {
+            "0"
+        } else {
+            id.album_audio_id.as_str()
+        };
+        let album_id = if id.album_id.is_empty() {
+            "0"
+        } else {
+            id.album_id.as_str()
+        };
+        // A free account often only receives the trial rendition: walk the
+        // request shapes the official client uses until one yields a URL.
+        let attempts = [
+            (album_audio_id, album_id, false),
+            (album_audio_id, album_id, true),
+            ("0", "0", false),
+            ("0", "0", true),
+        ];
+        let mut item = UrlItem::default();
+        for (aaid, aid, free_part) in attempts {
+            item = self.request_url(&hash, aaid, aid, candidate.quality, free_part)?;
+            if item.is_playable() {
+                break;
+            }
+        }
         if !item.is_playable() {
             return Err(url_item_error(&item, candidate.quality));
         }
@@ -206,9 +233,10 @@ impl KugouProvider {
                 "该音质为加密格式 (mgg)，暂无法播放".to_string(),
             ));
         }
+        let quality = actual_quality(&format, bitrate, candidate.quality);
         Ok(StreamInfo {
             url: item.url.to_string(),
-            quality: candidate.quality,
+            quality,
             bitrate_kbps: bitrate,
             format,
             expires_at: item.expires_at(),
@@ -362,9 +390,10 @@ impl MusicProvider for KugouProvider {
         let now = now_secs();
         if let Ok(map) = self.cache.lock()
             && let Some(entry) = map.get(&key)
-                && is_fresh(entry.fetched_at, now, self.cache_secs) {
-                    return Ok(entry.info.clone());
-                }
+            && is_fresh(entry.fetched_at, now, self.cache_secs)
+        {
+            return Ok(entry.info.clone());
+        }
         let track = TrackId::decode(id)
             .ok_or_else(|| ProviderError::Unsupported(format!("无法识别的歌曲 id: {id}")))?;
         let candidates = track.candidates(quality);
@@ -666,6 +695,22 @@ fn url_item_error(item: &UrlItem, want: AudioQuality) -> ProviderError {
     ProviderError::Unsupported(message)
 }
 
+/// Quality actually delivered, which is often lower than the one requested
+/// (free accounts receive the 128 kbps rendition or a trial clip).
+fn actual_quality(format: &str, bitrate_kbps: u32, requested: AudioQuality) -> AudioQuality {
+    match format {
+        "flac" => match bitrate_kbps {
+            0..=999 => AudioQuality::Lossless,
+            _ => AudioQuality::HiRes,
+        },
+        "mp3" | "m4a" | "aac" | "ogg" => match bitrate_kbps {
+            300.. => AudioQuality::High,
+            _ => AudioQuality::Standard,
+        },
+        _ => requested,
+    }
+}
+
 /// Split a chart id of the form rankid|rank_cid.
 fn split_rank_id(id: &str) -> (String, String) {
     match id.split_once('|') {
@@ -928,6 +973,30 @@ mod tests {
         eprintln!(
             "free stream: {} kbps {} {}",
             info.bitrate_kbps, info.format, info.url
+        );
+    }
+
+    #[test]
+    fn delivered_quality_follows_the_container() {
+        assert_eq!(
+            actual_quality("mp3", 128, AudioQuality::HiRes),
+            AudioQuality::Standard
+        );
+        assert_eq!(
+            actual_quality("mp3", 320, AudioQuality::Lossless),
+            AudioQuality::High
+        );
+        assert_eq!(
+            actual_quality("flac", 999, AudioQuality::Standard),
+            AudioQuality::Lossless
+        );
+        assert_eq!(
+            actual_quality("flac", 1500, AudioQuality::Standard),
+            AudioQuality::HiRes
+        );
+        assert_eq!(
+            actual_quality("mgg", 128, AudioQuality::High),
+            AudioQuality::High
         );
     }
 

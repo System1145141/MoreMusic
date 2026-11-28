@@ -38,14 +38,16 @@
 //! sample is actually audible.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use mm_core::command::PlayerCommand;
 use mm_core::config::AudioSettings;
-use mm_core::eq::{EqSettings, EQ_BAND_COUNT, EQ_FREQUENCIES, GAIN_MAX, GAIN_MIN, ReferenceProfile};
+use mm_core::eq::{
+    EQ_BAND_COUNT, EQ_FREQUENCIES, EqSettings, GAIN_MAX, GAIN_MIN, ReferenceProfile,
+};
 use mm_core::error::{MError, Result as MResult};
 use mm_core::event::{PlayerEvent, SpectrumFrame};
 use mm_core::paths::AppPaths;
@@ -55,7 +57,7 @@ use crate::decode::Decoder;
 use crate::device::{self, OutputConfig, OutputStream};
 use crate::dsp::{self, AudioChain, Meters, PassthroughChain, SPECTRUM_BINS};
 use crate::queue::Queue;
-use crate::resample::{Resampler, MAX_SPEED, MIN_SPEED};
+use crate::resample::{MAX_SPEED, MIN_SPEED, Resampler};
 
 /// Stereo frames the ring buffer holds (about 1 s at 96 kHz, 0.5 s at 192 kHz).
 const RING_FRAMES: usize = 96_000;
@@ -83,7 +85,11 @@ const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 /// Returns `(outgoing, incoming)`. The gains satisfy `out² + in² == 1`, so the mix keeps a
 /// constant perceived loudness through the fade. Exposed for tests and for the UI preview.
 pub fn crossfade_gains(t: f32) -> (f32, f32) {
-    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 1.0 };
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let angle = t * std::f32::consts::FRAC_PI_2;
     (angle.cos(), angle.sin())
 }
@@ -264,7 +270,9 @@ impl PlayerHandle {
 
     /// Toggle mute.
     pub fn toggle_mute(&self) -> bool {
-        self.send(PlayerCommand::SetMuted(!self.shared.muted.load(Ordering::Relaxed)))
+        self.send(PlayerCommand::SetMuted(
+            !self.shared.muted.load(Ordering::Relaxed),
+        ))
     }
 
     /// Set the playback rate (0.1..=5.0, changes pitch like the reference app).
@@ -329,7 +337,12 @@ pub fn spawn(
     cfg: AudioSettings,
     eq: EqSettings,
 ) -> (PlayerHandle, Receiver<PlayerEvent>) {
-    spawn_with_chain(paths, cfg, eq, Box::new(PassthroughChain::new(SPECTRUM_BINS)))
+    spawn_with_chain(
+        paths,
+        cfg,
+        eq,
+        Box::new(PassthroughChain::new(SPECTRUM_BINS)),
+    )
 }
 
 /// Start the player with a custom DSP chain.
@@ -617,7 +630,9 @@ impl Player {
         self.emit(PlayerEvent::Track(None));
         self.emit(PlayerEvent::Queue(Vec::new()));
         self.emit(PlayerEvent::Volume(self.settings.volume));
-        self.emit(PlayerEvent::Muted(self.shared.muted.load(Ordering::Relaxed)));
+        self.emit(PlayerEvent::Muted(
+            self.shared.muted.load(Ordering::Relaxed),
+        ));
         self.emit(PlayerEvent::Speed(self.speed));
         self.emit(PlayerEvent::Mode {
             repeat: self.queue.repeat(),
@@ -668,7 +683,8 @@ impl Player {
         }
         // Positions are pushed by pause/seek/stop and by track changes, so an idle player does not
         // need to repeat the same value ten times a second.
-        if self.state == PlaybackState::Playing && self.last_position.elapsed() >= POSITION_INTERVAL {
+        if self.state == PlaybackState::Playing && self.last_position.elapsed() >= POSITION_INTERVAL
+        {
             self.last_position = Instant::now();
             self.emit_position();
         }
@@ -713,9 +729,10 @@ impl Player {
                 return Ok(());
             }
             tracing::warn!("audio callback did not acknowledge a flush in time; dropping the ring");
-            self.shared
-                .flush_ack
-                .store(self.shared.flush_seq.load(Ordering::Relaxed), Ordering::Relaxed);
+            self.shared.flush_ack.store(
+                self.shared.flush_seq.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
         }
         let target = self.target_frames();
         loop {
@@ -740,7 +757,8 @@ impl Player {
             if produced > 0 {
                 // The DSP chain runs here, on the feeder thread, one block ahead of the callback
                 // that pushes the samples to the device.
-                self.chain.process(&mut block[..produced * 2], self.device_rate);
+                self.chain
+                    .process(&mut block[..produced * 2], self.device_rate);
             }
             if produced > 0
                 && let Some(producer) = self.producer.as_mut()
@@ -848,8 +866,7 @@ impl Player {
                     for frame in 0..limit {
                         let t = (done + frame) as f32 / total.max(1) as f32;
                         let (outgoing, incoming) = crossfade_gains(t);
-                        out[frame * 2] =
-                            a[frame * 2] * outgoing + b[frame * 2] * incoming;
+                        out[frame * 2] = a[frame * 2] * outgoing + b[frame * 2] * incoming;
                         out[frame * 2 + 1] =
                             a[frame * 2 + 1] * outgoing + b[frame * 2 + 1] * incoming;
                     }
@@ -1170,9 +1187,7 @@ impl Player {
         } else {
             PlaybackState::Paused
         };
-        if !resume
-            && let Some(out) = &self.out
-        {
+        if !resume && let Some(out) = &self.out {
             out.pause();
         }
         self.emit(PlayerEvent::Track(Some(track)));
@@ -1301,9 +1316,10 @@ impl Player {
                 }
                 self.device = Some(outcome.stream.device_name().to_string());
                 self.device_rate = rate.max(8_000);
-                self.shared
-                    .flush_ack
-                    .store(self.shared.flush_seq.load(Ordering::Relaxed), Ordering::Relaxed);
+                self.shared.flush_ack.store(
+                    self.shared.flush_seq.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
                 // Streams are created stopped. The feeder resumes after preroll so the callback
                 // never runs on an empty ring right after a (re)open.
                 outcome.stream.pause();
@@ -1372,7 +1388,9 @@ impl Player {
         if !was_stopped && self.producer.is_some() {
             let resume = self.state == PlaybackState::Playing;
             if let Err(err) = self.reopen_current(position, resume) {
-                self.emit(PlayerEvent::Warning(format!("切换设备后重新打开音轨失败：{err}")));
+                self.emit(PlayerEvent::Warning(format!(
+                    "切换设备后重新打开音轨失败：{err}"
+                )));
             }
         }
         Ok(())
@@ -1855,7 +1873,9 @@ fn build_callback(
             shared.underruns.fetch_add(1, Ordering::Relaxed);
         }
         if produced > 0 {
-            shared.frames_played.fetch_add(produced as u64, Ordering::Relaxed);
+            shared
+                .frames_played
+                .fetch_add(produced as u64, Ordering::Relaxed);
         }
     }
 }

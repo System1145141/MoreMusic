@@ -304,7 +304,12 @@ where
     let mut warnings = Vec::new();
     let mut fallback_error = None;
 
-    if let Some(name) = cfg.device.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+    if let Some(name) = cfg
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
         match find_output_device(name) {
             Some(device) => {
                 let is_default = default_name.as_deref() == Some(device.to_string().as_str());
@@ -390,7 +395,9 @@ fn pick_range(
     ranges: &[SupportedStreamConfigRange],
     rate: u32,
 ) -> Option<SupportedStreamConfigRange> {
-    let prefer_f32 = ranges.iter().any(|r| r.sample_format() == SampleFormat::F32);
+    let prefer_f32 = ranges
+        .iter()
+        .any(|r| r.sample_format() == SampleFormat::F32);
     let pool: Vec<SupportedStreamConfigRange> = ranges
         .iter()
         .filter(|r| !prefer_f32 || r.sample_format() == SampleFormat::F32)

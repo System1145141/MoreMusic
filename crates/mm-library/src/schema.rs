@@ -148,9 +148,10 @@ const MIGRATIONS: &[&str] = &[V1, V2];
 /// Open (creating if needed) the database at `path` and bring it up to date.
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     let conn = Connection::open(path).map_err(db)?;
     configure(&conn)?;
     migrate(&conn)?;

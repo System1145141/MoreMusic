@@ -105,7 +105,11 @@ pub struct SearchRequest {
 impl SearchRequest {
     /// A first page request for `query`.
     pub fn new(query: impl Into<String>) -> Self {
-        Self { query: query.into(), page: 1, page_size: 30 }
+        Self {
+            query: query.into(),
+            page: 1,
+            page_size: 30,
+        }
     }
 }
 

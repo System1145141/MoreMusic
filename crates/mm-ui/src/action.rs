@@ -43,6 +43,20 @@ pub enum Action {
     ExportShareCode,
     /// Decode this `MEQ:2.0:` share code and apply it (the dialog is open).
     ImportShareCode(String),
+    /// Arm the sleep timer for this many minutes, or cancel it with `None`.
+    SetSleepTimer(Option<u32>),
+    /// Toggle "stop after the current queue finishes".
+    ToggleStopAfterQueue,
+    /// Save the current equaliser as a custom preset with this name.
+    SaveCustomPreset(String),
+    /// Apply the custom preset with this id.
+    ApplyCustomPreset(String),
+    /// Delete the custom preset with this id.
+    DeleteCustomPreset(String),
+    /// Rename the focused custom preset (its id is
+    /// [`EqPanel::current_custom_id`](crate::state::EqPanel::current_custom_id))
+    /// to this name.
+    RenameCustomPreset(String),
     /// Nothing to do (a view-only key was handled).
     None,
 }

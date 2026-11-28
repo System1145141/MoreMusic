@@ -30,7 +30,10 @@ impl TermGuard {
         let backend = CrosstermBackend::new(out);
         let terminal = Terminal::new(backend)?;
         install_panic_hook();
-        Ok(Self { terminal, restored: false })
+        Ok(Self {
+            terminal,
+            restored: false,
+        })
     }
 
     /// The underlying ratatui terminal.
@@ -45,7 +48,12 @@ impl TermGuard {
         }
         self.restored = true;
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), Show, LeaveAlternateScreen, DisableMouseCapture);
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            Show,
+            LeaveAlternateScreen,
+            DisableMouseCapture
+        );
         let _ = self.terminal.show_cursor();
     }
 }
@@ -61,7 +69,12 @@ pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), Show, LeaveAlternateScreen, DisableMouseCapture);
+        let _ = execute!(
+            io::stdout(),
+            Show,
+            LeaveAlternateScreen,
+            DisableMouseCapture
+        );
         previous(info);
     }));
 }

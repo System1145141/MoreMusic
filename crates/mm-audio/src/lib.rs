@@ -58,12 +58,12 @@ pub const CRATE: &str = "mm-audio";
 /// Semantic version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub use decode::{to_stereo, Decoder};
+pub use decode::{Decoder, to_stereo};
 pub use device::{
-    default_device_name, find_output_device, list_output_devices, open_output_stream, DeviceInfo,
-    OpenOutcome, OutputConfig, OutputStream,
+    DeviceInfo, OpenOutcome, OutputConfig, OutputStream, default_device_name, find_output_device,
+    list_output_devices, open_output_stream,
 };
 pub use dsp::{AudioChain, Meters, PassthroughChain, SPECTRUM_BINS};
-pub use player::{crossfade_gains, frames_to_ms, spawn, spawn_with_chain, PlayerHandle};
-pub use queue::{shuffle_order, Queue, DEFAULT_SEED};
-pub use resample::{Resampler, MAX_SPEED, MIN_SPEED};
+pub use player::{PlayerHandle, crossfade_gains, frames_to_ms, spawn, spawn_with_chain};
+pub use queue::{DEFAULT_SEED, Queue, shuffle_order};
+pub use resample::{MAX_SPEED, MIN_SPEED, Resampler};

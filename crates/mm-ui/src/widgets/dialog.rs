@@ -39,24 +39,25 @@ pub fn render(frame: &mut Frame, area: Rect, dialog: &DialogState, theme: &Theme
         y += 1;
     }
     if let Some(input) = &dialog.input
-        && y + 1 < inner.bottom() {
-            let field = Rect::new(inner.x, y + 1, inner.width, 1);
-            let label = if input.label.is_empty() {
-                "内容"
-            } else {
-                input.label.as_str()
-            };
-            let mut spans = vec![Span::styled(format!("{label}: "), theme.dim_style())];
-            let body = text::truncate(
-                &input.buffer,
-                usize::from(inner.width.saturating_sub(label.chars().count() as u16 + 3)),
-            );
-            spans.push(Span::styled(
-                body,
-                Style::default().fg(theme.fg).bg(theme.highlight_bg),
-            ));
-            frame.render_widget(Paragraph::new(Line::from(spans)), field);
-        }
+        && y + 1 < inner.bottom()
+    {
+        let field = Rect::new(inner.x, y + 1, inner.width, 1);
+        let label = if input.label.is_empty() {
+            "内容"
+        } else {
+            input.label.as_str()
+        };
+        let mut spans = vec![Span::styled(format!("{label}: "), theme.dim_style())];
+        let body = text::truncate(
+            &input.buffer,
+            usize::from(inner.width.saturating_sub(label.chars().count() as u16 + 3)),
+        );
+        spans.push(Span::styled(
+            body,
+            Style::default().fg(theme.fg).bg(theme.highlight_bg),
+        ));
+        frame.render_widget(Paragraph::new(Line::from(spans)), field);
+    }
     let buttons = dialog.button_count().max(1);
     let mut spans: Vec<Span<'static>> = Vec::new();
     for i in 0..buttons {

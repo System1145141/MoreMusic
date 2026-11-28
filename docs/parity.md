@@ -1,0 +1,126 @@
+# Feature parity: EchoMusic + MoeKoe 31-band EQ plugin
+
+Status legend: **done** = implemented and covered by tests, **partial** = implemented with a
+documented reduction, **out of scope** = intentionally not built (reason given).
+
+## 1. MoeKoe Music "31段均衡器音效插件" v2.1.1
+
+Every row is traceable to a constant table or a test. Full constant provenance lives in
+`fixtures/eq/plugin-constants.json` (dumped from the installed extension) and
+`docs/research/moekoe-31band-eq-spec.md`.
+
+| Plugin feature | MoreMusic | Evidence |
+| --- | --- | --- |
+| 31 ISO bands 20 Hz – 20 kHz | done | `mm_core::EQ_FREQUENCIES`; `plugin_parity::band_frequencies_match_the_plugin` |
+| Per-band gain −6…+6 step 0.5 | done | `GAIN_MIN/MAX/STEP`, `EqPanel::nudge_gain`, `quantise_gain` |
+| Per-band Q 0.1…18 default 1.4 step 0.1 | done | `Q_*`, `quantise_q`, `eq::tests::peaking_band_hits_its_gain_at_center` |
+| Channel modes stereo/left/right/independent | done | `ChannelMode`, `eq::tests::independent_mode_uses_separate_gain_sets`, `left_mode_mutes_the_right_channel` |
+| Mid/side mode | done | `mid_side_encode_decode_is_transparent_when_flat` |
+| Linear phase (4096-tap, rotate 2048, taper, peak compensation) | done | `linear_phase` tests (kernel response, group delay, compensation > 2.0, refused in M/S) |
+| Dynamic EQ (FFT 4096, 30 ms glide, per-band) | done | `dynamic_eq` tests (hop 1/30 s, tau, band isolation) |
+| 12 dB/oct DC filter | done | `DcFilterSettings`, chain stage 1 |
+| TPDF dither + noise shaping, missing block = enabled | done | `dither` tests; `plugin_parity::advanced_defaults_match_the_plugin` |
+| True-peak limiter (4x, Hermite soft clip, ceiling) | done | `dynamics::true_peak_*` tests |
+| Master limiter (soft knee, −3 dB, 8:1) | done | `dynamics::limiter_clamps_hot_signal` |
+| 23 effect sliders with exact formulas | done | `effects::tests::every_effect_maps_at_half_and_full_scale` + per-effect tests |
+| Effects relay quirk (any non-default engages the segment) | done | `effects::defaults_are_inactive_and_engage_as_a_relay` |
+| 35 built-in presets | done | `plugin_parity::every_plugin_preset_is_present_with_identical_gains` |
+| Custom presets (save/apply/rename/delete, duplicate-name error) | done | `presets_store` tests + EQ panel F2–F5 |
+| Share code `MEQ:2.0:<lzbase64>`, 10 optional groups | done | `sharecode` 12 tests, all six Chinese error strings |
+| Spectrum 64 log bars + 31-point gain curve | done | `meter` tests, `widgets/spectrum.rs`, `curve_points` |
+| Reference profile capture (250 frames) / match (30 frames ±2 bins) | done | `PlayerCommand::{CaptureReference,MatchReference}`, `EqSettings::reference_profile` |
+| Plugin disable / EQ bypass | done | `plugin_disabled`, `chain::plugin_disabled_bypasses_the_effects_relay` |
+
+### Documented deviations (all forced by the platform)
+
+1. **Oversampling**: the plugin's WaveShaper 4x tables are replaced by a polyphase half-band
+   up/down sampler; shapers stay analytic. Same transfer curve, different interpolation.
+2. **Reverb wet path**: fixed 1024-frame block delay on the wet signal (WebAudio convolved
+   with a block delay); dry path unaffected.
+3. **Linear-phase taper**: source-exact 40-sample taper (`min(64, floor(4096 * 0.01))`); the
+   prose spec's "64" was wrong.
+4. **Stereo panner**: unity gain at centre (WebAudio), not the mono pan formula in the doc.
+5. **Dither**: a single TPDF generator; the plugin double-scales because it builds two.
+6. **Q mapping**: linear in Q (the plugin passes Q through), no bilinear warping.
+
+## 2. EchoMusic
+
+### 2.1 Transport and audio
+
+| EchoMusic | MoreMusic |
+| --- | --- |
+| Play/pause/seek/next/prev, volume, mute | done — `PlayerCommand` + `mm-audio` queue |
+| Speed 0.1–5.0x | done — `Resampler` pitch-following speed |
+| Repeat off/all/one, shuffle | done — `RepeatMode`, seeded Fisher–Yates |
+| Gapless + crossfade | done — preload next decoder, equal-power crossfade |
+| Fade on pause/resume | partial — short fade only on pause/stop (no per-mode fade settings) |
+| ReplayGain-style normalisation | done — `SetNormalization` + `normalization_gain` |
+| Output device selection | done — cpal enumeration, `--list-devices`, settings row |
+| Exclusive/WASAPI mode | partial — cpal 0.18 exposes no exclusive flag; setting is accepted and warns |
+| Sleep timer, stop after queue | done — `SetSleepTimer`, `stop_after_queue`, `sleep_stop_after_current` |
+| Resume last session/queue | done — `SessionState` + `--no-restore` |
+
+### 2.2 Library and metadata
+
+| EchoMusic | MoreMusic |
+| --- | --- |
+| Online-only library | local library **plus** online (superset) |
+| Playlists CRUD | done — SQLite, reorder, move |
+| Favorites, play history (cap 1000), ratings | done — `favorites`, `history`, `set_rating`, tabs 收藏/历史 |
+| Album/artist grouping | done — library tabs and online detail views |
+| Cover art cache, embedded lyrics | done — JPEG q85 cache keyed by album+artist, `index_embedded_lyrics` |
+| Scan with progress, incremental rescan, folder watch | done — `--scan`, scan screen, `notify` watcher |
+| Backup/restore settings + database | done — `--export-eq`/`--import-eq`, `LibraryAction::{ExportBackup,ImportBackup}` |
+| Tag editing | out of scope — `write_tags` is stored but no editor UI |
+
+### 2.3 Online (Kugou, same backend as EchoMusic)
+
+| EchoMusic | MoreMusic |
+| --- | --- |
+| Song search with paging | done — `/v2/search/song` |
+| Playback URL resolution, quality tiers | done — `/v5/url` candidate walk, 128/320/flac/hires |
+| Album / playlist / rank browsing | done — online screen with detail views |
+| Lyrics LRC + KRC word timing, translation, 简繁 | done — `mm-lyrics`, offset, karaoke highlight |
+| Login (phone/QR/QQ/WeChat) | partial — cookie/token setting only, no interactive login flow |
+| Personal FM, 一起听, 云盘, 已购, 评论, MV, 识曲 | out of scope — social/account surfaces, not core playback |
+| DLNA/AirPlay casting | out of scope — desktop cast stack |
+
+### 2.4 Presentation
+
+| EchoMusic | MoreMusic |
+| --- | --- |
+| Themes (default/light/…, theme centre) | done — 4 themes + `SwitchTheme` (no marketplace) |
+| Desktop/taskbar/mini lyrics | out of scope — TUI has an inline lyrics screen |
+| AMLL word-by-word mode | done — karaoke highlight on the lyrics screen |
+| Global shortcuts | done — configurable keymap (`keys` table, settings section) |
+| SMTC / media keys | out of scope for the TUI milestone |
+| Plugin market / plugin runtime | out of scope — no Electron plugin host |
+| Spectrum visualiser | done — 64 bars from the DSP post-EQ tap |
+
+## 3. Verification gates
+
+`scripts/check.sh` runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
+and `cargo test --workspace` (362 tests at the M2 gate, including 5 plugin-parity tests,
+101 DSP tests and 86 UI tests).
+
+## Online playback: quality tiers and trial clip
+
+EchoMusic asks `/v5/url` with album ids and `IsFreePart: 0`, and falls back to `song_url_auth`
+(`/tracker/v5/url`) or `/v6/priv_url` for member renditions. MoreMusic has no login flow, so it
+walks the request shapes a signed-out client can use:
+
+1. `album_audio_id` + `album_id`, `IsFreePart=0` (the normal rendition)
+2. the same ids with `IsFreePart=1` (the trial rendition)
+3. ids zeroed, `IsFreePart=0`
+4. ids zeroed, `IsFreePart=1`
+
+The first response with `status=1` and a URL wins. Two consequences are surfaced in the UI:
+
+- `StreamInfo.quality` is derived from the *delivered* container and bitrate
+  (`actual_quality()`), so a Hi-Res request that returns a 128 kbps MP3 reports `Standard`.
+- When the decoded stream is more than 5 s shorter than the track's advertised duration, the app
+  toasts `试听片段（N 秒）· 完整版需要会员` once per track.
+
+Verified end-to-end with `moremusic --play-online 晴天 --seconds 5`
+(delivered Standard 128 kbps MP3, 960 116-byte trial clip, 0 underruns, spectrum peak 0.86) and
+`--play-online b529ac4852b0262f39e2a3332e3be436` (full 128 kbps rendition, 4 083 257 bytes).

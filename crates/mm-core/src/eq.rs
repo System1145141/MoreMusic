@@ -227,7 +227,13 @@ pub struct DynamicEqSettings {
 
 impl Default for DynamicEqSettings {
     fn default() -> Self {
-        Self { enabled: false, threshold: -30.0, ratio: 6.0, attack: 0.02, release: 0.15 }
+        Self {
+            enabled: false,
+            threshold: -30.0,
+            ratio: 6.0,
+            attack: 0.02,
+            release: 0.15,
+        }
     }
 }
 
@@ -244,7 +250,11 @@ pub struct DcFilterSettings {
 
 impl Default for DcFilterSettings {
     fn default() -> Self {
-        Self { enabled: true, cutoff_freq: 20.0, q: 0.707 }
+        Self {
+            enabled: true,
+            cutoff_freq: 20.0,
+            q: 0.707,
+        }
     }
 }
 
@@ -259,7 +269,11 @@ pub struct DitherSettings {
 
 impl Default for DitherSettings {
     fn default() -> Self {
-        Self { enabled: false, target_bits: 16, noise_shaping: true }
+        Self {
+            enabled: false,
+            target_bits: 16,
+            noise_shaping: true,
+        }
     }
 }
 
@@ -280,7 +294,13 @@ pub struct TruePeakSettings {
 
 impl Default for TruePeakSettings {
     fn default() -> Self {
-        Self { enabled: true, threshold: -1.0, ceiling: -0.5, release: 0.1, oversample: 4 }
+        Self {
+            enabled: true,
+            threshold: -1.0,
+            ceiling: -0.5,
+            release: 0.1,
+            oversample: 4,
+        }
     }
 }
 
@@ -297,7 +317,6 @@ pub struct ReferenceProfile {
     #[serde(default)]
     pub frame_count: u32,
 }
-
 
 /// Complete equalizer state — the 24 keys of `DEFAULT_SETTINGS`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -376,7 +395,10 @@ impl EqSettings {
     pub fn dither(&self) -> DitherSettings {
         match &self.dither {
             Some(d) => d.clone(),
-            None => DitherSettings { enabled: true, ..DitherSettings::default() },
+            None => DitherSettings {
+                enabled: true,
+                ..DitherSettings::default()
+            },
         }
     }
 
@@ -413,7 +435,11 @@ impl EqSettings {
         for g in self.gains.iter_mut() {
             *g = quantise_gain(*g);
         }
-        for g in self.left_gains.iter_mut().chain(self.right_gains.iter_mut()) {
+        for g in self
+            .left_gains
+            .iter_mut()
+            .chain(self.right_gains.iter_mut())
+        {
             *g = quantise_gain(*g);
         }
         for q in self.q_values.iter_mut() {
@@ -423,7 +449,9 @@ impl EqSettings {
 
     /// Apply a factory preset by key, exactly like the plugin's preset buttons.
     pub fn apply_preset(&mut self, key: &str) -> bool {
-        let Some(p) = crate::presets::preset_by_key(key) else { return false };
+        let Some(p) = crate::presets::preset_by_key(key) else {
+            return false;
+        };
         self.gains = p.gains;
         self.q_values = default_qs();
         self.preset = p.key.to_string();
@@ -471,10 +499,24 @@ mod tests {
         let s = EqSettings::default();
         let v = serde_json::to_value(&s).unwrap();
         for key in [
-            "gains", "qValues", "pluginDisabled", "effectsEnabled", "channelMode",
-            "leftGains", "rightGains", "leftQValues", "rightQValues", "dynamicEQ",
-            "midSideEnabled", "midGains", "sideGains", "linearPhaseEnabled",
-            "referenceProfile", "dcFilter", "dither", "truePeakLimiter",
+            "gains",
+            "qValues",
+            "pluginDisabled",
+            "effectsEnabled",
+            "channelMode",
+            "leftGains",
+            "rightGains",
+            "leftQValues",
+            "rightQValues",
+            "dynamicEQ",
+            "midSideEnabled",
+            "midGains",
+            "sideGains",
+            "linearPhaseEnabled",
+            "referenceProfile",
+            "dcFilter",
+            "dither",
+            "truePeakLimiter",
         ] {
             assert!(v.get(key).is_some(), "missing json key {key}");
         }

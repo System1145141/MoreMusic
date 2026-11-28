@@ -52,8 +52,8 @@ pub fn load_eq(file: &Path) -> Result<mm_core::EqSettings, mm_core::MError> {
 
 /// Write EQ settings as plugin-compatible JSON.
 pub fn save_eq(file: &Path, eq: &mm_core::EqSettings) -> Result<(), mm_core::MError> {
-    let text = serde_json::to_string_pretty(eq)
-        .map_err(|e| mm_core::MError::Config(e.to_string()))?;
+    let text =
+        serde_json::to_string_pretty(eq).map_err(|e| mm_core::MError::Config(e.to_string()))?;
     mm_core::config::write_atomic(file, text.as_bytes())?;
     Ok(())
 }
@@ -67,7 +67,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::at(dir.path());
         paths.ensure().unwrap();
-        let s = SessionState { queue: vec![1, 2, 3], index: 1, position_ms: 4200, ..Default::default() };
+        let s = SessionState {
+            queue: vec![1, 2, 3],
+            index: 1,
+            position_ms: 4200,
+            ..Default::default()
+        };
         save(&paths, &s).unwrap();
         let back = load(&paths);
         assert_eq!(back.queue, vec![1, 2, 3]);

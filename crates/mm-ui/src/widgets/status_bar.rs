@@ -94,13 +94,23 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         ),
         Span::styled(format!("│ {} │ {} ", eq, device), theme.dim_style()),
     ];
+    if let Some(sleep) = state.sleep_label() {
+        info.push(Span::styled(
+            format!("│ {sleep} "),
+            Style::default().fg(theme.warning),
+        ));
+    }
+    if state.config.playback.stop_after_queue {
+        info.push(Span::styled("│ 队列结束即停 ", theme.dim_style()));
+    }
     if let Some(scan) = &state.scan
-        && scan.is_busy() {
-            info.push(Span::styled(
-                format!("│ 扫描 {}% ", scan.percent()),
-                Style::default().fg(theme.warning),
-            ));
-        }
+        && scan.is_busy()
+    {
+        info.push(Span::styled(
+            format!("│ 扫描 {}% ", scan.percent()),
+            Style::default().fg(theme.warning),
+        ));
+    }
     if state.provider_name.is_empty() {
         info.push(Span::styled("│ 离线 ", theme.dim_style()));
     } else {
@@ -187,5 +197,37 @@ mod tests {
         assert!(text.contains("42%"));
         assert!(text.contains("扬声器"));
         assert!(text.contains("EQ开") || text.contains("EQ关"));
+    }
+
+    #[test]
+    fn status_bar_shows_sleep_timer_and_stop_after_queue() {
+        let mut app = AppState::demo();
+        app.sleep_deadline_ms = Some(crate::state::now_ms() + 120_000);
+        app.set_stop_after_queue(true);
+        let (width, height) = (200u16, 2u16);
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..height)
+            .map(|y| {
+                (0..width)
+                    .filter_map(|x| {
+                        buffer
+                            .cell((x, y))
+                            .and_then(|c| c.symbol().chars().next())
+                            .filter(|ch| *ch != ' ')
+                            .map(|ch| ch.to_string())
+                    })
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(text.contains("睡眠2m"), "missing sleep timer: {text}");
+        assert!(
+            text.contains("队列结束即停"),
+            "missing stop-after-queue: {text}"
+        );
     }
 }

@@ -107,11 +107,12 @@ pub fn render(
     }
     if let Some(state) = cover.as_mut()
         && let Some(picker) = picker
-            && let Some(protocol) = state.ensure(picker, area) {
-                let image = Image::new(protocol).allow_clipping(true);
-                frame.render_widget(image, area);
-                return;
-            }
+        && let Some(protocol) = state.ensure(picker, area)
+    {
+        let image = Image::new(protocol).allow_clipping(true);
+        frame.render_widget(image, area);
+        return;
+    }
     placeholder(frame, area, theme, title, cover.is_some());
 }
 

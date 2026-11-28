@@ -4,7 +4,7 @@ A terminal (TUI) music player in Rust, built to cover most of **EchoMusic**'s fe
 reproduce the **MoeKoe 31-band equalizer plugin** exactly - all 31 bands, all 23 effects, all 35
 presets, the share-code format and the plugin's quirks.
 
-![status](https://img.shields.io/badge/status-M0%20complete%20%C2%B7%20M1--M5%20in%20progress-blue)
+![status](https://img.shields.io/badge/status-M0--M5%20complete-brightgreen) ![tests](https://img.shields.io/badge/tests-362%20passing-brightgreen)
 
 ## What it does
 
@@ -27,8 +27,31 @@ cargo build --release -p mm-app
 ./target/release/moremusic.exe D:\Music   # open a folder / files
 ```
 
-Requires Rust 1.90+. Windows 10/11 is the primary target (SMTC integration); Linux/macOS build from
-the same sources without the media-session feature.
+Requires Rust 1.90+. Windows 10/11 is the primary target; Linux/macOS build from the same sources.
+
+### Command line
+
+| Flag | Effect |
+| --- | --- |
+| `--scan [DIR...]` | index the given folders (or `library.roots`) and exit |
+| `--play-online <QUERY or HASH>` | search Kugou, resolve + download the first hit, play it headlessly, report underruns |
+| `--seconds N` | how long `--play-online` plays (default 8) |
+| `--capture [FILE]` | capture a 64-bin reference spectrum while a track plays |
+| `--export-eq / --import-eq FILE` | read/write the plugin's 24-key EQ JSON |
+| `--list-devices` | list output devices (`*` marks the default) |
+| `--selftest` | print version, config dir, preset/band/effect counts |
+| `--config-dir DIR`, `--theme NAME`, `--device NAME`, `--no-restore`, `--log-level L` | overrides |
+
+`scripts/smoke.sh` / `scripts/smoke.ps1` run the headless end-to-end check in an isolated
+`MOREMUSIC_HOME`; `scripts/check.sh` runs fmt + clippy `-D warnings` + the full test suite.
+
+### Online playback and account tiers
+
+Kugou resolves URLs per account tier. With no login the client receives the 128 kbit/s rendition and,
+for member-only tracks, a ~60 s trial rendition - the request walks the same four shapes the official
+client uses (`/v5/url` with album ids, with `IsFreePart=1`, and both again with bare ids) until one
+returns a URL. The player reports the *delivered* quality rather than the requested one, and shows
+`试听片段（N 秒）· 完整版需要会员` when the stream is shorter than the track.
 
 ## Keys
 

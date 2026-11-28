@@ -144,9 +144,10 @@ pub fn parse_krc(text: &str) -> Lyrics {
         let mut parts: Vec<&str> = Vec::new();
         for group in &translation_groups {
             if let Some(value) = group.get(index)
-                && !value.trim().is_empty() {
-                    parts.push(value.trim());
-                }
+                && !value.trim().is_empty()
+            {
+                parts.push(value.trim());
+            }
         }
         if !parts.is_empty() {
             line.translation = Some(parts.join(" / "));
@@ -178,25 +179,26 @@ fn split_segments(rest: &str, line_start: u64) -> (String, Vec<LyricWord>) {
     let mut pos = 0usize;
     while pos < rest.len() {
         if bytes[pos] == b'<'
-            && let Some(close) = rest[pos..].find('>') {
-                let inner = &rest[pos + 1..pos + close];
-                if let Some((offset, duration)) = parse_segment(inner) {
-                    let body_start = pos + close + 1;
-                    let body_end = rest[body_start..]
-                        .find('<')
-                        .map(|i| body_start + i)
-                        .unwrap_or(rest.len());
-                    let word_text = rest.get(body_start..body_end).unwrap_or("").to_string();
-                    text.push_str(&word_text);
-                    words.push(LyricWord {
-                        start_ms: line_start.saturating_add(offset),
-                        end_ms: line_start.saturating_add(offset).saturating_add(duration),
-                        text: word_text,
-                    });
-                    pos = body_end;
-                    continue;
-                }
+            && let Some(close) = rest[pos..].find('>')
+        {
+            let inner = &rest[pos + 1..pos + close];
+            if let Some((offset, duration)) = parse_segment(inner) {
+                let body_start = pos + close + 1;
+                let body_end = rest[body_start..]
+                    .find('<')
+                    .map(|i| body_start + i)
+                    .unwrap_or(rest.len());
+                let word_text = rest.get(body_start..body_end).unwrap_or("").to_string();
+                text.push_str(&word_text);
+                words.push(LyricWord {
+                    start_ms: line_start.saturating_add(offset),
+                    end_ms: line_start.saturating_add(offset).saturating_add(duration),
+                    text: word_text,
+                });
+                pos = body_end;
+                continue;
             }
+        }
         let ch_len = rest[pos..].chars().next().map(char::len_utf8).unwrap_or(1);
         if let Some(chunk) = rest.get(pos..pos + ch_len) {
             text.push_str(chunk);

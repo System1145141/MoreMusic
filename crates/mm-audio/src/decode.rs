@@ -18,13 +18,13 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use mm_core::{MError, Result as MResult, Track};
-use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::CodecParameters;
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::formats::probe::Hint;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 
 /// Sample rate assumed when neither the container nor the first decoded packet declares one.
@@ -122,10 +122,9 @@ impl Decoder {
     /// Open the local file behind `track` and fill in whatever the container does not provide
     /// (duration, sample rate, channel count) from the library row.
     pub fn open_track(track: &Track) -> MResult<Self> {
-        let path = track
-            .path
-            .as_deref()
-            .ok_or_else(|| MError::Unsupported(format!("track {} has no local file", track.title)))?;
+        let path = track.path.as_deref().ok_or_else(|| {
+            MError::Unsupported(format!("track {} has no local file", track.title))
+        })?;
         let mut decoder = Self::open(path)?;
         if decoder.duration_ms == 0 {
             decoder.duration_ms = track.duration_ms;
@@ -145,9 +144,8 @@ impl Decoder {
 
     /// The actual probing work. `extension` is only a hint; `None` forces content detection.
     fn probe(path: &Path, extension: Option<&str>) -> MResult<Self> {
-        let file = File::open(path).map_err(|err| {
-            MError::Decode(format!("cannot open {}: {err}", path.display()))
-        })?;
+        let file = File::open(path)
+            .map_err(|err| MError::Decode(format!("cannot open {}: {err}", path.display())))?;
         let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
         let mut hint = Hint::new();
         if let Some(ext) = extension {
@@ -179,7 +177,13 @@ impl Decoder {
                     )));
                 }
             };
-            (track.id, params, track.time_base, track.duration, track.num_frames)
+            (
+                track.id,
+                params,
+                track.time_base,
+                track.duration,
+                track.num_frames,
+            )
         };
 
         let decoder = symphonia::default::get_codecs()
@@ -187,7 +191,10 @@ impl Decoder {
             .map_err(|err| Self::decode_error(path, &err))?;
 
         let declared_rate = params.sample_rate.unwrap_or(0);
-        let channels = params.channels.map(|channels| channels.count()).unwrap_or(0);
+        let channels = params
+            .channels
+            .map(|channels| channels.count())
+            .unwrap_or(0);
         let format = reader.format_info().short_name.to_string();
 
         let mut decoder = Self {
@@ -220,22 +227,16 @@ impl Decoder {
             decoder.channels = 2;
         }
 
-        decoder.duration_ms = Self::resolve_duration(
-            decoder.time_base,
-            duration,
-            num_frames,
-            decoder.sample_rate,
-        );
+        decoder.duration_ms =
+            Self::resolve_duration(decoder.time_base, duration, num_frames, decoder.sample_rate);
         Ok(decoder)
     }
 
     fn decode_error(path: &Path, err: &SymphoniaError) -> MError {
         match err {
-            SymphoniaError::Unsupported(feature) => MError::Unsupported(format!(
-                "{}: unsupported {}",
-                path.display(),
-                feature
-            )),
+            SymphoniaError::Unsupported(feature) => {
+                MError::Unsupported(format!("{}: unsupported {}", path.display(), feature))
+            }
             other => MError::Decode(format!("{}: {other}", path.display())),
         }
     }
@@ -449,8 +450,7 @@ impl Decoder {
             decoded.copy_to_vec_interleaved::<f32>(&mut self.scratch);
             let appended = to_stereo(&self.scratch, channels, out);
             if self.sample_rate > 0 {
-                self.position_ms +=
-                    appended as f64 * 1_000.0 / f64::from(self.sample_rate.max(1));
+                self.position_ms += appended as f64 * 1_000.0 / f64::from(self.sample_rate.max(1));
             }
             return Ok(appended);
         }
@@ -515,7 +515,10 @@ mod tests {
             }
             frames += decoded;
             out.extend_from_slice(&block);
-            assert!(frames < 44_100 * 4, "decoder did not stop at the end of file");
+            assert!(
+                frames < 44_100 * 4,
+                "decoder did not stop at the end of file"
+            );
         }
         assert!(frames > 40_000, "expected about 44100 frames, got {frames}");
         assert_eq!(out.len(), frames * 2, "output must be stereo interleaved");
@@ -557,7 +560,9 @@ mod tests {
 
         out.clear();
         // 5.1: front-left, front-right, centre, lfe, back-left, back-right
-        let surround = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
+        let surround = [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ];
         assert_eq!(to_stereo(&surround, 6, &mut out), 2);
         assert_eq!(out, vec![1.0, 2.0, 7.0, 8.0]);
 

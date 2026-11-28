@@ -46,7 +46,10 @@ pub struct IpcReply {
 
 impl IpcReply {
     fn err(message: impl Into<String>) -> Self {
-        Self { ok: false, message: message.into() }
+        Self {
+            ok: false,
+            message: message.into(),
+        }
     }
 }
 
@@ -86,18 +89,30 @@ impl IpcServer {
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let disc = serde_json::to_vec(&Discovery { port: addr.port(), token: token.clone() })
-            .map_err(std::io::Error::other)?;
+        let disc = serde_json::to_vec(&Discovery {
+            port: addr.port(),
+            token: token.clone(),
+        })
+        .map_err(std::io::Error::other)?;
         mm_core::config::write_atomic(&file, &disc)?;
 
         let expect = token.clone();
-        std::thread::Builder::new().name("ipc".into()).spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let _ = handle_client(stream, &expect, &tx);
-            }
-        })?;
+        std::thread::Builder::new()
+            .name("ipc".into())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let _ = handle_client(stream, &expect, &tx);
+                }
+            })?;
 
-        Ok((Self { addr, token, paths: paths.clone() }, rx))
+        Ok((
+            Self {
+                addr,
+                token,
+                paths: paths.clone(),
+            },
+            rx,
+        ))
     }
 
     /// Address the server listens on.
@@ -159,7 +174,13 @@ fn handle_client(
         _ => "ok",
     };
     let _ = tx.try_send(req);
-    reply(stream, &IpcReply { ok: true, message: message.to_string() })
+    reply(
+        stream,
+        &IpcReply {
+            ok: true,
+            message: message.to_string(),
+        },
+    )
 }
 
 fn reply(mut stream: TcpStream, r: &IpcReply) -> std::io::Result<()> {
@@ -228,7 +249,10 @@ mod tests {
     fn forwards_enqueue_request() {
         let (_dir, paths) = temp_paths();
         let (server, rx) = IpcServer::start(&paths).unwrap();
-        let req = IpcRequest::Enqueue { paths: vec![PathBuf::from("a.flac")], play: true };
+        let req = IpcRequest::Enqueue {
+            paths: vec![PathBuf::from("a.flac")],
+            play: true,
+        };
         assert!(server.request(&req).unwrap().ok);
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), req);
     }
@@ -237,8 +261,16 @@ mod tests {
     fn client_roundtrip_and_cleanup() {
         let (_dir, paths) = temp_paths();
         let (server, rx) = IpcServer::start(&paths).unwrap();
-        assert!(try_send(&paths, &IpcRequest::PlayPause).unwrap().unwrap().ok);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), IpcRequest::PlayPause);
+        assert!(
+            try_send(&paths, &IpcRequest::PlayPause)
+                .unwrap()
+                .unwrap()
+                .ok
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            IpcRequest::PlayPause
+        );
         drop(server);
         assert!(try_send(&paths, &IpcRequest::PlayPause).unwrap().is_none());
     }
@@ -247,6 +279,10 @@ mod tests {
     fn bad_token_is_rejected() {
         let (_dir, paths) = temp_paths();
         let (server, _rx) = IpcServer::start(&paths).unwrap();
-        assert!(!exchange(server.addr(), "deadbeef", &IpcRequest::Status).unwrap().ok);
+        assert!(
+            !exchange(server.addr(), "deadbeef", &IpcRequest::Status)
+                .unwrap()
+                .ok
+        );
     }
 }

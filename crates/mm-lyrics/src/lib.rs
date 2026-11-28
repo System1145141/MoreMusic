@@ -78,10 +78,11 @@ pub fn to_plain_text(lyrics: &Lyrics) -> String {
         }
         out.push_str(&line.text);
         if let Some(translation) = line.translation.as_deref()
-            && !translation.is_empty() {
-                out.push_str("  ");
-                out.push_str(translation);
-            }
+            && !translation.is_empty()
+        {
+            out.push_str("  ");
+            out.push_str(translation);
+        }
     }
     out
 }

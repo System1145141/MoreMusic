@@ -330,9 +330,10 @@ pub fn map_http_status(status: u16, body: &str) -> ProviderError {
         return ProviderError::Auth(format!("HTTP {status}"));
     }
     if let Ok(value) = serde_json::from_str::<Value>(body)
-        && let Some(err) = map_api_error(&value) {
-            return err;
-        }
+        && let Some(err) = map_api_error(&value)
+    {
+        return err;
+    }
     ProviderError::Api {
         code: i64::from(status),
         message: body.chars().take(200).collect(),
@@ -345,11 +346,12 @@ pub fn map_http_status(status: u16, body: &str) -> ProviderError {
 /// errcode and msg verbatim so the UI can show the original wording.
 pub fn map_api_error(value: &Value) -> Option<ProviderError> {
     if let Some(code) = integer_field(value, &["error_code", "errcode"])
-        && code != 0 {
-            let msg = string_field(value, &["error", "errmsg", "msg", "message"])
-                .unwrap_or_else(|| "未知错误".to_string());
-            return Some(ProviderError::Api { code, message: msg });
-        }
+        && code != 0
+    {
+        let msg = string_field(value, &["error", "errmsg", "msg", "message"])
+            .unwrap_or_else(|| "未知错误".to_string());
+        return Some(ProviderError::Api { code, message: msg });
+    }
     match integer_field(value, &["status"]) {
         Some(1) | Some(200) => None,
         Some(code) => {

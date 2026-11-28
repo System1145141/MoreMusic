@@ -158,9 +158,10 @@ fn put_str_clipped(frame: &mut Frame, x: u16, y: u16, s: &str, width: u16, style
 fn scan_badge(state: &AppState, screen: Screen) -> String {
     if screen == Screen::Library
         && let Some(scan) = &state.scan
-            && scan.is_busy() {
-                return format!(" {}%", scan.percent());
-            }
+        && scan.is_busy()
+    {
+        return format!(" {}%", scan.percent());
+    }
     if screen == Screen::Lyrics && !state.show_translation {
         return String::new();
     }

@@ -1,4 +1,4 @@
-//! Library screen: five tabs with a details pane.
+//! Library screen: seven tabs with a details pane.
 
 use mm_core::Track;
 use ratatui::Frame;
@@ -27,9 +27,55 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     if body.width == 0 || body.height == 0 {
         return;
     }
-    match state.library.tab {
+    let tab = state.library.tab;
+    match tab {
         LibraryTab::Tracks => render_tracks(frame, body, state),
+        LibraryTab::Favorites | LibraryTab::History => render_collection(frame, body, state, tab),
         _ => render_grouped(frame, body, state),
+    }
+}
+
+/// Favourites and history reuse the track table with their own empty hint.
+fn render_collection(frame: &mut Frame, area: Rect, state: &mut AppState, tab: LibraryTab) {
+    let theme = state.theme;
+    let (list_area, detail_area) = if area.width >= 108 {
+        let (left, right) = hsplit_pct(area, 70);
+        (left, Some(right))
+    } else {
+        (area, None)
+    };
+    let (tracks, title, empty) = match tab {
+        LibraryTab::History => (
+            state.library.history.as_slice(),
+            format!("历史 ({})", state.library.history.len()),
+            "还没有播放记录 · 播放过的歌曲会出现在这里",
+        ),
+        _ => (
+            state.library.favorites.as_slice(),
+            format!("收藏 ({})", state.library.favorites.len()),
+            "还没有收藏 · 在曲目上按 f 收藏",
+        ),
+    };
+    let cols = track_list::Columns::for_width(list_area.width);
+    let playing = state.now.track.as_ref().map(|track| track.id.0);
+    let offset = track_list::render_with_empty(
+        frame,
+        list_area,
+        tracks,
+        state.library.selection,
+        state.library.offset,
+        &theme,
+        &cols,
+        mm_core::SortKey::Title,
+        false,
+        playing,
+        &title,
+        true,
+        empty,
+    );
+    state.library.offset = offset;
+    if let Some(detail) = detail_area {
+        render_detail(frame, detail, state);
     }
 }
 
@@ -205,6 +251,8 @@ fn render_grouped(frame: &mut Frame, area: Rect, state: &AppState) {
                 .collect(),
         ),
         LibraryTab::Tracks => ("曲目", Vec::new()),
+        LibraryTab::Favorites => ("收藏", Vec::new()),
+        LibraryTab::History => ("历史", Vec::new()),
     };
     let inner = pane(frame, area, title, true, &theme);
     if inner.width == 0 || inner.height == 0 {
@@ -267,4 +315,75 @@ fn render_grouped(frame: &mut Frame, area: Rect, state: &AppState) {
         );
     }
     frame.render_widget(Paragraph::new(lines), body);
+}
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::field_reassign_with_default)]
+
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn draw(state: &mut AppState, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), state))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                let symbol = buffer[(x, y)].symbol();
+                if symbol != " " {
+                    out.push_str(symbol);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn favorites_tab_lists_favourites_and_empty_hint() {
+        let mut state = AppState::demo();
+        state.library.tab = LibraryTab::Favorites;
+        state.library.favorites = state.library.tracks.iter().take(2).cloned().collect();
+        let first = state.library.favorites[0].title.replace(' ', "");
+        for (width, height) in [(80u16, 24u16), (160, 48)] {
+            let text = draw(&mut state, width, height);
+            assert!(
+                text.contains("收藏"),
+                "missing tab title at {width}x{height}"
+            );
+            assert!(
+                text.contains(&first),
+                "missing favourite {first} at {width}x{height}"
+            );
+        }
+        state.library.favorites.clear();
+        let text = draw(&mut state, 80, 24);
+        assert!(text.contains("还没有收藏"));
+    }
+
+    #[test]
+    fn history_tab_lists_history_and_empty_hint() {
+        let mut state = AppState::demo();
+        state.library.tab = LibraryTab::History;
+        state.library.history = state.library.tracks.iter().rev().take(3).cloned().collect();
+        let first = state.library.history[0].title.replace(' ', "");
+        for (width, height) in [(80u16, 24u16), (160, 48)] {
+            let text = draw(&mut state, width, height);
+            assert!(
+                text.contains("历史"),
+                "missing tab title at {width}x{height}"
+            );
+            assert!(
+                text.contains(&first),
+                "missing history entry {first} at {width}x{height}"
+            );
+        }
+        state.library.history.clear();
+        let text = draw(&mut state, 80, 24);
+        assert!(text.contains("还没有播放记录"));
+    }
 }

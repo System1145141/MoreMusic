@@ -22,14 +22,16 @@ pub use config::{
     SessionState, UiSettings,
 };
 pub use eq::{
-    ChannelMode, DcFilterSettings, DitherSettings, DynamicEqSettings, EQ_BAND_COUNT, EQ_FREQUENCIES,
-    EqSettings, EffectsSettings, TruePeakSettings,
+    ChannelMode, DcFilterSettings, DitherSettings, DynamicEqSettings, EQ_BAND_COUNT,
+    EQ_FREQUENCIES, EffectsSettings, EqSettings, TruePeakSettings,
 };
 pub use error::{MError, Result};
 pub use event::{PlayerEvent, SpectrumFrame};
 pub use lyrics::{LyricLine, LyricWord, Lyrics};
 pub use paths::AppPaths;
-pub use presets::{BUILTIN_PRESETS, EFFECT_CATEGORIES, EFFECT_DEFS, PresetDef};
+pub use presets::{
+    BUILTIN_PRESETS, EFFECT_CATEGORIES, EFFECT_DEFS, PresetDef, effect_by_key, preset_by_key,
+};
 pub use provider::{
     AlbumDetail, AudioQuality, MusicProvider, PlaylistDetail, ProviderAccount, ProviderError,
     RankList, RemoteLyric, RemoteTrack, SearchPage, SearchRequest, StreamInfo,
@@ -47,5 +49,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// All workspace crates, used by `--selftest` to prove linkage.
 pub const WORKSPACE_CRATES: &[&str] = &[
-    "mm-core", "mm-audio", "mm-dsp", "mm-library", "mm-lyrics", "mm-provider", "mm-ui", "mm-app",
+    "mm-core",
+    "mm-audio",
+    "mm-dsp",
+    "mm-library",
+    "mm-lyrics",
+    "mm-provider",
+    "mm-ui",
+    "mm-app",
 ];

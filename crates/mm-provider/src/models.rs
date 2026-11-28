@@ -660,9 +660,10 @@ impl PlaylistSong {
         let mut qualities: Vec<AudioQuality> = Vec::new();
         for good in &self.relate_goods {
             if let Some(quality) = quality_from_level(good.level.get())
-                && !qualities.contains(&quality) {
-                    qualities.push(quality);
-                }
+                && !qualities.contains(&quality)
+            {
+                qualities.push(quality);
+            }
         }
         if qualities.is_empty() && !self.hash.is_empty() {
             qualities.push(AudioQuality::Standard);

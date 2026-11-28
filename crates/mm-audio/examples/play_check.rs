@@ -34,7 +34,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while started.elapsed() < Duration::from_millis(1_500) {
         match events.recv_timeout(Duration::from_millis(100)) {
             Ok(PlayerEvent::State(state)) => println!("state: {state:?}"),
-            Ok(PlayerEvent::Position { position_ms, duration_ms }) => {
+            Ok(PlayerEvent::Position {
+                position_ms,
+                duration_ms,
+            }) => {
                 positions += 1;
                 println!("position: {position_ms} / {duration_ms} ms");
             }

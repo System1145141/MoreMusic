@@ -233,7 +233,11 @@ impl Queue {
         }
         match self.current {
             Some(cur) if cur == index => {
-                self.current = if index < self.tracks.len() { Some(index) } else { None };
+                self.current = if index < self.tracks.len() {
+                    Some(index)
+                } else {
+                    None
+                };
             }
             Some(cur) if cur > index => self.current = Some(cur - 1),
             _ => {}
@@ -385,7 +389,11 @@ mod tests {
         queue.jump(1);
         assert_eq!(queue.next_index(), Some(2));
         queue.jump(2);
-        assert_eq!(queue.next_index(), None, "repeat off must stop after the last entry");
+        assert_eq!(
+            queue.next_index(),
+            None,
+            "repeat off must stop after the last entry"
+        );
     }
 
     #[test]
@@ -417,15 +425,27 @@ mod tests {
         let mut b = queue_of(16);
         a.set_shuffle(true);
         b.set_shuffle(true);
-        assert_eq!(a.order(), b.order(), "same seed must reproduce the same order");
+        assert_eq!(
+            a.order(),
+            b.order(),
+            "same seed must reproduce the same order"
+        );
         let mut seen: Vec<usize> = a.order().to_vec();
         seen.sort_unstable();
-        assert_eq!(seen, (0..16).collect::<Vec<_>>(), "order must be a permutation");
+        assert_eq!(
+            seen,
+            (0..16).collect::<Vec<_>>(),
+            "order must be a permutation"
+        );
 
         let mut c = queue_of(16);
         c.reseed(0xDEAD_BEEF);
         c.set_shuffle(true);
-        assert_ne!(a.order(), c.order(), "a different seed should reorder the queue");
+        assert_ne!(
+            a.order(),
+            c.order(),
+            "a different seed should reorder the queue"
+        );
 
         // next_index walks the shuffle order, wrapping under repeat All.
         a.set_repeat(RepeatMode::All);
@@ -457,7 +477,10 @@ mod tests {
         assert_eq!(removed.map(|t| t.title), Some("Track 1".to_string()));
         assert_eq!(queue.len(), 3);
         assert_eq!(queue.current_index(), Some(1));
-        assert_eq!(queue.current().map(|t| t.title.clone()), Some("Track 2".to_string()));
+        assert_eq!(
+            queue.current().map(|t| t.title.clone()),
+            Some("Track 2".to_string())
+        );
 
         // Removing the last entry leaves nothing to play.
         let mut queue = queue_of(2);
@@ -473,7 +496,10 @@ mod tests {
         queue.jump(1);
         assert!(queue.move_entry(1, 3));
         assert_eq!(queue.current_index(), Some(3));
-        assert_eq!(queue.current().map(|t| t.title.clone()), Some("Track 1".to_string()));
+        assert_eq!(
+            queue.current().map(|t| t.title.clone()),
+            Some("Track 1".to_string())
+        );
         let titles: Vec<String> = queue.tracks().iter().map(|t| t.title.clone()).collect();
         assert_eq!(titles, vec!["Track 0", "Track 2", "Track 3", "Track 1"]);
         assert!(!queue.move_entry(0, 9), "out of range moves are rejected");
@@ -486,13 +512,27 @@ mod tests {
         queue.jump(1);
         queue.insert_at(0, vec![track(99)]);
         assert_eq!(queue.len(), 4);
-        assert_eq!(queue.current_index(), Some(2), "current follows the inserted entries");
-        assert_eq!(queue.current().map(|t| t.title.clone()), Some("Track 1".to_string()));
+        assert_eq!(
+            queue.current_index(),
+            Some(2),
+            "current follows the inserted entries"
+        );
+        assert_eq!(
+            queue.current().map(|t| t.title.clone()),
+            Some("Track 1".to_string())
+        );
         let mut order = queue.order().to_vec();
         order.sort_unstable();
         assert_eq!(order, (0..4).collect::<Vec<_>>());
-        assert_eq!(queue.history(), &[1], "history indices shift with the insert");
+        assert_eq!(
+            queue.history(),
+            &[1],
+            "history indices shift with the insert"
+        );
         assert_eq!(queue.prev_index(), Some(1));
-        assert_eq!(queue.current().map(|t| t.title.clone()), Some("Track 0".to_string()));
+        assert_eq!(
+            queue.current().map(|t| t.title.clone()),
+            Some("Track 0".to_string())
+        );
     }
 }

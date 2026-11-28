@@ -269,6 +269,7 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
         KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
     );
     let tab = matches!(key.code, KeyCode::Tab | KeyCode::BackTab);
+    let fn_key = matches!(key.code, KeyCode::F(2..=5));
     match screen {
         Screen::Library => {
             digit
@@ -283,7 +284,8 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
         }
         Screen::Queue => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 'g' | 'd' | 'c')),
         Screen::Eq => {
-            digit
+            fn_key
+                || digit
                 || tab
                 || esc
                 || enter
@@ -571,6 +573,22 @@ fn confirm_dialog(state: &mut AppState, dialog: crate::state::DialogState) -> Ve
                 ))]
             }
         }
+        DialogKind::SaveCustomPreset => {
+            if input.trim().is_empty() {
+                state.set_toast("预设名称不能为空");
+                vec![Action::None]
+            } else {
+                vec![Action::SaveCustomPreset(input.trim().to_string())]
+            }
+        }
+        DialogKind::RenameCustomPreset => {
+            if input.trim().is_empty() {
+                state.set_toast("预设名称不能为空");
+                vec![Action::None]
+            } else {
+                vec![Action::RenameCustomPreset(input.trim().to_string())]
+            }
+        }
         DialogKind::Error | DialogKind::Info => vec![Action::None],
     }
 }
@@ -639,6 +657,34 @@ fn online_text_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     }
 }
 
+/// Translate a settings edit into the action mm-app executes.
+///
+/// Sleep-timer and stop-after-queue rows have dedicated actions, and the UI
+/// snapshot is updated immediately so the status bar reflects the change
+/// before the next config round-trip.
+fn settings_action(state: &mut AppState, edit: SettingsEdit) -> Action {
+    match &edit {
+        SettingsEdit::Set(SettingsKey::SleepTimerMin, value) => {
+            let minutes = value.trim().parse::<u32>().ok().filter(|m| *m > 0);
+            state.set_sleep_timer(minutes);
+            state.config.playback.sleep_timer_min = minutes.unwrap_or(0);
+            rebuild_settings(state);
+            Action::SetSleepTimer(minutes)
+        }
+        SettingsEdit::Set(SettingsKey::StopAfterQueue, value) => {
+            state.set_stop_after_queue(value == "true");
+            rebuild_settings(state);
+            Action::ToggleStopAfterQueue
+        }
+        _ => Action::Settings(edit),
+    }
+}
+
+fn rebuild_settings(state: &mut AppState) {
+    let config = state.config.clone();
+    state.settings.rebuild(&config, &config.keys);
+}
+
 fn settings_text_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     match key.code {
         KeyCode::Esc => {
@@ -646,7 +692,7 @@ fn settings_text_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             vec![Action::None]
         }
         KeyCode::Enter => match state.settings.commit_edit() {
-            Some(edit) => vec![Action::Settings(edit)],
+            Some(edit) => vec![settings_action(state, edit)],
             None => vec![Action::None],
         },
         _ => {
@@ -795,7 +841,7 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         },
         KeyCode::Char('y') => vec![Action::Library(LibraryAction::ExportBackup)],
         KeyCode::Char('r') => vec![Action::Library(LibraryAction::LoadPlaylists)],
-        KeyCode::Char('1'..='5') => {
+        KeyCode::Char('1'..='7') => {
             if let KeyCode::Char(digit) = key.code
                 && let Some(index) = digit.to_digit(10)
             {
@@ -872,7 +918,7 @@ fn search_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 }
             }
             SearchTab::Online => {
-                let track = state.online.results.get(state.online.selection).cloned();
+                let track = state.search.online.get(state.search.selection).cloned();
                 match track {
                     Some(track) => vec![Action::Provider(ProviderAction::PlayTrack(track))],
                     None => vec![Action::None],
@@ -1022,6 +1068,50 @@ fn eq_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             state.open_dialog(crate::state::DialogState::quit());
             vec![Action::None]
         }
+        KeyCode::F(2) => {
+            let suggested = state
+                .eq
+                .current_custom()
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| "我的预设".to_string());
+            state.eq.message = Some("保存当前均衡器为自定义预设".to_string());
+            state.open_dialog(crate::state::DialogState::save_custom_preset(&suggested));
+            vec![Action::None]
+        }
+        KeyCode::F(3) => match state.eq.current_custom() {
+            Some((id, name)) => {
+                let id = id.clone();
+                let name = name.clone();
+                state.eq.message = Some(format!("已应用自定义预设：{name}"));
+                vec![Action::ApplyCustomPreset(id)]
+            }
+            None => {
+                state.set_toast("还没有自定义预设 · F2 保存当前设置");
+                vec![Action::None]
+            }
+        },
+        KeyCode::F(4) => match state.eq.current_custom() {
+            Some((id, name)) => {
+                let id = id.clone();
+                let name = name.clone();
+                state.eq.message = Some(format!("已删除自定义预设：{name}"));
+                vec![Action::DeleteCustomPreset(id)]
+            }
+            None => {
+                state.set_toast("还没有可删除的自定义预设");
+                vec![Action::None]
+            }
+        },
+        KeyCode::F(5) => match state.eq.current_custom() {
+            Some((_, name)) => {
+                state.open_dialog(crate::state::DialogState::rename_custom_preset(name));
+                vec![Action::None]
+            }
+            None => {
+                state.set_toast("还没有可重命名的自定义预设");
+                vec![Action::None]
+            }
+        },
         _ => match state.eq.tab {
             EqTab::Bands => eq_bands_key(state, key),
             EqTab::Effects => eq_effects_key(state, key),
@@ -1032,6 +1122,14 @@ fn eq_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
 
 fn eq_bands_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     match key.code {
+        KeyCode::Char(',') => {
+            state.eq.move_custom(-1);
+            vec![Action::None]
+        }
+        KeyCode::Char('.') => {
+            state.eq.move_custom(1);
+            vec![Action::None]
+        }
         KeyCode::Char('j') | KeyCode::Right | KeyCode::Char('l') => {
             state.eq.move_band(1);
             vec![Action::None]
@@ -1317,11 +1415,11 @@ fn settings_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             vec![Action::None]
         }
         KeyCode::Char('h') | KeyCode::Left => match state.settings.cycle_value(-1) {
-            Some(edit) => vec![Action::Settings(edit)],
+            Some(edit) => vec![settings_action(state, edit)],
             None => vec![Action::None],
         },
         KeyCode::Char('l') | KeyCode::Right => match state.settings.cycle_value(1) {
-            Some(edit) => vec![Action::Settings(edit)],
+            Some(edit) => vec![settings_action(state, edit)],
             None => vec![Action::None],
         },
         KeyCode::Enter => {
@@ -1335,7 +1433,7 @@ fn settings_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 }
             }
             match state.settings.cycle_value(1) {
-                Some(edit) => vec![Action::Settings(edit)],
+                Some(edit) => vec![settings_action(state, edit)],
                 None => vec![Action::None],
             }
         }
@@ -1687,5 +1785,92 @@ mod tests {
             actions.as_slice(),
             [Action::Library(LibraryAction::ToggleFavorite(found))] if *found == id
         ));
+    }
+
+    fn eq_state_with_custom() -> AppState {
+        let mut state = state();
+        state.navigate(Screen::Eq);
+        state.eq.custom_presets = vec![
+            ("custom:one".to_string(), "我的预设".to_string()),
+            ("custom:two".to_string(), "夜间".to_string()),
+        ];
+        state.eq.custom_index = 0;
+        state
+    }
+
+    #[test]
+    fn f2_opens_save_preset_dialog_and_enter_emits_action() {
+        let keymap = Keymap::default();
+        let mut state = eq_state_with_custom();
+        let actions = handle_key(&mut state, key(KeyCode::F(2)), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        let dialog = state.dialog.as_ref().expect("dialog");
+        assert_eq!(dialog.title, "保存自定义预设");
+        assert_eq!(dialog.focused_button(), "保存");
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::SaveCustomPreset(name)] if name == "我的预设"
+        ));
+        assert!(state.dialog.is_none());
+    }
+
+    #[test]
+    fn f3_applies_the_focused_custom_preset() {
+        let keymap = Keymap::default();
+        let mut state = eq_state_with_custom();
+        state.eq.custom_index = 1;
+        let actions = handle_key(&mut state, key(KeyCode::F(3)), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::ApplyCustomPreset(id)] if id == "custom:two"
+        ));
+        assert!(state.eq.message.as_deref().unwrap_or("").contains("夜间"));
+    }
+
+    #[test]
+    fn f4_deletes_the_focused_custom_preset() {
+        let keymap = Keymap::default();
+        let mut state = eq_state_with_custom();
+        let actions = handle_key(&mut state, key(KeyCode::F(4)), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::DeleteCustomPreset(id)] if id == "custom:one"
+        ));
+    }
+
+    #[test]
+    fn f5_renames_the_focused_custom_preset() {
+        let keymap = Keymap::default();
+        let mut state = eq_state_with_custom();
+        handle_key(&mut state, key(KeyCode::F(5)), &keymap);
+        let dialog = state.dialog.as_ref().expect("dialog");
+        assert_eq!(dialog.title, "重命名自定义预设");
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::RenameCustomPreset(name)] if name == "我的预设"
+        ));
+    }
+
+    #[test]
+    fn custom_preset_cursor_moves_with_comma_and_period() {
+        let keymap = Keymap::default();
+        let mut state = eq_state_with_custom();
+        handle_key(&mut state, key(KeyCode::Char('.')), &keymap);
+        assert_eq!(state.eq.custom_index, 1);
+        handle_key(&mut state, key(KeyCode::Char(',')), &keymap);
+        assert_eq!(state.eq.custom_index, 0);
+    }
+
+    #[test]
+    fn library_favorites_and_history_digits_select_the_tabs() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Library);
+        handle_key(&mut state, key(KeyCode::Char('6')), &keymap);
+        assert_eq!(state.library.tab, LibraryTab::Favorites);
+        handle_key(&mut state, key(KeyCode::Char('7')), &keymap);
+        assert_eq!(state.library.tab, LibraryTab::History);
     }
 }

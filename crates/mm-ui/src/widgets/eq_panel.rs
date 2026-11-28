@@ -125,7 +125,9 @@ pub fn render_bands(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Them
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let header_h = if area.width >= 140 { 1 } else { 2 };
+    let custom_h = 1u16;
+    let hint_h = u16::from(panel.editing_preset.is_some());
+    let header_h = 1 + custom_h + hint_h;
     let info_h = 1;
     let body_h = area.height.saturating_sub(header_h + info_h + AXIS_H);
     if body_h < 3 || area.width < 12 {
@@ -138,8 +140,29 @@ pub fn render_bands(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Them
         );
         return;
     }
-    let preset_area = Rect::new(area.x, area.y, area.width, header_h);
-    render_presets(frame, preset_area, panel, theme);
+    render_presets(
+        frame,
+        Rect::new(area.x, area.y, area.width, 1),
+        panel,
+        theme,
+    );
+    let mut header_y = area.y + 1;
+    render_custom_presets(
+        frame,
+        Rect::new(area.x, header_y, area.width, 1),
+        panel,
+        theme,
+    );
+    header_y += 1;
+    if panel.editing_preset.is_some() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "编辑预设名 · Enter 确认 · Esc 取消",
+                theme.dim_style(),
+            ))),
+            Rect::new(area.x, header_y, area.width, 1),
+        );
+    }
     let slider_top = area.y + header_h;
     let slider_area = Rect::new(area.x, slider_top, area.width, body_h);
     let grid = slider_grid(slider_area);
@@ -263,17 +286,15 @@ pub fn render_bands(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Them
     let gain = panel.band_gain(panel.band);
     let q = panel.band_q(panel.band);
     let label = EqPanel::frequency_label(panel.band);
-    let preset = panel
-        .current_preset()
-        .map(|p| p.name)
-        .or({
-            if panel.settings.preset.is_empty() {
-                None
-            } else {
-                Some(panel.settings.preset.as_str())
-            }
-        })
-        .unwrap_or("自定义");
+    let preset_key = panel.settings.preset.as_str();
+    let preset = if preset_key.is_empty() {
+        "自定义"
+    } else {
+        mm_core::presets::preset_by_key(preset_key)
+            .map(|p| p.name)
+            .or_else(|| panel.custom_name(preset_key))
+            .unwrap_or(preset_key)
+    };
     let mut info = vec![
         Span::styled(
             format!(" {label} "),
@@ -349,15 +370,55 @@ fn render_presets(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Theme)
         Paragraph::new(Line::from(spans)).style(theme.base()),
         Rect::new(area.x, area.y, area.width, 1),
     );
-    if panel.editing_preset.is_some() {
-        let hint = "编辑预设名 · Enter 确认 · Esc 取消";
-        if area.height > 1 {
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(hint, theme.dim_style()))),
-                Rect::new(area.x, area.y + 1, area.width, 1),
-            );
+}
+
+/// Second preset row: user presets stored by mm-app.
+fn render_custom_presets(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Theme) {
+    let max = usize::from(area.width);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    spans.push(Span::styled("自定义 ", theme.dim_style()));
+    let mut used = 7usize;
+    if panel.custom_presets.is_empty() {
+        spans.push(Span::styled(
+            "还没有自定义预设 · F2 保存当前设置",
+            theme.dim_style(),
+        ));
+    } else {
+        for (i, (id, name)) in panel.custom_presets.iter().enumerate() {
+            let chip = format!(" {name} ");
+            let w = text::width(&chip);
+            if used + w + 1 > max {
+                break;
+            }
+            used += w + 1;
+            let current = panel.settings.preset == *id;
+            let cursor = panel.custom_index == i;
+            let style = if current {
+                Style::default()
+                    .fg(theme.highlight_fg)
+                    .bg(theme.highlight_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else if cursor {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::UNDERLINED)
+            } else {
+                theme.dim_style()
+            };
+            spans.push(Span::styled(chip, style));
+            spans.push(Span::raw(" "));
+        }
+        if used + 34 <= max {
+            spans.push(Span::styled(
+                " F2 保存  F3 应用  F4 删除  F5 重命名",
+                theme.dim_style(),
+            ));
         }
     }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(theme.base()),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
 }
 
 /// The 23 effect sliders grouped into four categories.
@@ -703,6 +764,35 @@ mod tests {
         panel.share_buffer = Some("MEQ:2.0:abc".to_string());
         let text = draw(&panel, 120, 30);
         assert!(text.contains("MEQ:2.0:abc"));
+    }
+
+    #[test]
+    fn custom_preset_row_lists_user_presets() {
+        let mut panel = EqPanel::default();
+        panel.custom_presets = vec![
+            ("custom:one".to_string(), "我的预设".to_string()),
+            ("custom:two".to_string(), "夜间".to_string()),
+        ];
+        panel.settings.preset = "custom:one".to_string();
+        panel.custom_index = 1;
+        let text = draw(&panel, 80, 24);
+        assert!(text.contains("自定义"), "custom row missing: {text}");
+        assert!(text.contains("我的预设"));
+        let text = draw(&panel, 160, 40);
+        assert!(text.contains("我的预设"));
+        assert!(text.contains("夜间"));
+        assert!(text.contains("F2保存") || text.contains("F2"));
+        assert!(
+            text.contains("预设我的预设"),
+            "info line should show the custom name: {text}"
+        );
+    }
+
+    #[test]
+    fn empty_custom_row_hints_at_f2() {
+        let panel = EqPanel::default();
+        let text = draw(&panel, 120, 30);
+        assert!(text.contains("还没有自定义预设"));
     }
 
     #[test]

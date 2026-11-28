@@ -225,16 +225,22 @@ pub enum LibraryTab {
     Playlists,
     /// Folder tree.
     Folders,
+    /// Favourite tracks (loaded by mm-app).
+    Favorites,
+    /// Recently played tracks, newest first (loaded by mm-app).
+    History,
 }
 
 impl LibraryTab {
     /// All tabs in display order.
-    pub const ALL: [LibraryTab; 5] = [
+    pub const ALL: [LibraryTab; 7] = [
         LibraryTab::Tracks,
         LibraryTab::Albums,
         LibraryTab::Artists,
         LibraryTab::Playlists,
         LibraryTab::Folders,
+        LibraryTab::Favorites,
+        LibraryTab::History,
     ];
 
     /// Tab title.
@@ -245,6 +251,8 @@ impl LibraryTab {
             LibraryTab::Artists => "艺术家",
             LibraryTab::Playlists => "播放列表",
             LibraryTab::Folders => "文件夹",
+            LibraryTab::Favorites => "收藏",
+            LibraryTab::History => "历史",
         }
     }
 
@@ -317,6 +325,10 @@ pub struct LibraryView {
     pub tab: LibraryTab,
     /// Playlists (loaded by mm-app).
     pub playlists: Vec<Playlist>,
+    /// Favourite tracks for the 收藏 tab (loaded by mm-app).
+    pub favorites: Vec<Track>,
+    /// Recently played tracks for the 历史 tab, newest first (loaded by mm-app).
+    pub history: Vec<Track>,
 }
 
 impl LibraryView {
@@ -347,15 +359,19 @@ impl LibraryView {
             LibraryTab::Artists => self.artists().len(),
             LibraryTab::Playlists => self.playlists.len(),
             LibraryTab::Folders => self.folders().len(),
+            LibraryTab::Favorites => self.favorites.len(),
+            LibraryTab::History => self.history.len(),
         }
     }
 
-    /// The selected track when the Tracks tab is active.
+    /// The selected track on the Tracks, Favorites and History tabs.
     pub fn selected_track(&self) -> Option<&Track> {
-        if self.tab != LibraryTab::Tracks {
-            return None;
+        match self.tab {
+            LibraryTab::Tracks => self.filtered().nth(self.selection),
+            LibraryTab::Favorites => self.favorites.get(self.selection),
+            LibraryTab::History => self.history.get(self.selection),
+            _ => None,
         }
-        self.filtered().nth(self.selection)
     }
 
     /// The selected track in the current tab: album rows resolve to their first
@@ -387,6 +403,7 @@ impl LibraryView {
                 })
             }
             LibraryTab::Playlists => None,
+            LibraryTab::Favorites | LibraryTab::History => self.selected_track(),
         }
     }
 
@@ -1007,6 +1024,10 @@ pub struct EqPanel {
     pub preset_index: usize,
     /// Which channel the sliders edit in Left/Right/Independent modes.
     pub editing_channel: usize,
+    /// User presets as (id, name), in display order (loaded by mm-app).
+    pub custom_presets: Vec<(String, String)>,
+    /// Focused custom-preset chip.
+    pub custom_index: usize,
 }
 
 impl Default for EqPanel {
@@ -1023,6 +1044,8 @@ impl Default for EqPanel {
             message: None,
             preset_index: 0,
             editing_channel: 0,
+            custom_presets: Vec::new(),
+            custom_index: 0,
         }
     }
 }
@@ -1173,6 +1196,34 @@ impl EqPanel {
     /// The preset under the chip cursor.
     pub fn current_preset(&self) -> Option<&'static mm_core::presets::PresetDef> {
         BUILTIN_PRESETS.get(self.preset_index)
+    }
+
+    /// The custom preset under the chip cursor.
+    pub fn current_custom(&self) -> Option<&(String, String)> {
+        self.custom_presets.get(self.custom_index)
+    }
+
+    /// Id of the focused custom preset, when any.
+    pub fn current_custom_id(&self) -> Option<&str> {
+        self.current_custom().map(|(id, _)| id.as_str())
+    }
+
+    /// Name of the custom preset with this id.
+    pub fn custom_name(&self, id: &str) -> Option<&str> {
+        self.custom_presets
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, name)| name.as_str())
+    }
+
+    /// Move the custom-preset cursor (wrapping) without changing the settings.
+    pub fn move_custom(&mut self, delta: i32) {
+        if self.custom_presets.is_empty() {
+            self.custom_index = 0;
+            return;
+        }
+        let len = self.custom_presets.len() as i32;
+        self.custom_index = (self.custom_index as i32 + delta).rem_euclid(len) as usize;
     }
 
     /// Apply a preset by key, returning whether it was found.
@@ -2369,6 +2420,10 @@ pub enum DialogKind {
     ImportBackup,
     /// Create a playlist from a typed name.
     CreatePlaylist,
+    /// Save the current EQ as a custom preset with a typed name.
+    SaveCustomPreset,
+    /// Rename the focused custom preset to a typed name.
+    RenameCustomPreset,
     /// EQ share code import/export.
     ShareCode,
     /// Non-fatal error report.
@@ -2481,6 +2536,32 @@ impl DialogState {
             vec!["取消".to_string(), "导入".to_string()],
         );
         dialog.input = Some(TextEdit::new(None, "备份文件", ""));
+        dialog
+    }
+
+    /// Save-custom-preset dialog with a name field.
+    pub fn save_custom_preset(suggested: &str) -> Self {
+        let mut dialog = Self::new(
+            DialogKind::SaveCustomPreset,
+            "保存自定义预设",
+            "输入预设名称，当前 31 段增益与音效设置会被保存。",
+            vec!["取消".to_string(), "保存".to_string()],
+        );
+        dialog.input = Some(TextEdit::new(None, "预设名称", suggested));
+        dialog.focus = 1;
+        dialog
+    }
+
+    /// Rename-custom-preset dialog with the current name prefilled.
+    pub fn rename_custom_preset(current: &str) -> Self {
+        let mut dialog = Self::new(
+            DialogKind::RenameCustomPreset,
+            "重命名自定义预设",
+            "输入新的预设名称。",
+            vec!["取消".to_string(), "重命名".to_string()],
+        );
+        dialog.input = Some(TextEdit::new(None, "预设名称", current));
+        dialog.focus = 1;
         dialog
     }
 
@@ -2735,6 +2816,8 @@ pub struct AppState {
     pub device: Option<String>,
     /// Short status line.
     pub status: String,
+    /// Unix milliseconds at which the sleep timer fires, when armed.
+    pub sleep_deadline_ms: Option<u64>,
     /// Running scan, when any.
     pub scan: Option<ScanProgress>,
     /// Help overlay visible.
@@ -2858,6 +2941,39 @@ impl AppState {
     pub fn tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
         self.expire_toast();
+    }
+
+    /// Arm the sleep timer for this many minutes, or cancel it with `None`.
+    pub fn set_sleep_timer(&mut self, minutes: Option<u32>) {
+        self.sleep_deadline_ms = minutes
+            .filter(|minutes| *minutes > 0)
+            .map(|minutes| now_ms().saturating_add(u64::from(minutes) * 60_000));
+    }
+
+    /// Cancel any armed sleep timer.
+    pub fn clear_sleep_timer(&mut self) {
+        self.sleep_deadline_ms = None;
+    }
+
+    /// Short label for an armed sleep timer, e.g. `睡眠 14m`.
+    pub fn sleep_label(&self) -> Option<String> {
+        self.sleep_label_at(now_ms())
+    }
+
+    /// Sleep label evaluated at an explicit clock value (tests use this).
+    pub fn sleep_label_at(&self, now: u64) -> Option<String> {
+        let remaining = self.sleep_deadline_ms?.saturating_sub(now);
+        if remaining == 0 {
+            return None;
+        }
+        let minutes = remaining.div_ceil(60_000);
+        Some(format!("睡眠 {minutes}m"))
+    }
+
+    /// Toggle "stop after the current queue finishes" and reflect it in the
+    /// config snapshot the settings screen and status bar read.
+    pub fn set_stop_after_queue(&mut self, enabled: bool) {
+        self.config.playback.stop_after_queue = enabled;
     }
 
     /// Go to a screen, remembering where we came from.
@@ -3228,6 +3344,92 @@ pub fn sample_lyrics() -> Lyrics {
 mod tests {
     #![allow(clippy::field_reassign_with_default)]
     use super::*;
+
+    #[test]
+    fn favorites_and_history_tabs_expose_their_lists() {
+        let tracks = demo_tracks();
+        let mut view = LibraryView::default();
+        view.tracks = tracks.clone();
+        view.favorites = vec![tracks[0].clone()];
+        view.history = vec![tracks[2].clone(), tracks[1].clone()];
+
+        view.tab = LibraryTab::Favorites;
+        assert_eq!(view.visible_len(), 1);
+        assert_eq!(
+            view.selected_track().map(|track| track.title.as_str()),
+            Some("First Love")
+        );
+        assert_eq!(
+            view.selected_track_or_first().map(|track| track.id.0),
+            Some(1)
+        );
+
+        view.tab = LibraryTab::History;
+        assert_eq!(view.visible_len(), 2);
+        view.selection = 1;
+        assert_eq!(
+            view.selected_track().map(|track| track.title.as_str()),
+            Some("夜に駆ける")
+        );
+
+        // Filtering only narrows the Tracks tab.
+        view.filter = "Lemon".to_string();
+        assert_eq!(view.visible_len(), 2);
+        view.tab = LibraryTab::Tracks;
+        assert_eq!(view.visible_len(), 1);
+    }
+
+    #[test]
+    fn custom_preset_cursor_wraps_and_resolves_names() {
+        let mut panel = EqPanel::default();
+        panel.custom_presets = vec![
+            ("custom:one".to_string(), "我的预设".to_string()),
+            ("custom:two".to_string(), "夜间".to_string()),
+        ];
+        assert_eq!(panel.current_custom_id(), Some("custom:one"));
+        panel.move_custom(-1);
+        assert_eq!(panel.current_custom_id(), Some("custom:two"));
+        panel.move_custom(1);
+        assert_eq!(panel.current_custom_id(), Some("custom:one"));
+        assert_eq!(panel.custom_name("custom:two"), Some("夜间"));
+        assert_eq!(panel.custom_name("missing"), None);
+        panel.custom_presets.clear();
+        panel.move_custom(1);
+        assert_eq!(panel.custom_index, 0);
+        assert_eq!(panel.current_custom_id(), None);
+    }
+
+    #[test]
+    fn sleep_timer_label_counts_remaining_minutes() {
+        let mut state = AppState::default();
+        assert_eq!(state.sleep_label_at(1_000), None);
+        state.sleep_deadline_ms = Some(91_000);
+        assert_eq!(
+            state.sleep_label_at(1_000).as_deref(),
+            Some("睡眠 2m"),
+            "90s rounds up to two minutes"
+        );
+        assert_eq!(state.sleep_label_at(31_000).as_deref(), Some("睡眠 1m"));
+        assert_eq!(state.sleep_label_at(91_000), None);
+        state.set_sleep_timer(Some(0));
+        assert_eq!(state.sleep_deadline_ms, None);
+        state.set_sleep_timer(Some(30));
+        let deadline = state.sleep_deadline_ms.expect("armed");
+        assert!(deadline > now_ms() + 29 * 60_000);
+        state.clear_sleep_timer();
+        assert_eq!(state.sleep_deadline_ms, None);
+    }
+
+    #[test]
+    fn stop_after_queue_reflects_into_config() {
+        let mut state = AppState::default();
+        state.set_stop_after_queue(false);
+        assert!(!state.config.playback.stop_after_queue);
+        state.set_stop_after_queue(true);
+        assert!(state.config.playback.stop_after_queue);
+        state.set_stop_after_queue(false);
+        assert!(!state.config.playback.stop_after_queue);
+    }
 
     #[test]
     fn dialog_focus_cycles() {

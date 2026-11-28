@@ -351,9 +351,10 @@ pub fn is_hidden(entry: &walkdir::DirEntry) -> bool {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
         if let Ok(meta) = entry.metadata()
-            && meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 {
-                return true;
-            }
+            && meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+        {
+            return true;
+        }
     }
     false
 }

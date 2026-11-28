@@ -101,9 +101,10 @@ impl Library {
             return Err(MError::Other("播放列表名称不能为空".to_string()));
         }
         if let Some(other) = self.playlist_by_name(name)?
-            && other.id != id {
-                return Err(MError::Other(format!("播放列表「{name}」已存在")));
-            }
+            && other.id != id
+        {
+            return Err(MError::Other(format!("播放列表「{name}」已存在")));
+        }
         let now = time::now_ms();
         let changed = self
             .conn

@@ -24,7 +24,11 @@ impl LyricLine {
     /// Progress through this line, 0.0..=1.0.
     pub fn progress(&self, position_ms: u64) -> f32 {
         if self.end_ms <= self.start_ms {
-            return if position_ms >= self.start_ms { 1.0 } else { 0.0 };
+            return if position_ms >= self.start_ms {
+                1.0
+            } else {
+                0.0
+            };
         }
         let span = (self.end_ms - self.start_ms) as f32;
         (((position_ms as f32) - (self.start_ms as f32)) / span).clamp(0.0, 1.0)

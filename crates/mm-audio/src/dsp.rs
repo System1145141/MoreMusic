@@ -243,7 +243,11 @@ pub fn spectrum_magnitudes(
             re += sample * phase.cos();
             im -= sample * phase.sin();
         }
-        let norm = if normaliser > 0.0 { 2.0 / normaliser } else { 0.0 };
+        let norm = if normaliser > 0.0 {
+            2.0 / normaliser
+        } else {
+            0.0
+        };
         let magnitude = ((re * re + im * im).sqrt() * norm).max(0.0);
         out.push(db_to_unit(magnitude));
     }
@@ -307,9 +311,11 @@ mod tests {
         let sr = 44_100;
         let window = hann_window(ANALYSIS_FRAMES);
         let silence = vec![0.0_f32; ANALYSIS_FRAMES];
-        assert!(spectrum_magnitudes(&silence, &window, 8, sr)
-            .iter()
-            .all(|v| *v == 0.0));
+        assert!(
+            spectrum_magnitudes(&silence, &window, 8, sr)
+                .iter()
+                .all(|v| *v == 0.0)
+        );
 
         let mut chain = PassthroughChain::new(SPECTRUM_BINS);
         let mut buf = sine(440.0, sr, 4_096);

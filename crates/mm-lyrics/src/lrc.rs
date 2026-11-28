@@ -265,14 +265,15 @@ fn split_words(rest: &str) -> (String, Vec<LyricWord>) {
     let mut pos = 0usize;
     while pos < rest.len() {
         if bytes[pos] == b'<'
-            && let Some(close) = rest[pos..].find('>') {
-                let inner = &rest[pos + 1..pos + close];
-                if let Some(ms) = parse_stamp(inner) {
-                    timed.push((ms, String::new()));
-                    pos += close + 1;
-                    continue;
-                }
+            && let Some(close) = rest[pos..].find('>')
+        {
+            let inner = &rest[pos + 1..pos + close];
+            if let Some(ms) = parse_stamp(inner) {
+                timed.push((ms, String::new()));
+                pos += close + 1;
+                continue;
             }
+        }
         let ch_len = rest[pos..].chars().next().map(char::len_utf8).unwrap_or(1);
         let ch = &rest[pos..pos + ch_len];
         if let Some((_, buffer)) = timed.last_mut() {

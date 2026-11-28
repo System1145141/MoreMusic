@@ -263,6 +263,40 @@ pub fn render(
     title: &str,
     focused: bool,
 ) -> usize {
+    render_with_empty(
+        frame,
+        area,
+        tracks,
+        selection,
+        offset,
+        theme,
+        cols,
+        sort,
+        desc,
+        playing_id,
+        title,
+        focused,
+        "暂无曲目 · 按 r 扫描音乐库",
+    )
+}
+
+/// Like [`render`], with a caller supplied empty-state hint.
+#[allow(clippy::too_many_arguments)]
+pub fn render_with_empty(
+    frame: &mut Frame,
+    area: Rect,
+    tracks: &[Track],
+    selection: usize,
+    offset: usize,
+    theme: &Theme,
+    cols: &Columns,
+    sort: SortKey,
+    desc: bool,
+    playing_id: Option<i64>,
+    title: &str,
+    focused: bool,
+    empty: &str,
+) -> usize {
     if area.width == 0 || area.height == 0 {
         return 0;
     }
@@ -281,11 +315,8 @@ pub fn render(
     let visible = inner.bottom().saturating_sub(body_y);
     if tracks.is_empty() {
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "暂无曲目 · 按 r 扫描音乐库",
-                theme.dim_style(),
-            )))
-            .alignment(Alignment::Center),
+            Paragraph::new(Line::from(Span::styled(empty, theme.dim_style())))
+                .alignment(Alignment::Center),
             Rect::new(inner.x, body_y + visible / 2, inner.width, 1),
         );
         return offset;
