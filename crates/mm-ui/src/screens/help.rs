@@ -57,6 +57,18 @@ pub fn groups(bindings: &[(String, String)]) -> Vec<Group> {
             ),
         ],
     });
+    groups.push(Group {
+        title: "界面".to_string(),
+        rows: vec![
+            ("1 - 9 / 0".to_string(), "主页 … 设置 / 帮助".to_string()),
+            ("U".to_string(), "账号（酷狗概念版登录）".to_string()),
+            ("Tab".to_string(), "切换分页 / 搜索范围".to_string()),
+            (
+                "鼠标".to_string(),
+                "点击选择 · 双击播放 · 拖动均衡器 / 进度 · 滚轮滚动".to_string(),
+            ),
+        ],
+    });
     groups
 }
 
