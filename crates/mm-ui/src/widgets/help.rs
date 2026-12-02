@@ -81,13 +81,18 @@ pub fn render(frame: &mut Frame, area: Rect, groups: &[Group], theme: &Theme, ve
     );
 }
 
-/// A small in-place overlay used from any screen.
-pub fn overlay(frame: &mut Frame, area: Rect, groups: &[Group], theme: &Theme, version: &str) {
-    let rect = widgets::modal(
+/// The rectangle occupied by the in-place help overlay.
+pub fn overlay_rect(area: Rect) -> Rect {
+    widgets::modal(
         area,
         area.width.saturating_sub(8),
         area.height.saturating_sub(2),
-    );
+    )
+}
+
+/// A small in-place overlay used from any screen.
+pub fn overlay(frame: &mut Frame, area: Rect, groups: &[Group], theme: &Theme, version: &str) {
+    let rect = overlay_rect(area);
     frame.render_widget(Clear, rect);
     render(frame, rect, groups, theme, version);
 }

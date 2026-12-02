@@ -11,10 +11,12 @@ use std::collections::BTreeMap;
 use mm_core::{PlayerCommand, TrackId};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::action::{Action, LibraryAction, ProviderAction, SettingsEdit, SettingsKey};
+use crate::action::{
+    Action, LibraryAction, LoginAction, ProviderAction, SettingsEdit, SettingsKey,
+};
 use crate::state::{
-    AppState, DialogKind, EqTab, LibraryTab, LibraryView, OnlineTab, Screen, SearchTab,
-    SettingsSection, TextEdit, clamp_index, scroll_window,
+    AccountField, AccountTab, AccountView, AppState, DialogKind, EqTab, LibraryTab, LibraryView,
+    OnlineTab, Screen, SearchTab, SettingsSection, TextEdit, clamp_index, now_ms, scroll_window,
 };
 
 /// Action ids that may be rebound, with their default keys.
@@ -329,6 +331,15 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
                 || arrows
                 || matches!(ch, Some('j' | 'k' | 's' | 'n' | 'r'))
         }
+        Screen::Account => {
+            digit
+                || tab
+                || esc
+                || enter
+                || arrows
+                || matches!(key.code, KeyCode::Backspace)
+                || matches!(ch, Some('j' | 'k' | 'i' | 'r' | 'l' | 'a'))
+        }
         Screen::Search => {
             digit || tab || esc || enter || arrows || matches!(ch, Some('j' | 'k' | 'n' | 'i'))
         }
@@ -357,7 +368,10 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
         }
         return vec![Action::None];
     }
-    let editing = state.search.editing || state.online.editing || state.settings.is_editing();
+    let editing = state.search.editing
+        || state.online.editing
+        || state.settings.is_editing()
+        || (state.screen == Screen::Account && state.account.editing != AccountField::None);
     if !editing
         && !screen_owns(state.screen, &key)
         && let Some(action) = keymap.action_for(&key)
@@ -374,6 +388,9 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
     if state.settings.is_editing() {
         return settings_text_key(state, key);
     }
+    if state.screen == Screen::Account && state.account.editing != AccountField::None {
+        return account_text_key(state, key);
+    }
     let actions = match state.screen {
         Screen::Home => home_key(state, key),
         Screen::Library => library_key(state, key),
@@ -383,6 +400,7 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
         Screen::Lyrics => lyrics_key(state, key),
         Screen::Eq => eq_key(state, key),
         Screen::Online => online_key(state, key),
+        Screen::Account => account_key(state, key),
         Screen::Settings => settings_key(state, key),
         Screen::Help | Screen::Scan => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
@@ -399,6 +417,16 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
         )
     {
         return handle_global_navigation(state, key);
+    }
+    if matches!(actions.as_slice(), [Action::None])
+        && state.screen != Screen::Account
+        && !editing
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('U'))
+    {
+        state.navigate(Screen::Account);
+        return vec![Action::None];
     }
     actions
 }
@@ -1284,6 +1312,242 @@ fn eq_advanced_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     }
 }
 
+fn account_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    match key.code {
+        KeyCode::Tab => {
+            state.account.stop_edit();
+            state.account.tab = state.account.tab.next();
+            state.account_selected = 0;
+            return vec![Action::None];
+        }
+        KeyCode::BackTab => {
+            state.account.stop_edit();
+            state.account.tab = state.account.tab.prev();
+            state.account_selected = 0;
+            return vec![Action::None];
+        }
+        KeyCode::Esc => {
+            if state.account.editing != AccountField::None {
+                state.account.stop_edit();
+            } else {
+                state.back();
+            }
+            return vec![Action::None];
+        }
+        _ => {}
+    }
+
+    match state.account.tab {
+        AccountTab::Qr => account_qr_key(state, key),
+        AccountTab::Phone => account_phone_key(state, key),
+        AccountTab::Info => account_info_key(state, key),
+    }
+}
+
+fn account_qr_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down | KeyCode::Char('k') | KeyCode::Up => {
+            vec![Action::None]
+        }
+        KeyCode::Char('r') => {
+            if state.account.busy {
+                return vec![Action::None];
+            }
+            let expired = matches!(state.account.qr_status, crate::state::QrStatus::Expired);
+            let action = if state.account.qr.is_none() || expired {
+                state.account.qr_status = crate::state::QrStatus::Waiting;
+                LoginAction::StartQr
+            } else {
+                LoginAction::RefreshQr
+            };
+            state.account.busy = true;
+            state.account.message = None;
+            vec![Action::Login(action)]
+        }
+        KeyCode::Char('i') | KeyCode::Enter => {
+            let expired = matches!(state.account.qr_status, crate::state::QrStatus::Expired);
+            let action = if state.account.qr.is_none() || expired {
+                state.account.qr_status = crate::state::QrStatus::Waiting;
+                LoginAction::StartQr
+            } else {
+                LoginAction::RefreshQr
+            };
+            state.account.busy = true;
+            state.account.message = None;
+            vec![Action::Login(action)]
+        }
+        KeyCode::Char('l') => {
+            if state.account.is_logged_in() {
+                vec![Action::Login(LoginAction::Logout)]
+            } else {
+                vec![Action::None]
+            }
+        }
+        _ => vec![Action::None],
+    }
+}
+
+fn account_phone_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    let focus = if state.account_selected == 1 {
+        AccountField::Code
+    } else {
+        AccountField::Mobile
+    };
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            state.account_selected = 1;
+            vec![Action::None]
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            state.account_selected = 0;
+            vec![Action::None]
+        }
+        KeyCode::Char('i') => {
+            state.account.begin_edit(focus);
+            vec![Action::None]
+        }
+        KeyCode::Enter if state.account.editing == AccountField::None => account_submit_code(state),
+        KeyCode::Char('r') => account_send_code(state),
+        KeyCode::Char('l') => {
+            if state.account.is_logged_in() {
+                vec![Action::Login(LoginAction::Logout)]
+            } else {
+                vec![Action::None]
+            }
+        }
+        KeyCode::Char(digit) if digit.is_ascii_digit() => {
+            state.account.begin_edit(focus);
+            account_push_digit(state, digit);
+            vec![Action::None]
+        }
+        _ => vec![Action::None],
+    }
+}
+
+fn account_info_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            state.account_selected = (state.account_selected + 1).min(5);
+            vec![Action::None]
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            state.account_selected = state.account_selected.saturating_sub(1);
+            vec![Action::None]
+        }
+        KeyCode::Char('r') | KeyCode::Enter => {
+            if state.account.is_logged_in() {
+                state.account.busy = true;
+                state.account.message = None;
+                vec![Action::Login(LoginAction::RefreshToken)]
+            } else {
+                vec![Action::None]
+            }
+        }
+        KeyCode::Char('l') => {
+            if state.account.is_logged_in() {
+                vec![Action::Login(LoginAction::Logout)]
+            } else {
+                vec![Action::None]
+            }
+        }
+        _ => vec![Action::None],
+    }
+}
+
+fn account_text_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    match key.code {
+        KeyCode::Char('0'..='9') => {
+            if let KeyCode::Char(digit) = key.code {
+                account_push_digit(state, digit);
+            }
+            vec![Action::None]
+        }
+        KeyCode::Backspace => {
+            match state.account.editing {
+                AccountField::Mobile => {
+                    state.account.mobile.pop();
+                }
+                AccountField::Code => {
+                    state.account.code.pop();
+                }
+                AccountField::None => {}
+            }
+            vec![Action::None]
+        }
+        KeyCode::Esc => {
+            state.account.stop_edit();
+            vec![Action::None]
+        }
+        KeyCode::Tab => {
+            state.account.stop_edit();
+            state.account.tab = state.account.tab.next();
+            state.account_selected = 0;
+            vec![Action::None]
+        }
+        KeyCode::BackTab => {
+            state.account.stop_edit();
+            state.account.tab = state.account.tab.prev();
+            state.account_selected = 0;
+            vec![Action::None]
+        }
+        KeyCode::Enter => match state.account.editing {
+            AccountField::Mobile => {
+                if AccountView::valid_phone(&state.account.mobile) {
+                    state.account.message = None;
+                    state.account.begin_edit(AccountField::Code);
+                } else {
+                    state.account.message = Some("请输入正确的手机号".to_string());
+                }
+                vec![Action::None]
+            }
+            AccountField::Code => account_submit_code(state),
+            AccountField::None => vec![Action::None],
+        },
+        _ => vec![Action::None],
+    }
+}
+
+fn account_push_digit(state: &mut AppState, digit: char) {
+    match state.account.editing {
+        AccountField::Mobile if state.account.mobile.len() < 11 => {
+            state.account.mobile.push(digit);
+        }
+        AccountField::Code if state.account.code.len() < 6 => {
+            state.account.code.push(digit);
+        }
+        _ => {}
+    }
+}
+
+fn account_submit_code(state: &mut AppState) -> Vec<Action> {
+    if !AccountView::valid_phone(&state.account.mobile) {
+        state.account.message = Some("请输入正确的手机号".to_string());
+        return vec![Action::None];
+    }
+    if !AccountView::valid_code(&state.account.code) {
+        state.account.message = Some("请输入 4-6 位验证码".to_string());
+        return vec![Action::None];
+    }
+    state.account.stop_edit();
+    state.account.message = None;
+    state.account.busy = true;
+    vec![Action::Login(LoginAction::SubmitCode)]
+}
+
+fn account_send_code(state: &mut AppState) -> Vec<Action> {
+    if state.account.busy || state.account.resend_remaining(now_ms()) > 0 {
+        return vec![Action::None];
+    }
+    if !AccountView::valid_phone(&state.account.mobile) {
+        state.account.message = Some("请输入正确的手机号".to_string());
+        return vec![Action::None];
+    }
+    state.account.message = None;
+    state.account.busy = true;
+    state.account.countdown_until_ms = Some(now_ms() + 60_000);
+    vec![Action::Login(LoginAction::SendCode)]
+}
+
 fn online_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     if state.online.detail.is_some() {
         return online_detail_key(state, key);
@@ -1543,6 +1807,87 @@ mod tests {
         let actions = handle_key(&mut state, key(KeyCode::Char('7')), &keymap);
         assert!(matches!(actions.as_slice(), [Action::None]));
         assert_eq!(state.screen, Screen::Eq);
+    }
+
+    #[test]
+    fn a_opens_account_screen() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        let actions = handle_key(&mut state, key(KeyCode::Char('U')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert_eq!(state.screen, Screen::Account);
+    }
+
+    #[test]
+    fn tab_switches_account_tabs() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Account);
+        assert_eq!(state.account.tab, AccountTab::Qr);
+        handle_key(&mut state, key(KeyCode::Tab), &keymap);
+        assert_eq!(state.account.tab, AccountTab::Phone);
+        handle_key(&mut state, key(KeyCode::BackTab), &keymap);
+        assert_eq!(state.account.tab, AccountTab::Qr);
+    }
+
+    #[test]
+    fn digits_fill_account_fields() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Account);
+        state.account.tab = AccountTab::Phone;
+        for ch in "138001380001".chars() {
+            handle_key(&mut state, key(KeyCode::Char(ch)), &keymap);
+        }
+        assert_eq!(state.account.mobile, "13800138000");
+        handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        handle_key(&mut state, key(KeyCode::Char('j')), &keymap);
+        assert_eq!(state.account_selected, 1);
+        for ch in "1234567".chars() {
+            handle_key(&mut state, key(KeyCode::Char(ch)), &keymap);
+        }
+        assert_eq!(state.account.code, "123456");
+    }
+
+    #[test]
+    fn enter_submits_only_with_valid_code() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Account);
+        state.account.tab = AccountTab::Phone;
+        state.account.mobile = "13800138000".to_string();
+        state.account.code = "123".to_string();
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert_eq!(
+            state.account.message.as_deref(),
+            Some("请输入 4-6 位验证码")
+        );
+        state.account.code = "1234".to_string();
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Login(LoginAction::SubmitCode)]
+        ));
+    }
+
+    #[test]
+    fn countdown_blocks_resend() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Account);
+        state.account.tab = AccountTab::Phone;
+        state.account.mobile = "13800138000".to_string();
+        state.account.countdown_until_ms = Some(now_ms() + 60_000);
+        let actions = handle_key(&mut state, key(KeyCode::Char('r')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        state.account.countdown_until_ms = None;
+        let actions = handle_key(&mut state, key(KeyCode::Char('r')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Login(LoginAction::SendCode)]
+        ));
+        assert!(state.account.countdown_until_ms.is_some());
     }
 
     #[test]

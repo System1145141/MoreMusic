@@ -247,6 +247,40 @@ pub fn row(
     Line::from(spans)
 }
 
+/// The row area under the column header, and its height.
+pub fn table_body(area: Rect) -> (Rect, u16) {
+    let inner = ratatui::widgets::Block::bordered().inner(area);
+    let body = Rect::new(
+        inner.x,
+        inner.y.saturating_add(1),
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    (body, body.height)
+}
+
+/// Visible (track index, row rectangle) pairs for the table.
+pub fn row_rects(area: Rect, offset: usize, len: usize) -> Vec<(usize, Rect)> {
+    let (body, visible) = table_body(area);
+    let mut out = Vec::new();
+    for row in 0..visible {
+        let index = offset.saturating_add(usize::from(row));
+        if index >= len {
+            break;
+        }
+        out.push((index, Rect::new(body.x, body.y + row, body.width, 1)));
+    }
+    out
+}
+
+/// Resolve a terminal row to a track index, using the visible window.
+pub fn row_at(area: Rect, offset: usize, len: usize, y: u16) -> Option<usize> {
+    row_rects(area, offset, len)
+        .into_iter()
+        .find(|(_, rect)| rect.y == y)
+        .map(|(index, _)| index)
+}
+
 /// Draw the table; returns the scroll offset actually used.
 #[allow(clippy::too_many_arguments)]
 pub fn render(

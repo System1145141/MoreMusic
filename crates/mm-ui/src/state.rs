@@ -9,15 +9,17 @@ use std::path::PathBuf;
 use mm_core::eq::{GAIN_MAX, GAIN_MIN, GAIN_STEP, Q_MAX, Q_MIN, Q_STEP};
 use mm_core::presets::preset_by_key;
 use mm_core::{
-    AlbumDetail, AppPaths, BUILTIN_PRESETS, ChannelMode, Config, DcFilterSettings, DitherSettings,
-    DynamicEqSettings, EFFECT_DEFS, EQ_BAND_COUNT, EQ_FREQUENCIES, EffectsSettings, EqSettings,
-    LyricLine, LyricWord, Lyrics, NowPlaying, PlaybackState, PlayerCommand, PlayerEvent, Playlist,
-    PlaylistDetail, ProviderAccount, RankList, RemoteTrack, RepeatMode, ScriptVariant, SearchPage,
-    SortKey, SpectrumFrame, Track, TrackId, TruePeakSettings,
+    AlbumDetail, AppPaths, AuthMaterial, BUILTIN_PRESETS, ChannelMode, Config, DcFilterSettings,
+    DitherSettings, DynamicEqSettings, EFFECT_DEFS, EQ_BAND_COUNT, EQ_FREQUENCIES, EffectsSettings,
+    EqSettings, LyricLine, LyricWord, Lyrics, NowPlaying, PlaybackState, PlayerCommand,
+    PlayerEvent, Playlist, PlaylistDetail, ProviderAccount, RankList, RemoteTrack, RepeatMode,
+    ScriptVariant, SearchPage, SortKey, SpectrumFrame, Track, TrackId, TruePeakSettings,
 };
+use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
 
 use crate::action::{Action, SettingsEdit, SettingsKey};
+use crate::mouse::MouseRuntime;
 use crate::theme::{THEME_KEYS, Theme};
 use crate::widgets::cover::CoverState;
 
@@ -44,6 +46,8 @@ pub enum Screen {
     Eq,
     /// Online music: ranks, playlists, albums, account.
     Online,
+    /// Concept-version account: QR login, phone login and profile.
+    Account,
     /// Settings sections.
     Settings,
     /// Key binding reference (overlay).
@@ -77,6 +81,7 @@ impl Screen {
             Screen::Lyrics => "lyrics",
             Screen::Eq => "eq",
             Screen::Online => "online",
+            Screen::Account => "account",
             Screen::Settings => "settings",
             Screen::Help => "help",
             Screen::Scan => "scan",
@@ -94,6 +99,7 @@ impl Screen {
             Screen::Lyrics => "歌词",
             Screen::Eq => "均衡器",
             Screen::Online => "在线音乐",
+            Screen::Account => "账号",
             Screen::Settings => "设置",
             Screen::Help => "帮助",
             Screen::Scan => "扫描",
@@ -111,6 +117,7 @@ impl Screen {
             Screen::Lyrics => "❝",
             Screen::Eq => "≋",
             Screen::Online => "☁",
+            Screen::Account => "☺",
             Screen::Settings => "⚙",
             Screen::Help => "?",
             Screen::Scan => "…",
@@ -145,6 +152,7 @@ impl Screen {
             "lyrics" => Some(Screen::Lyrics),
             "eq" => Some(Screen::Eq),
             "online" => Some(Screen::Online),
+            "account" => Some(Screen::Account),
             "settings" => Some(Screen::Settings),
             "help" => Some(Screen::Help),
             "scan" => Some(Screen::Scan),
@@ -824,6 +832,159 @@ impl OnlineView {
     /// Clamp the list selection.
     pub fn clamp(&mut self) {
         self.selection = clamp_index(self.selection, self.list_len());
+    }
+}
+
+/// Tabs of the concept-version account screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccountTab {
+    /// QR-code login.
+    #[default]
+    Qr,
+    /// Mobile number + SMS code login.
+    Phone,
+    /// Signed-in profile and token details.
+    Info,
+}
+
+impl AccountTab {
+    /// All tabs in display order.
+    pub const ALL: [AccountTab; 3] = [AccountTab::Qr, AccountTab::Phone, AccountTab::Info];
+
+    /// Tab title.
+    pub const fn title(self) -> &'static str {
+        match self {
+            AccountTab::Qr => "扫码登录",
+            AccountTab::Phone => "手机号登录",
+            AccountTab::Info => "账号信息",
+        }
+    }
+
+    /// Index into [`Self::ALL`].
+    pub fn index(self) -> usize {
+        match self {
+            AccountTab::Qr => 0,
+            AccountTab::Phone => 1,
+            AccountTab::Info => 2,
+        }
+    }
+
+    /// Next tab (wraps).
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    /// Previous tab (wraps).
+    pub fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+/// State of the QR-code login flow.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum QrStatus {
+    /// Waiting for the phone to scan.
+    #[default]
+    Waiting,
+    /// Scanned, waiting for confirmation on the phone.
+    Scanned,
+    /// Confirmed and logged in.
+    Confirmed,
+    /// The code expired; refresh it.
+    Expired,
+    /// Fetching or polling failed.
+    Error(String),
+}
+
+/// Which phone-login field owns the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccountField {
+    /// Not editing.
+    #[default]
+    None,
+    /// The mobile number field.
+    Mobile,
+    /// The SMS code field.
+    Code,
+}
+
+/// A rendered QR code: square module matrix plus the encoded URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrView {
+    /// Modules per side, including the quiet zone.
+    pub size: usize,
+    /// Row-major modules; `true` is dark.
+    pub modules: Vec<Vec<bool>>,
+    /// URL encoded in the matrix.
+    pub url: String,
+}
+
+/// Concept-version (Kugou lite) account screen state.
+#[derive(Debug, Clone, Default)]
+pub struct AccountView {
+    /// Active tab.
+    pub tab: AccountTab,
+    /// Current QR code, when one has been fetched.
+    pub qr: Option<QrView>,
+    /// QR login status.
+    pub qr_status: QrStatus,
+    /// Mobile number, digits only (max 11).
+    pub mobile: String,
+    /// SMS code, digits only (max 6).
+    pub code: String,
+    /// Field that owns the keyboard.
+    pub editing: AccountField,
+    /// Resend cooldown deadline in unix milliseconds.
+    pub countdown_until_ms: Option<u64>,
+    /// A login request is in flight.
+    pub busy: bool,
+    /// Inline message (validation or login failure).
+    pub message: Option<String>,
+    /// Signed-in material, when logged in.
+    pub account: Option<AuthMaterial>,
+}
+
+impl AccountView {
+    /// True when an account is stored.
+    pub fn is_logged_in(&self) -> bool {
+        self.account.is_some()
+    }
+
+    /// Display name of the signed-in user.
+    pub fn nickname(&self) -> Option<&str> {
+        self.account
+            .as_ref()
+            .and_then(|account| account.nickname.as_deref())
+    }
+
+    /// Whole seconds still left on the resend cooldown.
+    pub fn resend_remaining(&self, now_ms: u64) -> u64 {
+        self.countdown_until_ms
+            .map_or(0, |until| until.saturating_sub(now_ms).div_ceil(1000))
+    }
+
+    /// Start editing `field` (no-op for [`AccountField::None`]).
+    pub fn begin_edit(&mut self, field: AccountField) {
+        if field != AccountField::None {
+            self.editing = field;
+        }
+    }
+
+    /// Stop editing and release the keyboard.
+    pub fn stop_edit(&mut self) {
+        self.editing = AccountField::None;
+    }
+
+    /// Validate a mainland mobile number: 11 digits, leading 1.
+    pub fn valid_phone(phone: &str) -> bool {
+        phone.len() == 11
+            && phone.starts_with('1')
+            && phone.bytes().all(|byte| byte.is_ascii_digit())
+    }
+
+    /// Validate an SMS code: 4 to 6 digits.
+    pub fn valid_code(code: &str) -> bool {
+        (4..=6).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_digit())
     }
 }
 
@@ -2804,6 +2965,10 @@ pub struct AppState {
     pub eq: EqPanel,
     /// Online provider browser.
     pub online: OnlineView,
+    /// Concept-version account screen.
+    pub account: AccountView,
+    /// Cursor row on the account info tab.
+    pub account_selected: usize,
     /// Search screen.
     pub search: SearchView,
     /// Settings screen.
@@ -2860,6 +3025,11 @@ pub struct AppState {
     pub last_error: Option<String>,
     /// Effective key bindings, for the help overlay.
     pub key_bindings: Vec<(String, String)>,
+    /// Terminal area of the frame drawn last (set by [`crate::render`]).
+    pub viewport: Rect,
+    /// Transient mouse gesture state (press target, drag mode, throttling).
+    #[doc(hidden)]
+    pub mouse: MouseRuntime,
 }
 
 impl std::fmt::Debug for AppState {
@@ -2984,6 +3154,9 @@ impl AppState {
                 self.screen_stack.remove(0);
             }
             self.screen = screen;
+            if screen != Screen::Account {
+                self.account.editing = AccountField::None;
+            }
             if screen == Screen::Library {
                 self.library.clamp();
             }
@@ -3122,6 +3295,27 @@ impl AppState {
     /// Replace the provider account.
     pub fn set_account(&mut self, account: ProviderAccount) {
         self.online.account = account;
+    }
+
+    /// Store a signed-in concept-version account and mark the QR flow confirmed.
+    pub fn set_auth_material(&mut self, account: AuthMaterial) {
+        self.online.account = ProviderAccount::from_auth(&account);
+        self.account.qr_status = QrStatus::Confirmed;
+        self.account.account = Some(account);
+        self.account.busy = false;
+        self.account.message = None;
+        self.account.stop_edit();
+    }
+
+    /// Forget the signed-in account (logout).
+    pub fn clear_auth_material(&mut self) {
+        self.account.account = None;
+        self.account.qr = None;
+        self.account.qr_status = QrStatus::Waiting;
+        self.account.busy = false;
+        self.account.message = None;
+        self.account.stop_edit();
+        self.online.account = ProviderAccount::anonymous();
     }
 
     /// Replace the local search results.

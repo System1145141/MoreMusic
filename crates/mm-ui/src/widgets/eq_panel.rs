@@ -72,6 +72,48 @@ pub fn band_at(area: Rect, x: u16) -> Option<usize> {
     Some(usize::from((x - grid.x) / grid.cell).min(BANDS - 1))
 }
 
+/// Column rectangles of the 31 band sliders on the Bands tab.
+pub fn slider_rects(area: Rect, tab: EqTab, panel: &EqPanel) -> Vec<(usize, Rect)> {
+    if tab != EqTab::Bands || area.width == 0 || area.height <= 1 {
+        return Vec::new();
+    }
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    let custom_h = 1u16;
+    let hint_h = u16::from(panel.editing_preset.is_some());
+    let header_h = 1 + custom_h + hint_h;
+    let info_h = 1;
+    let body_h = body.height.saturating_sub(header_h + info_h + AXIS_H);
+    if body_h < 3 || body.width < 12 {
+        return Vec::new();
+    }
+    let slider_top = body.y.saturating_add(header_h);
+    let grid = slider_grid(Rect::new(body.x, slider_top, body.width, body_h));
+    (0..BANDS)
+        .filter_map(|band| {
+            let x = grid.x + grid.cell * band as u16;
+            if x >= body.right() {
+                return None;
+            }
+            let width = grid.cell.min(body.right().saturating_sub(x));
+            Some((band, Rect::new(x, slider_top, width, body_h)))
+        })
+        .collect()
+}
+
+/// Map a terminal row inside a slider column to a gain in dB.
+pub fn y_to_gain(rect: Rect, y: u16) -> f32 {
+    if rect.height <= 1 {
+        return 0.0;
+    }
+    let t = (f32::from(y.saturating_sub(rect.y)) / f32::from(rect.height - 1)).clamp(0.0, 1.0);
+    GAIN_MIN + (GAIN_MAX - GAIN_MIN) * (1.0 - t)
+}
+
 /// One row of the effects tab.
 enum EffectRow {
     Heading(&'static str),

@@ -73,9 +73,8 @@ impl DeviceIdentity {
         let file = paths.device_file();
         if file.exists() {
             let text = std::fs::read_to_string(&file).map_err(MError::Io)?;
-            let device: Self = serde_json::from_str(&text).map_err(|err| {
-                MError::Config(format!("device.json 无法解析: {err}"))
-            })?;
+            let device: Self = serde_json::from_str(&text)
+                .map_err(|err| MError::Config(format!("device.json 无法解析: {err}")))?;
             if !device.guid.is_empty() && !device.mid.is_empty() {
                 return Ok(device);
             }
@@ -249,7 +248,10 @@ impl AccountFile {
         } else if envelope.enc == mm_secret::PLAIN_SCHEME {
             raw
         } else {
-            return Err(MError::Auth(format!("未知的凭据加密方式: {}", envelope.enc)));
+            return Err(MError::Auth(format!(
+                "未知的凭据加密方式: {}",
+                envelope.enc
+            )));
         };
         let material: AuthMaterial = serde_json::from_slice(&plain)
             .map_err(|err| MError::Auth(format!("account.json 凭据无法解析: {err}")))?;
@@ -397,7 +399,7 @@ pub fn from_hex(text: &str) -> Option<Vec<u8>> {
     }
     let digits = text.as_bytes();
     let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in digits.chunks_exact(2) {
+    for pair in digits.as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
         out.push((hi * 16 + lo) as u8);

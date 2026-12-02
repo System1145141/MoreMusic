@@ -81,7 +81,7 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Playback URL resolution, quality tiers | done — `/v5/url` candidate walk, 128/320/flac/hires |
 | Album / playlist / rank browsing | done — online screen with detail views |
 | Lyrics LRC + KRC word timing, translation, 简繁 | done — `mm-lyrics`, offset, karaoke highlight |
-| Login (phone/QR/QQ/WeChat) | partial — cookie/token setting only, no interactive login flow |
+| Login (phone/QR/QQ/WeChat) | done for the concept version — QR + SMS with lite signing, DPAPI storage; QQ/WeChat login out of scope |
 | Personal FM, 一起听, 云盘, 已购, 评论, MV, 识曲 | out of scope — social/account surfaces, not core playback |
 | DLNA/AirPlay casting | out of scope — desktop cast stack |
 
@@ -94,20 +94,24 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | AMLL word-by-word mode | done — karaoke highlight on the lyrics screen |
 | Global shortcuts | done — configurable keymap (`keys` table, settings section) |
 | SMTC / media keys | out of scope for the TUI milestone |
+| Mouse | done — click sidebar/tabs/rows (double-click plays), drag EQ sliders and the progress bar, wheel scrolls; see [docs/mouse.md](mouse.md) |
 | Plugin market / plugin runtime | out of scope — no Electron plugin host |
 | Spectrum visualiser | done — 64 bars from the DSP post-EQ tap |
 
 ## 3. Verification gates
 
 `scripts/check.sh` runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
-and `cargo test --workspace` (362 tests at the M2 gate, including 5 plugin-parity tests,
-101 DSP tests and 86 UI tests).
+and `cargo test --workspace` (433 tests, including 5 plugin-parity tests, 101 DSP tests,
+121 UI tests and 8 mouse hit-testing tests).
 
 ## Online playback: quality tiers and trial clip
 
 EchoMusic asks `/v5/url` with album ids and `IsFreePart: 0`, and falls back to `song_url_auth`
-(`/tracker/v5/url`) or `/v6/priv_url` for member renditions. MoreMusic has no login flow, so it
-walks the request shapes a signed-out client can use:
+(`/tracker/v5/url`) or `/v6/priv_url` for member renditions. MoreMusic signs every request with
+the concept-version profile (appid 3116, clientver 11440, lite salt, pid 411, page_id 967177915),
+which is what EchoMusic does at runtime. A signed-in session adds `token`/`userid` to every
+request and can unlock the higher tiers (not verified against a real member account); a guest walks
+the request shapes a signed-out client can use:
 
 1. `album_audio_id` + `album_id`, `IsFreePart=0` (the normal rendition)
 2. the same ids with `IsFreePart=1` (the trial rendition)
@@ -124,3 +128,11 @@ The first response with `status=1` and a URL wins. Two consequences are surfaced
 Verified end-to-end with `moremusic --play-online 晴天 --seconds 5`
 (delivered Standard 128 kbps MP3, 960 116-byte trial clip, 0 underruns, spectrum peak 0.86) and
 `--play-online b529ac4852b0262f39e2a3332e3be436` (full 128 kbps rendition, 4 083 257 bytes).
+After the layer-profile fix the resolved URL itself carries the concept-version identity
+(`ap3116_mi…_pi411_…_pa967177915`), so server-side tier decisions match the official app.
+
+Login (see [docs/login.md](login.md)) uses the same profile: `--login-qr` draws the Kugou
+concept-app QR code in the terminal, `--login-status` prints the stored profile and `--logout`
+forgets it. Tokens are protected with DPAPI; the TUI exposes the same flow under the account screen
+(`U`, sidebar row 账号), including QR refresh, a 60 s SMS countdown and the profile/VIP panel. The
+screen is also reachable by mouse.

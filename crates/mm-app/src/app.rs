@@ -16,18 +16,21 @@ use mm_audio::PlayerHandle;
 use mm_audio::dsp::{AudioChain, Meters};
 use mm_core::MusicProvider as _;
 use mm_core::{
-    AlbumDetail, AppPaths, AudioQuality, Config, EqSettings, Lyrics, PlayerCommand, PlayerEvent,
-    PlaylistDetail, ProviderAccount, RankList, RepeatMode, SearchPage, SearchRequest, SessionState,
-    Track,
+    AccountFile, AlbumDetail, AppPaths, AudioQuality, AuthMaterial, Config, DeviceIdentity,
+    EqSettings, Lyrics, PlayerCommand, PlayerEvent, PlaylistDetail, ProviderAccount, RankList,
+    RepeatMode, SearchPage, SearchRequest, SessionState, Track,
 };
 use mm_library::TrackQuery;
 use mm_library::actor::{LibEvent, LibraryHandle, LibraryWorker};
 use mm_provider::KugouProvider;
 use mm_ui::state::{DetailKind, OnlineDetail};
-use mm_ui::{Action, AppState, Keymap, LibraryAction, ProviderAction, SettingsEdit, SettingsKey};
+use mm_ui::{
+    Action, AppState, Keymap, LibraryAction, LoginAction, ProviderAction, SettingsEdit, SettingsKey,
+};
 
 use crate::cli::Cli;
 use crate::ipc::{IpcReply, IpcRequest, IpcServer, try_send};
+use crate::login::{LoginEvent, LoginService};
 use crate::session;
 use crate::stream_cache::{FetchEvent, StreamCache, spawn_fetch};
 use crate::term::TermGuard;
@@ -110,6 +113,7 @@ pub struct App {
     player_events: CbReceiver<PlayerEvent>,
     library: LibraryHandle,
     lib_events: CbReceiver<LibEvent>,
+    login: LoginService,
     provider: Option<Arc<KugouProvider>>,
     provider_events: Receiver<ProviderEvent>,
     provider_tx: Sender<ProviderEvent>,
@@ -168,6 +172,21 @@ impl App {
             .provider
             .enabled
             .then(|| Arc::new(mm_provider::kugou(&config.provider)));
+        let device = DeviceIdentity::load_or_create(&paths).unwrap_or_else(|err| {
+            tracing::warn!("cannot load device.json: {err}");
+            DeviceIdentity::generate()
+        });
+        let login = LoginService::new(config.provider.clone(), device);
+        match AccountFile::load(&paths) {
+            Ok(Some(auth)) => {
+                if let Some(provider) = provider.as_ref() {
+                    provider.set_auth(Some(auth.clone()));
+                }
+                state.set_auth_material(auth);
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!("cannot read account.json: {err}"),
+        }
         let (ipc, ipc_events) = match IpcServer::start(&paths) {
             Ok((server, rx)) => (Some(server), Some(rx)),
             Err(err) => {
@@ -186,6 +205,7 @@ impl App {
             player_events,
             library,
             lib_events,
+            login,
             provider,
             provider_events,
             provider_tx,
@@ -221,6 +241,12 @@ impl App {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         self.debug_key(key);
                         let actions = mm_ui::handle_key(&mut self.state, key, &self.keymap);
+                        for action in actions {
+                            self.dispatch(action);
+                        }
+                    }
+                    Event::Mouse(mouse) => {
+                        let actions = mm_ui::handle_mouse(&mut self.state, mouse);
                         for action in actions {
                             self.dispatch(action);
                         }
@@ -314,6 +340,11 @@ impl App {
         }
         for request in requests {
             self.on_ipc(request);
+        }
+        let events: Vec<LoginEvent> =
+            std::iter::from_fn(|| self.login.receiver().try_recv().ok()).collect();
+        for event in events {
+            self.on_login_event(event);
         }
         self.enforce_sleep_timer();
     }
@@ -670,6 +701,7 @@ impl App {
             Action::ApplyCustomPreset(id) => self.apply_custom_preset(&id),
             Action::DeleteCustomPreset(id) => self.delete_custom_preset(&id),
             Action::RenameCustomPreset(name) => self.rename_custom_preset(&name),
+            Action::Login(action) => self.on_login_action(action),
             Action::Navigate(screen) => self.on_navigate(screen),
             Action::Back | Action::Confirm | Action::ToggleHelp | Action::None => {}
             Action::Quit => self.quit = true,
@@ -688,6 +720,14 @@ impl App {
                 .state
                 .set_search_results(self.library.search("", 50).unwrap_or_default()),
             mm_ui::Screen::Settings => {}
+            mm_ui::Screen::Account => {
+                if self.state.account.is_logged_in() {
+                    self.state.account.tab = mm_ui::AccountTab::Info;
+                } else if self.state.account.qr.is_none() && !self.state.account.busy {
+                    self.state.account.busy = true;
+                    self.login.start_qr();
+                }
+            }
             _ => {}
         }
     }
@@ -1231,6 +1271,150 @@ impl App {
                 self.state.set_toast(format!("导入失败：{err}"));
             }
         }
+    }
+
+    fn on_login_action(&mut self, action: LoginAction) {
+        match action {
+            LoginAction::StartQr | LoginAction::RefreshQr => {
+                self.state.account.busy = true;
+                self.state.account.qr = None;
+                self.state.account.qr_status = mm_ui::QrStatus::Waiting;
+                self.state.account.message = None;
+                self.login.start_qr();
+            }
+            LoginAction::SendCode => {
+                let mobile = self.state.account.mobile.trim().to_string();
+                if !mm_provider::auth::is_mobile(&mobile) {
+                    self.state.account.message = Some("请输入正确的手机号".into());
+                    return;
+                }
+                self.state.account.busy = true;
+                self.state.account.message = None;
+                self.login.send_code(mobile);
+            }
+            LoginAction::SubmitCode => {
+                let mobile = self.state.account.mobile.trim().to_string();
+                let code = self.state.account.code.trim().to_string();
+                if !mm_provider::auth::is_mobile(&mobile) {
+                    self.state.account.message = Some("请输入正确的手机号".into());
+                    return;
+                }
+                if code.is_empty() {
+                    self.state.account.message = Some("请输入验证码".into());
+                    return;
+                }
+                self.state.account.busy = true;
+                self.state.account.message = None;
+                self.login.submit_code(mobile, code, None);
+            }
+            LoginAction::Logout => {
+                if let Err(err) = AccountFile::clear(&self.paths) {
+                    self.state.set_toast(format!("退出登录失败：{err}"));
+                }
+                if let Some(provider) = self.provider.as_ref() {
+                    provider.set_auth(None);
+                }
+                self.state.clear_auth_material();
+                self.state.set_account(ProviderAccount::anonymous());
+                self.state.set_toast("已退出登录");
+            }
+            LoginAction::RefreshToken => match self.state.account.account.clone() {
+                Some(auth) => {
+                    self.state.account.busy = true;
+                    self.login.refresh(auth);
+                }
+                None => self.state.set_toast("未登录"),
+            },
+            LoginAction::LoadProfile => match self.state.account.account.clone() {
+                Some(auth) => {
+                    self.state.account.busy = true;
+                    self.login.profile(auth);
+                }
+                None => self.state.set_toast("未登录"),
+            },
+        }
+    }
+
+    fn on_login_event(&mut self, event: LoginEvent) {
+        match event {
+            LoginEvent::Qr(ticket) => {
+                self.state.account.qr = mm_ui::widgets::qr::build_qr(&ticket.url);
+                self.state.account.qr_status = mm_ui::QrStatus::Waiting;
+                self.state.account.busy = false;
+                self.state.account.message = Some(format!(
+                    "请用酷狗概念版 App 扫码 · {} 秒内有效",
+                    ticket.expires_in_secs
+                ));
+            }
+            LoginEvent::QrState(status) => {
+                self.state.account.qr_status = match status {
+                    mm_provider::auth::QrStatus::Waiting => mm_ui::QrStatus::Waiting,
+                    mm_provider::auth::QrStatus::Scanned => mm_ui::QrStatus::Scanned,
+                    mm_provider::auth::QrStatus::Confirmed(_) => mm_ui::QrStatus::Confirmed,
+                    mm_provider::auth::QrStatus::Expired => mm_ui::QrStatus::Expired,
+                };
+                if matches!(self.state.account.qr_status, mm_ui::QrStatus::Expired) {
+                    self.state.account.message = Some("二维码已过期，按 r 刷新".into());
+                }
+            }
+            LoginEvent::CodeSent => {
+                self.state.account.busy = false;
+                self.state.account.message = None;
+                self.state.set_toast("验证码已发送");
+            }
+            LoginEvent::LoggedIn(auth) => self.adopt_auth(*auth),
+            LoginEvent::Refreshed(auth) => {
+                if let Err(err) = AccountFile::save(&self.paths, &auth) {
+                    self.state.set_toast(format!("保存登录凭证失败：{err}"));
+                }
+                if let Some(provider) = self.provider.as_ref() {
+                    provider.set_auth(Some((*auth).clone()));
+                }
+                self.state.set_auth_material(*auth);
+                self.state.account.busy = false;
+                self.state.set_toast("登录状态已刷新");
+            }
+            LoginEvent::Profile(profile) => {
+                if let Some(mut auth) = self.state.account.account.clone() {
+                    auth.nickname = profile.nickname.clone();
+                    auth.avatar = profile.avatar.clone();
+                    auth.vip_type = profile.vip_type;
+                    if let Err(err) = AccountFile::save(&self.paths, &auth) {
+                        self.state.set_toast(format!("保存登录凭证失败：{err}"));
+                    }
+                    self.state.set_auth_material(auth);
+                }
+                self.state.set_account(*profile);
+                self.state.account.busy = false;
+            }
+            LoginEvent::Failed(message) => {
+                self.state.account.busy = false;
+                self.state.account.message = Some(message.clone());
+                self.state.set_toast(message);
+            }
+        }
+    }
+
+    /// Keep a freshly obtained session: persist it, hand it to the provider and
+    /// switch the account screen to the profile tab.
+    fn adopt_auth(&mut self, auth: AuthMaterial) {
+        if let Err(err) = AccountFile::save(&self.paths, &auth) {
+            self.state.set_toast(format!("保存登录凭证失败：{err}"));
+        }
+        if let Some(provider) = self.provider.as_ref() {
+            provider.set_auth(Some(auth.clone()));
+        }
+        self.state.set_auth_material(auth.clone());
+        self.state.account.busy = false;
+        self.state.account.qr_status = mm_ui::QrStatus::Confirmed;
+        self.state.account.message = None;
+        self.state.account.tab = mm_ui::AccountTab::Info;
+        let name = auth
+            .nickname
+            .clone()
+            .unwrap_or_else(|| format!("酷狗用户 {}", auth.userid));
+        self.state.set_toast(format!("已登录：{name}"));
+        self.login.profile(auth);
     }
 
     fn shutdown(&mut self) {

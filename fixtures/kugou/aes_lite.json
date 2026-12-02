@@ -1,0 +1,26 @@
+{
+  "note": "Known-answer vectors for the Kugou lite AES helpers; generated with node:crypto and cross-checked against crypto-js.",
+  "t1": {
+    "key": "5e4ef500e9597fe004bd09a46d8add98",
+    "iv": "04bd09a46d8add98",
+    "plain": "|1700000000000",
+    "cipher": "7586bc68c78aa9b94609abd54a220dbe"
+  },
+  "t2": {
+    "key": "fd14b35e3f81af3817a20ae7adae7020",
+    "iv": "17a20ae7adae7020",
+    "plain": "550e8400-e29b-41d4-a716-446655440000|0f607264fc6318a92b9e13c65db7cd3c|02:00:00:00:00:00|MoreMusic|1700000000000",
+    "cipher": "174fcf18c889a2e44b10cdef39bd9d08c914976c945fae4b300b3683a5e628372a6c734169f275254e1a782f3cf0e9ecad87871c31794969eafdb480d99584acd58c768b9bfef87fba5f518557737676234326546cdc55a7eb1afa8e090a7ccd79f8c68622c1d437e7359e3e3ba46210"
+  },
+  "p3": {
+    "key": "c24f74ca2820225badc01946dba4fdf7",
+    "iv": "adc01946dba4fdf7",
+    "plain": "{\"clienttime\":1700000000,\"token\":\"abc123token\"}",
+    "cipher": "8cf37af717d09934ee6ed8faea07ba7163e8b1a89d82e00c04249d4c4acbf75867a93b0192af38ffb0763e73bbf0459b"
+  },
+  "session": {
+    "aes_key": "MOREMUSICtestkey",
+    "plain": "{\"mobile\":\"13800138000\",\"code\":\"123456\"}",
+    "cipher": "7c0aede0087757c0d2161d0773fe7a94963376a76a5446a6a190ba8d74dbc4acdd94c927f2d928169ab24b6bcb4f1316"
+  }
+}

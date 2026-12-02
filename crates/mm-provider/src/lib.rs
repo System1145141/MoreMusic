@@ -1,13 +1,15 @@
 //! Music providers: local library bridge and Kugou online source.
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod client;
 pub mod kugou;
 pub mod lyric_codec;
 pub mod models;
 pub mod signing;
 
-pub use client::{KugouClient, REFERER, USER_AGENT};
+pub use auth::{LoginClient, QrStatus, QrTicket, is_mobile, mask_mobile};
+pub use client::{KugouClient, REFERER, SignMode, USER_AGENT};
 pub use kugou::KugouProvider;
 pub use models::{QualityCandidate, TrackId, UrlItem, parse_expiry, pick_candidate};
 

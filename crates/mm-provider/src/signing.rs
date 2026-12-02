@@ -4,8 +4,8 @@
 //! which mirror the official Android client. Every function here is pure: no
 //! I/O and no global state beyond a lazily parsed public key.
 
-use aes::Aes128;
 use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::{Aes128, Aes192, Aes256};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use md5::{Digest, Md5};
@@ -148,7 +148,13 @@ pub fn sign_params(params: &[Param<'_>], data: &[u8]) -> String {
 
 /// `signKey`: `md5(hash + salt + appid + mid + userid)`.
 pub fn sign_key(hash: &str, mid: &str, userid: u64, appid: u32) -> String {
-    md5_hex(format!("{hash}{SIGN_KEY_SALT}{appid}{mid}{userid}"))
+    sign_key_with_salt(hash, mid, userid, appid, SIGN_KEY_SALT)
+}
+
+/// `signKey` with an explicit platform salt (the concept version uses
+/// [`SIGN_KEY_SALT_LITE`]).
+pub fn sign_key_with_salt(hash: &str, mid: &str, userid: u64, appid: u32, salt: &str) -> String {
+    md5_hex(format!("{hash}{salt}{appid}{mid}{userid}"))
 }
 
 /// `signCloudKey`: `md5("musicclound" + hash + pid + salt)`.
@@ -319,6 +325,288 @@ pub fn playlist_aes_decrypt(key: &str, cipher_text_b64: &str) -> Result<String, 
     buf.truncate(buf.len() - pad);
     String::from_utf8(buf).map_err(|e| SignError::Crypto(e.to_string()))
 }
+// ---------------------------------------------------------------------------
+// Lite ("概念版") login crypto
+// ---------------------------------------------------------------------------
+
+/// Login app id of the lite client, used by the QR and SMS endpoints.
+pub const LITE_APPID: u32 = 3116;
+/// Client version of the lite client.
+pub const LITE_CLIENTVER: u32 = 11440;
+/// `User-Agent` the lite client sends with the login requests.
+pub const LITE_LOGIN_UA: &str = "Android16-1070-11440-130-0-LOGIN-wifi";
+/// `gitversion` field the lite client sends with the login bodies.
+pub const LITE_GITVERSION: &str = "5f0b7c4";
+/// AES key of the lite `t1` device-info block.
+pub const LITE_T1_KEY: &str = "5e4ef500e9597fe004bd09a46d8add98";
+/// AES IV of the lite `t1` device-info block.
+pub const LITE_T1_IV: &str = "04bd09a46d8add98";
+/// AES key of the lite `t2` device-info block.
+pub const LITE_T2_KEY: &str = "fd14b35e3f81af3817a20ae7adae7020";
+/// AES IV of the lite `t2` device-info block.
+pub const LITE_T2_IV: &str = "17a20ae7adae7020";
+/// AES key of the `p3` token block (refresh requests).
+pub const LITE_P3_KEY: &str = "c24f74ca2820225badc01946dba4fdf7";
+/// AES IV of the `p3` token block (refresh requests).
+pub const LITE_P3_IV: &str = "adc01946dba4fdf7";
+/// Fixed `t3` value: base64 of `0,0,0,0,0,0,0,0`.
+pub const LITE_T3: &str = "MCwwLDAsMCwwLDAsMCwwLDA=";
+/// `mid` block of the lite `t2` payload (`guid|mid-block|mac|dev|ms`).
+pub const LITE_T2_MID_BLOCK: &str = "0f607264fc6318a92b9e13c65db7cd3c";
+
+/// RSA public key of the lite client (`publicLiteRasKey` in `util/crypto.js`).
+pub const LITE_RSA_PUBLIC_KEY_PEM: &str = concat!(
+    "-----BEGIN PUBLIC KEY-----\n",
+    "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDECi0Np2UR87scwrvTr72L6oO0\n",
+    "1rBbbBPriSDFPxr3Z5syug0O24QyQO8bg27+0+4kBzTBTBOZ/WWU0WryL1JSXRTX\n",
+    "LgFVxtzIY41Pe7lPOgsfTCn5kZcvKhYKJesKnnJDNr5/abvTGf+rHG3YRwsCHcQ0\n",
+    "8/q6ifSioBszvb3QiwIDAQAB\n",
+    "-----END PUBLIC KEY-----\n",
+);
+
+fn bad_key_len(len: usize) -> SignError {
+    SignError::Crypto(format!("AES key must be 16, 24 or 32 bytes, got {len}"))
+}
+
+fn unhex(text: &str) -> Result<Vec<u8>, SignError> {
+    let text = text.trim();
+    if !text.len().is_multiple_of(2) {
+        return Err(SignError::Crypto(
+            "hex input has an odd number of digits".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks(2) {
+        let high = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| SignError::Crypto("hex input is not valid hex".to_string()))?;
+        let low = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| SignError::Crypto("hex input is not valid hex".to_string()))?;
+        out.push((high * 16 + low) as u8);
+    }
+    Ok(out)
+}
+
+/// AES block cipher selected by the key length, like CryptoJS does it.
+enum AesKey {
+    /// 128-bit key.
+    Bits128(Aes128),
+    /// 192-bit key.
+    Bits192(Aes192),
+    /// 256-bit key (every lite login salt is 32 ASCII characters).
+    Bits256(Aes256),
+}
+
+impl AesKey {
+    fn new(key: &[u8]) -> Result<Self, SignError> {
+        let cipher = match key.len() {
+            16 => Self::Bits128(Aes128::new_from_slice(key).map_err(|_| bad_key_len(16))?),
+            24 => Self::Bits192(Aes192::new_from_slice(key).map_err(|_| bad_key_len(24))?),
+            32 => Self::Bits256(Aes256::new_from_slice(key).map_err(|_| bad_key_len(32))?),
+            other => return Err(bad_key_len(other)),
+        };
+        Ok(cipher)
+    }
+
+    fn encrypt_block(&self, block: &mut [u8; 16]) {
+        let mut arr = Array::from(*block);
+        match self {
+            Self::Bits128(cipher) => cipher.encrypt_block(&mut arr),
+            Self::Bits192(cipher) => cipher.encrypt_block(&mut arr),
+            Self::Bits256(cipher) => cipher.encrypt_block(&mut arr),
+        }
+        block.copy_from_slice(&arr);
+    }
+
+    fn decrypt_block(&self, block: &mut [u8; 16]) {
+        let mut arr = Array::from(*block);
+        match self {
+            Self::Bits128(cipher) => cipher.decrypt_block(&mut arr),
+            Self::Bits192(cipher) => cipher.decrypt_block(&mut arr),
+            Self::Bits256(cipher) => cipher.decrypt_block(&mut arr),
+        }
+        block.copy_from_slice(&arr);
+    }
+}
+
+fn aes_cbc_encrypt_bytes(plain: &[u8], key: &str, iv: &str) -> Result<Vec<u8>, SignError> {
+    let cipher = AesKey::new(key.as_bytes())?;
+    let mut prev = arr16(iv.as_bytes())?;
+    let mut buf = plain.to_vec();
+    let pad = 16 - buf.len() % 16;
+    buf.extend(std::iter::repeat_n(pad as u8, pad));
+    for chunk in buf.chunks_mut(16) {
+        for (byte, prev_byte) in chunk.iter_mut().zip(prev.iter()) {
+            *byte ^= *prev_byte;
+        }
+        let mut block = arr16(chunk)?;
+        cipher.encrypt_block(&mut block);
+        chunk.copy_from_slice(&block);
+        prev.copy_from_slice(chunk);
+    }
+    Ok(buf)
+}
+
+fn aes_cbc_decrypt_bytes(cipher_text: &[u8], key: &str, iv: &str) -> Result<Vec<u8>, SignError> {
+    let cipher = AesKey::new(key.as_bytes())?;
+    if cipher_text.is_empty() || !cipher_text.len().is_multiple_of(16) {
+        return Err(SignError::Crypto(
+            "ciphertext is not block aligned".to_string(),
+        ));
+    }
+    let mut prev = arr16(iv.as_bytes())?;
+    let mut buf = cipher_text.to_vec();
+    for chunk in buf.chunks_mut(16) {
+        let mut chain = [0u8; 16];
+        chain.copy_from_slice(chunk);
+        let mut block = chain;
+        cipher.decrypt_block(&mut block);
+        for (byte, prev_byte) in block.iter_mut().zip(prev.iter()) {
+            *byte ^= *prev_byte;
+        }
+        chunk.copy_from_slice(&block);
+        prev = chain;
+    }
+    let pad = *buf
+        .last()
+        .ok_or_else(|| SignError::Crypto("empty plaintext".to_string()))? as usize;
+    if pad == 0 || pad > 16 || pad > buf.len() {
+        return Err(SignError::Crypto("invalid PKCS7 padding".to_string()));
+    }
+    buf.truncate(buf.len() - pad);
+    Ok(buf)
+}
+
+/// AES-CBC/PKCS7 encryption with an explicit UTF-8 key and IV, as lowercase hex.
+///
+/// This is cryptoAesEncrypt(data, { key, iv }): the key and IV strings are used
+/// verbatim as bytes, so a 16/24/32 character key selects AES-128/192/256.
+pub fn aes_cbc_encrypt_hex(plain: &str, key: &str, iv: &str) -> Result<String, SignError> {
+    Ok(hex(&aes_cbc_encrypt_bytes(plain.as_bytes(), key, iv)?))
+}
+
+/// Inverse of aes_cbc_encrypt_hex.
+pub fn aes_cbc_decrypt_hex(cipher_hex: &str, key: &str, iv: &str) -> Result<String, SignError> {
+    let bytes = aes_cbc_decrypt_bytes(&unhex(cipher_hex)?, key, iv)?;
+    String::from_utf8(bytes).map_err(|e| SignError::Crypto(e.to_string()))
+}
+
+/// cryptoAesEncrypt without an explicit key: random 16-character ASCII key,
+/// then key = md5(key) (32 hex characters) and iv = key[16..].
+///
+/// Returns (cipher_hex, aes_key); the server needs aes_key to answer.
+pub fn aes_hex_with_random_key(plain: &str) -> Result<(String, String), SignError> {
+    use rand::Rng as _;
+    const CHARSET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut rng = rand::rng();
+    let aes_key: String = (0..16)
+        .map(|_| CHARSET[rng.random_range(0..CHARSET.len())] as char)
+        .collect();
+    let cipher = aes_hex_encrypt_with_key(plain, &aes_key)?;
+    Ok((cipher, aes_key))
+}
+
+/// aes_hex_with_random_key with a known 16-character key.
+pub fn aes_hex_encrypt_with_key(plain: &str, aes_key: &str) -> Result<String, SignError> {
+    let digest = md5_hex(aes_key);
+    let (key, iv) = split_md5_key(&digest);
+    aes_cbc_encrypt_hex(plain, key, iv)
+}
+
+/// cryptoAesDecrypt(data, key) with a 16-character aes_key.
+pub fn aes_hex_decrypt(cipher_hex: &str, aes_key: &str) -> Result<String, SignError> {
+    let digest = md5_hex(aes_key);
+    let (key, iv) = split_md5_key(&digest);
+    aes_cbc_decrypt_hex(cipher_hex, key, iv)
+}
+
+/// md5(key) used as a 32-character AES-256 key with its last 16 characters as IV.
+fn split_md5_key(digest: &str) -> (&str, &str) {
+    (&digest[..32], &digest[16..32])
+}
+
+fn lite_public_key() -> Result<&'static PublicKey, SignError> {
+    static KEY: std::sync::OnceLock<Result<PublicKey, String>> = std::sync::OnceLock::new();
+    match KEY.get_or_init(|| {
+        PublicKey::from_public_key_pem(LITE_RSA_PUBLIC_KEY_PEM).map_err(|e| e.to_string())
+    }) {
+        Ok(key) => Ok(key),
+        Err(err) => Err(SignError::Crypto(err.clone())),
+    }
+}
+
+/// cryptoRSAEncrypt: textbook RSA over a zero-padded block, as lowercase hex.
+///
+/// The shipped client does not use PKCS#1 v1.5 here: the UTF-8 bytes are
+/// left-padded with zeros to the modulus length and raised to the public
+/// exponent, which makes the ciphertext deterministic.
+fn raw_rsa_hex(key: &PublicKey, data: &str) -> Result<String, SignError> {
+    use rsa::BoxedUint;
+    use rsa::traits::PublicKeyParts;
+
+    let size = key.size();
+    let bytes = data.as_bytes();
+    if bytes.len() > size {
+        return Err(SignError::Crypto(format!(
+            "payload of {} bytes exceeds the {size}-byte RSA modulus",
+            bytes.len()
+        )));
+    }
+    // The reference client copies the payload into a modulus-sized buffer, so
+    // the zero bytes trail it (Java's `Arrays.copyOf` idiom), not lead it.
+    let mut padded = vec![0u8; size];
+    padded[..bytes.len()].copy_from_slice(bytes);
+
+    let precision = key.n_bits_precision();
+    let base = BoxedUint::from_be_slice(&padded, precision)
+        .map_err(|e| SignError::Crypto(format!("bad RSA block: {e}")))?;
+    let modulus = key.n();
+
+    let mut acc: Option<BoxedUint> = None;
+    for byte in key.e_bytes().iter() {
+        for shift in (0..8).rev() {
+            let bit = (byte >> shift) & 1 == 1;
+            acc = match acc {
+                None => bit.then(|| base.clone()),
+                Some(prev) => {
+                    let squared = prev.square_mod(modulus);
+                    Some(if bit {
+                        squared.mul_mod(&base, modulus)
+                    } else {
+                        squared
+                    })
+                }
+            };
+        }
+    }
+    let value = acc.ok_or_else(|| SignError::Crypto("RSA exponent is zero".to_string()))?;
+    let out = value.to_be_bytes_trimmed_vartime();
+    let mut text = String::with_capacity(size * 2);
+    for _ in out.len()..size {
+        text.push_str("00");
+    }
+    text.push_str(&hex(&out));
+    Ok(text)
+}
+
+/// raw_rsa_hex with an explicit key, lowercase (fixtures and unit tests).
+pub fn rsa_raw_encrypt_with_key_lower(key_pem: &str, data: &str) -> Result<String, SignError> {
+    let key =
+        PublicKey::from_public_key_pem(key_pem).map_err(|e| SignError::Crypto(e.to_string()))?;
+    raw_rsa_hex(&key, data)
+}
+
+/// raw_rsa_hex with an explicit key, upper-case hex.
+pub fn rsa_raw_encrypt_with_key_upper(key_pem: &str, data: &str) -> Result<String, SignError> {
+    Ok(rsa_raw_encrypt_with_key_lower(key_pem, data)?.to_uppercase())
+}
+
+/// Raw RSA with the lite public key, upper-case hex (every lite pk field).
+pub fn rsa_raw_encrypt_upper(data: &str) -> Result<String, SignError> {
+    Ok(raw_rsa_hex(lite_public_key()?, data)?.to_uppercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,5 +778,145 @@ mod tests {
             assert_eq!(key.len(), 6);
             assert!(key.chars().all(|c| PLAYLIST_KEY_CHARSET.contains(c)));
         }
+    }
+}
+
+#[cfg(test)]
+mod lite_tests {
+    use super::*;
+
+    const AES_FIXTURES: &str = include_str!("../../../fixtures/kugou/aes_lite.json");
+    const RSA_FIXTURES: &str = include_str!("../../../fixtures/kugou/rsa_lite.json");
+
+    fn fixture(name: &str) -> (String, String, String, String) {
+        let doc: serde_json::Value = serde_json::from_str(AES_FIXTURES).expect("aes fixture json");
+        let item = &doc[name];
+        (
+            item["key"].as_str().expect("key").to_string(),
+            item["iv"].as_str().expect("iv").to_string(),
+            item["plain"].as_str().expect("plain").to_string(),
+            item["cipher"].as_str().expect("cipher").to_string(),
+        )
+    }
+
+    #[test]
+    fn lite_aes_matches_reference_ciphertexts() {
+        for name in ["t1", "t2", "p3"] {
+            let (key, iv, plain, cipher) = fixture(name);
+            assert_eq!(key.len(), 32, "{name} key is AES-256 material");
+            assert_eq!(
+                aes_cbc_encrypt_hex(&plain, &key, &iv).expect("encrypt"),
+                cipher,
+                "{name} ciphertext"
+            );
+            assert_eq!(
+                aes_cbc_decrypt_hex(&cipher, &key, &iv).expect("decrypt"),
+                plain,
+                "{name} plaintext"
+            );
+        }
+    }
+
+    #[test]
+    fn lite_session_key_is_derived_from_md5() {
+        let doc: serde_json::Value = serde_json::from_str(AES_FIXTURES).expect("aes fixture json");
+        let item = &doc["session"];
+        let aes_key = item["aes_key"].as_str().expect("aes_key");
+        let plain = item["plain"].as_str().expect("plain");
+        let cipher = item["cipher"].as_str().expect("cipher");
+
+        assert_eq!(aes_hex_encrypt_with_key(plain, aes_key).unwrap(), cipher);
+        assert_eq!(aes_hex_decrypt(cipher, aes_key).unwrap(), plain);
+
+        let digest = md5_hex(aes_key);
+        assert_eq!(
+            aes_cbc_encrypt_hex(plain, &digest[..32], &digest[16..32]).unwrap(),
+            cipher
+        );
+    }
+
+    #[test]
+    fn random_session_key_round_trips() {
+        let (cipher, key) = aes_hex_with_random_key(r#"{"mobile":"13800138000"}"#).unwrap();
+        assert_eq!(key.len(), 16);
+        assert!(
+            key.chars()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+        );
+        assert!(cipher.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(cipher.len() % 32, 0);
+        assert_eq!(
+            aes_hex_decrypt(&cipher, &key).unwrap(),
+            r#"{"mobile":"13800138000"}"#
+        );
+    }
+
+    #[test]
+    fn lite_aes_rejects_misaligned_ciphertext() {
+        let (key, iv, _, _) = fixture("t1");
+        let err = aes_cbc_decrypt_hex("0011223344", &key, &iv).unwrap_err();
+        assert!(err.to_string().contains("not block aligned"));
+        let err = aes_cbc_decrypt_hex("abc", &key, &iv).unwrap_err();
+        assert!(err.to_string().contains("odd number of digits"));
+    }
+
+    #[test]
+    fn lite_aes_rejects_unknown_key_length() {
+        let err = aes_cbc_encrypt_hex("x", "0123456789abcdefghij", LITE_T1_IV).unwrap_err();
+        assert!(err.to_string().contains("16, 24 or 32"));
+    }
+
+    #[test]
+    fn raw_rsa_matches_reference_vectors() {
+        let doc: serde_json::Value = serde_json::from_str(RSA_FIXTURES).expect("rsa fixture json");
+        assert_eq!(doc["key_bits"].as_u64(), Some(1024));
+        let vectors = doc["vectors"].as_array().expect("vectors");
+        assert_eq!(vectors.len(), 3);
+        for vector in vectors {
+            let plain = vector["plain"].as_str().expect("plain");
+            let lower = vector["cipher_lower"].as_str().expect("cipher_lower");
+            let upper = vector["cipher_upper"].as_str().expect("cipher_upper");
+            assert_eq!(lower.len(), 256);
+            assert_eq!(
+                rsa_raw_encrypt_with_key_lower(LITE_RSA_PUBLIC_KEY_PEM, plain).unwrap(),
+                lower,
+                "raw RSA of {plain}"
+            );
+            assert_eq!(
+                rsa_raw_encrypt_with_key_upper(LITE_RSA_PUBLIC_KEY_PEM, plain).unwrap(),
+                upper
+            );
+        }
+    }
+
+    #[test]
+    fn raw_rsa_upper_is_deterministic_256_hex() {
+        let plain = r#"{"clienttime_ms":1700000000000,"key":"MOREMUSICtestkey"}"#;
+        let first = rsa_raw_encrypt_upper(plain).expect("raw rsa");
+        let second = rsa_raw_encrypt_upper(plain).expect("raw rsa");
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 256);
+        assert!(
+            first
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c)),
+            "expected upper-case hex, got {first}"
+        );
+    }
+
+    #[test]
+    fn raw_rsa_differs_from_pkcs1_v15() {
+        let plain = r#"{"clienttime_ms":1700000000000,"key":"MOREMUSICtestkey"}"#;
+        let raw = rsa_raw_encrypt_upper(plain).expect("raw rsa");
+        let pkcs1 = rsa_encrypt2_upper(plain).expect("pkcs1 rsa");
+        assert_ne!(raw, pkcs1);
+        assert_eq!(raw.len(), pkcs1.len());
+    }
+
+    #[test]
+    fn raw_rsa_rejects_oversized_payload() {
+        let huge = "a".repeat(129);
+        let err = rsa_raw_encrypt_upper(&huge).unwrap_err();
+        assert!(err.to_string().contains("exceeds the 128-byte RSA modulus"));
     }
 }

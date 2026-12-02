@@ -10,12 +10,69 @@ use crate::state::DialogState;
 use crate::theme::Theme;
 use crate::widgets::{self, text};
 
-/// Buttons laid out right-aligned inside the dialog.
-pub fn render(frame: &mut Frame, area: Rect, dialog: &DialogState, theme: &Theme) {
+/// The modal rectangle occupied by this dialog.
+pub fn rect(area: Rect, dialog: &DialogState) -> Rect {
     let width = (area.width * 3 / 4).clamp(24, 76);
     let input_rows = if dialog.input.is_some() { 3 } else { 0 };
     let height = (6 + input_rows).min(area.height);
-    let rect = widgets::modal(area, width, height);
+    widgets::modal(area, width, height)
+}
+
+fn inner_rect(area: Rect, dialog: &DialogState) -> Rect {
+    let block = ratatui::widgets::Block::bordered();
+    block.inner(rect(area, dialog))
+}
+
+/// One-click rectangles for the dialog's buttons, in order.
+pub fn button_rects(area: Rect, dialog: &DialogState) -> Vec<(usize, Rect)> {
+    let inner = inner_rect(area, dialog);
+    if inner.height == 0 || inner.width == 0 {
+        return Vec::new();
+    }
+    let count = dialog.button_count().max(1);
+    let labels: Vec<String> = (0..count)
+        .map(|i| {
+            dialog
+                .buttons
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| "确定".to_string())
+        })
+        .collect();
+    let widths: Vec<u16> = labels
+        .iter()
+        .map(|label| (text::width(label) as u16).saturating_add(2))
+        .collect();
+    let total = widths.iter().sum::<u16>() + 2 * (count.saturating_sub(1) as u16);
+    let mut x = inner.x + inner.width.saturating_sub(total) / 2;
+    let y = inner.bottom().saturating_sub(1);
+    let mut out = Vec::new();
+    for (index, width) in widths.into_iter().enumerate() {
+        let visible = width.min(inner.right().saturating_sub(x));
+        if visible > 0 {
+            out.push((index, Rect::new(x, y, visible, 1)));
+        }
+        x = x.saturating_add(width).saturating_add(2);
+    }
+    out
+}
+
+/// The text field row, when the dialog asks for input.
+pub fn input_rect(area: Rect, dialog: &DialogState) -> Option<Rect> {
+    dialog.input.as_ref()?;
+    let inner = inner_rect(area, dialog);
+    let lines = dialog.message.lines().take(4).count() as u16;
+    let y = inner.y.saturating_add(lines);
+    if y.saturating_add(1) < inner.bottom() {
+        Some(Rect::new(inner.x, y + 1, inner.width, 1))
+    } else {
+        None
+    }
+}
+
+/// Buttons laid out right-aligned inside the dialog.
+pub fn render(frame: &mut Frame, area: Rect, dialog: &DialogState, theme: &Theme) {
+    let rect = rect(area, dialog);
     frame.render_widget(Clear, rect);
     let focused = dialog.is_confirm();
     let block = theme.block(dialog.title.as_str(), focused);

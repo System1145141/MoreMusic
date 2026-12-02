@@ -34,7 +34,7 @@ keymap -> Action                DSP chain (in callback)      provider HTTP
 | key | screen | contents |
 |---|---|---|
 | `1` | Home | recently played, favourites, quick actions, library stats |
-| `2` | Library | tabs: Tracks / Albums / Artists / Playlists / Folders |
+| `2` | Library | tabs: Tracks / Favourites / History / Albums / Artists / Playlists / Folders |
 | `3` | Search | local search (FTS) + online provider tab |
 | `4` | Queue | current queue, reorder, remove, jump |
 | `5` | Player | big cover, progress, spectrum, transport |
@@ -42,16 +42,19 @@ keymap -> Action                DSP chain (in callback)      provider HTTP
 | `7` | EQ | tabs: 31-band / effects / advanced (mirrors the plugin panel) |
 | `8` | Online | provider browse: ranks, playlists, albums, account |
 | `9` | Settings | all config sections, keymap editor, backup/restore |
+| `U` | Account | concept-version QR / phone login, profile and VIP panel |
 | `?` | Help | keymap cheatsheet, about, licences |
 
 Every screen renders into a shared frame: left sidebar (screens), main pane,
-right now-playing pane (cover + spectrum), bottom status/transport bar.
+right now-playing pane (cover + spectrum), bottom status/transport bar. The same
+frame geometry feeds `mm_ui::mouse`, so clicks hit exactly what is drawn
+(sidebar, tabs, rows, EQ sliders, progress bar, dialog buttons; wheel scrolls).
 
 ## Keymap (defaults)
 
 Global: `space` play/pause, `←/→` seek ±5 s (`Shift` ±30 s), `[`/`]` prev/next,
 `+`/`-` volume, `m` mute, `s` shuffle, `r` repeat, `f` favourite, `l` lyrics,
-`e` EQ, `/` search, `Tab`/`Shift-Tab` cycle screens, `Esc` back, `?` help,
+`e` EQ, `U` account, `/` search, `Tab`/`Shift-Tab` cycle screens, `Esc` back, `?` help,
 `q` quit (with confirm).
 
 Lists: `j/k` or `↑/↓` move, `g/G` top/bottom, `Ctrl-d/u` page, `Enter` play,

@@ -16,10 +16,12 @@ crate, then everyone rebases.
 | `mm-provider` | provider | Kugou signed API client implementing `MusicProvider` | `crates/mm-provider/**`, `fixtures/kugou/**` |
 | `mm-ui` | ui | ratatui screens, widgets, keymap, theme, spectrum/curve drawing | `crates/mm-ui/**` |
 | `mm-app` | lead | wiring, CLI, event loop, persistence, SMTC, pipe, packaging | `crates/mm-app/**` |
+| `mm-secret` | lead | DPAPI (current user) secret protection; the only crate allowed to call Win32 | `crates/mm-secret/**` |
 
-Rules: `#![forbid(unsafe_code)]` everywhere; no `unwrap`/`expect` on non-test
-paths; no blocking I/O on the audio thread; every crate keeps `cargo clippy
---workspace -- -D warnings` clean.
+Rules: `#![forbid(unsafe_code)]` in every crate except `mm-secret`, which carries a
+crate-level `#![allow(unsafe_code)]` next to its single Win32 call site; no
+`unwrap`/`expect` on non-test paths; no blocking I/O on the audio thread; every
+crate keeps `cargo clippy --workspace -- -D warnings` clean.
 
 ## Message contracts (mm-core, frozen)
 
@@ -79,6 +81,12 @@ floating-point dependence on wall-clock time except explicit smoothing.
 signing lives in `mm_provider::kugou::signing` with unit tests against captured
 fixtures in `fixtures/kugou/`.
 
+`mm_provider::auth::LoginClient` owns the concept-version login surface:
+`qr_ticket()` / `qr_status(key)` (Waiting / Scanned / Confirmed / Expired),
+`send_code(mobile)` / `login_code(mobile, code, userid)` and `refresh(auth)` /
+`profile(auth)`. It takes the platform profile and device identity from
+`mm-core`, so the same signing code serves standard and lite.
+
 ### Library contract
 
 ```rust
@@ -114,7 +122,9 @@ pub enum Action { Player(PlayerCommand), Library(LibraryAction), Navigate(Screen
 ## On-disk layout (`%APPDATA%\\MoreMusic`)
 
 `config.toml`, `library.db`, `eq.json`, `eq-presets.json`, `session.json`,
-`covers/`, `logs/`, `cache/`, `backups/`.
+`account.json` (DPAPI-wrapped session, with `account.json.bak`),
+`device.json` (guid/mid/mac device identity), `covers/`, `logs/`, `cache/`,
+`backups/`.
 
 `eq.json` is byte-compatible with the plugin's `chrome.storage.local.eqSettings`
 and `eq-presets.json` with `eqCustomPresets`. `fixtures/eq/plugin-constants.json`

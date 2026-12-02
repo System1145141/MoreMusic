@@ -30,6 +30,28 @@ pub fn bar_geometry(width: u16, ratio: f64) -> (u16, u16) {
     (filled, width)
 }
 
+/// The cells occupied by the bar itself (excluding position and duration labels).
+pub fn bar_rect(area: Rect, now: &NowPlaying) -> Rect {
+    let position = text::duration(now.position_ms);
+    let duration = text::duration(now.duration_ms);
+    let label_w = usize::from(area.width.min(60));
+    let side = (position.len() + duration.len() + 3).min(label_w);
+    let width = area.width.saturating_sub(side as u16 + 2).max(1);
+    let x = if area.width >= 24 {
+        area.x
+            .saturating_add(position.len() as u16)
+            .saturating_add(1)
+    } else {
+        area.x
+    };
+    Rect::new(
+        x,
+        area.y,
+        width.min(area.right().saturating_sub(x)).max(1),
+        1,
+    )
+}
+
 /// Draw position, bar and duration on one row.
 pub fn render(frame: &mut Frame, area: Rect, now: &NowPlaying, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
@@ -37,10 +59,8 @@ pub fn render(frame: &mut Frame, area: Rect, now: &NowPlaying, theme: &Theme) {
     }
     let position = text::duration(now.position_ms);
     let duration = text::duration(now.duration_ms);
-    let label_w = usize::from(area.width.min(60));
-    let side = (position.len() + duration.len() + 3).min(label_w);
-    let bar_w = area.width.saturating_sub(side as u16 + 2).max(1);
-    let (filled, total) = bar_geometry(bar_w, now.progress());
+    let bar = bar_rect(area, now);
+    let (filled, total) = bar_geometry(bar.width, now.progress());
 
     let mut spans: Vec<Span<'static>> = Vec::new();
     if area.width >= 24 {

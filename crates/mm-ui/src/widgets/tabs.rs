@@ -7,9 +7,33 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::theme::Theme;
+use crate::widgets::text;
 
 /// Column width of the left gutter used by tab strips.
 pub const GUTTER: u16 = 1;
+
+/// Column rectangles of every tab label, in the same order as the titles.
+pub fn tab_rects(area: Rect, titles: &[&str]) -> Vec<Rect> {
+    let mut out = Vec::new();
+    let mut x = area.x;
+    for title in titles {
+        let width = (text::width(title) as u16).saturating_add(2);
+        if x >= area.right() || area.height == 0 {
+            break;
+        }
+        let visible = width.min(area.right().saturating_sub(x));
+        out.push(Rect::new(x, area.y, visible, 1));
+        x = x.saturating_add(width).saturating_add(3);
+    }
+    out
+}
+
+/// Hit-test a terminal column against the tab strip.
+pub fn tab_at(area: Rect, titles: &[&str], x: u16) -> Option<usize> {
+    tab_rects(area, titles)
+        .iter()
+        .position(|rect| x >= rect.x && x < rect.right())
+}
 
 /// Draw the tab strip and return the area below it.
 ///

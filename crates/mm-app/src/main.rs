@@ -4,6 +4,7 @@
 mod app;
 mod cli;
 mod ipc;
+mod login;
 mod session;
 mod stream_cache;
 mod term;
@@ -95,8 +96,121 @@ fn run() -> anyhow::Result<ExitCode> {
         return play_online(&paths, &config, &cli, &query);
     }
 
+    if cli.logout {
+        return logout_only(&paths);
+    }
+    if cli.login_status {
+        return login_status(&paths, &config);
+    }
+    if cli.login_qr {
+        return login_qr(&paths, &config);
+    }
+
     app::run(cli)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn logout_only(paths: &AppPaths) -> anyhow::Result<ExitCode> {
+    mm_core::AccountFile::clear(paths)?;
+    println!("已退出登录");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn login_status(paths: &AppPaths, config: &Config) -> anyhow::Result<ExitCode> {
+    use mm_provider::auth::LoginClient;
+
+    let Some(auth) = mm_core::AccountFile::load(paths)? else {
+        println!("未登录");
+        return Ok(ExitCode::SUCCESS);
+    };
+    println!("平台: {}", auth.platform.label());
+    println!("用户: {}", auth.userid);
+    println!("会员: {}", auth.vip_label());
+    println!("令牌: {}", auth.token_hint());
+    let client = LoginClient::new(&config.provider, auth.device.clone());
+    match client.profile(&auth) {
+        Ok(profile) => {
+            println!(
+                "昵称: {}",
+                profile
+                    .nickname
+                    .clone()
+                    .unwrap_or_else(|| "（未知）".into())
+            );
+            println!("在线会员: {}", if profile.vip { "是" } else { "否" });
+        }
+        Err(err) => eprintln!("warning: 读取在线资料失败：{err}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn login_qr(paths: &AppPaths, config: &Config) -> anyhow::Result<ExitCode> {
+    use mm_core::DeviceIdentity;
+    use mm_provider::auth::{LoginClient, QrStatus};
+
+    let device = DeviceIdentity::load_or_create(paths).unwrap_or_else(|err| {
+        eprintln!("warning: {err}");
+        DeviceIdentity::generate()
+    });
+    let client = LoginClient::new(&config.provider, device);
+    let ticket = match client.qr_ticket() {
+        Ok(ticket) => ticket,
+        Err(err) => {
+            eprintln!("获取二维码失败：{err}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    println!(
+        "请用酷狗概念版 App 扫码登录（{} 秒内有效）",
+        ticket.expires_in_secs
+    );
+    if let Some(view) = mm_ui::widgets::qr::build_qr(&ticket.url) {
+        for line in mm_ui::widgets::qr::matrix_to_lines(&view.modules) {
+            println!("{line}");
+        }
+    }
+    println!("{}", ticket.url);
+    let mut stage = "";
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        match client.qr_status(&ticket.key) {
+            Ok(QrStatus::Waiting) => {
+                if stage != "waiting" {
+                    println!("等待扫码…");
+                    stage = "waiting";
+                }
+            }
+            Ok(QrStatus::Scanned) => {
+                if stage != "scanned" {
+                    println!("已扫码，请在手机上确认登录");
+                    stage = "scanned";
+                }
+            }
+            Ok(QrStatus::Confirmed(auth)) => {
+                mm_core::AccountFile::save(paths, auth.as_ref())?;
+                let name = client
+                    .profile(auth.as_ref())
+                    .ok()
+                    .and_then(|profile| profile.nickname)
+                    .or_else(|| auth.nickname.clone());
+                println!(
+                    "登录成功：{}（用户 {}）",
+                    name.unwrap_or_else(|| "酷狗用户".into()),
+                    auth.userid
+                );
+                println!("{}", auth.vip_label());
+                return Ok(ExitCode::SUCCESS);
+            }
+            Ok(QrStatus::Expired) => {
+                eprintln!("二维码已过期，请重新运行 --login-qr");
+                return Ok(ExitCode::FAILURE);
+            }
+            Err(err) => {
+                eprintln!("二维码状态查询失败：{err}");
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+    }
 }
 
 fn play_online(

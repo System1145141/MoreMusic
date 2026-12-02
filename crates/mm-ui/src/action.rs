@@ -20,6 +20,8 @@ pub enum Action {
     Library(LibraryAction),
     /// Ask the online provider for data.
     Provider(ProviderAction),
+    /// Concept-version account login / token flows.
+    Login(LoginAction),
     /// Persist a setting.
     Settings(SettingsEdit),
     /// Push the current screen and show a new one.
@@ -72,6 +74,25 @@ impl From<PlayerCommand> for Action {
     fn from(cmd: PlayerCommand) -> Self {
         Action::Player(cmd)
     }
+}
+
+/// Concept-version (Kugou lite) account requests.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoginAction {
+    /// Fetch a fresh QR code.
+    StartQr,
+    /// Refresh an expired QR code.
+    RefreshQr,
+    /// Request an SMS code for the current mobile number.
+    SendCode,
+    /// Submit the mobile number and SMS code.
+    SubmitCode,
+    /// Delete the stored session.
+    Logout,
+    /// Refresh the session token.
+    RefreshToken,
+    /// Reload the profile (nickname, avatar, VIP).
+    LoadProfile,
 }
 
 /// Database mutations requested by the UI.

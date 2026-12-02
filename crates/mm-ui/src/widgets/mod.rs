@@ -6,6 +6,7 @@ pub mod eq_panel;
 pub mod help;
 pub mod now_playing;
 pub mod progress;
+pub mod qr;
 pub mod scan;
 pub mod sidebar;
 pub mod spectrum;
@@ -31,6 +32,11 @@ where
     T: Into<ratatui::text::Line<'a>>,
 {
     theme.block(title, focused)
+}
+
+/// The content rectangle inside a bordered panel.
+pub fn inner(area: Rect) -> Rect {
+    Block::bordered().inner(area)
 }
 
 /// Split an area into a fixed number of equal rows.

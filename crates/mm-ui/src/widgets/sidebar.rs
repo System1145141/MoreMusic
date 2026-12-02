@@ -17,6 +17,29 @@ pub fn entry(screen: Screen, active: bool) -> (&'static str, &'static str, bool)
     (screen.icon(), screen.title(), active)
 }
 
+/// Visible navigation rows and their rectangles.
+pub fn list_rows(area: Rect) -> Vec<(Screen, Rect)> {
+    let inner = ratatui::widgets::Block::bordered().inner(area);
+    let available = inner.bottom().saturating_sub(inner.y);
+    let visible = available.saturating_sub(6.min(available));
+    let mut out = Vec::new();
+    for (index, screen) in Screen::ALL
+        .iter()
+        .copied()
+        .chain(std::iter::once(Screen::Account))
+        .enumerate()
+    {
+        if index >= usize::from(visible) {
+            break;
+        }
+        out.push((
+            screen,
+            Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
+        ));
+    }
+    out
+}
+
 /// Draw the sidebar.
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     let theme = &state.theme;
@@ -30,15 +53,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     let mut y = inner.y;
     let bottom = inner.bottom();
     let stats = state.library.stats();
-    let reserve = 6u16;
-    let list_rows = bottom
-        .saturating_sub(y)
-        .saturating_sub(reserve.min(bottom.saturating_sub(y)));
 
-    for screen in Screen::ALL {
-        if y >= inner.y + list_rows {
-            break;
-        }
+    for (screen, row) in list_rows(area) {
         let active = state.screen == screen;
         let badge = scan_badge(state, screen);
         let label = text::truncate(screen.title(), usize::from(inner.width.saturating_sub(5)));
@@ -75,9 +91,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
             } else {
                 theme.base()
             }),
-            Rect::new(inner.x, y, inner.width, 1),
+            row,
         );
-        y += 1;
+        y = row.y + 1;
     }
 
     if bottom.saturating_sub(y) >= 5 {

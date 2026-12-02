@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use mm_core::account::AuthMaterial;
 use mm_core::config::ProviderSettings;
 use mm_core::provider::{
     AlbumDetail, AudioQuality, MusicProvider, PlaylistDetail, ProviderAccount, ProviderError,
@@ -10,6 +11,7 @@ use mm_core::provider::{
 };
 use serde_json::{Value, json};
 
+use crate::auth::LoginClient;
 use crate::client::{
     DEFAULT_MID, HOST_GATEWAY, HOST_KRCS, HOST_OPENAPI, HOST_SEARCH, KugouClient, REFERER,
     USER_AGENT, map_api_error, now_secs,
@@ -18,7 +20,7 @@ use crate::lyric_codec;
 use crate::models::{
     AlbumItem, AlbumSong, AlbumSongsData, Envelope, LyricDownload, LyricSearch, PlaylistItem,
     PlaylistSong, PlaylistSongsData, QualityCandidate, RankAudioData, RankListData, SearchData,
-    TrackId, UrlItem,
+    TrackId, UrlItem, quality_rank,
 };
 use crate::signing::{self, APPID};
 
@@ -30,9 +32,6 @@ const ROUTER_TRACKER: &str = "trackercdn.kugou.com";
 const ROUTER_OPENAPI: &str = "openapi.kugou.com";
 /// Router header for the playlist (pubsongs) endpoints.
 const ROUTER_PUBSONGS: &str = "pubsongs.kugou.com";
-/// Router header for the user center.
-const ROUTER_USER: &str = "usercenter.kugou.com";
-
 /// KG-TID required by the OpenAPI album endpoints.
 const KG_TID_ALBUM: &str = "255";
 /// KG-TID required by the OpenAPI chart endpoint.
@@ -40,11 +39,6 @@ const KG_TID_RANK: &str = "369";
 
 /// Cover fields requested when loading an album.
 const ALBUM_FIELDS: &str = "album_id,album_name,publish_date,sizable_cover,intro,language,is_publish,heat,type,quality,authors,exclusive,author_name,trans_param";
-
-/// Page id the shipped client sends when resolving URLs.
-const URL_PAGE_ID: &str = "151369488";
-/// Page ids of the shipped client, sent verbatim.
-const URL_PPAGE_ID: &str = "463467626,350369493,788954147";
 
 /// Default search platform filter understood by the search endpoint.
 pub const PLATFORM_ANDROID: &str = "AndroidFilter";
@@ -149,7 +143,24 @@ impl KugouProvider {
         quality: AudioQuality,
         free_part: bool,
     ) -> Result<UrlItem, ProviderError> {
-        let key = signing::sign_key(hash, DEFAULT_MID, 0, APPID);
+        let platform = self.client.platform();
+        let page_id = platform.page_id().to_string();
+        let ppage_id = platform.ppage_ids();
+        let pid = platform.pid().to_string();
+        let device = self.client.device();
+        let mid = if device.mid.is_empty() {
+            DEFAULT_MID
+        } else {
+            device.mid.as_str()
+        };
+        let userid = self.client.auth().map(|auth| auth.userid).unwrap_or(0);
+        let key = signing::sign_key_with_salt(
+            hash,
+            mid,
+            userid,
+            platform.appid(),
+            platform.sign_key_salt(),
+        );
         let free = if free_part { "1" } else { "0" };
         let wire = wire_quality(quality);
         let extra = [
@@ -158,15 +169,15 @@ impl KugouProvider {
             ("hash", hash),
             ("ssa_flag", "is_fromtrack"),
             ("version", "11430"),
-            ("page_id", URL_PAGE_ID),
+            ("page_id", page_id.as_str()),
             ("quality", wire),
             ("album_audio_id", album_audio_id),
             ("behavior", "play"),
-            ("pid", "2"),
+            ("pid", pid.as_str()),
             ("cmd", "26"),
             ("pidversion", "3001"),
             ("IsFreePart", free),
-            ("ppage_id", URL_PPAGE_ID),
+            ("ppage_id", ppage_id),
             ("cdnBackup", "1"),
             ("module", ""),
             ("clientver", "11430"),
@@ -245,6 +256,24 @@ impl KugouProvider {
                 ("Referer".to_string(), REFERER.to_string()),
             ],
         })
+    }
+
+    /// Renditions to try, in order.
+    ///
+    /// Guests keep the client order (the requested tier, then cheaper tiers) so
+    /// a trial 128k rendition is used before a lossless one the account cannot
+    /// play. A signed-in account gets the real tiers, so a failed request
+    /// escalates to a better rendition before it degrades.
+    fn ordered_candidates(&self, track: &TrackId, quality: AudioQuality) -> Vec<QualityCandidate> {
+        let candidates = track.candidates(quality);
+        if self.client.auth().is_none() || candidates.len() < 2 {
+            return candidates;
+        }
+        let mut rest: Vec<QualityCandidate> = candidates[1..].to_vec();
+        rest.sort_by_key(|candidate| std::cmp::Reverse(quality_rank(candidate.quality)));
+        let mut ordered = vec![candidates[0].clone()];
+        ordered.extend(rest);
+        ordered
     }
 
     /// Fetch one lyric payload by format.
@@ -396,7 +425,7 @@ impl MusicProvider for KugouProvider {
         }
         let track = TrackId::decode(id)
             .ok_or_else(|| ProviderError::Unsupported(format!("无法识别的歌曲 id: {id}")))?;
-        let candidates = track.candidates(quality);
+        let candidates = self.ordered_candidates(&track, quality);
         if candidates.is_empty() {
             return Err(ProviderError::Unsupported(format!(
                 "该歌曲没有 {} 音质资源",
@@ -572,56 +601,47 @@ impl MusicProvider for KugouProvider {
     }
 
     fn account(&self) -> Result<ProviderAccount, ProviderError> {
-        let cookie = self.client.cookie().unwrap_or("").to_string();
-        let userid = cookie_value(&cookie, "userid");
-        let token = cookie_value(&cookie, "token");
-        let (Some(userid), Some(token)) = (userid, token) else {
+        // Anonymous users stay offline: only a stored login touches the network.
+        let Some(auth) = self.client.auth() else {
             return Ok(ProviderAccount::anonymous());
         };
-        let now = now_secs();
-        let plain = json!({ "token": token, "clienttime": now }).to_string();
-        let sealed = signing::rsa_encrypt2_upper(&plain)
-            .map_err(|err| ProviderError::Unsupported(format!("RSA 加密失败: {err}")))?;
-        let body = json!({
-            "visit_time": now,
-            "usertype": 1,
-            "p": sealed,
-            "userid": json_id(&userid),
-        });
-        let value = self.post_signed(
-            HOST_GATEWAY,
-            "/v3/get_my_info",
-            Some(ROUTER_USER),
-            &[("plat", "1")],
-            &[],
-            &body,
-        )?;
-        let data = value.get("data").cloned().unwrap_or(Value::Null);
-        if data.is_null() {
-            return Err(ProviderError::Auth("酷狗登录状态无效或已过期".to_string()));
+        let login = LoginClient::new(self.client.settings(), auth.device.clone());
+        let account = login.profile(&auth)?;
+        let mut refreshed = auth;
+        if account.nickname.is_some() {
+            refreshed.nickname = account.nickname.clone();
         }
-        let nickname = data
-            .get("nickname")
-            .and_then(Value::as_str)
-            .or_else(|| data.get("user_name").and_then(Value::as_str))
-            .map(str::to_string);
-        let vip = data
-            .get("vip_type")
-            .and_then(Value::as_i64)
-            .map(|kind| kind > 0)
-            .unwrap_or(false)
-            || data.get("is_vip").and_then(Value::as_bool).unwrap_or(false);
-        Ok(ProviderAccount {
-            logged_in: true,
-            nickname,
-            vip,
-            userid: userid.parse().ok(),
-            ..ProviderAccount::default()
-        })
+        if account.avatar.is_some() {
+            refreshed.avatar = account.avatar.clone();
+        }
+        refreshed.vip_type = account.vip_type;
+        self.client.set_auth(Some(refreshed));
+        Ok(account)
     }
 }
 
 impl KugouProvider {
+    /// Install (or clear) the account session used by authenticated calls.
+    pub fn set_auth(&self, auth: Option<AuthMaterial>) {
+        self.client.set_auth(auth);
+    }
+
+    /// The account session currently in use, if any.
+    pub fn auth(&self) -> Option<AuthMaterial> {
+        self.client.auth()
+    }
+
+    /// Exchange the stored token for a fresh one and keep the result.
+    pub fn refresh_auth(&self) -> Result<AuthMaterial, ProviderError> {
+        let Some(auth) = self.client.auth() else {
+            return Err(ProviderError::Auth("尚未登录酷狗账号".to_string()));
+        };
+        let login = LoginClient::new(self.client.settings(), auth.device.clone());
+        let refreshed = login.refresh(&auth)?;
+        self.client.set_auth(Some(refreshed.clone()));
+        Ok(refreshed)
+    }
+
     /// Store one resolved URL when caching is enabled.
     fn remember(&self, key: &str, info: &StreamInfo, now: i64) {
         if self.cache_secs <= 0 {
@@ -718,7 +738,8 @@ fn split_rank_id(id: &str) -> (String, String) {
     }
 }
 
-/// Read one value out of a Cookie header.
+/// Read one value out of a Cookie header (tests only).
+#[cfg(test)]
 fn cookie_value(cookie: &str, key: &str) -> Option<String> {
     cookie.split(';').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
@@ -1001,5 +1022,85 @@ mod tests {
     fn player_search(provider: &KugouProvider, query: &str) -> SearchPage {
         let request = SearchRequest::new(query);
         provider.search(&request).expect("live search")
+    }
+}
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    use mm_core::account::DeviceIdentity;
+    use mm_core::config::Platform;
+
+    fn settings() -> ProviderSettings {
+        ProviderSettings::default()
+    }
+
+    fn device() -> DeviceIdentity {
+        DeviceIdentity {
+            guid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            mid: "308741372901437977228425563242293240765".to_string(),
+            dfid: "-".to_string(),
+            dev: "MoreMusic".to_string(),
+            mac: "02:00:00:00:00:01".to_string(),
+            webgl: "12345".to_string(),
+        }
+    }
+
+    fn auth() -> AuthMaterial {
+        AuthMaterial::new(Platform::Lite, 7, "token-abc", device())
+    }
+
+    #[test]
+    fn guest_provider_has_no_session() {
+        let provider = KugouProvider::new(&settings());
+        assert!(provider.auth().is_none());
+        assert!(provider.client().auth().is_none());
+        match provider.refresh_auth() {
+            Err(ProviderError::Auth(message)) => assert!(message.contains("登录")),
+            other => panic!("expected auth error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auth_can_be_installed_and_cleared() {
+        let provider = KugouProvider::new(&settings());
+        provider.set_auth(Some(auth()));
+        assert_eq!(provider.auth().map(|item| item.userid), Some(7));
+        let cookie = provider.client().cookie().expect("session cookie");
+        assert!(cookie.contains("token=token-abc"));
+        assert!(cookie.contains("userid=7"));
+        provider.set_auth(None);
+        assert!(provider.auth().is_none());
+    }
+
+    #[test]
+    fn logged_in_candidates_escalate_before_degrading() {
+        let provider = KugouProvider::new(&settings());
+        let mut track = TrackId::new("100", "9");
+        track.h128 = "aa".repeat(16);
+        track.h320 = "bb".repeat(16);
+        track.hflac = "cc".repeat(16);
+        let tiers = |candidates: Vec<QualityCandidate>| {
+            candidates
+                .iter()
+                .map(|candidate| candidate.quality)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            tiers(provider.ordered_candidates(&track, AudioQuality::High)),
+            vec![
+                AudioQuality::High,
+                AudioQuality::Standard,
+                AudioQuality::Lossless
+            ]
+        );
+        provider.set_auth(Some(auth()));
+        assert_eq!(
+            tiers(provider.ordered_candidates(&track, AudioQuality::High)),
+            vec![
+                AudioQuality::High,
+                AudioQuality::Lossless,
+                AudioQuality::Standard
+            ]
+        );
     }
 }

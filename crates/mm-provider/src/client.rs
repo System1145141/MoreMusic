@@ -1,8 +1,10 @@
 //! HTTP plumbing for the Kugou endpoints: signed queries, retries, error mapping.
 
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use mm_core::config::ProviderSettings;
+use mm_core::account::{AuthMaterial, DeviceIdentity};
+use mm_core::config::{Platform, ProviderSettings};
 use mm_core::provider::ProviderError;
 use serde_json::Value;
 
@@ -35,11 +37,30 @@ pub const DEFAULT_MID: &str = "308741372901437977228425563242293240765";
 /// Device fingerprint reported in every request.
 const DEVICE_DFID: &str = "-";
 
+/// Which signature flavour an endpoint expects.
+///
+/// The 概念版 app signs with the lite android salt, the login web endpoints with
+/// the web salt; both hash the same parameter list, only the salt differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignMode {
+    /// Mobile signature (platform salt) over the parameters plus the JSON body.
+    Android,
+    /// Web signature over the parameters only; the body never takes part.
+    Web,
+}
+
 /// A thin, reusable HTTP client for the Kugou endpoints.
+///
+/// The client owns the platform (which appid/clientver sign every request) and
+/// the current login. Both live behind an Arc, so cloning a client shares the
+/// session with the clone instead of forking it.
 #[derive(Debug, Clone)]
 pub struct KugouClient {
     agent: ureq::Agent,
     cfg: ProviderSettings,
+    platform: Platform,
+    device: DeviceIdentity,
+    auth: Arc<RwLock<Option<AuthMaterial>>>,
 }
 
 impl KugouClient {
@@ -63,6 +84,9 @@ impl KugouClient {
         Self {
             agent: builder.build().new_agent(),
             cfg: cfg.clone(),
+            platform: cfg.platform,
+            device: DeviceIdentity::default(),
+            auth: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -71,25 +95,102 @@ impl KugouClient {
         &self.cfg
     }
 
-    /// The cookie header, when the user configured one.
-    pub fn cookie(&self) -> Option<&str> {
+    /// The platform whose appid/clientver sign this client's requests.
+    pub fn platform(&self) -> Platform {
+        self.platform
+    }
+
+    /// A copy of the stored login, if any.
+    pub fn auth(&self) -> Option<AuthMaterial> {
+        self.auth
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replace or clear the login used for signing and for the Cookie header.
+    pub fn set_auth(&self, auth: Option<AuthMaterial>) {
+        *self
+            .auth
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = auth;
+    }
+
+    /// Builder-style form of set_auth.
+    pub fn with_auth(self, auth: AuthMaterial) -> Self {
+        self.set_auth(Some(auth));
+        self
+    }
+
+    /// The device identity requests are stamped with: the login's device when
+    /// signed in, otherwise the identity this client was built with.
+    pub fn device(&self) -> DeviceIdentity {
+        self.auth()
+            .map(|auth| auth.device)
+            .unwrap_or_else(|| self.device.clone())
+    }
+
+    /// Builder-style device identity, used before a login exists (e.g. sending a
+    /// login code, which must carry the real MID).
+    pub fn with_device(mut self, device: DeviceIdentity) -> Self {
+        self.device = device;
+        self
+    }
+
+    /// The Cookie header: the session cookies when signed in, else the configured
+    /// cookie string.
+    pub fn cookie(&self) -> Option<String> {
+        if let Some(auth) = self.auth() {
+            let header = auth.cookie_header();
+            if !header.is_empty() {
+                return Some(header);
+            }
+        }
         self.cfg
             .cookie
             .as_deref()
             .map(str::trim)
             .filter(|c| !c.is_empty())
+            .map(str::to_string)
     }
 
     /// Base parameters with an explicit clienttime, so tests stay deterministic.
+    ///
+    /// The platform decides appid/clientver, and a stored login contributes its
+    /// device identity plus token/userid so every endpoint sees the session.
     pub fn base_params_at(&self, now: i64) -> Vec<(String, String)> {
-        vec![
-            ("dfid".to_string(), DEVICE_DFID.to_string()),
-            ("mid".to_string(), DEFAULT_MID.to_string()),
-            ("uuid".to_string(), DEVICE_DFID.to_string()),
-            ("appid".to_string(), signing::APPID.to_string()),
-            ("clientver".to_string(), signing::CLIENTVER.to_string()),
+        let auth = self.auth();
+        let device = Some(self.device());
+        let mid = device
+            .as_ref()
+            .map(|device| device.mid.as_str())
+            .filter(|mid| !mid.is_empty())
+            .unwrap_or(DEFAULT_MID)
+            .to_string();
+        let dfid = device
+            .as_ref()
+            .map(|device| device.dfid.as_str())
+            .filter(|dfid| !dfid.is_empty())
+            .unwrap_or(DEVICE_DFID)
+            .to_string();
+        let mut params = vec![
+            ("dfid".to_string(), dfid.clone()),
+            ("mid".to_string(), mid),
+            ("uuid".to_string(), dfid),
+            ("appid".to_string(), self.platform.appid().to_string()),
+            (
+                "clientver".to_string(),
+                self.platform.clientver().to_string(),
+            ),
             ("clienttime".to_string(), now.to_string()),
-        ]
+        ];
+        if let Some(auth) = auth {
+            params.push(("token".to_string(), auth.token));
+            if auth.userid != 0 {
+                params.push(("userid".to_string(), auth.userid.to_string()));
+            }
+        }
+        params
     }
 
     /// Base parameters stamped with the current time.
@@ -99,6 +200,20 @@ impl KugouClient {
 
     /// Sign the extra parameters together with the base ones and percent-encode them.
     pub fn signed_query_at(&self, extra: &[(&str, &str)], data: &[u8], now: i64) -> String {
+        self.signed_query_at_with(SignMode::Android, extra, data, now)
+    }
+
+    /// Sign with an explicit flavour: the platform android salt or the web salt.
+    ///
+    /// Extra parameters override the base ones (and a login token), exactly like
+    /// Object.assign in the reference client.
+    pub fn signed_query_at_with(
+        &self,
+        sign: SignMode,
+        extra: &[(&str, &str)],
+        data: &[u8],
+        now: i64,
+    ) -> String {
         let mut params = self.base_params_at(now);
         for (key, value) in extra {
             params.retain(|(k, _)| k != key);
@@ -108,7 +223,16 @@ impl KugouClient {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let signature = signing::signature_android(&pairs, data);
+        let signature = match sign {
+            SignMode::Android => {
+                let salt = match self.platform {
+                    Platform::Lite => signing::ANDROID_SALT_LITE,
+                    Platform::Standard => signing::ANDROID_SALT,
+                };
+                signing::signature_android_with_salt(&pairs, data, salt)
+            }
+            SignMode::Web => signing::signature_web(&pairs, data),
+        };
         params.push(("signature".to_string(), signature));
         encode_pairs(&params)
     }
@@ -120,8 +244,30 @@ impl KugouClient {
 
     /// Append a signed query to a URL, choosing ? or & automatically.
     pub fn signed_url(&self, url: &str, extra: &[(&str, &str)], data: &[u8]) -> String {
+        self.signed_url_with(SignMode::Android, url, extra, data, now_secs())
+    }
+
+    /// Append a web-signed GET query to a URL (the login endpoints use this).
+    pub fn signed_url_web(&self, url: &str, params: &[(&str, &str)]) -> String {
+        self.signed_url_web_at(url, params, now_secs())
+    }
+
+    /// signed_url_web with an explicit clienttime, so tests stay deterministic.
+    pub fn signed_url_web_at(&self, url: &str, params: &[(&str, &str)], now: i64) -> String {
+        self.signed_url_with(SignMode::Web, url, params, b"", now)
+    }
+
+    fn signed_url_with(
+        &self,
+        sign: SignMode,
+        url: &str,
+        extra: &[(&str, &str)],
+        data: &[u8],
+        now: i64,
+    ) -> String {
         let sep = if url.contains('?') { '&' } else { '?' };
-        format!("{url}{sep}{}", self.signed_query(extra, data))
+        let query = self.signed_query_at_with(sign, extra, data, now);
+        format!("{url}{sep}{query}")
     }
 
     /// GET a URL and return the decoded body.
@@ -199,6 +345,64 @@ impl KugouClient {
         parse_json(&resp)
     }
 
+    /// POST a JSON body to an endpoint that expects a signed URL.
+    ///
+    /// The body is serialized once, signed byte-for-byte and sent unchanged,
+    /// which is what the login endpoints verify.
+    pub fn post_json_signed(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        sign: SignMode,
+        body: &Value,
+    ) -> Result<Value, ProviderError> {
+        self.post_json_signed_at(url, headers, sign, body, now_secs())
+    }
+
+    /// post_json_signed with extra query parameters (for example appid).
+    pub fn post_json_signed_with(
+        &self,
+        url: &str,
+        extra: &[(&str, &str)],
+        headers: &[(&str, &str)],
+        sign: SignMode,
+        body: &Value,
+    ) -> Result<Value, ProviderError> {
+        self.post_json_signed_with_at(url, extra, headers, sign, body, now_secs())
+    }
+
+    /// post_json_signed with an explicit clienttime.
+    pub fn post_json_signed_at(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        sign: SignMode,
+        body: &Value,
+        now: i64,
+    ) -> Result<Value, ProviderError> {
+        self.post_json_signed_with_at(url, &[], headers, sign, body, now)
+    }
+
+    /// post_json_signed_with with an explicit clienttime.
+    pub fn post_json_signed_with_at(
+        &self,
+        url: &str,
+        extra: &[(&str, &str)],
+        headers: &[(&str, &str)],
+        sign: SignMode,
+        body: &Value,
+        now: i64,
+    ) -> Result<Value, ProviderError> {
+        let text = serde_json::to_string(body)
+            .map_err(|e| ProviderError::Decode(format!("请求序列化失败: {e}")))?;
+        let signed = self.signed_url_with(sign, url, extra, text.as_bytes(), now);
+        let (status, resp) = self.request(&signed, None, Some(&text), headers)?;
+        if !(200..300).contains(&status) {
+            return Err(map_http_status(status, &resp));
+        }
+        parse_json(&resp)
+    }
+
     /// One request with a single retry on 5xx or a transport error.
     fn request(
         &self,
@@ -249,7 +453,7 @@ impl KugouClient {
                     req = req.header(*name, *value);
                 }
                 if let Some(cookie) = self.cookie() {
-                    req = req.header("Cookie", cookie);
+                    req = req.header("Cookie", cookie.as_str());
                 }
                 req.header("Content-Type", "application/json")
                     .send(body)
@@ -264,7 +468,7 @@ impl KugouClient {
                     req = req.header(*name, *value);
                 }
                 if let Some(cookie) = self.cookie() {
-                    req = req.header("Cookie", cookie);
+                    req = req.header("Cookie", cookie.as_str());
                 }
                 req.call().map_err(|e| map_transport(&e))?
             }
@@ -469,6 +673,109 @@ mod tests {
         assert!(plain.starts_with("https://example.test/a?"));
         let nested = client.signed_url("https://example.test/a?x=1", &[], b"");
         assert!(nested.starts_with("https://example.test/a?x=1&"));
+    }
+
+    #[test]
+    fn base_params_follow_the_platform() {
+        let lite = KugouClient::new(&ProviderSettings::default());
+        let params = lite.base_params_at(1_700_000_000);
+        assert_eq!(param(&params, "appid"), Some("3116"));
+        assert_eq!(param(&params, "clientver"), Some("11440"));
+
+        let standard_cfg = ProviderSettings {
+            platform: Platform::Standard,
+            ..ProviderSettings::default()
+        };
+        let standard = KugouClient::new(&standard_cfg);
+        let params = standard.base_params_at(1_700_000_000);
+        assert_eq!(param(&params, "appid"), Some("1005"));
+        assert_eq!(param(&params, "clientver"), Some("20489"));
+    }
+
+    #[test]
+    fn auth_injects_token_userid_device_and_cookie() {
+        let client = KugouClient::new(&ProviderSettings::default());
+        assert!(client.cookie().is_none());
+        assert!(param(&client.base_params_at(1_700_000_000), "token").is_none());
+
+        let device = DeviceIdentity {
+            mid: "99001122".to_string(),
+            ..DeviceIdentity::default()
+        };
+        let auth = AuthMaterial::new(Platform::Lite, 42, "tok-abc", device);
+        let client = client.with_auth(auth.clone());
+
+        let params = client.base_params_at(1_700_000_000);
+        assert_eq!(param(&params, "token"), Some("tok-abc"));
+        assert_eq!(param(&params, "userid"), Some("42"));
+        assert_eq!(param(&params, "mid"), Some("99001122"));
+        assert_eq!(
+            client.cookie().as_deref(),
+            Some(auth.cookie_header().as_str())
+        );
+        assert!(
+            client
+                .signed_query_at(&[], b"", 1_700_000_000)
+                .contains("token=tok-abc")
+        );
+
+        client.set_auth(None);
+        assert!(client.auth().is_none());
+        assert!(param(&client.base_params_at(1_700_000_000), "token").is_none());
+    }
+
+    #[test]
+    fn configured_cookie_is_the_fallback() {
+        let cfg = ProviderSettings {
+            cookie: Some("  token=manual; userid=7  ".to_string()),
+            ..ProviderSettings::default()
+        };
+        let client = KugouClient::new(&cfg);
+        assert_eq!(client.cookie().as_deref(), Some("token=manual; userid=7"));
+    }
+
+    #[test]
+    fn extra_params_override_the_login_token() {
+        let client = KugouClient::new(&ProviderSettings::default());
+        let device = DeviceIdentity::default();
+        let auth = AuthMaterial::new(Platform::Lite, 42, "stored", device);
+        let client = client.with_auth(auth);
+        let query = client.signed_query_at(&[("token", "caller")], b"", 1_700_000_000);
+        assert!(query.contains("token=caller"));
+        assert!(!query.contains("token=stored"));
+        assert_eq!(query.matches("token=").count(), 1);
+    }
+
+    #[test]
+    fn web_and_android_signatures_differ() {
+        let client = KugouClient::new(&ProviderSettings::default());
+        let params = [("plat", "4")];
+        let web = client.signed_url_web_at("https://login.test/q", &params, 1_700_000_000);
+        let android = client.signed_url("https://login.test/q", &params, b"");
+        assert!(web.starts_with("https://login.test/q?"));
+        let web_sign = signature_of(&web);
+        let android_sign = signature_of(&android);
+        assert_eq!(web_sign.len(), 32);
+        assert_ne!(web_sign, android_sign);
+    }
+
+    fn param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn signature_of(url: &str) -> String {
+        url.split('&')
+            .find_map(|part| part.strip_prefix("signature="))
+            .or_else(|| {
+                url.split('?')
+                    .nth(1)
+                    .and_then(|q| q.strip_prefix("signature="))
+            })
+            .unwrap_or_default()
+            .to_string()
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Screen renderers. Each screen draws one body area; overlays live in the
 //! crate root so every screen can be covered by dialogs and help.
 
+pub mod account;
 pub mod eq;
 pub mod help;
 pub mod home;
@@ -85,6 +86,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         Screen::Lyrics => lyrics::render(frame, area, state),
         Screen::Eq => eq::render(frame, area, state),
         Screen::Online => online::render(frame, area, state),
+        Screen::Account => account::render(frame, area, state),
         Screen::Settings => settings::render(frame, area, state),
         Screen::Help => help::render(frame, area, state),
         Screen::Scan => scan::render(frame, area, state),

@@ -6,6 +6,7 @@
 
 pub mod action;
 pub mod keymap;
+pub mod mouse;
 pub mod screens;
 pub mod state;
 pub mod theme;
@@ -18,12 +19,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui_image::picker::Picker;
 
-pub use action::{Action, LibraryAction, ProviderAction, SettingsEdit, SettingsKey};
+pub use action::{Action, LibraryAction, LoginAction, ProviderAction, SettingsEdit, SettingsKey};
 pub use keymap::{DEFAULT_BINDINGS, KeyChord, Keymap, handle_key};
+pub use mouse::{MouseRuntime, Pane, TabKind, Target, build_hit_map, handle_mouse};
 pub use state::{
-    AdvancedItem, AdvancedKey, AppState, DialogKind, DialogState, EqPanel, EqTab, LibraryTab,
-    LibraryView, OnlineTab, OnlineView, QUICK_ACTIONS, ScanPhase, ScanProgress, Screen, SearchTab,
-    SearchView, SettingsSection, SettingsView, TextEdit, clamp_index, scroll_window,
+    AccountField, AccountTab, AccountView, AdvancedItem, AdvancedKey, AppState, DialogKind,
+    DialogState, EqPanel, EqTab, LibraryTab, LibraryView, OnlineTab, OnlineView, QUICK_ACTIONS,
+    QrStatus, QrView, ScanPhase, ScanProgress, Screen, SearchTab, SearchView, SettingsSection,
+    SettingsView, TextEdit, clamp_index, scroll_window,
 };
 pub use theme::{StatusKind, THEME_KEYS, THEME_NAMES, Theme};
 pub use widgets::cover::CoverState;
@@ -47,6 +50,7 @@ pub fn init_picker() -> Picker {
 /// Draw one frame: body, sidebar, now-playing pane, status bar and overlays.
 pub fn render(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
+    state.viewport = area;
     if area.width == 0 || area.height == 0 {
         return;
     }

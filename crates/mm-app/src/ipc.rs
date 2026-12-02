@@ -279,10 +279,21 @@ mod tests {
     fn bad_token_is_rejected() {
         let (_dir, paths) = temp_paths();
         let (server, _rx) = IpcServer::start(&paths).unwrap();
-        assert!(
-            !exchange(server.addr(), "deadbeef", &IpcRequest::Status)
-                .unwrap()
-                .ok
-        );
+        // A rejected token either gets an explicit `ok: false` reply or the server
+        // closes the connection before writing one; both are a refusal. The close
+        // can reset the client's pending write, so an error here is expected too.
+        match exchange(server.addr(), "deadbeef", &IpcRequest::Status) {
+            Ok(reply) => assert!(!reply.ok, "bad token was accepted: {reply:?}"),
+            Err(err) => assert!(
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                ),
+                "unexpected error for a bad token: {err}"
+            ),
+        }
     }
 }
