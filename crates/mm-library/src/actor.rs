@@ -28,11 +28,11 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use mm_core::{AppPaths, LibrarySettings, MError, Playlist, Result, Track, TrackId};
 
 use crate::backup::RestoreReport;
-use crate::library::Library;
+use crate::library::{IncrementalReport, Library, PruneReport};
 use crate::query::{AlbumEntry, ArtistEntry, LibraryStats, TrackQuery};
 use crate::scanner::{ScanProgress, ScanReport};
 use crate::time;
-use crate::watcher::{WatchEvent, WatcherHandle, spawn_watcher};
+use crate::watcher::{ChangeSet, WatchEvent, Watcher};
 
 /// How long a handle call waits for the worker before giving up.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -52,6 +52,8 @@ pub enum LibEvent {
     ScanDone(ScanReport),
     /// A debounced filesystem change.
     Watch(WatchEvent),
+    /// A watched batch was written to the database.
+    Indexed(IncrementalReport),
     /// A background failure (scan/watch).
     Error(String),
 }
@@ -66,6 +68,7 @@ enum Cmd {
         roots: Vec<PathBuf>,
         reply: Sender<Result<()>>,
     },
+    WatchBatch(ChangeSet),
     Ping(Sender<()>),
     Shutdown,
 }
@@ -95,9 +98,10 @@ impl LibraryWorker {
         let (event_tx, event_rx) = unbounded::<LibEvent>();
         let alive = Arc::new(AtomicBool::new(true));
         let flag = Arc::clone(&alive);
+        let worker_cmds = cmd_tx.clone();
         let thread = std::thread::Builder::new()
             .name("mm-library-worker".to_string())
-            .spawn(move || run(lib, cmd_rx, event_tx, flag))
+            .spawn(move || run(lib, cmd_rx, worker_cmds, event_tx, flag))
             .map_err(|err| MError::other(format!("无法启动数据库线程：{err}")))?;
         let inner = Arc::new(Inner {
             cmds: cmd_tx,
@@ -180,10 +184,15 @@ impl LibraryHandle {
         })
     }
 
-    /// Full-text search (FTS5 with a LIKE fallback).
+    /// Full-text search (CJK bigrams, FTS5, ranked LIKE fallback).
     pub fn search(&self, text: &str, limit: usize) -> Result<Vec<Track>> {
         let text = text.to_string();
         self.request(move |lib| lib.search(&text, limit))
+    }
+
+    /// Alias of [LibraryHandle::search], named after what the UI asks for.
+    pub fn search_tracks(&self, text: &str, limit: usize) -> Result<Vec<Track>> {
+        self.search(text, limit)
     }
 
     /// Albums for the browser pane.
@@ -225,6 +234,12 @@ impl LibraryHandle {
     /// Delete a playlist.
     pub fn delete_playlist(&self, id: i64) -> Result<()> {
         self.request(move |lib| lib.delete_playlist(id).map(|_| ()))
+    }
+
+    /// Rename a playlist (trimmed, unique per library).
+    pub fn rename_playlist(&self, id: i64, name: &str) -> Result<()> {
+        let name = name.to_string();
+        self.request(move |lib| lib.rename_playlist(id, &name))
     }
 
     /// Append one track to a playlist.
@@ -295,6 +310,37 @@ impl LibraryHandle {
         self.request(move |lib| lib.restore_from(&file))
     }
 
+    /// Same as [LibraryHandle::restore], named after the user-facing action.
+    pub fn import_backup(&self, file: PathBuf) -> Result<RestoreReport> {
+        self.request(move |lib| lib.import_backup(&file))
+    }
+
+    /// Write a backup into `paths.backup_dir()` (alias of [LibraryHandle::backup]).
+    pub fn export_backup(&self) -> Result<PathBuf> {
+        self.request(|lib| {
+            let dir = lib.paths().backup_dir();
+            std::fs::create_dir_all(&dir)
+                .map_err(|err| MError::other(format!("无法创建备份目录：{err}")))?;
+            lib.export_backup(&dir)
+        })
+    }
+
+    /// Validate a backup file without importing it.
+    pub fn preview_backup(&self, file: PathBuf) -> Result<crate::backup::Backup> {
+        self.request(move |lib| lib.preview_backup(&file))
+    }
+
+    /// Delete rows whose file disappeared from `roots` (all configured roots
+    /// when empty) and clean up orphaned album/artist rows.
+    pub fn prune_missing(&self, roots: Vec<PathBuf>) -> Result<PruneReport> {
+        self.request(move |lib| lib.prune_missing(&roots))
+    }
+
+    /// Index one debounced batch of filesystem changes.
+    pub fn apply_changes(&self, changes: ChangeSet) -> Result<IncrementalReport> {
+        self.request(move |lib| lib.apply_changes(&changes))
+    }
+
     /// Start a scan; progress arrives as [LibEvent::Scan] / [LibEvent::ScanDone].
     pub fn scan(&self, roots: Vec<PathBuf>) {
         let _ = self.fire(Cmd::Scan(roots));
@@ -338,8 +384,15 @@ impl LibraryHandle {
 }
 
 /// Worker main loop: owns the library until shutdown or channel close.
-fn run(mut lib: Library, cmds: Receiver<Cmd>, events: Sender<LibEvent>, alive: Arc<AtomicBool>) {
-    let mut watcher: Option<WatcherHandle> = None;
+fn run(
+    mut lib: Library,
+    cmds: Receiver<Cmd>,
+    cmd_tx: Sender<Cmd>,
+    events: Sender<LibEvent>,
+    alive: Arc<AtomicBool>,
+) {
+    let mut watch_stop: Option<Arc<AtomicBool>> = None;
+    let mut watch_thread: Option<JoinHandle<()>> = None;
     while let Ok(cmd) = cmds.recv() {
         match cmd {
             Cmd::Shutdown => break,
@@ -360,26 +413,57 @@ fn run(mut lib: Library, cmds: Receiver<Cmd>, events: Sender<LibEvent>, alive: A
                     }
                 }
             }
+            Cmd::WatchBatch(changes) => match lib.apply_changes(&changes) {
+                Ok(report) => {
+                    let _ = events.try_send(LibEvent::Indexed(report));
+                }
+                Err(err) => {
+                    let _ = events.try_send(LibEvent::Error(err.to_string()));
+                }
+            },
             Cmd::Watch { roots, reply } => {
-                watcher = None;
-                let (tx, relay_rx) = unbounded::<WatchEvent>();
-                match spawn_watcher(&roots, tx) {
-                    Ok(handle) => {
-                        watcher = Some(handle);
-                        let events = events.clone();
+                // Tear the previous watch down before starting a new one.
+                stop_watch(&mut watch_stop, &mut watch_thread);
+                let extensions =
+                    Some(lib.settings().extensions.clone()).filter(|list| !list.is_empty());
+                match Watcher::watch_with(&roots, extensions, crate::watcher::DEFAULT_DEBOUNCE) {
+                    Ok(mut new_watcher) => {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let relay_stop = Arc::clone(&stop);
+                        let relay_events = events.clone();
+                        let relay_cmds = cmd_tx.clone();
                         let relay = std::thread::Builder::new()
                             .name("mm-library-watch-relay".to_string())
                             .spawn(move || {
-                                for event in relay_rx {
-                                    if events.try_send(LibEvent::Watch(event)).is_err() {
+                                while !relay_stop.load(Ordering::Relaxed) {
+                                    let Some(changes) =
+                                        new_watcher.recv_changes(Duration::from_millis(250))
+                                    else {
+                                        continue;
+                                    };
+                                    // Keep the per-path event stream for the UI...
+                                    for event in changes.events() {
+                                        let _ = relay_events.try_send(LibEvent::Watch(event.clone()));
+                                    }
+                                    // ...and let the worker write the batch to SQLite.
+                                    if relay_cmds.send(Cmd::WatchBatch(changes)).is_err() {
                                         break;
                                     }
                                 }
+                                new_watcher.stop();
                             });
-                        let result = relay
-                            .map(|_| ())
-                            .map_err(|err| MError::other(format!("无法启动监视转发线程：{err}")));
-                        let _ = reply.send(result);
+                        match relay {
+                            Ok(handle) => {
+                                watch_thread = Some(handle);
+                                watch_stop = Some(stop);
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(MError::other(format!(
+                                    "无法启动监视转发线程：{err}"
+                                ))));
+                            }
+                        }
                     }
                     Err(err) => {
                         let _ = reply.send(Err(err));
@@ -388,8 +472,18 @@ fn run(mut lib: Library, cmds: Receiver<Cmd>, events: Sender<LibEvent>, alive: A
             }
         }
     }
-    drop(watcher);
+    stop_watch(&mut watch_stop, &mut watch_thread);
     alive.store(false, Ordering::SeqCst);
+}
+
+/// Ask the watch relay thread to finish and wait for it.
+fn stop_watch(stop: &mut Option<Arc<AtomicBool>>, thread: &mut Option<JoinHandle<()>>) {
+    if let Some(flag) = stop.take() {
+        flag.store(true, Ordering::Relaxed);
+    }
+    if let Some(handle) = thread.take() {
+        let _ = handle.join();
+    }
 }
 
 #[cfg(test)]
@@ -611,6 +705,36 @@ mod tests {
             }
         }
         assert!(seen, "watcher event forwarded as LibEvent::Watch");
+        lib.shutdown();
+    }
+
+    #[test]
+    fn watched_files_are_indexed_without_a_rescan() {
+        let (dir, paths) = temp_paths();
+        let music = dir.path().join("watched");
+        std::fs::create_dir_all(&music).expect("mkdir");
+        let settings = LibrarySettings {
+            min_duration_secs: 0,
+            ..LibrarySettings::default()
+        };
+        let (lib, events) = LibraryWorker::spawn(&paths, settings).expect("spawn");
+        lib.start_watch(vec![music.clone()]).expect("watch");
+        write_wav(&music.join("dropped.wav"), 1);
+
+        let mut indexed = None;
+        for _ in 0..32 {
+            match events.recv_timeout(Duration::from_secs(20)) {
+                Ok(LibEvent::Indexed(report)) => {
+                    indexed = Some(report);
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) => panic!("no watch events: {err}"),
+            }
+        }
+        let report = indexed.expect("Indexed event");
+        assert_eq!(report.indexed, 1, "the dropped file was indexed");
+        assert_eq!(lib.count(TrackQuery::new()).expect("count"), 1);
         lib.shutdown();
     }
 }

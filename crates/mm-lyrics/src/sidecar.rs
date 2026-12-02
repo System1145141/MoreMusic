@@ -98,6 +98,16 @@ impl LyricSource {
             Self::Sidecar { text, .. } => parse_lrc(text),
         }
     }
+
+    /// Parse and then apply the lyric settings (script variant + offset).
+    ///
+    /// Both sources go through the same path, so an embedded USLT tag and a
+    /// `.lrc` file are converted identically.
+    pub fn parse_with(&self, settings: &LyricsSettings) -> Lyrics {
+        let mut lyrics = self.parse();
+        crate::apply_settings(&mut lyrics, settings);
+        lyrics
+    }
 }
 
 /// Pick the lyric source for a track, following the settings matrix.
@@ -134,9 +144,13 @@ pub(crate) fn choose_source(
     first.or(second)
 }
 
-/// Convenience wrapper: locate and parse the lyrics for a track.
+/// Convenience wrapper: locate, parse and apply the settings to a track's lyrics.
+///
+/// Sidecar and embedded sources both come out converted to `settings.script`
+/// with `settings.offset_ms` installed, so the UI only has to render
+/// `line.text` and let `Lyrics::active_index` handle the timing.
 pub fn load_lyrics(track: &Track, settings: &LyricsSettings) -> Option<Lyrics> {
-    find_lyrics(track, settings).map(|source| source.parse())
+    find_lyrics(track, settings).map(|source| source.parse_with(settings))
 }
 
 /// Read the USLT / UNSYNCEDLYRICS tag of an audio file.
@@ -344,5 +358,48 @@ mod tests {
     fn missing_files_yield_nothing() {
         let track = Track::local("C:/definitely/not/here/song.flac");
         assert!(find_lyrics(&track, &LyricsSettings::default()).is_none());
+    }
+
+    #[test]
+    fn load_lyrics_applies_script_and_offset() {
+        use mm_core::ScriptVariant;
+
+        let dir = tempdir().expect("tempdir");
+        let audio = dir.path().join("song.wav");
+        write_wav(&audio);
+        fs::write(dir.path().join("song.lrc"), "[00:01.00]我们都说国语\n").expect("lrc");
+        let track = Track::local(&audio);
+
+        let settings = LyricsSettings {
+            script: ScriptVariant::Traditional,
+            offset_ms: 200,
+            ..LyricsSettings::default()
+        };
+        let lyrics = load_lyrics(&track, &settings).expect("lyrics");
+        assert_eq!(lyrics.lines[0].text, "我們都說國語");
+        assert_eq!(lyrics.script, ScriptVariant::Traditional);
+        assert_eq!(lyrics.offset_ms, 200);
+        // The offset is a field, so the timestamps stay untouched.
+        assert_eq!(lyrics.lines[0].start_ms, 1_000);
+
+        // Default settings keep the file exactly as written.
+        let raw = load_lyrics(&track, &LyricsSettings::default()).expect("lyrics");
+        assert_eq!(raw.lines[0].text, "我们都说国语");
+        assert_eq!(raw.offset_ms, 0);
+    }
+
+    #[test]
+    fn embedded_source_is_converted_too() {
+        use mm_core::ScriptVariant;
+
+        let source = LyricSource::Embedded("[00:01.00]我们都说国语".to_string());
+        let settings = LyricsSettings {
+            script: ScriptVariant::Traditional,
+            ..LyricsSettings::default()
+        };
+        let lyrics = source.parse_with(&settings);
+        assert_eq!(lyrics.format, "embedded");
+        assert_eq!(lyrics.lines[0].text, "我們都說國語");
+        assert_eq!(source.parse().lines[0].text, "我们都说国语");
     }
 }

@@ -284,10 +284,25 @@ pub fn parse(text: &str) -> Result<Backup> {
     Ok(backup)
 }
 
-/// Merge a backup file into `lib`, skipping tracks that are not present locally.
-pub fn restore(lib: &mut Library, file: &Path) -> Result<RestoreReport> {
+/// Parse a backup file without touching the library.
+pub fn parse_file(file: &Path) -> Result<Backup> {
     let text = std::fs::read_to_string(file)?;
-    let backup = parse(&text)?;
+    parse(&text)
+}
+
+/// Merge a backup file into `lib`, skipping tracks that are not present locally.
+///
+/// The whole merge runs in one transaction: either every row lands or the
+/// library is left exactly as it was (a corrupt or half-readable file can never
+/// damage the database). Existing local data wins where it would be lost — a
+/// merge only ever adds playlist membership, favourites and history rows.
+pub fn restore(lib: &mut Library, file: &Path) -> Result<RestoreReport> {
+    let backup = parse_file(file)?;
+    restore_document(lib, &backup)
+}
+
+/// Merge an already-parsed document into `lib` (same atomic semantics).
+pub fn restore_document(lib: &mut Library, backup: &Backup) -> Result<RestoreReport> {
     let now = time::now_ms();
     let mut report = RestoreReport::default();
 

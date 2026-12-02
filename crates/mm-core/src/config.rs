@@ -186,6 +186,8 @@ pub struct LibrarySettings {
     pub extensions: Vec<String>,
     /// Minimum track length in seconds (skips SFX files).
     pub min_duration_secs: u32,
+    /// Delete library rows whose file disappeared from a scanned root.
+    pub prune_missing: bool,
     /// Read embedded lyrics into the database.
     pub index_embedded_lyrics: bool,
     /// Write scanned metadata back to files (opt-in).
@@ -207,6 +209,7 @@ impl Default for LibrarySettings {
             .map(|s| s.to_string())
             .collect(),
             min_duration_secs: 5,
+            prune_missing: true,
             index_embedded_lyrics: true,
             write_tags: false,
         }

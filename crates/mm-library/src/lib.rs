@@ -9,6 +9,7 @@
 
 pub mod actor;
 pub mod backup;
+pub mod cjk;
 pub mod hash;
 pub mod library;
 pub mod playlists;
@@ -21,7 +22,7 @@ pub mod watcher;
 pub use actor::{CALL_TIMEOUT, LibEvent, LibraryHandle, LibraryWorker, PING_TIMEOUT};
 pub use backup::{Backup, RestoreReport, backup, restore, snapshot};
 pub use hash::{sha1, sha1_hex};
-pub use library::{HISTORY_CAP, Library};
+pub use library::{HISTORY_CAP, IncrementalReport, Library, PruneReport};
 pub use query::{AlbumEntry, ArtistEntry, HistoryEntry, LibraryStats, ScanRecord, TrackQuery};
 pub use scanner::{
     BATCH_SIZE, PROGRESS_EVERY, ScanError, ScanProgress, ScanReport, default_extensions,
@@ -29,7 +30,10 @@ pub use scanner::{
 };
 pub use schema::SCHEMA_VERSION;
 pub use time::{compact_timestamp, iso_timestamp, now_ms};
-pub use watcher::{DEFAULT_DEBOUNCE, WatchEvent, WatcherHandle, spawn_watcher, spawn_watcher_with};
+pub use watcher::{
+    ChangeSet, DEFAULT_DEBOUNCE, WatchEvent, Watcher, WatcherHandle, spawn_watcher,
+    spawn_watcher_with,
+};
 
 /// Crate name, for logs and about boxes.
 pub const CRATE: &str = "mm-library";

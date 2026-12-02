@@ -11,7 +11,7 @@ use mm_core::{MError, Result};
 use rusqlite::Connection;
 
 /// Schema version this crate produces.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Column list of `tracks`, in the order [crate::library] maps rows.
 pub(crate) const TRACK_COLUMNS: &str = "t.id, t.path, t.title, t.artist, t.album_artist, \
@@ -142,8 +142,33 @@ CREATE INDEX IF NOT EXISTS idx_items_position ON playlist_items (playlist_id, po
 CREATE INDEX IF NOT EXISTS idx_favorites_at   ON favorites (added_at DESC);
 ";
 
+/// Version 3: the CJK bigram index.
+///
+/// SQLite's `unicode61` tokenizer keeps a whole run of Han characters as one
+/// token, so `"杰伦"` can never match 「周杰伦」 in [V1]'s `tracks_fts`. This table
+/// stores every title/artist/album pre-segmented into overlapping CJK bigrams
+/// (`周杰 杰伦`), which `tracks_fts`'s tokenizer then sees as separate tokens.
+/// It is a plain (contentless-free) FTS5 table maintained in Rust on upsert and
+/// by the trigger below on delete; `kv['cjk-index']` records whether the rows
+/// have been backfilled, so an upgrade is a one-off, idempotent rebuild.
+const V3: &str = "
+CREATE VIRTUAL TABLE IF NOT EXISTS tracks_cjk USING fts5 (
+    title,
+    artist,
+    album,
+    tokenize = 'unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS tracks_cjk_ad AFTER DELETE ON tracks BEGIN
+    DELETE FROM tracks_cjk WHERE rowid = old.id;
+END;
+
+INSERT INTO kv (key, value) VALUES ('cjk-index', '0')
+    ON CONFLICT (key) DO NOTHING;
+";
+
 /// All migrations, in order. Index `i` upgrades version `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2];
+const MIGRATIONS: &[&str] = &[V1, V2, V3];
 
 /// Open (creating if needed) the database at `path` and bring it up to date.
 pub fn open(path: &Path) -> Result<Connection> {
@@ -310,5 +335,36 @@ mod tests {
             )
             .expect("index count");
         assert!(idx >= 6, "expected the v2 indexes, got {idx}");
+    }
+
+    #[test]
+    fn upgrades_a_v2_database_to_the_cjk_index() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(V1).expect("v1");
+        conn.execute_batch(V2).expect("v2");
+        conn.execute_batch("PRAGMA user_version = 2;")
+            .expect("stamp");
+        assert_eq!(migrate(&conn).expect("migrate"), 3);
+        let names: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'tracks_cjk%'")
+                .expect("prepare");
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .expect("query");
+            rows.filter_map(|row| row.ok()).collect()
+        };
+        assert!(names.iter().any(|name| name == "tracks_cjk"), "{names:?}");
+        assert!(names.iter().any(|name| name == "tracks_cjk_ad"), "{names:?}");
+        // The marker starts at "0" so the first open rebuilds it.
+        assert_eq!(
+            conn.query_row("SELECT value FROM kv WHERE key = 'cjk-index'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .expect("marker"),
+            "0"
+        );
+        // Re-running the migration is a no-op and keeps the marker.
+        assert_eq!(migrate(&conn).expect("migrate again"), 3);
     }
 }

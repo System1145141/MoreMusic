@@ -7,14 +7,60 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::query::{
     AlbumEntry, ArtistEntry, LibraryStats, ScanRecord, StoredStat, TrackQuery, build_filter,
-    fts_query, map_track, order_clause,
+    escape_like, fts_query, map_track, order_clause,
 };
 use crate::schema::{self, TRACK_COLUMNS};
 use crate::time;
-use crate::{backup, scanner};
+use crate::{backup, cjk, scanner};
 
 /// Maximum number of play-history rows kept; older plays are trimmed.
 pub const HISTORY_CAP: usize = 1000;
+
+/// What [Library::prune_missing] removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Rows deleted because their file is gone.
+    pub removed: u64,
+    /// `albums` rows deleted because no track references them any more.
+    pub albums: u64,
+    /// `artists` rows deleted because no track references them any more.
+    pub artists: u64,
+}
+
+impl PruneReport {
+    /// True when nothing changed.
+    pub fn is_empty(&self) -> bool {
+        self.removed == 0 && self.albums == 0 && self.artists == 0
+    }
+
+    /// One-line summary for the status bar.
+    pub fn summary(&self) -> String {
+        format!(
+            "清理完成：移除 {} 首、{} 张专辑、{} 位艺人",
+            self.removed, self.albums, self.artists
+        )
+    }
+}
+
+/// What [Library::apply_changes] did for one batch of watched paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IncrementalReport {
+    /// Files indexed or re-indexed.
+    pub indexed: u64,
+    /// Files removed from the library.
+    pub removed: u64,
+    /// Paths that vanished before they could be read, or are not audio.
+    pub skipped: u64,
+    /// Per-path failures.
+    pub errors: Vec<scanner::ScanError>,
+}
+
+impl IncrementalReport {
+    /// True when nothing failed.
+    pub fn is_clean(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
 
 /// Handle to `library.db`.
 ///
@@ -34,6 +80,8 @@ impl Library {
     pub fn open(paths: &AppPaths) -> Result<Self> {
         paths.ensure()?;
         let conn = schema::open(&paths.db_file())?;
+        // One-off, idempotent backfill of the CJK bigram index (schema v3).
+        cjk::ensure_index(&conn)?;
         Ok(Self {
             conn,
             paths: paths.clone(),
@@ -44,6 +92,7 @@ impl Library {
     /// Open a throw-away in-memory library (tests, `--selftest`).
     pub fn open_in_memory(paths: AppPaths) -> Result<Self> {
         let conn = schema::open_in_memory()?;
+        cjk::ensure_index(&conn)?;
         Ok(Self {
             conn,
             paths,
@@ -172,36 +221,134 @@ impl Library {
 
     /// Full-text search over title/artist/album.
     ///
-    /// Uses the FTS5 index with prefix matching; if the index is missing or the
-    /// expression is rejected the query degrades to a `LIKE` scan, so search never
-    /// fails silently with an empty list.
+    /// Three stages, first non-empty one wins:
+    ///
+    /// 1. the CJK bigram index ([crate::cjk]), which makes two-character Chinese
+    ///    queries work (`"杰伦"` finds 「周杰伦」);
+    /// 2. the `unicode61` FTS5 index, best for Latin text;
+    /// 3. a ranked `LIKE` scan, the safety net for single CJK characters and for
+    ///    databases written by an older build.
     pub fn search(&self, text: &str, limit: usize) -> Result<Vec<Track>> {
-        let Some(fts) = fts_query(text) else {
+        let text = text.trim();
+        if text.is_empty() {
             return Ok(Vec::new());
-        };
-        let sql = format!(
-            "SELECT {TRACK_COLUMNS} FROM tracks t \
-             JOIN tracks_fts ON tracks_fts.rowid = t.id \
-             WHERE tracks_fts MATCH ?1 ORDER BY bm25(tracks_fts), t.id LIMIT ?2"
-        );
-        match self.conn.prepare(&sql) {
-            Ok(mut stmt) => {
-                let rows = stmt
-                    .query_map(params![fts, limit as i64], map_track)
-                    .map_err(schema::db)?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row.map_err(schema::db)?);
+        }
+        if let Some(rows) = self.search_cjk(text, limit)?
+            && !rows.is_empty()
+        {
+            return Ok(rows);
+        }
+        if let Some(fts) = fts_query(text) {
+            let sql = format!(
+                "SELECT {TRACK_COLUMNS} FROM tracks t \
+                 JOIN tracks_fts ON tracks_fts.rowid = t.id \
+                 WHERE tracks_fts MATCH ?1 ORDER BY bm25(tracks_fts), t.id LIMIT ?2"
+            );
+            match self.conn.prepare(&sql) {
+                Ok(mut stmt) => {
+                    let rows = stmt
+                        .query_map(params![fts, limit as i64], map_track)
+                        .map_err(schema::db)?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        out.push(row.map_err(schema::db)?);
+                    }
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
                 }
-                if !out.is_empty() {
-                    return Ok(out);
+                Err(err) => {
+                    tracing::warn!(error = %err, "fts5 search unavailable, using LIKE");
                 }
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "fts5 search unavailable, using LIKE");
             }
         }
-        self.tracks(&TrackQuery::new().text(text).take(limit))
+        self.search_like(text, limit)
+    }
+
+    /// Alias of [Library::search], named after what the UI asks for.
+    pub fn search_tracks(&self, text: &str, limit: usize) -> Result<Vec<Track>> {
+        self.search(text, limit)
+    }
+
+    /// CJK stage of [Library::search]; `None` when the query has no CJK bigram.
+    fn search_cjk(&self, text: &str, limit: usize) -> Result<Option<Vec<Track>>> {
+        let (grams, latin) = cjk::split_query(text);
+        let Some(expr) = cjk::match_expression(&grams) else {
+            return Ok(None);
+        };
+        let mut sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks t \
+             JOIN tracks_cjk ON tracks_cjk.rowid = t.id \
+             WHERE tracks_cjk MATCH ?1"
+        );
+        let mut args = vec![rusqlite::types::Value::Text(expr)];
+        if !latin.is_empty() {
+            // Mixed query ("jay 晴天"): the ASCII part narrows the CJK hits.
+            sql.push_str(
+                " AND (t.title LIKE ?2 ESCAPE '\\' OR t.artist LIKE ?2 ESCAPE '\\' \
+                   OR t.album LIKE ?2 ESCAPE '\\' OR t.album_artist LIKE ?2 ESCAPE '\\')",
+            );
+            args.push(rusqlite::types::Value::Text(format!(
+                "%{}%",
+                escape_like(&latin.join(" "))
+            )));
+            sql.push_str(" ORDER BY bm25(tracks_cjk, 8.0, 4.0, 1.0), t.id LIMIT ?3");
+        } else {
+            sql.push_str(" ORDER BY bm25(tracks_cjk, 8.0, 4.0, 1.0), t.id LIMIT ?2");
+        }
+        args.push(rusqlite::types::Value::Integer(
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ));
+        let mut stmt = match self.conn.prepare(&sql) {
+            Ok(stmt) => stmt,
+            Err(err) => {
+                tracing::warn!(error = %err, "cjk index unavailable, using LIKE");
+                return Ok(None);
+            }
+        };
+        let rows = match stmt.query_map(params_from_iter(args.iter()), map_track) {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(error = %err, "cjk search failed, using LIKE");
+                return Ok(None);
+            }
+        };
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(schema::db)?);
+        }
+        Ok(Some(out))
+    }
+
+    /// Final stage of [Library::search]: a `LIKE` scan ordered by relevance.
+    fn search_like(&self, text: &str, limit: usize) -> Result<Vec<Track>> {
+        let escaped = escape_like(text);
+        let like = format!("%{escaped}%");
+        let prefix = format!("{escaped}%");
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks t \
+             WHERE (t.title LIKE ?1 ESCAPE '\\' OR t.artist LIKE ?1 ESCAPE '\\' \
+                    OR t.album LIKE ?1 ESCAPE '\\' OR t.album_artist LIKE ?1 ESCAPE '\\') \
+             ORDER BY CASE \
+                 WHEN t.title = ?2 COLLATE NOCASE THEN 0 \
+                 WHEN t.title LIKE ?3 ESCAPE '\\' THEN 1 \
+                 WHEN t.title LIKE ?1 ESCAPE '\\' THEN 2 \
+                 WHEN t.artist LIKE ?1 ESCAPE '\\' THEN 3 \
+                 WHEN t.album LIKE ?1 ESCAPE '\\' THEN 4 ELSE 5 END, \
+               t.title COLLATE NOCASE, t.id LIMIT ?4"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(schema::db)?;
+        let rows = stmt
+            .query_map(
+                params![like, text, prefix, i64::try_from(limit).unwrap_or(i64::MAX)],
+                map_track,
+            )
+            .map_err(schema::db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(schema::db)?);
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------- albums/artists
@@ -394,6 +541,120 @@ impl Library {
         Ok(n > 0)
     }
 
+    // --------------------------------------------------------- incremental
+
+    /// Remove local tracks whose file no longer exists, but **only** inside
+    /// `roots` (the configured roots when empty).
+    ///
+    /// Scoping by root is what makes this safe: a track that belongs to another
+    /// library root — or to an unplugged drive — is never touched. Rows that are
+    /// removed cascade into playlist items, favourites and history; `albums` and
+    /// `artists` rows that nothing references any more are deleted afterwards.
+    ///
+    /// A root that does not exist on disk is skipped entirely, so a missing mount
+    /// can never wipe a library. Returns what was removed.
+    pub fn prune_missing(&mut self, roots: &[PathBuf]) -> Result<PruneReport> {
+        let roots = self.resolved_roots(roots)?;
+        prune_missing_conn(&self.conn, &roots)
+    }
+
+    /// Delete `albums`/`artists` rows that no track references any more.
+    ///
+    /// Safe to call at any time: it only touches browse rows whose tracks are
+    /// already gone.
+    pub fn prune_orphans(&mut self) -> Result<PruneReport> {
+        prune_orphans_conn(&self.conn)
+    }
+
+    /// Index one file that appeared or changed on disk (used by directory watch).
+    ///
+    /// Returns `None` when the path is not an audio file this library indexes or
+    /// is shorter than `min_duration_secs`.
+    pub fn ingest_path(&mut self, path: &Path) -> Result<Option<TrackId>> {
+        let extensions = scanner::normalised_extensions(&self.settings);
+        if !scanner::has_supported_extension(path, &extensions) {
+            return Ok(None);
+        }
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let covers_dir = self.paths.covers_dir();
+        std::fs::create_dir_all(&covers_dir)?;
+        let mut track = scanner::read_track(path, &covers_dir).map_err(MError::other)?;
+        if self.settings.min_duration_secs > 0
+            && track.duration_ms < u64::from(self.settings.min_duration_secs) * 1000
+        {
+            return Ok(None);
+        }
+        self.upsert_track(&mut track).map(Some)
+    }
+
+    /// Forget one path if the library knows it; returns true when a row went away.
+    pub fn remove_path(&mut self, path: &Path) -> Result<bool> {
+        let key = path.to_string_lossy();
+        let n = self
+            .conn
+            .execute("DELETE FROM tracks WHERE path = ?1", params![key.as_ref()])
+            .map_err(schema::db)?;
+        Ok(n > 0)
+    }
+
+    /// Apply one debounced batch of filesystem changes.
+    ///
+    /// This is the missing link between [crate::watcher] and the database: added
+    /// and modified files are indexed, removed files are deleted, and orphaned
+    /// album/artist rows are cleaned up once at the end. Per-file failures are
+    /// collected instead of aborting the batch, exactly like a scan.
+    pub fn apply_changes(
+        &mut self,
+        changes: &crate::watcher::ChangeSet,
+    ) -> Result<IncrementalReport> {
+        let mut report = IncrementalReport::default();
+        for event in changes.events() {
+            let path = event.path().clone();
+            match event {
+                crate::watcher::WatchEvent::Added(_) | crate::watcher::WatchEvent::Changed(_) => {
+                    match self.ingest_path(&path) {
+                        Ok(Some(_)) => report.indexed += 1,
+                        Ok(None) => report.skipped += 1,
+                        Err(err) => report.errors.push(scanner::ScanError {
+                            path,
+                            message: err.to_string(),
+                        }),
+                    }
+                }
+                crate::watcher::WatchEvent::Removed(_) => match self.remove_path(&path) {
+                    Ok(true) => report.removed += 1,
+                    Ok(false) => report.skipped += 1,
+                    Err(err) => report.errors.push(scanner::ScanError {
+                        path,
+                        message: err.to_string(),
+                    }),
+                },
+            }
+        }
+        if report.removed > 0 {
+            self.prune_orphans()?;
+        }
+        Ok(report)
+    }
+
+    /// Roots to act on: the argument when non-empty, else the configured ones.
+    fn resolved_roots(&self, roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let roots: Vec<PathBuf> = if roots.is_empty() {
+            self.settings.roots.clone()
+        } else {
+            roots.to_vec()
+        };
+        let existing: Vec<PathBuf> = roots.into_iter().filter(|root| root.exists()).collect();
+        if existing.is_empty() {
+            return Err(MError::Other(
+                "没有可用的库根目录，已跳过清理（避免误删）".to_string(),
+            ));
+        }
+        Ok(existing)
+    }
+
     // --------------------------------------------------------- scan/backup
 
     /// Index `roots` (or the configured roots when empty), reporting progress.
@@ -411,7 +672,35 @@ impl Library {
         backup::backup(self, dir)
     }
 
+    /// Alias of [Library::backup_to], named from the user's point of view.
+    pub fn export_backup(&self, dir: &Path) -> Result<PathBuf> {
+        backup::backup(self, dir)
+    }
+
     /// Merge a backup file back into this library.
+    ///
+    /// Merge semantics, not replace: playlists are created or extended, local
+    /// playlist membership that the file does not mention is kept, play history
+    /// is appended (duplicates skipped), ratings are applied only where the file
+    /// has one. The whole import is one transaction, so a failure leaves the
+    /// library untouched; tracks the file mentions but this library does not know
+    /// are counted in [backup::RestoreReport::missing] and skipped.
+    pub fn import_backup(&mut self, file: &Path) -> Result<backup::RestoreReport> {
+        backup::restore(self, file)
+    }
+
+    /// Merge an already-parsed document (the UI can validate the file first).
+    pub fn import_snapshot(&mut self, doc: &backup::Backup) -> Result<backup::RestoreReport> {
+        backup::restore_document(self, doc)
+    }
+
+    /// Read and validate a backup file without changing anything.
+    pub fn preview_backup(&self, file: &Path) -> Result<backup::Backup> {
+        backup::parse_file(file)
+    }
+
+    /// Kept for callers written against the old name; same as
+    /// [Library::import_backup].
     pub fn restore_from(&mut self, file: &Path) -> Result<backup::RestoreReport> {
         backup::restore(self, file)
     }
@@ -483,6 +772,7 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
         track.added_at = added_at;
         track.rating = u8::try_from(rating).unwrap_or(0).min(5);
         track.play_count = u32::try_from(play_count).unwrap_or(0);
+        cjk::reindex_track(conn, id, &track.title, &track.artist, &track.album)?;
         link_album_artist(conn, track)?;
         return Ok(TrackId(id));
     }
@@ -521,6 +811,7 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
     let id = conn.last_insert_rowid();
     track.id = TrackId(id);
     track.added_at = now;
+    cjk::reindex_track(conn, id, &track.title, &track.artist, &track.album)?;
     link_album_artist(conn, track)?;
     Ok(TrackId(id))
 }
@@ -599,6 +890,110 @@ pub(crate) fn stored_stat(conn: &Connection, path: &str) -> Result<Option<Stored
     )
     .optional()
     .map_err(schema::db)
+}
+
+/// Remove local tracks under `roots` whose file is gone (scanner entry point).
+///
+/// Roots that do not exist are ignored, so an unmounted drive never empties the
+/// library; when no root exists at all nothing is touched.
+pub(crate) fn prune_missing_conn(conn: &Connection, roots: &[PathBuf]) -> Result<PruneReport> {
+    let existing: Vec<PathBuf> = roots.iter().filter(|root| root.exists()).cloned().collect();
+    let mut report = PruneReport::default();
+    if existing.is_empty() {
+        return Ok(report);
+    }
+    let candidates: Vec<(i64, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, path FROM tracks WHERE source = 'local' ORDER BY id")
+            .map_err(schema::db)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(schema::db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(schema::db)?);
+        }
+        out
+    };
+    let missing: Vec<i64> = candidates
+        .into_iter()
+        .filter(|(_, path)| {
+            let path = PathBuf::from(path);
+            path_within(&path, &existing) && !path.exists()
+        })
+        .map(|(id, _)| id)
+        .collect();
+
+    if !missing.is_empty() {
+        let tx = conn.unchecked_transaction().map_err(schema::db)?;
+        for id in &missing {
+            report.removed += tx
+                .execute("DELETE FROM tracks WHERE id = ?1", params![id])
+                .map_err(schema::db)? as u64;
+        }
+        tx.commit().map_err(schema::db)?;
+    }
+    let orphans = prune_orphans_conn(conn)?;
+    report.albums = orphans.albums;
+    report.artists = orphans.artists;
+    if !report.is_empty() {
+        tracing::info!(
+            removed = report.removed,
+            albums = report.albums,
+            artists = report.artists,
+            "pruned missing tracks"
+        );
+    }
+    Ok(report)
+}
+
+/// Delete browse rows no track references any more.
+pub(crate) fn prune_orphans_conn(conn: &Connection) -> Result<PruneReport> {
+    let albums = conn
+        .execute(
+            "DELETE FROM albums WHERE NOT EXISTS ( \
+                 SELECT 1 FROM tracks t \
+                 WHERE t.album = albums.name AND t.artist = albums.artist)",
+            [],
+        )
+        .map_err(schema::db)? as u64;
+    let artists = conn
+        .execute(
+            "DELETE FROM artists WHERE NOT EXISTS ( \
+                 SELECT 1 FROM tracks t \
+                 WHERE t.artist = artists.name OR t.album_artist = artists.name)",
+            [],
+        )
+        .map_err(schema::db)? as u64;
+    Ok(PruneReport {
+        removed: 0,
+        albums,
+        artists,
+    })
+}
+
+/// True when `path` lives inside one of `roots` (component-wise, so `/m/a` never
+/// claims `/m/ab`). Windows paths compare case-insensitively.
+pub(crate) fn path_within(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path_is_under(path, root))
+}
+
+/// One root comparison, shared by [path_within].
+pub(crate) fn path_is_under(path: &Path, root: &Path) -> bool {
+    fn normalise(p: &Path) -> String {
+        let text = p.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    }
+    let (path, root) = (normalise(path), normalise(root));
+    if path == root {
+        return true;
+    }
+    let root = root.trim_end_matches('/');
+    path.starts_with(&format!("{root}/"))
 }
 
 /// Look up a track id by absolute path.

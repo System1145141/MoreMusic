@@ -537,6 +537,13 @@ impl App {
                 self.reload_library();
             }
             LibEvent::Watch(_) => self.reload_library(),
+            LibEvent::Indexed(report) => {
+                if !report.is_clean() {
+                    self.state.last_error =
+                        Some(format!("{} watched path(s) failed", report.errors.len()));
+                }
+                self.reload_library();
+            }
             LibEvent::Error(message) => {
                 self.state.last_error = Some(message.clone());
                 self.state.set_toast(message);

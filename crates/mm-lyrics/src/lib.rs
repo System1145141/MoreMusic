@@ -3,14 +3,18 @@
 //! Entry points for the rest of the workspace:
 //!
 //! * [parse_lrc] / [parse_krc] turn lyric text into a [mm_core::Lyrics] document.
-//! * [find_lyrics] / [load_lyrics] decide between embedded tags and sidecar files.
+//! * [find_lyrics] / [load_lyrics] decide between embedded tags and sidecar files
+//!   and apply the configured script variant and offset.
 //! * [offset_lines] applies a timing offset, [set_script] converts 简/繁 in place.
+//! * [LyricsView] holds the untouched document and re-derives the view whenever
+//!   the lyric settings change.
 #![forbid(unsafe_code)]
 
 pub mod krc;
 pub mod lrc;
 pub mod script;
 pub mod sidecar;
+pub mod view;
 
 mod base64;
 mod hanzi_table;
@@ -23,6 +27,7 @@ pub use script::{convert, to_simplified, to_traditional};
 pub use sidecar::{
     LyricKind, LyricSource, embedded_lyrics, find_lyrics, load_lyrics, sidecar_lyrics,
 };
+pub use view::{LyricsView, apply_settings, converted};
 
 /// Crate identity, useful in --selftest output.
 pub const CRATE: &str = "mm-lyrics";

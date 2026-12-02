@@ -6,7 +6,11 @@
 //! * tracks are committed in batches of [BATCH_SIZE] inside one transaction, so a
 //!   huge library does not hold a write lock for minutes;
 //! * unchanged files (same size and mtime) are skipped without touching lofty;
-//! * covers are cached as `covers/<sha1(album + artist)>.jpg` and reused.
+//! * after a walk the rows whose file disappeared from the walked roots are
+//!   pruned, so deleting a song also removes it from the library;
+//! * covers are cached content-addressed as `covers/<sha1(jpeg bytes)>.jpg`, so
+//!   the same image is stored once and two different covers of one album never
+//!   overwrite each other.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -69,6 +73,8 @@ pub struct ScanReport {
     pub indexed: u64,
     /// Files skipped.
     pub skipped: u64,
+    /// Tracks deleted because their file is gone (only inside the walked roots).
+    pub removed: u64,
     /// Every per-file failure, in walk order.
     pub errors: Vec<ScanError>,
     /// Start time (Unix milliseconds).
@@ -93,10 +99,11 @@ impl ScanReport {
     /// One-line summary for logs and the status bar.
     pub fn summary(&self) -> String {
         format!(
-            "扫描完成：{} 个文件，新增/更新 {}，跳过 {}，错误 {}（{:.1}s）",
+            "扫描完成：{} 个文件，新增/更新 {}，跳过 {}，移除 {}，错误 {}（{:.1}s）",
             self.seen,
             self.indexed,
             self.skipped,
+            self.removed,
             self.errors.len(),
             self.duration_ms as f64 / 1000.0
         )
@@ -144,6 +151,7 @@ pub fn scan(
     // One transaction per batch; `unchecked_transaction` only needs &Connection.
     let mut tx = conn.unchecked_transaction().map_err(schema::db)?;
     let mut pending = 0usize;
+    let mut walked: Vec<PathBuf> = Vec::new();
 
     for root in &roots {
         if !root.exists() {
@@ -153,6 +161,7 @@ pub fn scan(
             });
             continue;
         }
+        walked.push(root.clone());
         let mut walker = WalkDir::new(root)
             .follow_links(settings.follow_symlinks)
             .into_iter();
@@ -259,6 +268,18 @@ pub fn scan(
     }
     tx.commit().map_err(schema::db)?;
 
+    // Prune only inside the roots we actually walked: files deleted while the
+    // library was closed leave the rows behind, and nothing else may be touched.
+    if settings.prune_missing && !walked.is_empty() {
+        match crate::library::prune_missing_conn(conn, &walked) {
+            Ok(pruned) => report.removed = pruned.removed,
+            Err(err) => report.errors.push(ScanError {
+                path: walked[0].clone(),
+                message: format!("清理缺失文件失败：{err}"),
+            }),
+        }
+    }
+
     report.finished_at = time::now_ms();
     report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     conn.execute(
@@ -316,7 +337,7 @@ pub fn default_extensions() -> Vec<String> {
 }
 
 /// Lower-case extension whitelist from the settings (defaults when empty).
-fn normalised_extensions(settings: &LibrarySettings) -> Vec<String> {
+pub(crate) fn normalised_extensions(settings: &LibrarySettings) -> Vec<String> {
     let mut list: Vec<String> = settings
         .extensions
         .iter()
@@ -430,17 +451,46 @@ pub fn cover_file_name(album: &str, artist: &str) -> String {
     format!("{}.jpg", sha1_hex(format!("{album}{artist}").as_bytes()))
 }
 
+/// Content-addressed cache name of a cover: `sha1(jpeg bytes)`.
+///
+/// Two tracks of one album with different embedded art now get different files
+/// (the old album+artist key made them collide), and one image shared by many
+/// tracks is stored exactly once.
+pub fn cover_file_name_for(jpeg: &[u8]) -> String {
+    format!("{}.jpg", sha1_hex(jpeg))
+}
+
 /// Store cover bytes under `covers/`, re-encoding to JPEG when possible.
+///
+/// The file name is the hash of the stored bytes. An existing legacy
+/// `sha1(album + artist)` file is reused only when it holds exactly the same
+/// image, so a stale or wrong cached cover is never served.
 pub fn write_cover(bytes: &[u8], album: &str, artist: &str, covers_dir: &Path) -> Option<PathBuf> {
     if bytes.is_empty() {
         return None;
     }
-    let dest = covers_dir.join(cover_file_name(album, artist));
+    let payload = encode_cover(bytes)?;
+    let dest = covers_dir.join(cover_file_name_for(&payload));
     if dest.exists() {
         return Some(dest);
     }
+    let legacy = covers_dir.join(cover_file_name(album, artist));
+    if legacy.exists()
+        && let Ok(existing) = std::fs::read(&legacy)
+        && existing == payload
+    {
+        return Some(legacy);
+    }
     std::fs::create_dir_all(covers_dir).ok()?;
-    let encoded = match image::load_from_memory(bytes) {
+    if std::fs::write(&dest, payload).is_err() {
+        return None;
+    }
+    Some(dest)
+}
+
+/// Re-encode embedded art to JPEG q85 (undecodable JPEGs pass through untouched).
+fn encode_cover(bytes: &[u8]) -> Option<Vec<u8>> {
+    match image::load_from_memory(bytes) {
         Ok(dynamic) => {
             let rgb = dynamic.to_rgb8();
             let mut out = Vec::new();
@@ -450,18 +500,9 @@ pub fn write_cover(bytes: &[u8], album: &str, artist: &str, covers_dir: &Path) -
                 .ok()?;
             Some(out)
         }
+        Err(_) if bytes.starts_with(&[0xFF, 0xD8]) => Some(bytes.to_vec()),
         Err(_) => None,
-    };
-    let payload = match encoded {
-        Some(out) => out,
-        // Already a JPEG we cannot decode: store the bytes untouched.
-        None if bytes.starts_with(&[0xFF, 0xD8]) => bytes.to_vec(),
-        None => return None,
-    };
-    if std::fs::write(&dest, payload).is_err() {
-        return None;
     }
-    Some(dest)
 }
 
 #[cfg(test)]
@@ -515,6 +556,35 @@ mod tests {
         let second = write_cover(png, "Album", "Artist", dir.path()).expect("reused");
         assert_eq!(first, second);
         assert!(write_cover(&[], "A", "B", dir.path()).is_none());
+    }
+
+    #[test]
+    fn different_covers_of_one_album_get_different_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, b'c', b'o', b'v', b'e', b'r', b'-', b'a'];
+        let b: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, b'c', b'o', b'v', b'e', b'r', b'-', b'b'];
+        let first = write_cover(a, "叶惠美", "周杰伦", dir.path()).expect("a");
+        let second = write_cover(b, "叶惠美", "周杰伦", dir.path()).expect("b");
+        assert_ne!(first, second, "same album, different art");
+        // The same image from another album/artist reuses one file.
+        let again = write_cover(a, "七里香", "周杰伦", dir.path()).expect("again");
+        assert_eq!(first, again);
+        assert_eq!(cover_file_name_for(a), first.file_name().unwrap().to_string_lossy());
+    }
+
+    #[test]
+    fn legacy_cover_files_are_reused_only_when_they_match() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bytes: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, b'l', b'e', b'g', b'a', b'c', b'y'];
+        let legacy = dir.path().join(cover_file_name("Album", "Artist"));
+        std::fs::write(&legacy, bytes).expect("legacy");
+        let reused = write_cover(bytes, "Album", "Artist", dir.path()).expect("reuse");
+        assert_eq!(reused, legacy, "identical legacy art is kept");
+
+        let stale: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, b's', b't', b'a', b'l', b'e'];
+        let fresh = write_cover(stale, "Album", "Artist", dir.path()).expect("fresh");
+        assert_ne!(fresh, legacy, "a stale legacy file is never served");
+        assert_ne!(std::fs::read(&fresh).expect("read"), std::fs::read(&legacy).expect("read"));
     }
 
     #[test]
