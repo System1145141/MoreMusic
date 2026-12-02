@@ -576,11 +576,7 @@ impl MusicProvider for KugouProvider {
         let userid = cookie_value(&cookie, "userid");
         let token = cookie_value(&cookie, "token");
         let (Some(userid), Some(token)) = (userid, token) else {
-            return Ok(ProviderAccount {
-                logged_in: false,
-                nickname: None,
-                vip: false,
-            });
+            return Ok(ProviderAccount::anonymous());
         };
         let now = now_secs();
         let plain = json!({ "token": token, "clienttime": now }).to_string();
@@ -619,6 +615,8 @@ impl MusicProvider for KugouProvider {
             logged_in: true,
             nickname,
             vip,
+            userid: userid.parse().ok(),
+            ..ProviderAccount::default()
         })
     }
 }

@@ -173,8 +173,32 @@ pub struct RankList {
 #[derive(Debug, Clone, Default)]
 pub struct ProviderAccount {
     pub logged_in: bool,
+    pub userid: Option<u64>,
     pub nickname: Option<String>,
+    pub avatar: Option<String>,
     pub vip: bool,
+    pub vip_type: i64,
+    pub token_hint: Option<String>,
+}
+
+impl ProviderAccount {
+    /// Nobody is logged in.
+    pub fn anonymous() -> Self {
+        Self::default()
+    }
+
+    /// Fill the fields known from stored credentials.
+    pub fn from_auth(auth: &crate::account::AuthMaterial) -> Self {
+        Self {
+            logged_in: true,
+            userid: Some(auth.userid),
+            nickname: auth.nickname.clone(),
+            avatar: auth.avatar.clone(),
+            vip: auth.vip(),
+            vip_type: auth.vip_type,
+            token_hint: Some(auth.token_hint()),
+        }
+    }
 }
 
 /// An online music source.

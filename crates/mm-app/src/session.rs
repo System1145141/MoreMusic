@@ -41,6 +41,9 @@ pub fn apply_overrides(cfg: &mut Config, cli: &crate::cli::Cli) {
     if let Some(device) = &cli.device {
         cfg.audio.device = Some(device.clone());
     }
+    if cli.no_mouse {
+        cfg.ui.mouse = false;
+    }
 }
 
 /// Load EQ settings from a plugin-compatible JSON file.

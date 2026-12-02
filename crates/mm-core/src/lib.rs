@@ -5,6 +5,7 @@
 //! network, the filesystem beyond config/paths, or audio devices.
 #![forbid(unsafe_code)]
 
+pub mod account;
 pub mod command;
 pub mod config;
 pub mod eq;
@@ -17,9 +18,10 @@ pub mod provider;
 pub mod types;
 
 pub use command::{CommandAck, PlayerCommand, QueueEntryId};
+pub use account::{AccountFile, AuthMaterial, DeviceIdentity, mid_from_guid};
 pub use config::{
-    AudioSettings, Config, LibrarySettings, LyricsSettings, PlaybackSettings, ProviderSettings,
-    SessionState, UiSettings,
+    AudioSettings, Config, LibrarySettings, LyricsSettings, Platform, PlaybackSettings,
+    ProviderSettings, SessionState, UiSettings,
 };
 pub use eq::{
     ChannelMode, DcFilterSettings, DitherSettings, DynamicEqSettings, EQ_BAND_COUNT,

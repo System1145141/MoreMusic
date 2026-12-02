@@ -9,6 +9,95 @@ use crate::error::{MError, Result};
 use crate::paths::AppPaths;
 use crate::types::{RepeatMode, ScriptVariant, SortKey};
 
+/// Which Kugou client MoreMusic presents itself as.
+///
+/// EchoMusic runs as the concept (lite) client on every platform, so
+/// [`Platform::Lite`] is the default; the constants below are the ones the
+/// original client sends for that flavour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    /// Full client (appid 1005, clientver 20489).
+    Standard,
+    /// Concept client / 概念版 (appid 3116, clientver 11440).
+    #[default]
+    Lite,
+}
+
+impl Platform {
+    /// Short, stable key used in config files and CLI flags.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Lite => "lite",
+        }
+    }
+
+    /// Human readable name.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "酷狗音乐标准版",
+            Self::Lite => "酷狗概念版",
+        }
+    }
+
+    /// `appid` parameter.
+    pub const fn appid(self) -> u32 {
+        match self {
+            Self::Standard => 1005,
+            Self::Lite => 3116,
+        }
+    }
+
+    /// `clientver` parameter.
+    pub const fn clientver(self) -> u32 {
+        match self {
+            Self::Standard => 20489,
+            Self::Lite => 11440,
+        }
+    }
+
+    /// Android request salt.
+    pub const fn android_salt(self) -> &'static str {
+        match self {
+            Self::Standard => "OIlwieks28dk2k092lksi2UIkp",
+            Self::Lite => "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA",
+        }
+    }
+
+    /// Salt used by `signKey` when resolving stream URLs.
+    pub const fn sign_key_salt(self) -> &'static str {
+        match self {
+            Self::Standard => "57ae12eb6890223e355ccfcb74edf70d",
+            Self::Lite => "185672dd44712f60bb1736df5a377e82",
+        }
+    }
+
+    /// `page_id` used by the reporting endpoints.
+    pub const fn page_id(self) -> u64 {
+        match self {
+            Self::Standard => 151_369_488,
+            Self::Lite => 967_177_915,
+        }
+    }
+
+    /// `ppage_id` list used by the reporting endpoints.
+    pub const fn ppage_ids(self) -> &'static str {
+        match self {
+            Self::Standard => "463467626,350369493,788954147",
+            Self::Lite => "356753938,823673182,967485191",
+        }
+    }
+
+    /// `pid` parameter.
+    pub const fn pid(self) -> u32 {
+        match self {
+            Self::Standard => 2,
+            Self::Lite => 411,
+        }
+    }
+}
+
 /// Audio output configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -148,6 +237,8 @@ pub struct UiSettings {
     pub eq_curve: bool,
     /// Startup screen: "home" | "library" | "player" | "eq".
     pub start_screen: String,
+    /// Capture mouse events (click, drag, wheel). Keyboard always works.
+    pub mouse: bool,
 }
 
 impl Default for UiSettings {
@@ -163,6 +254,7 @@ impl Default for UiSettings {
             restore_screen: true,
             eq_curve: true,
             start_screen: "home".into(),
+            mouse: true,
         }
     }
 }
@@ -202,6 +294,8 @@ impl Default for LyricsSettings {
 pub struct ProviderSettings {
     /// Enable the Kugou provider.
     pub enabled: bool,
+    /// Client flavour to present (concept version by default).
+    pub platform: Platform,
     /// Preferred quality tier key.
     pub quality: String,
     /// Cookie header for gated endpoints.
@@ -220,6 +314,7 @@ impl Default for ProviderSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            platform: Platform::Lite,
             quality: "lossless".into(),
             cookie: None,
             proxy: None,
@@ -313,6 +408,40 @@ mod tests {
         assert_eq!(back.audio.buffer_ms, 40);
         assert_eq!(back.playback.speed, 1.0);
         assert!(back.library.extensions.contains(&"flac".to_string()));
+    }
+
+    #[test]
+    fn platform_defaults_to_lite_and_roundtrips() {
+        let cfg = Config::default();
+        assert_eq!(cfg.provider.platform, Platform::Lite);
+        assert_eq!(cfg.provider.platform.appid(), 3116);
+        assert_eq!(cfg.provider.platform.clientver(), 11440);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("platform = \"lite\""), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.provider.platform, Platform::Lite);
+    }
+
+    #[test]
+    fn platform_constants_match_the_original_clients() {
+        let lite = Platform::Lite;
+        assert_eq!(lite.sign_key_salt(), "185672dd44712f60bb1736df5a377e82");
+        assert_eq!(lite.pid(), 411);
+        assert_eq!(lite.page_id(), 967_177_915);
+        let std = Platform::Standard;
+        assert_eq!(std.appid(), 1005);
+        assert_eq!(std.clientver(), 20489);
+        assert_eq!(std.pid(), 2);
+        let cfg: Config = toml::from_str("[provider]\nplatform = \"standard\"\n").unwrap();
+        assert_eq!(cfg.provider.platform, Platform::Standard);
+    }
+
+    #[test]
+    fn mouse_is_enabled_by_default() {
+        let ui: UiSettings = toml::from_str("").unwrap();
+        assert!(ui.mouse);
+        let cfg: Config = toml::from_str("[ui]\nmouse = false\n").unwrap();
+        assert!(!cfg.ui.mouse);
     }
 
     #[test]

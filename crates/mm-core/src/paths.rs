@@ -75,6 +75,16 @@ impl AppPaths {
         self.root.join("eq-presets.json")
     }
 
+    /// Sealed concept-version account (DPAPI-protected when available).
+    pub fn account_file(&self) -> PathBuf {
+        self.root.join("account.json")
+    }
+
+    /// Stable device identity (GUID/MID/MAC/dev) used by the login endpoints.
+    pub fn device_file(&self) -> PathBuf {
+        self.root.join("device.json")
+    }
+
     /// Player session (queue + position) for `--no-restore`-aware resume.
     pub fn session_file(&self) -> PathBuf {
         self.root.join("session.json")
@@ -125,5 +135,7 @@ mod tests {
         assert!(p.config_file().ends_with("config.toml"));
         assert!(p.db_file().ends_with("library.db"));
         assert!(p.covers_dir().ends_with("covers"));
+        assert!(p.account_file().ends_with("account.json"));
+        assert!(p.device_file().ends_with("device.json"));
     }
 }

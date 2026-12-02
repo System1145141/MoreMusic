@@ -29,6 +29,16 @@ pub struct Cli {
     pub selftest: bool,
     /// Search the online provider, play the first hit headlessly, then exit.
     pub play_online: Option<String>,
+    /// Disable mouse capture (terminal-native selection keeps working).
+    pub no_mouse: bool,
+    /// Run the QR login flow in the terminal, then exit.
+    pub login_qr: bool,
+    /// Print the stored account profile, then exit.
+    pub login_status: bool,
+    /// Forget the stored account, then exit.
+    pub logout: bool,
+    /// Print who is logged in (token-backed profile or "anonymous"), then exit.
+    pub whoami: bool,
     /// Seconds to keep the headless online probe running (default 8).
     pub seconds: Option<u32>,
     /// Log level (error|warn|info|debug|trace).
@@ -86,6 +96,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
             "--no-restore" => cli.no_restore = true,
             "--scan" => cli.scan = true,
             "--capture" => cli.capture = true,
+            "--no-mouse" => cli.no_mouse = true,
+            "--login-qr" => cli.login_qr = true,
+            "--login-status" | "--whoami" => cli.login_status = true,
+            "--logout" => cli.logout = true,
             "--play-online" => {
                 cli.play_online = Some(value(&mut it, "--play-online")?);
             }
@@ -152,6 +166,11 @@ OPTIONS:
         --capture           capture a reference spectrum, then exit
         --play-online WORD  play the first online search hit headlessly, then exit
         --seconds N         how long the headless probe plays (default 8)
+        --login-qr          log in with the Kugou concept app QR code (headless)
+        --login-status      print the stored account profile, then exit
+        --whoami            same as --login-status (alias)
+        --logout            forget the stored account, then exit
+        --no-mouse          do not capture the mouse (text selection still works)
         --log-level LEVEL   error|warn|info|debug|trace (default: warn)
 
 KEYS (inside the TUI):

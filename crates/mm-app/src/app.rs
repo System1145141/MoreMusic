@@ -1350,7 +1350,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
     session::apply_overrides(&mut config, &cli);
     let eq = session::load_eq(&paths.eq_file()).unwrap_or_default();
 
-    let mut guard = TermGuard::enter(true)?;
+    let mut guard = TermGuard::enter(config.ui.mouse)?;
     let picker = mm_ui::init_picker();
     let state = AppState::with_config(Some(picker), &config);
     let app = match App::new(&cli, state, paths, config, eq) {

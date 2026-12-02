@@ -30,6 +30,9 @@ pub enum MError {
     /// Provider failure.
     #[error("provider: {0}")]
     Provider(String),
+    /// Account/login failure (expired token, rejected code, refused QR).
+    #[error("auth: {0}")]
+    Auth(String),
     /// Feature not implemented or unavailable in this build.
     #[error("unsupported: {0}")]
     Unsupported(String),

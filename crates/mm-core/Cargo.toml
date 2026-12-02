@@ -7,8 +7,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+mm-secret = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+md-5 = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
