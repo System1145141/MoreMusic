@@ -142,6 +142,7 @@ fn is_global(action: &str) -> bool {
             | "mute"
             | "shuffle"
             | "repeat"
+            | "theme"
             | "favourite"
     )
 }

@@ -18,7 +18,7 @@ use mm_core::{
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
 
-use crate::action::{Action, SettingsEdit, SettingsKey};
+use crate::action::{Action, LibraryAction, SettingsEdit, SettingsKey};
 use crate::mouse::MouseRuntime;
 use crate::theme::{THEME_KEYS, Theme};
 use crate::widgets::cover::CoverState;
@@ -1045,10 +1045,16 @@ pub enum AdvancedKey {
     DynRelease,
     /// Mid/side processing switch.
     MidSide,
+    /// Mid gain trim for the focused band.
+    MidGain,
+    /// Side gain trim for the focused band.
+    SideGain,
     /// Linear-phase switch.
     LinearPhase,
     /// Reference profile status.
     Reference,
+    /// Drop the captured reference profile.
+    ClearReference,
     /// Dither switch.
     Dither,
     /// Dither target bits.
@@ -1081,7 +1087,7 @@ pub enum AdvancedKey {
 
 impl AdvancedKey {
     /// Display order.
-    pub const ALL: [AdvancedKey; 25] = [
+    pub const ALL: [AdvancedKey; 28] = [
         AdvancedKey::EqEnabled,
         AdvancedKey::ChannelMode,
         AdvancedKey::EffectsEnabled,
@@ -1091,8 +1097,11 @@ impl AdvancedKey {
         AdvancedKey::DynAttack,
         AdvancedKey::DynRelease,
         AdvancedKey::MidSide,
+        AdvancedKey::MidGain,
+        AdvancedKey::SideGain,
         AdvancedKey::LinearPhase,
         AdvancedKey::Reference,
+        AdvancedKey::ClearReference,
         AdvancedKey::Dither,
         AdvancedKey::DitherBits,
         AdvancedKey::NoiseShaping,
@@ -1121,8 +1130,11 @@ impl AdvancedKey {
             AdvancedKey::DynAttack => "  启动时间",
             AdvancedKey::DynRelease => "  释放时间",
             AdvancedKey::MidSide => "中/侧处理",
+        AdvancedKey::MidGain => "中置增益",
+        AdvancedKey::SideGain => "侧置增益",
             AdvancedKey::LinearPhase => "线性相位模式",
             AdvancedKey::Reference => "参考曲线",
+        AdvancedKey::ClearReference => "  清除参考",
             AdvancedKey::Dither => "抖动输出",
             AdvancedKey::DitherBits => "  目标位深",
             AdvancedKey::NoiseShaping => "  噪声整形",
@@ -1144,7 +1156,10 @@ impl AdvancedKey {
     pub const fn is_action(self) -> bool {
         matches!(
             self,
-            AdvancedKey::ShareExport | AdvancedKey::ShareImport | AdvancedKey::ResetAll
+            AdvancedKey::ClearReference
+                | AdvancedKey::ShareExport
+                | AdvancedKey::ShareImport
+                | AdvancedKey::ResetAll
         )
     }
 }
@@ -1446,6 +1461,64 @@ impl EqPanel {
         self.message = Some("已重置全部音效".to_string());
     }
 
+    /// Reset the focused effect slider to its definition's default value.
+    pub fn reset_effect(&mut self) {
+        let Some(def) = self.current_effect() else {
+            return;
+        };
+        let key = def.key;
+        let default = def.default_value;
+        let name = def.name;
+        let mut effects = self.settings.effects();
+        if effects.set(key, default) {
+            self.settings.effects = Some(effects);
+            self.message = Some(format!("已重置音效：{name}"));
+        }
+    }
+
+    /// Cycle the focused effect slider through 0 / 25 / 50 / 75 / max.
+    pub fn cycle_effect_value(&mut self) {
+        let Some(def) = self.current_effect() else {
+            return;
+        };
+        let key = def.key;
+        let max = def.max;
+        let name = def.name;
+        let mut effects = self.settings.effects();
+        let current = effects.get(key).unwrap_or(def.default_value);
+        let step = (max / 4.0).max(1.0);
+        let next = if current >= max {
+            0.0
+        } else {
+            ((current / step).round() * step + step).min(max)
+        };
+        if effects.set(key, next) {
+            self.settings.effects = Some(effects);
+            self.settings.effects_enabled = true;
+            self.message = Some(format!("{name}：{next:.0}"));
+        }
+    }
+
+    /// Gain of a band on the channel that is *not* being edited, in
+    /// independent mode; `None` in every other channel mode.
+    pub fn band_gain_other(&self, band: usize) -> Option<f32> {
+        if self.settings.channel_mode != ChannelMode::Independent {
+            return None;
+        }
+        let gains = if self.editing_channel == 0 {
+            &self.settings.right_gains
+        } else {
+            &self.settings.left_gains
+        };
+        gains.get(band % EQ_BAND_COUNT).copied()
+    }
+
+    /// Drop the captured reference profile.
+    pub fn clear_reference(&mut self) {
+        self.settings.reference_profile = None;
+        self.message = Some("已清除参考曲线".to_string());
+    }
+
     /// Visible rows of the advanced tab.
     pub fn advanced_items(&self) -> Vec<AdvancedItem> {
         AdvancedKey::ALL
@@ -1484,11 +1557,20 @@ impl EqPanel {
             AdvancedKey::DynAttack => format!("{:.0} ms", s.dynamic_eq().attack * 1000.0),
             AdvancedKey::DynRelease => format!("{:.0} ms", s.dynamic_eq().release * 1000.0),
             AdvancedKey::MidSide => on_off(s.mid_side_enabled),
+            AdvancedKey::MidGain => format!(
+                "{:+.1} dB",
+                s.mid_gains[self.band.min(EQ_BAND_COUNT - 1)]
+            ),
+            AdvancedKey::SideGain => format!(
+                "{:+.1} dB",
+                s.side_gains[self.band.min(EQ_BAND_COUNT - 1)]
+            ),
             AdvancedKey::LinearPhase => on_off(s.linear_phase_enabled),
             AdvancedKey::Reference => match &s.reference_profile {
                 Some(p) => format!("已捕获 {} 帧 / {} Hz", p.frame_count, p.sample_rate),
                 None => "未捕获".to_string(),
             },
+            AdvancedKey::ClearReference => "清除 ▸".to_string(),
             AdvancedKey::Dither => on_off(s.dither().enabled),
             AdvancedKey::DitherBits => format!("{} bit", s.dither().target_bits),
             AdvancedKey::NoiseShaping => on_off(s.dither().noise_shaping),
@@ -1516,6 +1598,18 @@ impl EqPanel {
             }
             AdvancedKey::MidSide => {
                 self.settings.mid_side_enabled = !self.settings.mid_side_enabled
+            }
+            AdvancedKey::MidGain => {
+                let band = self.band.min(EQ_BAND_COUNT - 1);
+                self.settings.mid_gains[band] = (self.settings.mid_gains[band]
+                    + delta as f32 * 0.5)
+                    .clamp(GAIN_MIN, GAIN_MAX);
+            }
+            AdvancedKey::SideGain => {
+                let band = self.band.min(EQ_BAND_COUNT - 1);
+                self.settings.side_gains[band] = (self.settings.side_gains[band]
+                    + delta as f32 * 0.5)
+                    .clamp(GAIN_MIN, GAIN_MAX);
             }
             AdvancedKey::LinearPhase => {
                 self.settings.linear_phase_enabled = !self.settings.linear_phase_enabled;
@@ -1576,6 +1670,7 @@ impl EqPanel {
                 self.settings.effects_enabled = !self.settings.effects_enabled;
             }
             AdvancedKey::Reference
+            | AdvancedKey::ClearReference
             | AdvancedKey::ShareExport
             | AdvancedKey::ShareImport
             | AdvancedKey::ResetAll => {
@@ -1603,6 +1698,10 @@ impl EqPanel {
                 self.settings = EqSettings::default();
                 self.message = Some("已恢复默认设置".to_string());
                 None
+            }
+            AdvancedKey::ClearReference => {
+                self.clear_reference();
+                Some(Action::ClearReference)
             }
             AdvancedKey::Reference => None,
             other => self.nudge_advanced(1).map(|_| Action::None).or_else(|| {
@@ -1915,6 +2014,7 @@ pub fn repeat_str(mode: RepeatMode) -> &'static str {
         RepeatMode::Off => "off",
         RepeatMode::All => "all",
         RepeatMode::One => "one",
+        RepeatMode::Shuffle => "shuffle",
     }
 }
 
@@ -1923,6 +2023,7 @@ pub fn repeat_from_str(value: &str) -> RepeatMode {
     match value.trim().to_ascii_lowercase().as_str() {
         "all" | "playlist" => RepeatMode::All,
         "one" | "track" | "single" => RepeatMode::One,
+        "shuffle" | "random" | "rnd" => RepeatMode::Shuffle,
         _ => RepeatMode::Off,
     }
 }
@@ -1933,6 +2034,7 @@ pub fn repeat_label(mode: RepeatMode) -> &'static str {
         RepeatMode::Off => "顺序播放",
         RepeatMode::All => "列表循环",
         RepeatMode::One => "单曲循环",
+        RepeatMode::Shuffle => "随机播放",
     }
 }
 
@@ -2311,6 +2413,20 @@ pub fn build_section(
                 "▸".to_string(),
                 "Enter 开始扫描音乐库",
             );
+            push(
+                SettingsKey::Key("action.backupExport".to_string()),
+                "导出备份",
+                SettingKind::Action,
+                "▸".to_string(),
+                "Enter 把资料库写成 JSON 备份",
+            );
+            push(
+                SettingsKey::Key("action.backupImport".to_string()),
+                "恢复备份",
+                SettingKind::Action,
+                "▸".to_string(),
+                "Enter 输入备份文件路径",
+            );
         }
         SettingsSection::Ui => {
             push(
@@ -2346,9 +2462,10 @@ pub fn build_section(
                     "halfblocks".to_string(),
                     "sixel".to_string(),
                     "kitty".to_string(),
+                    "iterm2".to_string(),
                 ]),
                 config.ui.cover_mode.clone(),
-                "auto 自动探测终端能力",
+                "auto 自动探测终端能力；iterm2 需终端支持",
             );
             push(
                 SettingsKey::ShowHints,
@@ -2400,7 +2517,7 @@ pub fn build_section(
                     step: 50.0,
                 },
                 config.lyrics.offset_ms.to_string(),
-                "正值让歌词提前",
+                "正值让歌词提前 · 调整后立即生效",
             );
             push(
                 SettingsKey::LyricsScript,
@@ -2411,7 +2528,7 @@ pub fn build_section(
                     "traditional".to_string(),
                 ]),
                 script_str(config.lyrics.script).to_string(),
-                "原始 / 简体 / 繁体",
+                "原始 / 简体 / 繁体 · 立即生效",
             );
             push(
                 SettingsKey::ShowTranslation,
@@ -2556,7 +2673,7 @@ pub fn build_section(
                 SettingsKey::Key("about.license".to_string()),
                 "许可",
                 SettingKind::Info,
-                "MIT".to_string(),
+                "GPL-3.0-or-later".to_string(),
                 "",
             );
         }
@@ -2806,6 +2923,64 @@ impl DialogState {
     }
 }
 
+/// What accepting the open dialog means, so `mm-app` can execute it.
+///
+/// `AppState::take_dialog_confirm` returns one of these after closing the
+/// dialog; [`DialogConfirm::actions`] turns it into the same [`Action`]s the
+/// in-crate keyboard path emits. Keyboard (`Enter`), mouse (`Action::Confirm`
+/// on a dialog button) and `mm-app` all resolve through that one state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogConfirm {
+    /// Leave the player.
+    Quit,
+    /// Empty the play queue.
+    ClearQueue,
+    /// Delete one playlist by id.
+    DeletePlaylist(i64),
+    /// Remove one track from a playlist (the track itself stays in the library).
+    RemoveTrack { track: i64, playlist: i64 },
+    /// Start a library rescan.
+    Rescan,
+    /// Restore a backup from this path.
+    ImportBackup(PathBuf),
+    /// Apply this `MEQ:2.0:` share code.
+    ImportShareCode(String),
+    /// Create a playlist with this name.
+    CreatePlaylist(String),
+    /// Save the current EQ as a custom preset with this name.
+    SaveCustomPreset(String),
+    /// Rename the focused custom preset to this name.
+    RenameCustomPreset(String),
+    /// Nothing to execute (info/error dialogs and an empty share code).
+    None,
+}
+
+impl DialogConfirm {
+    /// The actions `mm-app` must run for this confirmation.
+    pub fn actions(self) -> Vec<Action> {
+        match self {
+            DialogConfirm::Quit => vec![Action::Quit],
+            DialogConfirm::ClearQueue => vec![Action::Player(PlayerCommand::ClearQueue)],
+            DialogConfirm::DeletePlaylist(id) => vec![Action::Library(LibraryAction::DeletePlaylist(id))],
+            DialogConfirm::RemoveTrack { track, playlist } => {
+                vec![Action::Library(LibraryAction::RemoveFromPlaylist {
+                    track: TrackId(track),
+                    playlist,
+                })]
+            }
+            DialogConfirm::Rescan => vec![Action::Rescan],
+            DialogConfirm::ImportBackup(path) => vec![Action::Library(LibraryAction::ImportBackup(path))],
+            DialogConfirm::ImportShareCode(code) => vec![Action::ImportShareCode(code)],
+            DialogConfirm::CreatePlaylist(name) => {
+                vec![Action::Library(LibraryAction::CreatePlaylist(name))]
+            }
+            DialogConfirm::SaveCustomPreset(name) => vec![Action::SaveCustomPreset(name)],
+            DialogConfirm::RenameCustomPreset(name) => vec![Action::RenameCustomPreset(name)],
+            DialogConfirm::None => vec![Action::None],
+        }
+    }
+}
+
 /// Phase of a library scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScanPhase {
@@ -3009,6 +3184,8 @@ pub struct AppState {
     pub dialog: Option<DialogState>,
     /// Terminal image picker (owned here so mm-ui stays I/O free at render time).
     pub picker: Option<Picker>,
+    /// Protocol the terminal reported at start-up, restored by `coverMode = auto`.
+    pub detected_protocol: Option<ratatui_image::picker::ProtocolType>,
     /// Sidebar visible.
     pub show_sidebar: bool,
     /// Spectrum visible.
@@ -3023,6 +3200,8 @@ pub struct AppState {
     pub paths: Option<AppPaths>,
     /// Last error message.
     pub last_error: Option<String>,
+    /// Quality label of the stream being played (`None` for local files).
+    pub stream_quality: Option<String>,
     /// Effective key bindings, for the help overlay.
     pub key_bindings: Vec<(String, String)>,
     /// Terminal area of the frame drawn last (set by [`crate::render`]).
@@ -3051,6 +3230,9 @@ impl AppState {
     #[allow(clippy::field_reassign_with_default)]
     pub fn with_config(picker: Option<Picker>, config: &Config) -> Self {
         let mut state = Self::default();
+        if let Some(picker) = picker.as_ref() {
+            state.detected_protocol = Some(picker.protocol_type());
+        }
         state.picker = picker;
         state.apply_config(config);
         state.status = "就绪".to_string();
@@ -3065,7 +3247,9 @@ impl AppState {
         self.show_spectrum = config.ui.spectrum;
         self.show_hints = config.ui.show_hints;
         self.eq_curve = config.ui.eq_curve;
-        self.cover_mode = config.ui.cover_mode.clone();
+        let cover_mode = config.ui.cover_mode.clone();
+        self.cover_mode = cover_mode.clone();
+        self.apply_cover_mode(&cover_mode);
         self.repeat = config.playback.repeat;
         self.shuffle = config.playback.shuffle;
         self.show_translation = config.lyrics.show_translation;
@@ -3186,14 +3370,148 @@ impl AppState {
         self.dialog = Some(dialog);
     }
 
-    /// Close the modal dialog.
+    /// The open dialog, if any.
+    pub fn dialog(&self) -> Option<&DialogState> {
+        self.dialog.as_ref()
+    }
+
+    /// Close the modal dialog without accepting it.
     pub fn close_dialog(&mut self) {
         self.dialog = None;
+    }
+
+    /// Accept the open dialog: close it and return what `mm-app` must run.
+    ///
+    /// This is the single dialog state machine. The keyboard path calls it
+    /// directly; the mouse path returns [`Action::Confirm`] and `mm-app` calls
+    /// this method (or [`AppState::confirm_dialog`]) in response.
+    /// Returns `None` when nothing may be accepted yet (the confirming button
+    /// is not focused, or a required text field is empty); the dialog stays open
+    /// and a toast explains why.
+    pub fn take_dialog_confirm(&mut self) -> Option<DialogConfirm> {
+        let (kind, input, button_count, focused_confirm, has_input) = {
+            let dialog = self.dialog.as_ref()?;
+            (
+                dialog.kind.clone(),
+                dialog
+                    .input
+                    .as_ref()
+                    .map(|edit| edit.buffer.clone())
+                    .unwrap_or_default(),
+                dialog.button_count(),
+                dialog.is_confirm(),
+                dialog.input.is_some(),
+            )
+        };
+        if button_count > 1 && !focused_confirm && !has_input {
+            return None;
+        }
+        let value = input.trim().to_string();
+        let result = match kind {
+            DialogKind::Quit => DialogConfirm::Quit,
+            DialogKind::ClearQueue => DialogConfirm::ClearQueue,
+            DialogKind::DeletePlaylist(id) => DialogConfirm::DeletePlaylist(id),
+            DialogKind::RemoveTrack(id) => DialogConfirm::RemoveTrack {
+                track: id,
+                playlist: self
+                    .library
+                    .playlists
+                    .first()
+                    .map(|playlist| playlist.id)
+                    .unwrap_or(0),
+            },
+            DialogKind::Rescan => DialogConfirm::Rescan,
+            DialogKind::ImportBackup => {
+                if value.is_empty() {
+                    self.set_toast("请输入备份文件路径");
+                    return None;
+                }
+                DialogConfirm::ImportBackup(PathBuf::from(value))
+            }
+            DialogKind::ShareCode => {
+                if value.is_empty() {
+                    DialogConfirm::None
+                } else {
+                    DialogConfirm::ImportShareCode(value)
+                }
+            }
+            DialogKind::CreatePlaylist => {
+                if value.is_empty() {
+                    self.set_toast("播放列表名称不能为空");
+                    return None;
+                }
+                DialogConfirm::CreatePlaylist(value)
+            }
+            DialogKind::SaveCustomPreset => {
+                if value.is_empty() {
+                    self.set_toast("预设名称不能为空");
+                    return None;
+                }
+                DialogConfirm::SaveCustomPreset(value)
+            }
+            DialogKind::RenameCustomPreset => {
+                if value.is_empty() {
+                    self.set_toast("预设名称不能为空");
+                    return None;
+                }
+                DialogConfirm::RenameCustomPreset(value)
+            }
+            DialogKind::Error | DialogKind::Info => DialogConfirm::None,
+        };
+        self.dialog = None;
+        if matches!(result, DialogConfirm::Quit) {
+            self.should_quit = true;
+        }
+        Some(result)
+    }
+
+    /// Accept the open dialog and return the actions to execute.
+    pub fn confirm_dialog(&mut self) -> Vec<Action> {
+        match self.take_dialog_confirm() {
+            Some(confirm) => confirm.actions(),
+            None => vec![Action::None],
+        }
     }
 
     /// True when a modal dialog owns the keyboard.
     pub fn has_dialog(&self) -> bool {
         self.dialog.is_some()
+    }
+
+    /// Show (or clear, with `None`) the quality label of the playing stream.
+    ///
+    /// `mm-app` calls this when a provider stream resolves, so the status bar
+    /// can show e.g. `FLAC 24bit/96kHz` next to the track.
+    pub fn set_stream_quality(&mut self, label: Option<String>) {
+        self.stream_quality = label;
+    }
+
+    /// Apply `ui.coverMode` to the terminal image picker.
+    ///
+    /// `auto` restores the protocol the terminal reported at start-up; the other
+    /// values force one, so the settings row is no longer a write-only switch.
+    pub fn apply_cover_mode(&mut self, mode: &str) {
+        let mode = mode.trim().to_ascii_lowercase();
+        self.cover_mode = mode.clone();
+        self.config.ui.cover_mode = mode.clone();
+        let wanted = match mode.as_str() {
+            "halfblocks" => Some(ratatui_image::picker::ProtocolType::Halfblocks),
+            "sixel" => Some(ratatui_image::picker::ProtocolType::Sixel),
+            "kitty" => Some(ratatui_image::picker::ProtocolType::Kitty),
+            "iterm2" => Some(ratatui_image::picker::ProtocolType::Iterm2),
+            _ => self.detected_protocol,
+        };
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        if let Some(protocol) = wanted
+            && picker.protocol_type() != protocol
+        {
+            picker.set_protocol_type(protocol);
+            if let Some(cover) = self.cover.as_mut() {
+                cover.invalidate();
+            }
+        }
     }
 
     /// The selected library track.
@@ -3267,7 +3585,10 @@ impl AppState {
 
     /// Install the terminal image picker.
     pub fn set_picker(&mut self, picker: Picker) {
+        self.detected_protocol = Some(picker.protocol_type());
         self.picker = Some(picker);
+        let mode = self.cover_mode.clone();
+        self.apply_cover_mode(&mode);
     }
 
     /// Merge a provider search page into the online view.

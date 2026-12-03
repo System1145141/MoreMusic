@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use mm_core::{PlayerCommand, TrackId};
+use mm_core::PlayerCommand;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::action::{
@@ -17,6 +17,7 @@ use crate::action::{
 use crate::state::{
     AccountField, AccountTab, AccountView, AppState, DialogKind, EqTab, LibraryTab, LibraryView,
     OnlineTab, Screen, SearchTab, SettingsSection, TextEdit, clamp_index, now_ms, scroll_window,
+    script_from_str,
 };
 
 /// Action ids that may be rebound, with their default keys.
@@ -29,6 +30,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("mute", "m"),
     ("shuffle", "s"),
     ("repeat", "r"),
+    ("theme", "t"),
     ("favorite", "f"),
     ("search", "/"),
     ("lyrics", "l"),
@@ -256,6 +258,21 @@ fn press(key: KeyEvent) -> bool {
     matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
 }
 
+/// The next theme key after `current` (wraps).
+fn next_theme_key(current: &str) -> String {
+    let index = crate::theme::THEME_KEYS
+        .iter()
+        .position(|key| key.eq_ignore_ascii_case(current))
+        .map(|index| (index + 1) % crate::theme::THEME_KEYS.len())
+        .unwrap_or(0);
+    crate::theme::THEME_KEYS[index].to_string()
+}
+
+/// True when the key is one of the digits 1..=max (screen switches).
+fn digit_in(key: &KeyEvent, max: char) -> bool {
+    matches!(key.code, KeyCode::Char(c) if c.is_ascii_digit() && c != '0' && c <= max)
+}
+
 /// True when the active screen claims this key, so global bindings must not
 /// steal it (for example r is repeat globally but reload in the library).
 fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
@@ -274,20 +291,26 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
     let fn_key = matches!(key.code, KeyCode::F(2..=5));
     match screen {
         Screen::Library => {
-            digit
+            // 1..=7 select library tabs; 8, 9 keep their screen-switch meaning.
+            digit_in(key, '7')
                 || enter
                 || arrows
                 || esc
                 || tab
                 || matches!(
                     ch,
-                    Some('j' | 'k' | 'g' | 'a' | 'o' | 'z' | 'n' | 'p' | 'y' | 'r' | 'h' | 'l')
+                    Some(
+                        'j' | 'k' | 'g' | 'a' | 'o' | 'z' | 'n' | 'p' | 'y' | 'r' | 'h' | 'l' | 'd'
+                    )
                 )
         }
-        Screen::Queue => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 'g' | 'd' | 'c')),
+        Screen::Queue => {
+            enter || arrows || esc || matches!(ch, Some('j' | 'k' | 'g' | 'd' | 'c'))
+        }
         Screen::Eq => {
+            // 1..=3 select the EQ tabs; 4..=9 switch screens.
             fn_key
-                || digit
+                || digit_in(key, '3')
                 || tab
                 || esc
                 || enter
@@ -308,6 +331,7 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
                             | 'c'
                             | 'm'
                             | 's'
+                            | 'o'
                             | 'i'
                             | 'v'
                             | 'r'
@@ -316,7 +340,8 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
                 )
         }
         Screen::Settings => {
-            digit
+            // 1..=8 select settings sections; 9 falls through to screen switching.
+            digit_in(key, '8')
                 || tab
                 || esc
                 || enter
@@ -324,7 +349,7 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
                 || matches!(ch, Some('j' | 'k' | 'h' | 'l' | 's' | 'r'))
         }
         Screen::Online => {
-            digit
+            digit_in(key, '4')
                 || tab
                 || esc
                 || enter
@@ -341,7 +366,7 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
                 || matches!(ch, Some('j' | 'k' | 'i' | 'r' | 'l' | 'a'))
         }
         Screen::Search => {
-            digit || tab || esc || enter || arrows || matches!(ch, Some('j' | 'k' | 'n' | 'i'))
+            tab || esc || enter || arrows || matches!(ch, Some('j' | 'k' | 'n' | 'i'))
         }
         Screen::Lyrics => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 't')),
         Screen::Player => arrows || matches!(ch, Some('c')),
@@ -368,10 +393,21 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
         }
         return vec![Action::None];
     }
+    // The EQ share-code modal is an overlay owned by the panel, not a
+    // DialogState: Enter applies, Esc closes and typing edits the code.
+    if state.screen == Screen::Eq && state.eq.share_buffer.is_some() {
+        return share_key(state, key);
+    }
     let editing = state.search.editing
         || state.online.editing
         || state.settings.is_editing()
         || (state.screen == Screen::Account && state.account.editing != AccountField::None);
+    if !editing && matches!(key.code, KeyCode::Char('[' | ']')) {
+        return vec![Action::Player(match key.code {
+            KeyCode::Char('[') => PlayerCommand::Prev,
+            _ => PlayerCommand::Next,
+        })];
+    }
     if !editing
         && !screen_owns(state.screen, &key)
         && let Some(action) = keymap.action_for(&key)
@@ -413,7 +449,7 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
         && !screen_owns(state.screen, &key)
         && matches!(
             key.code,
-            KeyCode::Char('1'..='9') | KeyCode::Tab | KeyCode::BackTab
+            KeyCode::Char('1'..='9') | KeyCode::Char('0') | KeyCode::Tab | KeyCode::BackTab
         )
     {
         return handle_global_navigation(state, key);
@@ -436,12 +472,16 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
         "playPause" => vec![Action::Player(PlayerCommand::Toggle)],
         "next" => vec![Action::Player(PlayerCommand::Next)],
         "prev" => vec![Action::Player(PlayerCommand::Prev)],
-        "volumeUp" => vec![Action::Player(PlayerCommand::SetVolume(
-            (state.now.volume + 0.05).min(1.0),
-        ))],
-        "volumeDown" => vec![Action::Player(PlayerCommand::SetVolume(
-            (state.now.volume - 0.05).max(0.0),
-        ))],
+        "volumeUp" => {
+            let volume = (state.now.volume + 0.05).min(1.0);
+            state.now.volume = volume;
+            vec![Action::Player(PlayerCommand::SetVolume(volume))]
+        }
+        "volumeDown" => {
+            let volume = (state.now.volume - 0.05).max(0.0);
+            state.now.volume = volume;
+            vec![Action::Player(PlayerCommand::SetVolume(volume))]
+        }
         "mute" => vec![Action::Player(PlayerCommand::SetMuted(!state.now.muted))],
         "shuffle" => {
             state.shuffle = !state.shuffle;
@@ -450,6 +490,11 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
         "repeat" => {
             state.repeat = state.repeat.next();
             vec![Action::Player(PlayerCommand::SetRepeat(state.repeat))]
+        }
+        "theme" => {
+            let next = next_theme_key(&state.theme_name);
+            state.set_theme(&next);
+            vec![Action::SwitchTheme(next)]
         }
         "favorite" => {
             let track = state.selected_track()?;
@@ -485,139 +530,113 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
     Some(result)
 }
 
+/// Keys while a modal dialog owns the keyboard.
+///
+/// `Enter` accepts and `Esc` cancels no matter which screen is behind the
+/// dialog or whether a text field has focus; both go through the state machine
+/// in [`AppState::take_dialog_confirm`] / [`AppState::close_dialog`], the same
+/// one the mouse path and `mm-app` use for [`Action::Confirm`] / [`Action::Back`].
 fn dialog_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
-    let Some(mut dialog) = state.dialog.take() else {
-        return vec![Action::None];
-    };
-    let mut close = false;
-    let mut confirm = false;
-    let mut edited = false;
-    if let Some(input) = dialog.input.as_mut() {
+    if let Some(input) = state.dialog.as_mut().and_then(|dialog| dialog.input.as_mut()) {
         match key.code {
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 input.push(c);
-                edited = true;
+                return vec![Action::None];
             }
             KeyCode::Backspace => {
                 input.backspace();
-                edited = true;
+                return vec![Action::None];
             }
             KeyCode::Delete => {
                 input.delete();
-                edited = true;
+                return vec![Action::None];
             }
             KeyCode::Left => {
                 input.left();
-                edited = true;
+                return vec![Action::None];
             }
             KeyCode::Right => {
                 input.right();
-                edited = true;
+                return vec![Action::None];
             }
             KeyCode::Home => {
                 input.cursor = 0;
-                edited = true;
+                return vec![Action::None];
             }
             KeyCode::End => {
                 input.cursor = input.buffer.chars().count();
-                edited = true;
+                return vec![Action::None];
             }
             _ => {}
         }
     }
-    if !edited {
-        match key.code {
-            KeyCode::Esc => close = true,
-            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => dialog.focus_next(),
-            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => dialog.focus_prev(),
-            KeyCode::Enter => confirm = true,
-            _ => {}
+    match key.code {
+        KeyCode::Esc => {
+            state.close_dialog();
+            vec![Action::Back]
         }
+        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+            if let Some(dialog) = state.dialog.as_mut() {
+                dialog.focus_next();
+            }
+            vec![Action::None]
+        }
+        KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+            if let Some(dialog) = state.dialog.as_mut() {
+                dialog.focus_prev();
+            }
+            vec![Action::None]
+        }
+        KeyCode::Enter => {
+            // Enter on a two-button dialog whose cancel button is focused
+            // cancels, exactly like clicking it.
+            let cancels = state.dialog.as_ref().is_some_and(|dialog| {
+                dialog.button_count() > 1 && !dialog.is_confirm() && dialog.input.is_none()
+            });
+            if cancels {
+                state.close_dialog();
+                return vec![Action::Back];
+            }
+            state.confirm_dialog()
+        }
+        _ => vec![Action::None],
     }
-    if confirm {
-        return confirm_dialog(state, dialog);
-    }
-    if !close {
-        state.dialog = Some(dialog);
-    }
-    vec![Action::None]
 }
 
-fn confirm_dialog(state: &mut AppState, dialog: crate::state::DialogState) -> Vec<Action> {
-    if !dialog.is_confirm() && dialog.button_count() > 1 {
-        state.dialog = Some(dialog);
-        return vec![Action::None];
-    }
-    let input = dialog
-        .input
-        .as_ref()
-        .map(|edit| edit.buffer.clone())
-        .unwrap_or_default();
-    match dialog.kind {
-        DialogKind::Quit => {
-            state.should_quit = true;
-            vec![Action::Quit]
+/// Keys while the EQ share-code overlay is open (export or import).
+///
+/// Uses `EqPanel::close_share` / `EqPanel::set_share_code`, so the overlay
+/// obeys the same Enter/Accept, Esc/Cancel contract as every dialog.
+fn share_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    let importing = state.eq.share_import;
+    match key.code {
+        KeyCode::Esc => {
+            state.eq.close_share();
+            vec![Action::Back]
         }
-        DialogKind::ClearQueue => vec![Action::Player(PlayerCommand::ClearQueue)],
-        DialogKind::DeletePlaylist(id) => vec![Action::Library(LibraryAction::DeletePlaylist(id))],
-        DialogKind::RemoveTrack(id) => {
-            let playlist = state
-                .library
-                .playlists
-                .first()
-                .map(|playlist| playlist.id)
-                .unwrap_or(0);
-            vec![Action::Library(LibraryAction::RemoveFromPlaylist {
-                track: TrackId(id),
-                playlist,
-            })]
-        }
-        DialogKind::Rescan => vec![Action::Rescan],
-        DialogKind::ImportBackup => {
-            if input.trim().is_empty() {
-                state.set_toast("请输入备份文件路径");
-                vec![Action::None]
+        KeyCode::Enter => {
+            let code = state.eq.share_buffer.clone().unwrap_or_default();
+            state.eq.close_share();
+            let code = code.trim().to_string();
+            if importing && !code.is_empty() {
+                vec![Action::ImportShareCode(code)]
             } else {
-                vec![Action::Library(LibraryAction::ImportBackup(
-                    input.trim().into(),
-                ))]
+                vec![Action::None]
             }
         }
-        DialogKind::ShareCode => {
-            if input.is_empty() {
-                state.close_dialog();
-                vec![Action::None]
-            } else {
-                vec![Action::ImportShareCode(input)]
-            }
+        KeyCode::Backspace if importing => {
+            let mut buffer = state.eq.share_buffer.clone().unwrap_or_default();
+            buffer.pop();
+            state.eq.set_share_code(buffer);
+            vec![Action::None]
         }
-        DialogKind::CreatePlaylist => {
-            if input.trim().is_empty() {
-                state.set_toast("播放列表名称不能为空");
-                vec![Action::None]
-            } else {
-                vec![Action::Library(LibraryAction::CreatePlaylist(
-                    input.trim().to_string(),
-                ))]
-            }
+        KeyCode::Char(c) if importing && !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let mut buffer = state.eq.share_buffer.clone().unwrap_or_default();
+            buffer.push(c);
+            state.eq.set_share_code(buffer);
+            vec![Action::None]
         }
-        DialogKind::SaveCustomPreset => {
-            if input.trim().is_empty() {
-                state.set_toast("预设名称不能为空");
-                vec![Action::None]
-            } else {
-                vec![Action::SaveCustomPreset(input.trim().to_string())]
-            }
-        }
-        DialogKind::RenameCustomPreset => {
-            if input.trim().is_empty() {
-                state.set_toast("预设名称不能为空");
-                vec![Action::None]
-            } else {
-                vec![Action::RenameCustomPreset(input.trim().to_string())]
-            }
-        }
-        DialogKind::Error | DialogKind::Info => vec![Action::None],
+        _ => vec![Action::None],
     }
 }
 
@@ -704,7 +723,60 @@ fn settings_action(state: &mut AppState, edit: SettingsEdit) -> Action {
             rebuild_settings(state);
             Action::ToggleStopAfterQueue
         }
+        // The cover picker reads the config instead of only writing it.
+        SettingsEdit::Set(SettingsKey::CoverMode, value) => {
+            state.apply_cover_mode(value);
+            Action::Settings(edit)
+        }
+        // Lyrics rows take effect on the live view immediately.
+        SettingsEdit::Set(SettingsKey::LyricsScript, value) => {
+            state.lyrics.script = script_from_str(value);
+            state.config.lyrics.script = state.lyrics.script;
+            Action::Settings(edit)
+        }
+        SettingsEdit::Set(SettingsKey::LyricsOffsetMs, value) => {
+            if let Ok(offset) = value.trim().parse::<i32>() {
+                state.lyrics.offset_ms = offset;
+                state.config.lyrics.offset_ms = offset;
+            }
+            Action::Settings(edit)
+        }
         _ => Action::Settings(edit),
+    }
+}
+
+/// Enter on an action row of the settings screen.
+fn settings_action_row(state: &mut AppState, key: &SettingsKey) -> Vec<Action> {
+    match key {
+        SettingsKey::Key(id) if id == "action.rescan" => vec![Action::Rescan],
+        SettingsKey::Key(id) if id == "action.backupExport" => {
+            vec![Action::Library(LibraryAction::ExportBackup)]
+        }
+        SettingsKey::Key(id) if id == "action.backupImport" => {
+            state.open_dialog(crate::state::DialogState::import_backup());
+            vec![Action::None]
+        }
+        _ => vec![Action::None],
+    }
+}
+
+/// Activate the focused settings row (Enter, or a double click in the mouse
+/// layer). Action rows run, text rows start editing, everything else cycles.
+pub fn activate_settings_row(state: &mut AppState) -> Vec<Action> {
+    let kind = state.settings.current().map(|item| item.kind.clone());
+    let key = state.settings.current().map(|item| item.key.clone());
+    match (kind, key) {
+        (Some(crate::state::SettingKind::Action), Some(key)) => {
+            settings_action_row(state, &key)
+        }
+        (Some(crate::state::SettingKind::Text), _) => {
+            state.settings.begin_edit();
+            vec![Action::None]
+        }
+        _ => match state.settings.cycle_value(1) {
+            Some(edit) => vec![settings_action(state, edit)],
+            None => vec![Action::None],
+        },
     }
 }
 
@@ -818,6 +890,20 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 None => vec![Action::None],
             }
         }
+        KeyCode::Char('d') => match state.selected_track() {
+            Some(track) => {
+                if state.library.playlists.is_empty() {
+                    state.set_toast("还没有播放列表 · 按 n 新建");
+                } else {
+                    state.open_dialog(crate::state::DialogState::remove_track(
+                        track.id.0,
+                        &track.title,
+                    ));
+                }
+                vec![Action::None]
+            }
+            None => vec![Action::None],
+        },
         KeyCode::Char('a') => match state.selected_track() {
             Some(track) => vec![Action::Player(PlayerCommand::Enqueue(vec![track]))],
             None => vec![Action::None],
@@ -984,6 +1070,10 @@ fn queue_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             vec![Action::None]
         }
         KeyCode::Enter => vec![Action::Player(PlayerCommand::JumpTo(state.queue_selection))],
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            move_selection(&mut state.queue_selection, &mut state.queue_offset, 3, len);
+            vec![Action::None]
+        }
         KeyCode::Char('d') => vec![Action::Player(PlayerCommand::RemoveAt(
             state.queue_selection,
         ))],
@@ -1022,6 +1112,7 @@ fn player_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         KeyCode::Down => vec![Action::Player(PlayerCommand::SetVolume(
             (state.now.volume - 0.05).max(0.0),
         ))],
+        KeyCode::Char('h') => vec![Action::Player(PlayerCommand::SeekBy(-step))],
         KeyCode::Char('l') => {
             state.navigate(Screen::Lyrics);
             vec![Action::None]
@@ -1218,7 +1309,8 @@ fn eq_bands_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 state.eq.settings.enabled,
             ))]
         }
-        KeyCode::Char('c') => {
+        KeyCode::Char('C') => {
+            // Moved off `c`, which now captures a reference curve (README keys).
             state.eq.cycle_editing_channel();
             vec![Action::None]
         }
@@ -1226,13 +1318,18 @@ fn eq_bands_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             state.eq.cycle_channel_mode();
             vec![state.eq_action()]
         }
-        KeyCode::Char('s') => vec![Action::ExportShareCode],
+        // `o` exports per README; `s` stays as a legacy alias.
+        KeyCode::Char('o') | KeyCode::Char('s') => vec![Action::ExportShareCode],
         KeyCode::Char('i') => {
             state.open_dialog(crate::state::DialogState::share_code(true));
             vec![Action::None]
         }
-        KeyCode::Char('v') => vec![Action::Player(PlayerCommand::CaptureReference)],
-        KeyCode::Char('M') => vec![Action::Player(PlayerCommand::MatchReference)],
+        // `c` captures the reference curve per README (`v` used to capture; it
+        // now matches, and `M` stays as the legacy alias).
+        KeyCode::Char('c') => vec![Action::Player(PlayerCommand::CaptureReference)],
+        KeyCode::Char('v') | KeyCode::Char('M') => {
+            vec![Action::Player(PlayerCommand::MatchReference)]
+        }
         KeyCode::Enter => {
             state.eq.apply_current_preset();
             vec![state.eq_action()]
@@ -1267,6 +1364,15 @@ fn eq_effects_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             state.eq.reset_effects();
             vec![state.eq_action()]
         }
+        // Effects page: `x` resets the focused effect, `p` cycles its value.
+        KeyCode::Char('x') => {
+            state.eq.reset_effect();
+            vec![state.eq_action()]
+        }
+        KeyCode::Char('p') => {
+            state.eq.cycle_effect_value();
+            vec![state.eq_action()]
+        }
         _ => vec![Action::None],
     }
 }
@@ -1293,7 +1399,7 @@ fn eq_advanced_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             Some(action) => vec![action],
             None => vec![state.eq_action()],
         },
-        KeyCode::Char('s') => vec![Action::ExportShareCode],
+        KeyCode::Char('s') | KeyCode::Char('o') => vec![Action::ExportShareCode],
         KeyCode::Char('i') => {
             state.open_dialog(crate::state::DialogState::share_code(true));
             vec![Action::None]
@@ -1686,21 +1792,7 @@ fn settings_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             Some(edit) => vec![settings_action(state, edit)],
             None => vec![Action::None],
         },
-        KeyCode::Enter => {
-            if let Some(item) = state.settings.current() {
-                if matches!(item.kind, crate::state::SettingKind::Action) {
-                    return vec![Action::Rescan];
-                }
-                if matches!(item.kind, crate::state::SettingKind::Text) {
-                    state.settings.begin_edit();
-                    return vec![Action::None];
-                }
-            }
-            match state.settings.cycle_value(1) {
-                Some(edit) => vec![settings_action(state, edit)],
-                None => vec![Action::None],
-            }
-        }
+        KeyCode::Enter => activate_settings_row(state),
         KeyCode::BackTab if key.modifiers.contains(KeyModifiers::SHIFT) => {
             state.settings.section = state.settings.section.prev();
             state.settings.row = 0;
@@ -1748,6 +1840,10 @@ fn screen_switch_key(state: &mut AppState, digit: u8) -> Vec<Action> {
 pub fn handle_global_navigation(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     match key.code {
         KeyCode::Char(c @ '1'..='9') if c <= '9' => screen_switch_key(state, c as u8 - b'0'),
+        KeyCode::Char('0') => {
+            state.navigate(Screen::Help);
+            vec![Action::None]
+        }
         KeyCode::Tab => {
             state.navigate(state.screen.next());
             vec![Action::None]
@@ -2217,5 +2313,308 @@ mod tests {
         assert_eq!(state.library.tab, LibraryTab::Favorites);
         handle_key(&mut state, key(KeyCode::Char('7')), &keymap);
         assert_eq!(state.library.tab, LibraryTab::History);
+    }
+
+    // ---- README keys, dialog wiring, cover mode and settings rows ----
+
+    #[test]
+    fn t_cycles_the_theme() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        let before = state.theme_name.clone();
+        let actions = handle_key(&mut state, key(KeyCode::Char('t')), &keymap);
+        assert!(
+            matches!(actions.as_slice(), [Action::SwitchTheme(next)] if *next != before),
+            "t should switch theme: {actions:?}"
+        );
+        assert_ne!(state.theme_name, before);
+    }
+
+    #[test]
+    fn brackets_skip_to_previous_and_next_track() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        let actions = handle_key(&mut state, key(KeyCode::Char('[')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Player(PlayerCommand::Prev)]
+        ));
+        let actions = handle_key(&mut state, key(KeyCode::Char(']')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Player(PlayerCommand::Next)]
+        ));
+    }
+
+    #[test]
+    fn player_h_seeks_backwards() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Player);
+        let actions = handle_key(&mut state, key(KeyCode::Char('h')), &keymap);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Player(PlayerCommand::SeekBy(ms))] if *ms < 0
+            ),
+            "h should seek back: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn zero_opens_the_help_screen() {        let keymap = Keymap::default();
+        let mut state = state();
+        handle_key(&mut state, key(KeyCode::Char('0')), &keymap);
+        assert_eq!(state.screen, Screen::Help);
+    }
+
+    #[test]
+    fn library_d_asks_before_removing_a_track_from_a_playlist() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Library);
+        state.library.selection = 0;
+        state.library.playlists = vec![mm_core::Playlist {
+            id: 3,
+            name: "喜欢".to_string(),
+            ..Default::default()
+        }];
+        let actions = handle_key(&mut state, key(KeyCode::Char('d')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        let dialog = state.dialog().expect("remove-track dialog");
+        assert!(matches!(
+            dialog.kind,
+            crate::state::DialogKind::RemoveTrack(_)
+        ));
+    }
+
+    #[test]
+    fn queue_ctrl_d_pages_without_deleting() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Queue);
+        let len = state.queue.len();
+        assert!(len > 3, "demo queue should have a few tracks");
+        state.queue_selection = 0;
+        let actions = handle_key(
+            &mut state,
+            key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &keymap,
+        );
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert_eq!(state.queue.len(), len);
+        assert_eq!(state.queue_selection, 3);
+    }
+
+    #[test]
+    fn library_eight_and_nine_still_switch_screens() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Library);
+        handle_key(&mut state, key(KeyCode::Char('8')), &keymap);
+        assert_eq!(state.screen, Screen::Online);
+        state.navigate(Screen::Library);
+        handle_key(&mut state, key(KeyCode::Char('9')), &keymap);
+        assert_eq!(state.screen, Screen::Settings);
+    }
+
+    #[test]
+    fn eq_digits_four_to_nine_still_switch_screens() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        for (digit, screen) in [
+            ('4', Screen::Queue),
+            ('5', Screen::Player),
+            ('9', Screen::Settings),
+        ] {
+            state.navigate(Screen::Eq);
+            handle_key(&mut state, key(KeyCode::Char(digit)), &keymap);
+            assert_eq!(state.screen, screen, "digit {digit}");
+        }
+    }
+
+    #[test]
+    fn eq_bands_use_the_documented_export_and_reference_keys() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Eq);
+        state.eq.tab = EqTab::Bands;
+        for export in ['o', 's'] {
+            let actions = handle_key(&mut state, key(KeyCode::Char(export)), &keymap);
+            assert!(
+                matches!(actions.as_slice(), [Action::ExportShareCode]),
+                "{export} should export the share code"
+            );
+        }
+        let actions = handle_key(&mut state, key(KeyCode::Char('c')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Player(PlayerCommand::CaptureReference)]
+        ));
+        for matched in ['v', 'M'] {
+            let actions = handle_key(&mut state, key(KeyCode::Char(matched)), &keymap);
+            assert!(
+                matches!(
+                    actions.as_slice(),
+                    [Action::Player(PlayerCommand::MatchReference)]
+                ),
+                "{matched} should match the reference"
+            );
+        }
+    }
+
+    #[test]
+    fn eq_effects_reset_and_cycle_the_focused_slider() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Eq);
+        state.eq.tab = EqTab::Effects;
+        state.eq.effects_index = 0;
+        let (key_name, default_value) = {
+            let def = state.eq.current_effect().expect("focused effect");
+            (def.key, def.default_value)
+        };
+        let start = state
+            .eq
+            .settings
+            .effects()
+            .get(key_name)
+            .unwrap_or(default_value);
+
+        let actions = handle_key(&mut state, key(KeyCode::Char('p')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Player(PlayerCommand::ApplyEq(_))]
+        ));
+        let cycled = state
+            .eq
+            .settings
+            .effects()
+            .get(key_name)
+            .unwrap_or(default_value);
+        assert_ne!(cycled, start, "p should cycle the focused value");
+
+        let actions = handle_key(&mut state, key(KeyCode::Char('x')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Player(PlayerCommand::ApplyEq(_))]
+        ));
+        assert_eq!(
+            state.eq.settings.effects().get(key_name),
+            Some(default_value),
+            "x should reset the focused effect"
+        );
+    }
+
+    #[test]
+    fn share_overlay_applies_on_enter_and_closes_on_esc() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Eq);
+        state.eq.share_buffer = Some("MEQ:2.0:".to_string());
+        state.eq.share_import = true;
+        for ch in ['a', 'b'] {
+            handle_key(&mut state, key(KeyCode::Char(ch)), &keymap);
+        }
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(
+            matches!(actions.as_slice(), [Action::ImportShareCode(code)] if code == "MEQ:2.0:ab"),
+            "enter should apply the typed code: {actions:?}"
+        );
+        assert!(state.eq.share_buffer.is_none());
+
+        state.eq.share_buffer = Some("MEQ:2.0:x".to_string());
+        state.eq.share_import = false;
+        let actions = handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::Back]));
+        assert!(state.eq.share_buffer.is_none());
+        assert_eq!(state.screen, Screen::Eq);
+    }
+
+    #[test]
+    fn dialog_esc_cancels_and_enter_imports_a_backup() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.open_dialog(crate::state::DialogState::import_backup());
+        let actions = handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::Back]));
+        assert!(!state.has_dialog());
+
+        state.open_dialog(crate::state::DialogState::import_backup());
+        for ch in "C:/b.json".chars() {
+            handle_key(&mut state, key(KeyCode::Char(ch)), &keymap);
+        }
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Library(LibraryAction::ImportBackup(path))]
+                    if path == std::path::Path::new("C:/b.json")
+            ),
+            "enter should import the backup: {actions:?}"
+        );
+        assert!(!state.has_dialog());
+    }
+
+    #[test]
+    fn take_dialog_confirm_reports_quit_and_closes() {
+        let mut state = state();
+        state.open_dialog(crate::state::DialogState::quit());
+        if let Some(dialog) = state.dialog.as_mut() {
+            dialog.focus = 1;
+        }
+        let confirm = state.take_dialog_confirm();
+        assert_eq!(confirm, Some(crate::state::DialogConfirm::Quit));
+        assert!(!state.has_dialog());
+        assert!(state.should_quit);
+    }
+
+    #[test]
+    fn cover_mode_setting_reaches_the_state() {
+        let mut state = state();
+        state.apply_cover_mode("sixel");
+        assert_eq!(state.cover_mode, "sixel");
+        assert_eq!(state.config.ui.cover_mode, "sixel");
+        state.apply_cover_mode("auto");
+        assert_eq!(state.cover_mode, "auto");
+    }
+
+    #[test]
+    fn settings_backup_rows_are_actionable() {        let keymap = Keymap::default();
+        let mut state = AppState::with_config(None, &mm_core::Config::default());
+        state.screen = Screen::Settings;
+        state.settings.section = crate::state::SettingsSection::Library;
+        state.settings.rebuild(&state.config.clone(), &state.config.keys);
+        let index = state
+            .settings
+            .items
+            .iter()
+            .position(|item| {
+                item.key == SettingsKey::Key("action.backupImport".to_string())
+            })
+            .expect("restore-backup row");
+        state.settings.row = index;
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert!(matches!(
+            state.dialog().map(|dialog| dialog.kind.clone()),
+            Some(crate::state::DialogKind::ImportBackup)
+        ));
+
+        state.close_dialog();
+        let export = state
+            .settings
+            .items
+            .iter()
+            .position(|item| {
+                item.key == SettingsKey::Key("action.backupExport".to_string())
+            })
+            .expect("export-backup row");
+        state.settings.row = export;
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Library(LibraryAction::ExportBackup)]
+        ));
     }
 }

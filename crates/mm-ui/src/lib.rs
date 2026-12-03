@@ -23,10 +23,10 @@ pub use action::{Action, LibraryAction, LoginAction, ProviderAction, SettingsEdi
 pub use keymap::{DEFAULT_BINDINGS, KeyChord, Keymap, handle_key};
 pub use mouse::{MouseRuntime, Pane, TabKind, Target, build_hit_map, handle_mouse};
 pub use state::{
-    AccountField, AccountTab, AccountView, AdvancedItem, AdvancedKey, AppState, DialogKind,
-    DialogState, EqPanel, EqTab, LibraryTab, LibraryView, OnlineTab, OnlineView, QUICK_ACTIONS,
-    QrStatus, QrView, ScanPhase, ScanProgress, Screen, SearchTab, SearchView, SettingsSection,
-    SettingsView, TextEdit, clamp_index, scroll_window,
+    AccountField, AccountTab, AccountView, AdvancedItem, AdvancedKey, AppState, DialogConfirm,
+    DialogKind, DialogState, EqPanel, EqTab, LibraryTab, LibraryView, OnlineTab, OnlineView,
+    QUICK_ACTIONS, QrStatus, QrView, ScanPhase, ScanProgress, Screen, SearchTab, SearchView,
+    SettingsSection, SettingsView, TextEdit, clamp_index, scroll_window,
 };
 pub use theme::{StatusKind, THEME_KEYS, THEME_NAMES, Theme};
 pub use widgets::cover::CoverState;

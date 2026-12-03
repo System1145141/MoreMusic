@@ -94,6 +94,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         ),
         Span::styled(format!("│ {} │ {} ", eq, device), theme.dim_style()),
     ];
+    if let Some(quality) = state.stream_quality.as_deref() {
+        info.push(Span::styled(
+            format!("│ {quality} "),
+            Style::default().fg(theme.success),
+        ));
+    }
     if let Some(sleep) = state.sleep_label() {
         info.push(Span::styled(
             format!("│ {sleep} "),

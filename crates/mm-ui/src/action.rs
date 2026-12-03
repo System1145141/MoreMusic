@@ -45,6 +45,9 @@ pub enum Action {
     ExportShareCode,
     /// Decode this `MEQ:2.0:` share code and apply it (the dialog is open).
     ImportShareCode(String),
+    /// Drop the captured reference profile (the "清除参考" row on the EQ
+    /// advanced tab). The UI clears its own copy before emitting it.
+    ClearReference,
     /// Arm the sleep timer for this many minutes, or cancel it with `None`.
     SetSleepTimer(Option<u32>),
     /// Toggle "stop after the current queue finishes".

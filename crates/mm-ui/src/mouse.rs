@@ -56,6 +56,14 @@ pub enum Pane {
     Search,
     /// Online search results.
     SearchOnline,
+    /// Recent tracks on the home screen.
+    Home,
+    /// Lyric lines.
+    Lyrics,
+    /// Settings rows of the active section.
+    Settings,
+    /// Settings section list.
+    SettingsSection,
 }
 
 /// One clickable region of the interface.
@@ -168,7 +176,10 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
         Screen::Eq => push_eq(&mut map, state, main),
         Screen::Online => push_online(&mut map, state, main),
         Screen::Account => push_account(&mut map, state, main),
-        Screen::Home | Screen::Lyrics | Screen::Settings | Screen::Help | Screen::Scan => {}
+        Screen::Home => push_home(&mut map, state, main),
+        Screen::Lyrics => push_lyrics(&mut map, state, main),
+        Screen::Settings => push_settings(&mut map, state, main),
+        Screen::Help | Screen::Scan => {}
     }
 
     if state.help_visible {
@@ -254,7 +265,8 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             vec![Action::None]
         }
         Target::DialogButton(index) => dialog_button(state, index),
-        Target::DialogInput | Target::Dialog | Target::HelpPanel | Target::StatusBar => {
+        Target::StatusBar => vec![Action::Player(PlayerCommand::Toggle)],
+        Target::DialogInput | Target::Dialog | Target::HelpPanel => {
             vec![Action::None]
         }
     }
@@ -320,6 +332,15 @@ fn scroll(
             state.eq.nudge_gain(if down { 1 } else { -1 });
             vec![state.eq_action()]
         }
+        Target::StatusBar => {
+            let volume = if down {
+                (state.now.volume + 0.05).min(1.0)
+            } else {
+                (state.now.volume - 0.05).max(0.0)
+            };
+            state.now.volume = volume;
+            vec![Action::Player(PlayerCommand::SetVolume(volume))]
+        }
         _ => vec![Action::None],
     }
 }
@@ -376,6 +397,17 @@ fn select_row(state: &mut AppState, pane: Pane, index: usize) {
             }
         }
         Pane::Search | Pane::SearchOnline => state.search.selection = index,
+        Pane::Home => state.home.selection = index,
+        Pane::Lyrics => state.lyrics_selection = index,
+        Pane::Settings => state.settings.row = index,
+        Pane::SettingsSection => {
+            if let Some(section) = crate::state::SettingsSection::ALL.get(index) {
+                state.settings.section = *section;
+                state.settings.row = 0;
+                let config = state.config.clone();
+                state.settings.rebuild(&config, &config.keys);
+            }
+        }
     }
 }
 
@@ -444,6 +476,21 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
             {
                 return vec![Action::Provider(ProviderAction::PlayTrack(track))];
             }
+        }
+        Pane::Home => {
+            if let Some(track) = state.home.recent.get(state.home.selection).cloned() {
+                return play_track(track);
+            }
+        }
+        Pane::Lyrics => {
+            if let Some(line) = state.lyrics.lines.get(state.lyrics_selection) {
+                return vec![Action::Player(PlayerCommand::Seek(Duration::from_millis(
+                    line.start_ms,
+                )))];
+            }
+        }
+        Pane::Settings | Pane::SettingsSection => {
+            return crate::keymap::activate_settings_row(state);
         }
     }
     vec![Action::None]
@@ -552,6 +599,42 @@ fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
             let selection = step(state.search.selection, len, down);
             state.search.offset = scroll_window(state.search.offset, selection, visible, len);
             state.search.selection = selection;
+        }
+        Pane::Home => {
+            let len = state.home.recent.len();
+            if len == 0 {
+                return;
+            }
+            let selection = step(state.home.selection, len, down);
+            state.home.selection = selection;
+        }
+        Pane::Lyrics => {
+            let len = state.lyrics.lines.len();
+            if len == 0 {
+                return;
+            }
+            state.lyrics_selection = step(state.lyrics_selection, len, down);
+        }
+        Pane::Settings => {
+            let len = state.settings.items.len();
+            if len == 0 {
+                return;
+            }
+            let selection = step(state.settings.row, len, down);
+            state.settings.row = selection;
+        }
+        Pane::SettingsSection => {
+            let len = crate::state::SettingsSection::ALL.len();
+            let index = crate::state::SettingsSection::ALL
+                .iter()
+                .position(|section| *section == state.settings.section)
+                .unwrap_or(0);
+            let next = if down {
+                (index + 1) % len
+            } else {
+                (index + len - 1) % len
+            };
+            select_row(state, Pane::SettingsSection, next);
         }
     }
 }
@@ -798,6 +881,148 @@ fn plain_body(area: Rect) -> Rect {
     widgets::inner(area)
 }
 
+/// Home screen: the recent-track list inside its titled pane.
+fn push_home(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
+    let (_head, body) = split_top(main, 2.min(main.height));
+    let left = if body.width >= 100 {
+        split_pct(body, 62).0
+    } else {
+        body
+    };
+    let (_, recent) = split_top(left, 6.min(left.height));
+    let inner = widgets::inner(recent);
+    let len = state.home.recent.len();
+    push_window_rows(
+        map,
+        inner,
+        0,
+        state.home.selection,
+        len,
+        Pane::Home,
+        1,
+    );
+}
+
+/// Lyrics screen: the centred 76-column pane.
+fn push_lyrics(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
+    let width = main.width.min(76);
+    let x = main.x + (main.width - width) / 2;
+    let column = Rect::new(x, main.y, width, main.height);
+    let inner = widgets::inner(column);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let per_line = if state.show_translation { 2 } else { 1 };
+    let visible = usize::from(inner.height) / per_line;
+    let half = visible / 2;
+    let total = state.lyrics.lines.len();
+    let cursor = clamp_index(state.lyrics_selection, total);
+    let first = cursor.saturating_sub(half);
+    for row in 0..visible {
+        let index = first + row;
+        if index >= total {
+            break;
+        }
+        let y = inner.y + (row * per_line) as u16;
+        if y >= inner.bottom() {
+            break;
+        }
+        map.push((
+            Rect {
+                y,
+                height: 1,
+                ..inner
+            },
+            Target::ListRow {
+                pane: Pane::Lyrics,
+                index,
+            },
+        ));
+    }
+}
+
+/// Settings screen: the section list on the left and the row list on the right.
+fn push_settings(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
+    let (side, rest) = split_left(main, 22.min(main.width));
+    let sections = widgets::inner(side);
+    let count = crate::state::SettingsSection::ALL
+        .len()
+        .min(usize::from(sections.height));
+    for index in 0..count {
+        map.push((
+            Rect {
+                y: sections.y + index as u16,
+                height: 1,
+                ..sections
+            },
+            Target::ListRow {
+                pane: Pane::SettingsSection,
+                index,
+            },
+        ));
+    }
+    let (rows_area, _foot) = split_bottom(rest, 1.min(rest.height));
+    let inner = widgets::inner(rows_area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let len = state.settings.items.len();
+    if len == 0 {
+        return;
+    }
+    let selection = clamp_index(state.settings.row, len);
+    let offset = scroll_window(0, selection, usize::from(inner.height), len);
+    for row in 0..usize::from(inner.height) {
+        let index = offset + row;
+        if index >= len {
+            break;
+        }
+        map.push((
+            Rect {
+                y: inner.y + row as u16,
+                height: 1,
+                ..inner
+            },
+            Target::ListRow {
+                pane: Pane::Settings,
+                index,
+            },
+        ));
+    }
+}
+
+/// Push one clickable row per visible line inside `area`.
+fn push_window_rows(
+    map: &mut Vec<(Rect, Target)>,
+    area: Rect,
+    offset: usize,
+    selection: usize,
+    len: usize,
+    pane: Pane,
+    line_height: u16,
+) {
+    if area.width == 0 || area.height == 0 || len == 0 {
+        return;
+    }
+    let visible = usize::from(area.height) / usize::from(line_height.max(1));
+    let selection = clamp_index(selection, len);
+    let offset = scroll_window(offset, selection, visible, len);
+    for row in 0..visible {
+        let index = offset + row;
+        if index >= len {
+            break;
+        }
+        map.push((
+            Rect {
+                y: area.y + (row as u16) * line_height,
+                height: 1,
+                ..area
+            },
+            Target::ListRow { pane, index },
+        ));
+    }
+}
+
 fn push_table(
     map: &mut Vec<(Rect, Target)>,
     area: Rect,
@@ -856,8 +1081,19 @@ fn hit_at(map: &[(Rect, Target)], column: u16, row: u16) -> Option<(Rect, Target
         .copied()
 }
 
-fn split_bottom(area: Rect, height: u16) -> (Rect, Rect) {
+fn split_top(area: Rect, height: u16) -> (Rect, Rect) {
     let height = height.min(area.height);
+    (
+        Rect { height, ..area },
+        Rect {
+            y: area.y + height,
+            height: area.height - height,
+            ..area
+        },
+    )
+}
+
+fn split_bottom(area: Rect, height: u16) -> (Rect, Rect) {    let height = height.min(area.height);
     (
         Rect {
             height: area.height - height,
@@ -1126,5 +1362,110 @@ mod tests {
         let event = mouse(MouseEventKind::ScrollDown, rect.x + 1, rect.y);
         handle_mouse(&mut state, event);
         assert_eq!(state.library.selection, 3);
+    }
+
+    // ---- Home, lyrics, settings and the status bar ----
+
+    #[test]
+    fn status_bar_click_toggles_playback_and_wheel_changes_volume() {
+        let mut state = AppState::demo();
+        draw(&mut state, 120, 30);
+
+        let rect = rect_of(&state, Target::StatusBar);
+        let x = rect.x + 2;
+        let actions = handle_mouse(&mut state, down(x, rect.y));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Player(PlayerCommand::Toggle)]
+        ));
+
+        let before = state.now.volume;
+        let actions = handle_mouse(&mut state, mouse(MouseEventKind::ScrollDown, x, rect.y));
+        assert!(state.now.volume > before, "wheel should raise the volume");
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Player(PlayerCommand::SetVolume(_))]
+        ));
+    }
+
+    #[test]
+    fn home_recent_rows_select_and_double_click_plays() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Home;
+        state.home.selection = 0;
+        draw(&mut state, 160, 40);
+
+        let target = Target::ListRow {
+            pane: Pane::Home,
+            index: 1,
+        };
+        let rect = rect_of(&state, target);
+        let event = down(rect.x + 2, rect.y);
+        handle_mouse(&mut state, event);
+        assert_eq!(state.home.selection, 1);
+
+        let actions = handle_mouse(&mut state, event);
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::Player(PlayerCommand::Play))),
+            "double click should start playback: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn lyric_lines_select_and_seek_on_double_click() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Lyrics;
+        state.lyrics_selection = 0;
+        draw(&mut state, 120, 30);
+
+        let target = Target::ListRow {
+            pane: Pane::Lyrics,
+            index: 1,
+        };
+        let rect = rect_of(&state, target);
+        let event = down(rect.x + 2, rect.y);
+        handle_mouse(&mut state, event);
+        assert_eq!(state.lyrics_selection, 1);
+
+        let actions = handle_mouse(&mut state, event);
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::Player(PlayerCommand::Seek(_)))),
+            "double click should seek to the line: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn settings_rows_and_sections_are_clickable() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Settings;
+        state.settings.rebuild(&state.config.clone(), &state.config.keys);
+        draw(&mut state, 100, 30);
+
+        let row = rect_of(
+            &state,
+            Target::ListRow {
+                pane: Pane::Settings,
+                index: 1,
+            },
+        );
+        handle_mouse(&mut state, down(row.x + 2, row.y));
+        assert_eq!(state.settings.row, 1);
+
+        let section = rect_of(
+            &state,
+            Target::ListRow {
+                pane: Pane::SettingsSection,
+                index: 2,
+            },
+        );
+        let actions = handle_mouse(&mut state, down(section.x + 2, section.y));
+        let wanted = crate::state::SettingsSection::ALL[2];
+        assert_eq!(state.settings.section, wanted);
+        assert_eq!(state.settings.row, 0);
+        assert!(matches!(actions.as_slice(), [Action::None]));
     }
 }

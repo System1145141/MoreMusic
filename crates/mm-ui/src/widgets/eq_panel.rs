@@ -289,6 +289,25 @@ pub fn render_bands(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Them
                 .add_modifier(Modifier::BOLD)
                 .patch(column_style),
         );
+        // Independent mode: the other channel's knob, so both sides are visible.
+        if let Some(other) = panel.band_gain_other(band) {
+            let other_y = slider_top + spectrum::gain_to_y(other, body_h);
+            let mark_x = if grid.cell > 1 {
+                cx + grid.cell - 1
+            } else {
+                cx
+            };
+            widgets::put(
+                frame.buffer_mut(),
+                mark_x,
+                other_y,
+                '▏',
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(column_style),
+            );
+        }
         if focused {
             let mark_y = slider_top.saturating_sub(1);
             widgets::put(
@@ -650,7 +669,7 @@ pub fn render_advanced(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &T
         );
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "s 分享码  i 导入  r 全部重置  b 旁路",
+                "o/s 分享码  i 导入  c/v 参考  r 全部重置  b 旁路",
                 theme.dim_style(),
             ))),
             Rect::new(area.x, split + 2, area.width, 1),
