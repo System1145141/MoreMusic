@@ -52,6 +52,7 @@ pub mod player;
 pub mod queue;
 pub mod reference;
 pub mod resample;
+pub mod stream_source;
 
 /// Crate identity, useful in `--selftest` output.
 pub const CRATE: &str = "mm-audio";
@@ -69,3 +70,4 @@ pub use player::{PlayerHandle, crossfade_gains, frames_to_ms, spawn, spawn_with_
 pub use queue::{DEFAULT_SEED, Queue, shuffle_order};
 pub use reference::{CAPTURE_FRAMES, MATCH_FRAMES, MatchError, SpectrumAverage, matched_gains};
 pub use resample::{MAX_SPEED, MIN_SPEED, Resampler};
+pub use stream_source::{GrowableFile, StreamProgress};

@@ -16,6 +16,8 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use mm_core::{MError, Result as MResult, Track};
 use symphonia::core::codecs::CodecParameters;
@@ -23,12 +25,24 @@ use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDe
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 
+use crate::stream_source::{GrowableFile, StreamProgress};
+
 /// Sample rate assumed when neither the container nor the first decoded packet declares one.
 const FALLBACK_SAMPLE_RATE: u32 = 44_100;
+
+/// Bytes a growing stream should have before a probe is attempted.
+///
+/// Probes read a header plus a little look-ahead; starting on a nearly empty file makes some
+/// demuxers give up too early. The wait is bounded by [`STREAM_PROBE_TIMEOUT`] so a slow start
+/// delays playback by at most that long.
+const STREAM_PROBE_BYTES: u64 = 16 * 1024;
+
+/// Upper bound on how long [`Decoder::open_stream`] waits for [`STREAM_PROBE_BYTES`].
+const STREAM_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Seek trimming: never decode more than this many milliseconds just to land exactly on a target.
 const MAX_SEEK_TRIM_MS: u64 = 5_000;
@@ -101,10 +115,7 @@ impl std::fmt::Debug for Decoder {
 impl Decoder {
     /// Open `path`, probing by extension first and by content as a fallback.
     pub fn open(path: &Path) -> MResult<Self> {
-        let extension = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| ext.to_ascii_lowercase());
+        let extension = Self::extension_hint(path);
 
         let mut first_error = None;
         if let Some(ext) = extension.as_deref() {
@@ -126,27 +137,87 @@ impl Decoder {
             MError::Unsupported(format!("track {} has no local file", track.title))
         })?;
         let mut decoder = Self::open(path)?;
-        if decoder.duration_ms == 0 {
-            decoder.duration_ms = track.duration_ms;
+        decoder.apply_track_hints(track);
+        Ok(decoder)
+    }
+
+    /// Open a file that a download thread is still writing, using exactly the same probe/format/
+    /// track selection as [`Decoder::open`].
+    ///
+    /// The source blocks while it waits for bytes (see [`GrowableFile`]), so probing simply takes
+    /// as long as the header needs to arrive. To keep a demuxer from giving up on a nearly empty
+    /// file, `open_stream` first waits briefly for [`STREAM_PROBE_BYTES`].
+    pub fn open_stream(path: &Path, progress: Arc<StreamProgress>) -> MResult<Self> {
+        // A finished (or failed) stream never waits longer than necessary.
+        if !progress.is_done() && !progress.is_failed() {
+            progress.wait_for(STREAM_PROBE_BYTES, STREAM_PROBE_TIMEOUT);
         }
-        if decoder.sample_rate == FALLBACK_SAMPLE_RATE
+
+        let extension = Self::extension_hint(path);
+
+        let mut first_error = None;
+        if let Some(ext) = extension.as_deref() {
+            match Self::probe_stream(path, Some(ext), &progress) {
+                Ok(decoder) => return Ok(decoder),
+                Err(err) => first_error = Some(err),
+            }
+        }
+        match Self::probe_stream(path, None, &progress) {
+            Ok(decoder) => Ok(decoder),
+            Err(err) => Err(first_error.unwrap_or(err)),
+        }
+    }
+
+    /// File extension as a lower-case probe hint, if there is one.
+    fn extension_hint(path: &Path) -> Option<String> {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+    }
+
+    /// Fill in duration, sample rate and channel count from the library row when the container
+    /// did not declare them (a truncated file, a header still being downloaded).
+    pub fn apply_track_hints(&mut self, track: &Track) {
+        if self.duration_ms == 0 {
+            self.duration_ms = track.duration_ms;
+        }
+        if self.sample_rate == FALLBACK_SAMPLE_RATE
             && let Some(rate) = track.sample_rate.filter(|rate| *rate >= 8_000)
         {
-            decoder.sample_rate = rate;
+            self.sample_rate = rate;
         }
         if let Some(channels) = track.channels.filter(|channels| *channels > 0)
-            && decoder.channels == 0
+            && self.channels == 0
         {
-            decoder.channels = usize::from(channels);
+            self.channels = usize::from(channels);
         }
-        Ok(decoder)
     }
 
     /// The actual probing work. `extension` is only a hint; `None` forces content detection.
     fn probe(path: &Path, extension: Option<&str>) -> MResult<Self> {
         let file = File::open(path)
             .map_err(|err| MError::Decode(format!("cannot open {}: {err}", path.display())))?;
-        let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+        Self::probe_source(path, extension, Box::new(file))
+    }
+
+    /// [`Decoder::probe`] for a source that a download thread is still writing.
+    fn probe_stream(
+        path: &Path,
+        extension: Option<&str>,
+        progress: &Arc<StreamProgress>,
+    ) -> MResult<Self> {
+        let file = GrowableFile::open(path, Arc::clone(progress))
+            .map_err(|err| MError::Decode(format!("cannot open {}: {err}", path.display())))?;
+        Self::probe_source(path, extension, Box::new(file))
+    }
+
+    /// Probe any media source; shared by the local-file and the growing-stream paths.
+    fn probe_source(
+        path: &Path,
+        extension: Option<&str>,
+        source: Box<dyn MediaSource>,
+    ) -> MResult<Self> {
+        let stream = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
         let mut hint = Hint::new();
         if let Some(ext) = extension {
             hint.with_extension(ext);
@@ -460,10 +531,12 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
     use std::io::Write;
+    use std::thread;
 
-    /// Write a 16-bit stereo PCM WAV containing a sine tone.
-    fn write_sine_wav(path: &Path, seconds: f32, rate: u32, hz: f32) {
+    /// Stereo 16-bit PCM for a sine tone.
+    fn sine_pcm(seconds: f32, rate: u32, hz: f32) -> Vec<u8> {
         let frames = (rate as f32 * seconds) as usize;
         let mut data = Vec::with_capacity(frames * 4);
         for i in 0..frames {
@@ -472,19 +545,32 @@ mod tests {
             data.extend_from_slice(&sample.to_le_bytes());
             data.extend_from_slice(&sample.to_le_bytes());
         }
-        let mut file = Vec::with_capacity(44 + data.len());
+        data
+    }
+
+    /// A 44-byte canonical WAV header for PCM `data_len` bytes.
+    fn wav_header(rate: u32, channels: u16, data_len: u32) -> Vec<u8> {
+        let block_align = channels * 2;
+        let mut file = Vec::with_capacity(44);
         file.extend_from_slice(b"RIFF");
-        file.extend_from_slice(&(36u32 + data.len() as u32).to_le_bytes());
+        file.extend_from_slice(&(36u32 + data_len).to_le_bytes());
         file.extend_from_slice(b"WAVEfmt ");
         file.extend_from_slice(&16u32.to_le_bytes());
         file.extend_from_slice(&1u16.to_le_bytes());
-        file.extend_from_slice(&2u16.to_le_bytes());
+        file.extend_from_slice(&channels.to_le_bytes());
         file.extend_from_slice(&rate.to_le_bytes());
-        file.extend_from_slice(&(rate * 4).to_le_bytes());
-        file.extend_from_slice(&4u16.to_le_bytes());
+        file.extend_from_slice(&(rate * u32::from(block_align)).to_le_bytes());
+        file.extend_from_slice(&block_align.to_le_bytes());
         file.extend_from_slice(&16u16.to_le_bytes());
         file.extend_from_slice(b"data");
-        file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        file.extend_from_slice(&data_len.to_le_bytes());
+        file
+    }
+
+    /// Write a 16-bit stereo PCM WAV containing a sine tone.
+    fn write_sine_wav(path: &Path, seconds: f32, rate: u32, hz: f32) {
+        let data = sine_pcm(seconds, rate, hz);
+        let mut file = wav_header(rate, 2, data.len() as u32);
         file.extend_from_slice(&data);
         let mut handle = File::create(path).expect("create wav");
         handle.write_all(&file).expect("write wav");
@@ -575,5 +661,85 @@ mod tests {
     fn missing_file_is_an_error_not_a_panic() {
         let err = Decoder::open(Path::new("/does/not/exist/nope.flac"));
         assert!(err.is_err());
+    }
+
+    /// A WAV that is still being written must decode from the bytes that have arrived, blocking
+    /// for the rest instead of stopping at the first chunk boundary.
+    #[test]
+    fn decode_reads_a_growing_wav() {
+        const RATE: u32 = 44_100;
+        const SECONDS: u32 = 2;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("growing.wav");
+        let pcm = sine_pcm(SECONDS as f32, RATE, 440.0);
+        assert!(pcm.len() > 4, "sanity: the tone has audio");
+
+        // The header already declares the final size; only a quarter of the samples exist yet.
+        let first = pcm.len() / 4;
+        {
+            let mut handle = File::create(&path).expect("create wav");
+            handle
+                .write_all(&wav_header(RATE, 2, pcm.len() as u32))
+                .expect("header");
+            handle.write_all(&pcm[..first]).expect("first samples");
+            handle.flush().expect("flush");
+        }
+
+        let progress = StreamProgress::new();
+        progress.set_len((44 + first) as u64);
+        let mut decoder = Decoder::open_stream(&path, Arc::clone(&progress)).expect("open stream");
+        assert_eq!(decoder.sample_rate(), RATE);
+        assert_eq!(decoder.source_channels(), 2);
+
+        // Append the rest in chunks while the decoder reads, so it really has to wait for data.
+        let writer = {
+            let path = path.clone();
+            let progress = Arc::clone(&progress);
+            let rest = pcm[first..].to_vec();
+            let chunk_len = rest.len() / 4;
+            thread::spawn(move || {
+                let mut handle = OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .expect("append samples");
+                let mut written = (44 + first) as u64;
+                for chunk in rest.chunks(chunk_len.max(1)) {
+                    thread::sleep(Duration::from_millis(20));
+                    handle.write_all(chunk).expect("append");
+                    handle.flush().expect("flush");
+                    written += chunk.len() as u64;
+                    progress.set_len(written);
+                }
+                progress.finish();
+            })
+        };
+
+        let mut frames = 0usize;
+        let mut samples = Vec::new();
+        while frames < RATE as usize {
+            let mut block = Vec::new();
+            let decoded = decoder.read(&mut block).expect("read growing wav");
+            if decoded == 0 {
+                break;
+            }
+            frames += decoded;
+            samples.extend_from_slice(&block);
+        }
+        writer.join().expect("writer");
+
+        assert!(
+            frames >= RATE as usize,
+            "expected at least one second of frames, got {frames}"
+        );
+        assert_eq!(
+            samples.len(),
+            frames * 2,
+            "output must be stereo interleaved"
+        );
+        assert!(
+            samples.iter().any(|sample| sample.abs() > 0.1),
+            "decoded sine must contain signal"
+        );
     }
 }

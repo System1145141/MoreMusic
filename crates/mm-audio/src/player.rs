@@ -57,6 +57,7 @@ use crate::dsp::{AudioChain, PassthroughChain, SPECTRUM_BINS};
 use crate::queue::Queue;
 use crate::reference::{self, SpectrumAverage};
 use crate::resample::{MAX_SPEED, MIN_SPEED, Resampler};
+use crate::stream_source::StreamProgress;
 
 /// Stereo frames the ring buffer holds (about 1 s at 96 kHz, 0.5 s at 192 kHz).
 const RING_FRAMES: usize = 96_000;
@@ -115,6 +116,11 @@ struct SharedOutput {
     frames_played: AtomicU64,
     /// Number of callbacks that ran dry.
     underruns: AtomicU64,
+    /// Set while the current source is a download that has not finished yet.
+    ///
+    /// A callback that runs dry because the file simply has not arrived yet is expected, not a
+    /// fault, so those short reads are not counted as underruns.
+    waiting_for_data: AtomicBool,
     /// Flush epoch requested by the player thread.
     flush_seq: AtomicU64,
     /// Highest flush epoch the callback has applied.
@@ -130,6 +136,7 @@ impl SharedOutput {
             muted: AtomicBool::new(false),
             frames_played: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            waiting_for_data: AtomicBool::new(false),
             flush_seq: AtomicU64::new(0),
             flush_ack: AtomicU64::new(0),
             stream_lost: AtomicBool::new(false),
@@ -154,17 +161,35 @@ impl SharedOutput {
     }
 }
 
+/// Everything the player thread accepts.
+///
+/// [`PlayerCommand`] lives in `mm-core`, which cannot name [`StreamProgress`] (this crate depends
+/// on `mm-core`, not the other way round), so the progressive-playback load is a player-local
+/// variant of the same command channel. The public surface is [`PlayerHandle::load_stream`].
+#[derive(Debug)]
+enum Control {
+    /// A command from the public [`PlayerCommand`] set.
+    Command(PlayerCommand),
+    /// Replace the queue with one track backed by a growing file and start playing it.
+    LoadStream {
+        /// The queue entry to play.
+        track: Track,
+        /// Download progress of the file behind `track`.
+        progress: Arc<StreamProgress>,
+    },
+}
+
 /// Handle to the player thread. Cheap to clone and safe to send to the UI thread.
 #[derive(Debug, Clone)]
 pub struct PlayerHandle {
-    tx: Sender<PlayerCommand>,
+    tx: Sender<Control>,
     shared: Arc<SharedOutput>,
 }
 
 impl PlayerHandle {
     /// Send a raw command. Returns `false` when the player thread is gone.
     pub fn send(&self, command: PlayerCommand) -> bool {
-        self.tx.send(command).is_ok()
+        self.tx.send(Control::Command(command)).is_ok()
     }
 
     /// Device frames written since the stream was opened (diagnostics).
@@ -180,6 +205,18 @@ impl PlayerHandle {
     /// Replace the queue with one track and start it.
     pub fn load(&self, track: Track) -> bool {
         self.send(PlayerCommand::Load(track))
+    }
+
+    /// Replace the queue with one track whose file is still being downloaded, and start it.
+    ///
+    /// The decoder blocks when it catches up with the downloaded bytes instead of stopping, so
+    /// playback starts as soon as the header is readable. [`StreamProgress::finish`] turns the end
+    /// of the file into a normal end of track; [`StreamProgress::fail`] surfaces as a
+    /// [`PlayerEvent::Error`].
+    pub fn load_stream(&self, track: Track, progress: Arc<StreamProgress>) -> bool {
+        self.tx
+            .send(Control::LoadStream { track, progress })
+            .is_ok()
     }
 
     /// Replace the queue and start at `start`.
@@ -359,7 +396,7 @@ pub fn spawn_with_chain(
     eq: EqSettings,
     chain: Box<dyn AudioChain + Send>,
 ) -> (PlayerHandle, Receiver<PlayerEvent>) {
-    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<Control>();
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
     let shared = Arc::new(SharedOutput::new());
     let handle = PlayerHandle {
@@ -398,6 +435,8 @@ struct Source {
     duration_ms: u64,
     /// ReplayGain pre-gain from the file's tags, in dB (0 when untagged).
     replay_gain_db: f32,
+    /// Download progress when this source plays a file that is still being written.
+    stream: Option<Arc<StreamProgress>>,
     /// The file this source plays.
     path: PathBuf,
 }
@@ -406,6 +445,32 @@ impl Source {
     /// Open `track` and prepare a resampler into `device_rate`.
     fn new(track: &Track, device_rate: u32, speed: f32) -> MResult<Self> {
         let decoder = Decoder::open_track(track)?;
+        Self::from_decoder(track, device_rate, speed, decoder, None)
+    }
+
+    /// Open `track` from a file the download thread is still writing.
+    fn new_stream(
+        track: &Track,
+        device_rate: u32,
+        speed: f32,
+        progress: Arc<StreamProgress>,
+    ) -> MResult<Self> {
+        let path = track.path.as_deref().ok_or_else(|| {
+            MError::Unsupported(format!("track {} has no local file", track.title))
+        })?;
+        let mut decoder = Decoder::open_stream(path, Arc::clone(&progress))?;
+        decoder.apply_track_hints(track);
+        Self::from_decoder(track, device_rate, speed, decoder, Some(progress))
+    }
+
+    /// Build the resampler and the bookkeeping around an already opened decoder.
+    fn from_decoder(
+        track: &Track,
+        device_rate: u32,
+        speed: f32,
+        decoder: Decoder,
+        stream: Option<Arc<StreamProgress>>,
+    ) -> MResult<Self> {
         let in_rate = decoder.sample_rate().max(8_000);
         let mut resampler = Resampler::new(in_rate, device_rate, 2)?;
         if (speed - 1.0).abs() > f32::EPSILON {
@@ -431,8 +496,16 @@ impl Source {
             tail_flushed: false,
             duration_ms,
             replay_gain_db,
+            stream,
             path: track.path.clone().unwrap_or_default(),
         })
+    }
+
+    /// True while this source is waiting for bytes the download has not delivered yet.
+    fn is_waiting_for_data(&self) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(|progress| !progress.is_done())
     }
 
     /// Duration of the source in milliseconds.
@@ -575,7 +648,7 @@ struct Player {
     device_rate: u32,
     shared: Arc<SharedOutput>,
     events: Sender<PlayerEvent>,
-    cmds: Receiver<PlayerCommand>,
+    cmds: Receiver<Control>,
     src: Option<Source>,
     next: Option<Source>,
     next_index: Option<usize>,
@@ -603,7 +676,7 @@ impl Player {
         settings: AudioSettings,
         eq: EqSettings,
         chain: Box<dyn AudioChain + Send>,
-        cmds: Receiver<PlayerCommand>,
+        cmds: Receiver<Control>,
         events: Sender<PlayerEvent>,
         shared: Arc<SharedOutput>,
     ) -> Self {
@@ -724,11 +797,18 @@ impl Player {
         self.producer = None;
         self.src = None;
         self.next = None;
+        self.shared.waiting_for_data.store(false, Ordering::Relaxed);
         self.emit(PlayerEvent::State(PlaybackState::Stopped));
     }
 
     /// One loop iteration: keep the ring full, publish position and spectrum.
     fn tick(&mut self) -> MResult<()> {
+        // A stream that has not finished can legitimately leave the ring empty: the callback must
+        // not count those short reads as underruns (see `SharedOutput::waiting_for_data`).
+        self.shared.waiting_for_data.store(
+            self.src.as_ref().is_some_and(Source::is_waiting_for_data),
+            Ordering::Relaxed,
+        );
         if self.shared.stream_lost.swap(false, Ordering::Relaxed) {
             self.recover_stream()?;
         }
@@ -1196,7 +1276,16 @@ impl Player {
 
     /// Load `track` into the decoder, flush the ring and start playing.
     fn start_track(&mut self, track: &Track) -> MResult<()> {
-        let source = match Source::new(track, self.device_rate, self.speed) {
+        let source = Source::new(track, self.device_rate, self.speed);
+        self.start_source(track, source)
+    }
+
+    /// Install an already opened source (local file or growing stream) and start playing it.
+    ///
+    /// A source that failed to open is reported as [`PlayerEvent::Error`] and leaves the player
+    /// stopped; it never panics and never leaves the thread waiting.
+    fn start_source(&mut self, track: &Track, source: MResult<Source>) -> MResult<()> {
+        let source = match source {
             Ok(source) => source,
             Err(err) => {
                 self.state = PlaybackState::Stopped;
@@ -1530,11 +1619,26 @@ impl Player {
     }
 
     /// Handle one command. Returns `true` when the thread must shut down.
-    fn handle(&mut self, command: PlayerCommand) -> bool {
-        if let Err(err) = self.dispatch(command) {
+    fn handle(&mut self, control: Control) -> bool {
+        let result = match control {
+            Control::Command(command) => self.dispatch(command),
+            Control::LoadStream { track, progress } => self.load_stream(track, progress),
+        };
+        if let Err(err) = result {
             self.fail(&err);
         }
         false
+    }
+
+    /// Queue a single growing file and start decoding it (`[`Control::LoadStream`]`).
+    ///
+    /// Same prepare flow as [`PlayerCommand::Load`], only the decoder differs.
+    fn load_stream(&mut self, track: Track, progress: Arc<StreamProgress>) -> MResult<()> {
+        self.queue.replace(vec![track.clone()]);
+        self.queue.jump(0);
+        self.emit(PlayerEvent::Queue(self.queue.tracks().to_vec()));
+        let source = Source::new_stream(&track, self.device_rate, self.speed, progress);
+        self.start_source(&track, source)
     }
 
     /// Dispatch one command.
@@ -1726,6 +1830,7 @@ impl Player {
         self.base_ms = 0.0;
         self.base_played = self.shared.played();
         self.reference_job = None;
+        self.shared.waiting_for_data.store(false, Ordering::Relaxed);
         self.chain.reset();
         self.refresh_gain();
         self.emit(PlayerEvent::State(PlaybackState::Stopped));
@@ -2040,7 +2145,9 @@ fn build_callback(
             produced += 1;
         }
         if produced < frames {
-            shared.underruns.fetch_add(1, Ordering::Relaxed);
+            if !shared.waiting_for_data.load(Ordering::Relaxed) {
+                shared.underruns.fetch_add(1, Ordering::Relaxed);
+            }
             // CPAL hands the same buffer back on the next callback, so the
             // frames we did not fill must be cleared or the device replays the
             // tail of the previous block. Dropping whatever is left in the ring
