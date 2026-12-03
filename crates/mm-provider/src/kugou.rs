@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use mm_core::account::AuthMaterial;
+use mm_core::account::{AuthMaterial, now_millis};
 use mm_core::config::ProviderSettings;
 use mm_core::provider::{
     AlbumDetail, AudioQuality, MusicProvider, PlaylistDetail, ProviderAccount, ProviderError,
@@ -22,7 +22,7 @@ use crate::models::{
     PlaylistSong, PlaylistSongsData, QualityCandidate, RankAudioData, RankListData, SearchData,
     TrackId, UrlItem, quality_rank,
 };
-use crate::signing::{self, APPID};
+use crate::signing;
 
 /// Router header the search host expects.
 const ROUTER_SEARCH: &str = "complexsearch.kugou.com";
@@ -55,6 +55,8 @@ struct CachedStream {
 pub struct KugouProvider {
     client: KugouClient,
     cache: Mutex<HashMap<String, CachedStream>>,
+    /// Serialises token refreshes so concurrent callers refresh at most once.
+    refresh_lock: Mutex<()>,
     page_size: u32,
     cache_secs: i64,
     platform: String,
@@ -66,6 +68,7 @@ impl KugouProvider {
         Self {
             client: KugouClient::new(cfg),
             cache: Mutex::new(HashMap::new()),
+            refresh_lock: Mutex::new(()),
             page_size: cfg.page_size.max(1),
             cache_secs: cfg.stream_cache_secs.min(i64::MAX as u64) as i64,
             platform: PLATFORM_ANDROID.to_string(),
@@ -134,19 +137,26 @@ impl KugouProvider {
         }
     }
 
-    /// Signed /v5/url call for one rendition hash.
-    fn request_url(
+    /// Query parameters of one /v5/url request.
+    ///
+    /// The base parameters (appid/clientver/device/session) are added by the
+    /// signer; everything here is endpoint-specific. `clientver` and `version`
+    /// deliberately come from the platform: a literal here would override the
+    /// platform value (extra parameters win over base ones) and silently turn a
+    /// `platform = "standard"` install back into the concept build.
+    fn url_query(
         &self,
         hash: &str,
         album_audio_id: &str,
         album_id: &str,
         quality: AudioQuality,
         free_part: bool,
-    ) -> Result<UrlItem, ProviderError> {
+    ) -> Vec<(String, String)> {
         let platform = self.client.platform();
         let page_id = platform.page_id().to_string();
-        let ppage_id = platform.ppage_ids();
+        let ppage_id = platform.ppage_ids().to_string();
         let pid = platform.pid().to_string();
+        let clientver = platform.clientver().to_string();
         let device = self.client.device();
         let mid = if device.mid.is_empty() {
             DEFAULT_MID
@@ -162,30 +172,45 @@ impl KugouProvider {
             platform.sign_key_salt(),
         );
         let free = if free_part { "1" } else { "0" };
-        let wire = wire_quality(quality);
-        let extra = [
-            ("album_id", album_id),
-            ("area_code", "1"),
-            ("hash", hash),
-            ("ssa_flag", "is_fromtrack"),
-            ("version", "11430"),
-            ("page_id", page_id.as_str()),
-            ("quality", wire),
-            ("album_audio_id", album_audio_id),
-            ("behavior", "play"),
-            ("pid", pid.as_str()),
-            ("cmd", "26"),
-            ("pidversion", "3001"),
-            ("IsFreePart", free),
-            ("ppage_id", ppage_id),
-            ("cdnBackup", "1"),
-            ("module", ""),
-            ("clientver", "11430"),
-            ("key", key.as_str()),
-        ];
+        vec![
+            ("album_id".to_string(), album_id.to_string()),
+            ("area_code".to_string(), "1".to_string()),
+            ("hash".to_string(), hash.to_string()),
+            ("ssa_flag".to_string(), "is_fromtrack".to_string()),
+            ("version".to_string(), clientver.clone()),
+            ("page_id".to_string(), page_id),
+            ("quality".to_string(), wire_quality(quality).to_string()),
+            ("album_audio_id".to_string(), album_audio_id.to_string()),
+            ("behavior".to_string(), "play".to_string()),
+            ("pid".to_string(), pid),
+            ("cmd".to_string(), "26".to_string()),
+            ("pidversion".to_string(), "3001".to_string()),
+            ("IsFreePart".to_string(), free.to_string()),
+            ("ppage_id".to_string(), ppage_id),
+            ("cdnBackup".to_string(), "1".to_string()),
+            ("module".to_string(), String::new()),
+            ("clientver".to_string(), clientver),
+            ("key".to_string(), key),
+        ]
+    }
+
+    /// Signed /v5/url call for one rendition hash.
+    fn request_url(
+        &self,
+        hash: &str,
+        album_audio_id: &str,
+        album_id: &str,
+        quality: AudioQuality,
+        free_part: bool,
+    ) -> Result<UrlItem, ProviderError> {
+        let query = self.url_query(hash, album_audio_id, album_id, quality, free_part);
+        let pairs: Vec<(&str, &str)> = query
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
         let url = self
             .client
-            .signed_url(&format!("{HOST_GATEWAY}/v5/url"), &extra, b"");
+            .signed_url(&format!("{HOST_GATEWAY}/v5/url"), &pairs, b"");
         let value = self.client.get_json(&url, Some(ROUTER_TRACKER))?;
         serde_json::from_value(value).map_err(decode_error)
     }
@@ -195,6 +220,7 @@ impl KugouProvider {
         &self,
         id: &TrackId,
         candidate: &QualityCandidate,
+        requested: AudioQuality,
     ) -> Result<StreamInfo, ProviderError> {
         let hash = candidate.hash.to_ascii_lowercase();
         let album_audio_id = if id.album_audio_id.is_empty() {
@@ -216,46 +242,18 @@ impl KugouProvider {
             ("0", "0", true),
         ];
         let mut item = UrlItem::default();
-        for (aaid, aid, free_part) in attempts {
-            item = self.request_url(&hash, aaid, aid, candidate.quality, free_part)?;
+        let mut free_part = false;
+        for (aaid, aid, trial) in attempts {
+            item = self.request_url(&hash, aaid, aid, candidate.quality, trial)?;
             if item.is_playable() {
+                free_part = trial;
                 break;
             }
         }
         if !item.is_playable() {
             return Err(url_item_error(&item, candidate.quality));
         }
-        // The URLs endpoint reports bits per second while StreamInfo wants kbps.
-        let reported = item.bit_rate.get();
-        let bitrate = if reported == 0 {
-            candidate.bitrate_kbps
-        } else if reported >= 1000 {
-            (reported / 1000).min(u64::from(u32::MAX)) as u32
-        } else {
-            reported.min(u64::from(u32::MAX)) as u32
-        };
-        let format = if item.ext_name.is_empty() {
-            "mp3".to_string()
-        } else {
-            item.ext_name.as_str().to_ascii_lowercase()
-        };
-        if format == "mgg" {
-            return Err(ProviderError::Unsupported(
-                "该音质为加密格式 (mgg)，暂无法播放".to_string(),
-            ));
-        }
-        let quality = actual_quality(&format, bitrate, candidate.quality);
-        Ok(StreamInfo {
-            url: item.url.to_string(),
-            quality,
-            bitrate_kbps: bitrate,
-            format,
-            expires_at: item.expires_at(),
-            headers: vec![
-                ("User-Agent".to_string(), USER_AGENT.to_string()),
-                ("Referer".to_string(), REFERER.to_string()),
-            ],
-        })
+        stream_from_item(&item, candidate, requested, free_part)
     }
 
     /// Renditions to try, in order.
@@ -434,7 +432,7 @@ impl MusicProvider for KugouProvider {
         }
         let mut last_error = None;
         for candidate in &candidates {
-            match self.resolve_stream(&track, candidate) {
+            match self.resolve_stream(&track, candidate, quality) {
                 Ok(info) => {
                     self.remember(&key, &info, now);
                     return Ok(info);
@@ -457,9 +455,13 @@ impl MusicProvider for KugouProvider {
                 "歌曲缺少 hash，无法搜索歌词".to_string(),
             ));
         }
+        let platform = self.client.platform();
         let mut pairs: Vec<(String, String)> = vec![
-            ("appid".to_string(), APPID.to_string()),
-            ("clientver".to_string(), signing::CLIENTVER.to_string()),
+            ("appid".to_string(), platform.appid().to_string()),
+            (
+                "clientver".to_string(),
+                platform.clientver().to_string(),
+            ),
             ("hash".to_string(), hash),
             ("lrctxt".to_string(), "1".to_string()),
             ("man".to_string(), "no".to_string()),
@@ -632,14 +634,150 @@ impl KugouProvider {
     }
 
     /// Exchange the stored token for a fresh one and keep the result.
+    ///
+    /// Safe to call repeatedly and safe to call concurrently: the session is
+    /// only replaced after a successful exchange, so a failed refresh (offline,
+    /// server rejection) leaves the existing token in place and the caller keeps
+    /// working with it.
     pub fn refresh_auth(&self) -> Result<AuthMaterial, ProviderError> {
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.exchange_token(|auth| {
+            let login = LoginClient::new(self.client.settings(), auth.device.clone());
+            login.refresh(auth)
+        })
+    }
+
+    /// Whether the stored session is past its expiry and should be refreshed.
+    ///
+    /// Anonymous providers and sessions of unknown age report `false`/`true`
+    /// respectively; see [`AuthMaterial::is_expired`].
+    pub fn auth_needs_refresh(&self) -> bool {
+        self.auth_needs_refresh_at(now_millis())
+    }
+
+    /// `auth_needs_refresh` against an explicit clock (tests, offline callers).
+    pub fn auth_needs_refresh_at(&self, now_ms: u64) -> bool {
+        self.client
+            .auth()
+            .map(|auth| auth.is_expired_at(now_ms))
+            .unwrap_or(false)
+    }
+
+    /// Refresh the session if (and only if) it has expired.
+    ///
+    /// * `Ok(None)` — the stored token is still fresh; no network was used.
+    /// * `Ok(Some(material))` — a new token was obtained and installed.
+    /// * `Err(ProviderError::Auth(..))` — nobody is logged in.
+    /// * `Err(other)` — the refresh failed; **the old token is still installed**
+    ///   and remains usable, so callers should keep playing and retry later.
+    ///
+    /// Idempotent: calling it twice in a row performs one refresh at most.
+    pub fn ensure_fresh(&self) -> Result<Option<AuthMaterial>, ProviderError> {
+        self.ensure_fresh_at(now_millis())
+    }
+
+    /// `ensure_fresh` against an explicit clock.
+    pub fn ensure_fresh_at(&self, now_ms: u64) -> Result<Option<AuthMaterial>, ProviderError> {
+        self.ensure_fresh_with(now_ms, |auth| {
+            let login = LoginClient::new(self.client.settings(), auth.device.clone());
+            login.refresh(auth)
+        })
+    }
+
+    /// `ensure_fresh` with an injected refresh implementation.
+    ///
+    /// The seam exists so the retry/expiry logic can be exercised offline; the
+    /// production path passes `LoginClient::refresh`.
+    pub fn ensure_fresh_with<F>(
+        &self,
+        now_ms: u64,
+        refresh: F,
+    ) -> Result<Option<AuthMaterial>, ProviderError>
+    where
+        F: FnOnce(&AuthMaterial) -> Result<AuthMaterial, ProviderError>,
+    {
         let Some(auth) = self.client.auth() else {
             return Err(ProviderError::Auth("尚未登录酷狗账号".to_string()));
         };
-        let login = LoginClient::new(self.client.settings(), auth.device.clone());
-        let refreshed = login.refresh(&auth)?;
-        self.client.set_auth(Some(refreshed.clone()));
-        Ok(refreshed)
+        if !auth.is_expired_at(now_ms) {
+            return Ok(None);
+        }
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Another caller may have refreshed while we waited for the lock.
+        if let Some(current) = self.client.auth()
+            && !current.is_expired_at(now_ms)
+        {
+            return Ok(None);
+        }
+        let fresh = refresh(&auth)?;
+        self.client.set_auth(Some(fresh.clone()));
+        Ok(Some(fresh))
+    }
+
+    /// Run `op`, and if it fails with [`ProviderError::Auth`] refresh once and
+    /// run it again.
+    ///
+    /// This is the 401/403 path: [`crate::client::map_http_status`] turns those
+    /// statuses into `Auth`, so a caller only has to wrap the request. If the
+    /// refresh fails or nobody is logged in, the original error is returned
+    /// unchanged and the stored token is left alone.
+    pub fn with_auth_retry<T>(
+        &self,
+        op: impl FnMut() -> Result<T, ProviderError>,
+    ) -> Result<T, ProviderError> {
+        self.with_auth_retry_using(op, |auth| {
+            let login = LoginClient::new(self.client.settings(), auth.device.clone());
+            login.refresh(auth)
+        })
+    }
+
+    /// `with_auth_retry` with an injected refresh implementation.
+    ///
+    /// The seam exists so the 401 → refresh → retry sequence can be exercised
+    /// offline; the production path passes `LoginClient::refresh`.
+    pub fn with_auth_retry_using<T, F>(
+        &self,
+        mut op: impl FnMut() -> Result<T, ProviderError>,
+        refresh: F,
+    ) -> Result<T, ProviderError>
+    where
+        F: FnOnce(&AuthMaterial) -> Result<AuthMaterial, ProviderError>,
+    {
+        match op() {
+            Ok(value) => Ok(value),
+            Err(err @ ProviderError::Auth(_)) if self.client.auth().is_some() => {
+                match self.exchange_token(refresh) {
+                    Ok(_) => op(),
+                    Err(refresh_err) => {
+                        tracing::warn!(
+                            %refresh_err,
+                            "token refresh failed; keeping the stored session"
+                        );
+                        Err(err)
+                    }
+                }
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Shared tail of every refresh path: exchange, then install on success.
+    fn exchange_token<F>(&self, refresh: F) -> Result<AuthMaterial, ProviderError>
+    where
+        F: FnOnce(&AuthMaterial) -> Result<AuthMaterial, ProviderError>,
+    {
+        let Some(auth) = self.client.auth() else {
+            return Err(ProviderError::Auth("尚未登录酷狗账号".to_string()));
+        };
+        let fresh = refresh(&auth)?.with_renewed_expiry();
+        self.client.set_auth(Some(fresh.clone()));
+        Ok(fresh)
     }
 
     /// Store one resolved URL when caching is enabled.
@@ -711,6 +849,63 @@ fn url_item_error(item: &UrlItem, want: AudioQuality) -> ProviderError {
         return ProviderError::Api { code, message };
     }
     ProviderError::Unsupported(message)
+}
+
+/// Turn one playable /v5/url answer into a stream description.
+///
+/// `requested` is what the caller asked for (kept so the UI can explain a
+/// downgrade) and `free_part` records whether the winning request asked for the
+/// free excerpt, which is the only reliable trial signal the endpoint gives.
+fn stream_from_item(
+    item: &UrlItem,
+    candidate: &QualityCandidate,
+    requested: AudioQuality,
+    free_part: bool,
+) -> Result<StreamInfo, ProviderError> {
+    // The URLs endpoint reports bits per second while StreamInfo wants kbps.
+    let reported = item.bit_rate.get();
+    let bitrate = if reported == 0 {
+        candidate.bitrate_kbps
+    } else if reported >= 1000 {
+        (reported / 1000).min(u64::from(u32::MAX)) as u32
+    } else {
+        reported.min(u64::from(u32::MAX)) as u32
+    };
+    let format = if item.ext_name.is_empty() {
+        "mp3".to_string()
+    } else {
+        item.ext_name.as_str().to_ascii_lowercase()
+    };
+    if format == "mgg" {
+        return Err(ProviderError::Unsupported(
+            "该音质为加密格式 (mgg)，暂无法播放".to_string(),
+        ));
+    }
+    let quality = actual_quality(&format, bitrate, candidate.quality);
+    let duration_secs = seconds_of(item.time_length.get());
+    Ok(StreamInfo {
+        url: item.url.to_string(),
+        quality,
+        requested: Some(requested),
+        bitrate_kbps: bitrate,
+        format,
+        duration_secs,
+        audition_secs: if free_part { duration_secs } else { None },
+        expires_at: item.expires_at(),
+        headers: vec![
+            ("User-Agent".to_string(), USER_AGENT.to_string()),
+            ("Referer".to_string(), REFERER.to_string()),
+        ],
+    })
+}
+
+/// A non-zero second count as u32.
+fn seconds_of(secs: u64) -> Option<u32> {
+    if secs == 0 {
+        None
+    } else {
+        Some(secs.min(u64::from(u32::MAX)) as u32)
+    }
 }
 
 /// Quality actually delivered, which is often lower than the one requested
@@ -1023,6 +1218,124 @@ mod tests {
         let request = SearchRequest::new(query);
         provider.search(&request).expect("live search")
     }
+
+    #[test]
+    fn stream_from_item_separates_requested_and_delivered() {
+        let item: UrlItem = serde_json::from_value(fixture!("url-128.json")).expect("url item");
+        let candidate = QualityCandidate {
+            quality: AudioQuality::Standard,
+            hash: "b529ac4852b0262f39e2a3332e3be436".to_string(),
+            bitrate_kbps: 128,
+        };
+        let info =
+            stream_from_item(&item, &candidate, AudioQuality::Lossless, false).expect("stream");
+        assert_eq!(info.quality, AudioQuality::Standard);
+        assert_eq!(info.requested, Some(AudioQuality::Lossless));
+        assert_eq!(info.bitrate_kbps, 128);
+        assert_eq!(info.format, "mp3");
+        assert_eq!(info.duration_secs, Some(255));
+        assert_eq!(info.audition_secs, None);
+        assert!(!info.is_audition());
+        let line = info.describe_quality();
+        assert!(line.contains("请求 无损"), "{line}");
+        assert!(line.contains("实得 标准"), "{line}");
+        assert!(!line.contains("试听"), "{line}");
+
+        // The IsFreePart=1 request is the endpoint's trial channel.
+        let trial =
+            stream_from_item(&item, &candidate, AudioQuality::Lossless, true).expect("trial");
+        assert_eq!(trial.audition_secs, Some(255));
+        assert!(trial.is_audition());
+        assert!(trial.describe_quality().contains("试听 255 秒"));
+    }
+
+    #[test]
+    fn stream_description_omits_the_request_when_it_matches() {
+        let mut info = StreamInfo {
+            quality: AudioQuality::High,
+            bitrate_kbps: 320,
+            format: "mp3".to_string(),
+            requested: Some(AudioQuality::High),
+            ..Default::default()
+        };
+        assert_eq!(info.describe_quality(), "高品 320 kbps mp3");
+        info.requested = None;
+        info.duration_secs = Some(200);
+        assert_eq!(info.describe_quality(), "高品 320 kbps mp3 · 200 秒");
+    }
+
+    /// Every tier a track advertises must have its hash in the id, and every
+    /// hash in the id must be advertised.
+    fn assert_qualities_match_hashes(track: &RemoteTrack) {
+        let id = TrackId::decode(&track.id).expect("track id");
+        let pairs = [
+            (AudioQuality::Standard, id.h128.as_str()),
+            (AudioQuality::High, id.h320.as_str()),
+            (AudioQuality::Lossless, id.hflac.as_str()),
+            (AudioQuality::HiRes, id.hsuper.as_str()),
+        ];
+        for (quality, hash) in pairs {
+            assert_eq!(
+                track.qualities.contains(&quality),
+                !hash.is_empty(),
+                "{quality:?} advertised={} hash={hash:?} in {:?}",
+                track.qualities.contains(&quality),
+                track.qualities
+            );
+        }
+    }
+
+    #[test]
+    fn album_fixture_uses_one_hash_per_tier() {
+        let env: Envelope<AlbumSongsData> =
+            serde_json::from_value(fixture!("album-songs.json")).expect("envelope");
+        let songs = env.data.expect("data").songs;
+        let first = songs[0].to_remote();
+        assert_eq!(
+            first.qualities,
+            vec![
+                AudioQuality::Standard,
+                AudioQuality::High,
+                AudioQuality::Lossless
+            ]
+        );
+        let id = TrackId::decode(&first.id).expect("id");
+        assert_eq!(id.h128, "16C8AB298231370293D16BCF9E5FF9B6");
+        // hash_high is empty here; the 320 tier must come from hash_320.
+        assert_eq!(id.h320, "9A8AAD4E01CC443812DC48B7DA5BA101");
+        assert_eq!(id.hflac, "A527C2F783886AFBEF99640F8A28A3C2");
+        assert!(id.hsuper.is_empty());
+
+        // Second song carries both 320 spellings with different values: the
+        // one used for the tier decision and the id must be hash_320.
+        let second = songs[1].to_remote();
+        let id = TrackId::decode(&second.id).expect("id");
+        assert_eq!(id.h320, "FF4D2EE0427E2BB64B712D0EFC6CFDB0");
+        assert_ne!(id.h320, "9A83DEDF41C9A59C1774D80A7775053F");
+        for song in &songs {
+            assert_qualities_match_hashes(&song.to_remote());
+        }
+    }
+
+    #[test]
+    fn rank_fixture_uses_one_hash_per_tier() {
+        let env: Envelope<RankAudioData> =
+            serde_json::from_value(fixture!("rank-audio.json")).expect("envelope");
+        let songs = env.data.expect("data").songlist;
+        let first = songs[0].to_remote();
+        assert_eq!(
+            first.qualities,
+            vec![AudioQuality::High, AudioQuality::Lossless]
+        );
+        let id = TrackId::decode(&first.id).expect("id");
+        assert_eq!(id.h320, "582D91DA7660049133AB9BFE73E29F46");
+        assert_ne!(id.h320, "3AE90492A99FF908448C226FE4AE05FD");
+        assert_eq!(id.hflac, "54F67DC7084DE3525E02D5B7986F6D59");
+        assert!(id.h128.is_empty(), "the chart payload has no 128 hash");
+        for song in &songs {
+            assert_qualities_match_hashes(&song.to_remote());
+        }
+    }
 }
 #[cfg(test)]
 mod login_tests {
@@ -1102,5 +1415,170 @@ mod login_tests {
                 AudioQuality::Standard
             ]
         );
+    }
+
+    fn expired_auth() -> AuthMaterial {
+        auth().with_expiry_ms(1_000)
+    }
+
+    fn fresh_auth(token: &str) -> AuthMaterial {
+        let mut material = AuthMaterial::new(Platform::Lite, 7, token, device());
+        material.t1 = "t1-new".to_string();
+        material
+    }
+
+    #[test]
+    fn url_query_takes_clientver_from_the_platform() {
+        for platform in [Platform::Lite, Platform::Standard] {
+            let mut cfg = settings();
+            cfg.platform = platform;
+            let provider = KugouProvider::new(&cfg);
+            let query = provider.url_query("HASH", "aa", "alb", AudioQuality::Standard, false);
+            let value = |key: &str| {
+                query
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, item)| item.clone())
+            };
+            let clientver = platform.clientver().to_string();
+            assert_eq!(value("clientver").as_deref(), Some(clientver.as_str()));
+            assert_eq!(value("version").as_deref(), Some(clientver.as_str()));
+            let pid = platform.pid().to_string();
+            assert_eq!(value("pid").as_deref(), Some(pid.as_str()));
+
+            // The signed request keeps exactly one clientver and one version:
+            // the platform value, never the old hard-coded 11430.
+            let pairs: Vec<(&str, &str)> = query
+                .iter()
+                .map(|(key, item)| (key.as_str(), item.as_str()))
+                .collect();
+            let signed = provider.client().signed_url(
+                &format!("{HOST_GATEWAY}/v5/url"),
+                &pairs,
+                b"",
+            );
+            assert_eq!(signed.matches("clientver=").count(), 1, "{signed}");
+            assert!(signed.contains(&format!("clientver={clientver}")), "{signed}");
+            assert!(signed.contains(&format!("version={clientver}")), "{signed}");
+            assert!(
+                signed.contains(&format!("appid={}", platform.appid())),
+                "{signed}"
+            );
+            assert!(!signed.contains("clientver=11430"), "{signed}");
+            assert!(!signed.contains("version=11430"), "{signed}");
+        }
+    }
+
+    #[test]
+    fn ensure_fresh_leaves_a_live_session_alone() {
+        let provider = KugouProvider::new(&settings());
+        provider.set_auth(Some(auth().with_expiry_ms(now_millis() + 60_000)));
+        let result = provider.ensure_fresh_with(now_millis(), |_| {
+            panic!("a live token must not be refreshed");
+        });
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn ensure_fresh_is_idempotent() {
+        let provider = KugouProvider::new(&settings());
+        provider.set_auth(Some(expired_auth()));
+        let first = provider
+            .ensure_fresh_with(now_millis(), |old| {
+                assert_eq!(old.token, "token-abc");
+                Ok(fresh_auth("token-new"))
+            })
+            .expect("refresh");
+        let installed = first.expect("a refresh happened");
+        assert_eq!(installed.token, "token-new");
+        assert_eq!(provider.auth().map(|item| item.token), Some("token-new".to_string()));
+        assert!(!provider.auth_needs_refresh());
+
+        // Second call: nothing to do, no refresh.
+        let second = provider.ensure_fresh_with(now_millis(), |_| {
+            panic!("a refreshed token must not be refreshed again");
+        });
+        assert!(matches!(second, Ok(None)));
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_the_stored_token() {
+        let provider = KugouProvider::new(&settings());
+        provider.set_auth(Some(expired_auth()));
+        let result = provider.ensure_fresh_with(now_millis(), |_| {
+            Err(ProviderError::Network("offline".to_string()))
+        });
+        assert!(matches!(result, Err(ProviderError::Network(_))));
+        let kept = provider.auth().expect("session kept");
+        assert_eq!(kept.token, "token-abc");
+        assert_eq!(kept.userid, 7);
+        assert!(provider.auth_needs_refresh(), "still expired, retried later");
+    }
+
+    #[test]
+    fn ensure_fresh_needs_a_session() {
+        let provider = KugouProvider::new(&settings());
+        assert!(!provider.auth_needs_refresh());
+        match provider.ensure_fresh() {
+            Err(ProviderError::Auth(message)) => assert!(message.contains("登录")),
+            other => panic!("expected auth error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auth_errors_refresh_once_and_retry() {
+        let provider = KugouProvider::new(&settings());
+        provider.set_auth(Some(expired_auth()));
+        let mut attempts = 0;
+        let result = provider.with_auth_retry_using(
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(ProviderError::Auth("HTTP 401".to_string()))
+                } else {
+                    Ok("payload")
+                }
+            },
+            |old| {
+                assert_eq!(old.token, "token-abc");
+                Ok(fresh_auth("token-new"))
+            },
+        );
+        assert_eq!(result.expect("retried"), "payload");
+        assert_eq!(attempts, 2);
+        assert_eq!(provider.auth().map(|item| item.token), Some("token-new".to_string()));
+    }
+
+    #[test]
+    fn auth_retry_returns_the_original_error_when_refresh_fails() {
+        let provider = KugouProvider::new(&settings());
+        provider.set_auth(Some(expired_auth()));
+        let mut attempts = 0;
+        let result: Result<(), ProviderError> = provider.with_auth_retry_using(
+            || {
+                attempts += 1;
+                Err(ProviderError::Auth("HTTP 403".to_string()))
+            },
+            |_| Err(ProviderError::Network("offline".to_string())),
+        );
+        match result {
+            Err(ProviderError::Auth(message)) => assert_eq!(message, "HTTP 403"),
+            other => panic!("expected the original auth error, got {other:?}"),
+        }
+        assert_eq!(attempts, 1, "a failed refresh must not retry the request");
+        assert_eq!(
+            provider.auth().map(|item| item.token),
+            Some("token-abc".to_string())
+        );
+    }
+
+    #[test]
+    fn anonymous_requests_do_not_refresh() {
+        let provider = KugouProvider::new(&settings());
+        let result: Result<(), ProviderError> = provider.with_auth_retry_using(
+            || Err(ProviderError::Auth("nobody".to_string())),
+            |_| panic!("anonymous providers have nothing to refresh"),
+        );
+        assert!(matches!(result, Err(ProviderError::Auth(_))));
     }
 }

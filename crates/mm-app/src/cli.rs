@@ -37,8 +37,6 @@ pub struct Cli {
     pub login_status: bool,
     /// Forget the stored account, then exit.
     pub logout: bool,
-    /// Print who is logged in (token-backed profile or "anonymous"), then exit.
-    pub whoami: bool,
     /// Seconds to keep the headless online probe running (default 8).
     pub seconds: Option<u32>,
     /// Log level (error|warn|info|debug|trace).

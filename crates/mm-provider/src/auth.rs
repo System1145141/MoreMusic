@@ -73,6 +73,8 @@ pub struct LoginClient {
     client: KugouClient,
     cfg: ProviderSettings,
     device: DeviceIdentity,
+    /// Send the SMS request in the clear (`MOREMUSIC_PLAIN_SMS=1`).
+    plain_sms: bool,
 }
 
 impl LoginClient {
@@ -82,7 +84,15 @@ impl LoginClient {
             client: KugouClient::new(cfg).with_device(device.clone()),
             cfg: cfg.clone(),
             device,
+            plain_sms: plain_sms_from_env(),
         }
+    }
+
+    /// Choose between the encrypted `secu_params` payload (default) and the
+    /// legacy plaintext body.
+    pub fn with_plain_sms(mut self, plain: bool) -> Self {
+        self.plain_sms = plain;
+        self
     }
 
     /// The platform these logins belong to.
@@ -177,7 +187,7 @@ impl LoginClient {
                 message: "请输入正确的手机号".to_string(),
             });
         }
-        let body = json!({ "businessid": 5, "mobile": mobile, "plat": 3 });
+        let (body, _key) = self.sms_body(mobile, now_millis())?;
         let cookie = format!("mid={}", self.device.mid);
         let headers = [("Cookie", cookie.as_str())];
         let url = format!("{HOST_LOGIN_CODE}/v7/send_mobile_code");
@@ -187,6 +197,48 @@ impl LoginClient {
                     .post_json_signed(&url, &headers, SignMode::Android, &body),
             )?;
         check_success(&value)
+    }
+
+    /// Build the `/v7/send_mobile_code` body.
+    ///
+    /// The documented payload carries the sensitive fields AES-encrypted as
+    /// `secu_params`, with the random AES key itself RSA-sealed into `pk` and
+    /// `key` set to the usual `signParamsKey` — the same construction the
+    /// verifycode login uses for `params`/`pk`/`key`. The legacy clear-text
+    /// body stays available (`with_plain_sms(true)` / `MOREMUSIC_PLAIN_SMS=1`)
+    /// because the service is not verifiable offline.
+    ///
+    /// Returns the body plus the AES key that decrypts `secu_params` (None for
+    /// the plaintext body), so tests can prove the payload round-trips.
+    fn sms_body(&self, mobile: &str, now_ms: i64) -> Result<(Value, Option<String>), ProviderError> {
+        let businessid = 5;
+        let plat = 3;
+        if self.plain_sms {
+            return Ok((
+                json!({ "businessid": businessid, "mobile": mobile, "plat": plat }),
+                None,
+            ));
+        }
+        let plain = json!({ "businessid": businessid, "mobile": mobile, "plat": plat }).to_string();
+        let (secu_params, aes_key) =
+            signing::aes_hex_with_random_key(&plain).map_err(crypto_error)?;
+        let pk_plain = json!({ "clienttime_ms": now_ms, "key": aes_key }).to_string();
+        let pk = signing::rsa_raw_encrypt_upper(&pk_plain).map_err(crypto_error)?;
+        let body = json!({
+            "businessid": businessid,
+            // Kept for older builds of the endpoint that read it directly.
+            "mobile": mobile,
+            "plat": plat,
+            "clienttime_ms": now_ms,
+            "secu_params": secu_params,
+            "pk": pk,
+            "key": signing::sign_params_key(
+                &now_ms.to_string(),
+                self.appid(),
+                self.platform().clientver(),
+            ),
+        });
+        Ok((body, Some(aes_key)))
     }
 
     /// Sign in with a mobile number and the code sent to it.
@@ -204,10 +256,10 @@ impl LoginClient {
             });
         }
         let code = code.trim();
-        if code.is_empty() {
+        if !is_sms_code(code) {
             return Err(ProviderError::Api {
                 code: 0,
-                message: "请输入验证码".to_string(),
+                message: "请输入 6 位数字验证码".to_string(),
             });
         }
         let (body, aes_key) = self.verifycode_body(mobile, code, userid, now_millis())?;
@@ -570,6 +622,22 @@ pub fn is_mobile(mobile: &str) -> bool {
         && bytes.iter().all(u8::is_ascii_digit)
 }
 
+/// Check that a string is exactly the six digits the SMS endpoint accepts.
+pub fn is_sms_code(code: &str) -> bool {
+    let bytes = code.trim().as_bytes();
+    bytes.len() == 6 && bytes.iter().all(u8::is_ascii_digit)
+}
+
+/// Whether SMS requests fall back to the clear-text body.
+///
+/// Only useful for comparing with captures; the default is the encrypted
+/// `secu_params` payload described in docs/login.md.
+fn plain_sms_from_env() -> bool {
+    std::env::var("MOREMUSIC_PLAIN_SMS")
+        .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
 fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -717,6 +785,71 @@ mod tests {
         assert!(!is_mobile("1380013800"));
         assert!(!is_mobile("1380013800a"));
         assert!(!is_mobile("23800138000"));
+    }
+
+    #[test]
+    fn sms_code_validator_requires_six_digits() {
+        assert!(is_sms_code("123456"));
+        assert!(is_sms_code(" 123456 "));
+        assert!(!is_sms_code("12345"));
+        assert!(!is_sms_code("1234567"));
+        assert!(!is_sms_code("12345a"));
+        assert!(!is_sms_code(""));
+    }
+
+    #[test]
+    fn login_code_rejects_a_bad_code_before_touching_the_network() {
+        let client = client(Platform::Lite);
+        for code in ["", "12345", "1234567", "12345a", "abcdef"] {
+            match client.login_code("13800138000", code, None) {
+                Err(ProviderError::Api { message, .. }) => {
+                    assert!(message.contains("验证码"), "code {code:?}: {message}")
+                }
+                other => panic!("expected a validation error for {code:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn sms_body_carries_an_encrypted_secu_params() {
+        let client = client(Platform::Lite).with_plain_sms(false);
+        let (body, key) = client
+            .sms_body("13800138000", 1_700_000_000_000)
+            .expect("sms body");
+        let key = key.expect("encrypted payload carries its AES key");
+        assert_eq!(body["businessid"], json!(5));
+        assert_eq!(body["plat"], json!(3));
+        // Kept so an endpoint that still reads it directly keeps working.
+        assert_eq!(body["mobile"], json!("13800138000"));
+        assert_eq!(body["clienttime_ms"], json!(1_700_000_000_000i64));
+        assert_eq!(
+            body["key"],
+            json!(signing::sign_params_key(
+                "1700000000000",
+                Platform::Lite.appid(),
+                Platform::Lite.clientver()
+            ))
+        );
+        let secu = body["secu_params"].as_str().expect("secu_params string");
+        let plain = signing::aes_hex_decrypt(secu, &key).expect("decrypts with pk key");
+        let payload: Value = serde_json::from_str(&plain).expect("json payload");
+        assert_eq!(payload["mobile"], json!("13800138000"));
+        assert_eq!(payload["businessid"], json!(5));
+        let pk = body["pk"].as_str().expect("pk string");
+        assert!(!pk.is_empty());
+    }
+
+    #[test]
+    fn plain_sms_switch_keeps_the_legacy_body() {
+        let client = client(Platform::Lite).with_plain_sms(true);
+        let (body, key) = client
+            .sms_body("13800138000", 1_700_000_000_000)
+            .expect("sms body");
+        assert!(key.is_none());
+        assert_eq!(
+            body,
+            json!({ "businessid": 5, "mobile": "13800138000", "plat": 3 })
+        );
     }
 
     #[test]

@@ -32,6 +32,19 @@ pub struct StreamCache {
     dir: PathBuf,
 }
 
+/// Label describing what a resolved stream will deliver.
+///
+/// `StreamInfo` already carries the requested tier, the tier the provider
+/// actually returned and (when the service only gave an excerpt) the trial
+/// length. `spawn_fetch` keeps only the URL and headers, so the caller has to
+/// copy this label into its own state before starting the download — that is
+/// what the online screen should show instead of silently playing whatever
+/// arrived.
+#[allow(dead_code)] // Waiting for the online screen to display it (app.rs wiring).
+pub fn stream_label(info: &StreamInfo) -> String {
+    info.describe_quality()
+}
+
 impl StreamCache {
     /// Create (or reuse) the cache under the app cache directory.
     pub fn new(paths: &AppPaths) -> Self {
@@ -316,5 +329,22 @@ mod tests {
     fn sanitiser_keeps_safe_characters() {
         assert_eq!(sanitise("kugou:12/34"), "kugou_12_34");
         assert_eq!(sanitise(""), "stream");
+    }
+
+    #[test]
+    fn stream_label_reports_requested_delivered_and_trial() {
+        let info = StreamInfo {
+            quality: mm_core::AudioQuality::Standard,
+            requested: Some(mm_core::AudioQuality::Lossless),
+            bitrate_kbps: 128,
+            format: "mp3".into(),
+            duration_secs: Some(60),
+            audition_secs: Some(60),
+            ..StreamInfo::default()
+        };
+        let label = stream_label(&info);
+        assert!(label.contains("请求 无损"), "{label}");
+        assert!(label.contains("实得 标准"), "{label}");
+        assert!(label.contains("试听 60 秒"), "{label}");
     }
 }

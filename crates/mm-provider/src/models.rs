@@ -379,6 +379,56 @@ pub struct AudioInfo {
     pub bitrate: Num,
 }
 
+impl AudioInfo {
+    /// Hash that can actually be requested for one tier.
+    ///
+    /// The catalogue endpoints split the 320 kbps rendition across `hash_320`
+    /// and `hash_high` (and the 128 kbps one across `hash` and `hash_128`), and
+    /// either side can be empty or differ between endpoints. Every consumer must
+    /// therefore ask this method rather than picking a field itself: `hash_320`
+    /// wins over `hash_high`, which keeps the "this tier exists" decision and
+    /// the hash written into the track id on the same field.
+    pub fn hash_for(&self, quality: AudioQuality) -> &str {
+        match quality {
+            AudioQuality::Standard => first_non_empty([&self.hash, &self.hash_128]),
+            AudioQuality::High => first_non_empty([&self.hash_320, &self.hash_high]),
+            AudioQuality::Lossless => &self.hash_flac.0,
+            AudioQuality::HiRes => &self.hash_super.0,
+        }
+    }
+
+    /// Tiers this song really has a hash for, lowest first.
+    pub fn qualities(&self) -> Vec<AudioQuality> {
+        [
+            AudioQuality::Standard,
+            AudioQuality::High,
+            AudioQuality::Lossless,
+            AudioQuality::HiRes,
+        ]
+        .into_iter()
+        .filter(|quality| !self.hash_for(*quality).is_empty())
+        .collect()
+    }
+
+    /// Track id bundle carrying exactly `qualities()`.
+    pub fn track_id(&self, album_audio_id: &str, album_id: &str) -> TrackId {
+        let mut id = TrackId::new(album_audio_id, album_id);
+        for quality in self.qualities() {
+            id = id.with(quality, self.hash_for(quality));
+        }
+        id
+    }
+}
+
+/// First non-empty candidate, so a tier can have two spellings.
+fn first_non_empty(candidates: [&Text; 2]) -> &str {
+    candidates
+        .into_iter()
+        .map(Text::as_str)
+        .find(|hash| !hash.is_empty())
+        .unwrap_or("")
+}
+
 /// One playlist hit.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -604,15 +654,15 @@ impl SearchItem {
 
 /// Best hash plus the tier it represents.
 pub fn best_rendition(info: &AudioInfo) -> Option<(AudioQuality, &str)> {
-    let table = [
-        (AudioQuality::HiRes, &info.hash_super),
-        (AudioQuality::Lossless, &info.hash_flac),
-        (AudioQuality::High, &info.hash_high),
-        (AudioQuality::Standard, &info.hash),
-    ];
-    for (quality, hash) in table {
+    for quality in [
+        AudioQuality::HiRes,
+        AudioQuality::Lossless,
+        AudioQuality::High,
+        AudioQuality::Standard,
+    ] {
+        let hash = info.hash_for(quality);
         if !hash.is_empty() {
-            return Some((quality, hash.as_str()));
+            return Some((quality, hash));
         }
     }
     None
@@ -621,26 +671,14 @@ pub fn best_rendition(info: &AudioInfo) -> Option<(AudioQuality, &str)> {
 impl AlbumSong {
     /// Convert into a provider-neutral track.
     pub fn to_remote(&self) -> RemoteTrack {
-        let mut qualities = Vec::new();
-        for (quality, hash) in [
-            (AudioQuality::Standard, &self.audio_info.hash),
-            (AudioQuality::High, &self.audio_info.hash_high),
-            (AudioQuality::Lossless, &self.audio_info.hash_flac),
-            (AudioQuality::HiRes, &self.audio_info.hash_super),
-        ] {
-            if !hash.is_empty() {
-                qualities.push(quality);
-            }
-        }
-        let id = TrackId::new(
-            self.base.album_audio_id.as_str(),
-            self.base.album_id.as_str(),
-        )
-        .with(AudioQuality::Standard, self.audio_info.hash.as_str())
-        .with(AudioQuality::High, self.audio_info.hash_320.as_str())
-        .with(AudioQuality::Lossless, self.audio_info.hash_flac.as_str())
-        .with(AudioQuality::HiRes, self.audio_info.hash_super.as_str())
-        .encode();
+        let qualities = self.audio_info.qualities();
+        let id = self
+            .audio_info
+            .track_id(
+                self.base.album_audio_id.as_str(),
+                self.base.album_id.as_str(),
+            )
+            .encode();
         RemoteTrack {
             id,
             title: self.base.audio_name.to_string(),
@@ -721,22 +759,10 @@ impl PlaylistSong {
 impl RankSong {
     /// Convert into a provider-neutral track.
     pub fn to_remote(&self) -> RemoteTrack {
-        let mut qualities = Vec::new();
-        for (quality, hash) in [
-            (AudioQuality::Standard, &self.audio_info.hash),
-            (AudioQuality::High, &self.audio_info.hash_high),
-            (AudioQuality::Lossless, &self.audio_info.hash_flac),
-            (AudioQuality::HiRes, &self.audio_info.hash_super),
-        ] {
-            if !hash.is_empty() {
-                qualities.push(quality);
-            }
-        }
-        let id = TrackId::new(self.album_audio_id.as_str(), self.album_id.as_str())
-            .with(AudioQuality::Standard, self.audio_info.hash.as_str())
-            .with(AudioQuality::High, self.audio_info.hash_320.as_str())
-            .with(AudioQuality::Lossless, self.audio_info.hash_flac.as_str())
-            .with(AudioQuality::HiRes, self.audio_info.hash_super.as_str())
+        let qualities = self.audio_info.qualities();
+        let id = self
+            .audio_info
+            .track_id(self.album_audio_id.as_str(), self.album_id.as_str())
             .encode();
         RemoteTrack {
             id,
