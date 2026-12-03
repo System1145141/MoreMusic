@@ -53,6 +53,26 @@ impl Default for Meters {
     }
 }
 
+/// Post-EQ analyser spectrum in dBFS, one value per linear FFT bin.
+///
+/// This is the `analyserOutput.getFloatFrequencyData()` the plugin's reference
+/// capture reads: `bins_db.len() == fft_size / 2 + 1` (the Nyquist bin
+/// included). The player averages these frames for capture and matching; the
+/// tap lives after the 31-band EQ inside the chain, so a chain that has no EQ
+/// output to report (for example [`PassthroughChain`]) returns `None` from
+/// [`AudioChain::reference_spectrum`] instead of inventing data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReferenceSpectrum {
+    /// Sample rate the analysis was taken at.
+    pub sample_rate: u32,
+    /// FFT size behind the analysis (2048 for the plugin's analysers).
+    pub fft_size: u32,
+    /// Per-bin magnitudes in dBFS.
+    pub bins_db: Vec<f32>,
+    /// Monotonic counter: the same value means "no new analysis since last poll".
+    pub sequence: u64,
+}
+
 /// A stereo `f32` DSP chain processed in place on an interleaved buffer.
 ///
 /// This mirrors `mm_dsp::DspChain` from `docs/contracts.md` one-for-one, so the adapter the
@@ -73,6 +93,16 @@ pub trait AudioChain: Send {
 
     /// Latest metering snapshot (called about 30 times per second).
     fn meters(&self) -> Meters;
+
+    /// Post-EQ analyser spectrum in dBFS, when the chain can expose one.
+    ///
+    /// Reference-profile capture and matching (`docs/research/moekoe-31band-eq-spec.md`
+    /// §9) need the linear-bin analyser data the plugin reads from
+    /// `analyserOutput`, not the 64 display bars in [`Meters`]. Called from the
+    /// player thread, never from the audio callback, so allocating is fine.
+    fn reference_spectrum(&self) -> Option<ReferenceSpectrum> {
+        None
+    }
 
     /// Reset all order-sensitive state (seek, track change, device change).
     fn reset(&mut self);

@@ -45,9 +45,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use mm_core::command::PlayerCommand;
 use mm_core::config::AudioSettings;
-use mm_core::eq::{
-    EQ_BAND_COUNT, EQ_FREQUENCIES, EqSettings, GAIN_MAX, GAIN_MIN, ReferenceProfile,
-};
+use mm_core::eq::EqSettings;
 use mm_core::error::{MError, Result as MResult};
 use mm_core::event::{PlayerEvent, SpectrumFrame};
 use mm_core::paths::AppPaths;
@@ -55,8 +53,9 @@ use mm_core::types::{PlaybackState, RepeatMode, Track};
 
 use crate::decode::Decoder;
 use crate::device::{self, OutputConfig, OutputStream};
-use crate::dsp::{self, AudioChain, Meters, PassthroughChain, SPECTRUM_BINS};
+use crate::dsp::{AudioChain, PassthroughChain, SPECTRUM_BINS};
 use crate::queue::Queue;
+use crate::reference::{self, SpectrumAverage};
 use crate::resample::{MAX_SPEED, MIN_SPEED, Resampler};
 
 /// Stereo frames the ring buffer holds (about 1 s at 96 kHz, 0.5 s at 192 kHz).
@@ -315,6 +314,11 @@ impl PlayerHandle {
         self.send(PlayerCommand::MatchReference)
     }
 
+    /// Forget the captured reference profile (`清除参考`).
+    pub fn clear_reference(&self) -> bool {
+        self.send(PlayerCommand::ClearReference)
+    }
+
     /// Select the output device by name (`None` = system default).
     pub fn set_device(&self, device: Option<String>) -> bool {
         self.send(PlayerCommand::SetDevice(device))
@@ -388,8 +392,12 @@ struct Source {
     raw: Vec<f32>,
     /// True once the decoder reported end of stream.
     eof: bool,
+    /// True once [`Resampler::flush`] has handed over the filter tail.
+    tail_flushed: bool,
     /// Track duration in milliseconds (container value, else the queue entry's).
     duration_ms: u64,
+    /// ReplayGain pre-gain from the file's tags, in dB (0 when untagged).
+    replay_gain_db: f32,
     /// The file this source plays.
     path: PathBuf,
 }
@@ -408,6 +416,11 @@ impl Source {
         } else {
             track.duration_ms
         };
+        let replay_gain_db = track
+            .path
+            .as_deref()
+            .and_then(track_replay_gain)
+            .unwrap_or(0.0);
         Ok(Self {
             decoder,
             resampler,
@@ -415,7 +428,9 @@ impl Source {
             offset: 0,
             raw: Vec::new(),
             eof: false,
+            tail_flushed: false,
             duration_ms,
+            replay_gain_db,
             path: track.path.clone().unwrap_or_default(),
         })
     }
@@ -453,12 +468,29 @@ impl Source {
             let got = self.decoder.read(&mut self.raw)?;
             if got == 0 {
                 self.eof = true;
+                self.flush_tail();
                 break;
             }
             let produced = self.resampler.process(&self.raw);
             self.pending.extend_from_slice(&produced);
         }
         Ok(())
+    }
+
+    /// Hand over the resampler's buffered tail once the decoder hit end of stream.
+    ///
+    /// `rubato` keeps the last partial chunk (up to one `CHUNK_FRAMES` of source
+    /// audio, about 10.7 ms at 44.1 → 48 kHz); without this the end of every
+    /// resampled track is cut short and gapless playback loses that slice.
+    fn flush_tail(&mut self) {
+        if self.tail_flushed {
+            return;
+        }
+        self.tail_flushed = true;
+        let tail = self.resampler.flush();
+        if !tail.is_empty() {
+            self.pending.extend_from_slice(&tail);
+        }
     }
 
     /// Read up to `want` frames into `out` (interleaved stereo). Returns the frames written.
@@ -490,6 +522,7 @@ impl Source {
         self.pending.clear();
         self.offset = 0;
         self.eof = false;
+        self.tail_flushed = false;
         Ok(())
     }
 
@@ -506,6 +539,27 @@ struct Crossfade {
     done: usize,
     /// Total frames in the fade.
     total: usize,
+}
+
+/// A reference-spectrum task waiting for enough analyser frames.
+///
+/// The plugin reads one `requestAnimationFrame` per frame (250 for a capture,
+/// 30 for a match); the player polls the chain's analyser on its spectrum tick
+/// and feeds the same [`SpectrumAverage`] until it is ready.
+#[derive(Debug)]
+enum ReferenceJob {
+    /// Collecting the 250-frame average that becomes the profile.
+    Capture(SpectrumAverage),
+    /// Collecting the 30-frame average a match is computed from.
+    Match(SpectrumAverage),
+}
+
+impl ReferenceJob {
+    fn average(&mut self) -> &mut SpectrumAverage {
+        match self {
+            Self::Capture(average) | Self::Match(average) => average,
+        }
+    }
 }
 
 /// Everything the player thread owns.
@@ -534,6 +588,7 @@ struct Player {
     base_played: u64,
     pending_device: Option<String>,
     flush_started: Option<Instant>,
+    reference_job: Option<ReferenceJob>,
     last_position: Instant,
     last_spectrum: Instant,
     block_mix: Vec<f32>,
@@ -583,6 +638,7 @@ impl Player {
             base_played: 0,
             pending_device: None,
             flush_started: None,
+            reference_job: None,
             last_position: Instant::now(),
             last_spectrum: Instant::now(),
             block_mix: vec![0.0; BLOCK_FRAMES * 2],
@@ -692,6 +748,7 @@ impl Player {
         {
             self.last_spectrum = Instant::now();
             self.emit_spectrum();
+            self.poll_reference();
         }
         Ok(())
     }
@@ -910,6 +967,8 @@ impl Player {
         self.base_ms = frames_to_ms(total as u64, self.device_rate, self.speed);
         self.base_played = self.shared.played() + self.queued_frames() as u64;
         self.pending_eof = false;
+        self.chain.reset();
+        self.refresh_gain();
         if let Some(track) = self.queue.current().cloned() {
             self.emit(PlayerEvent::Track(Some(track)));
         }
@@ -932,6 +991,10 @@ impl Player {
         self.pending_eof = false;
         self.base_ms = 0.0;
         self.base_played = self.shared.played() + self.queued_frames() as u64;
+        // New track: drop the previous track's reverb tail, limiter envelope,
+        // linear-phase delay line and dynamic-EQ state (contracts.md:66).
+        self.chain.reset();
+        self.refresh_gain();
         if let Some(track) = self.queue.current().cloned() {
             self.emit(PlayerEvent::Track(Some(track)));
         }
@@ -944,11 +1007,19 @@ impl Player {
         if self.next.is_some() {
             return Ok(());
         }
-        let Some(source) = self.src.as_ref() else {
+        let Some((duration, reached_end)) =
+            self.src.as_ref().map(|source| (source.duration_ms(), source.eof))
+        else {
             return Ok(());
         };
-        let duration = source.duration_ms();
         if duration == 0 {
+            // A container that cannot report a duration gives us no countdown.
+            // The decoder reaching EOF is the only remaining signal: pre-open
+            // the next file then, while the ring still holds up to `TARGET_MS`
+            // of audio, instead of waiting for it to drain first.
+            if reached_end {
+                self.prepare_next()?;
+            }
             return Ok(());
         }
         let lead = if self.settings.crossfade_ms > 0 {
@@ -1152,6 +1223,8 @@ impl Player {
         self.crossfade = None;
         self.pending_eof = false;
         self.request_flush();
+        self.chain.reset();
+        self.refresh_gain();
         self.base_ms = 0.0;
         self.base_played = self.shared.played();
         self.state = PlaybackState::Playing;
@@ -1180,6 +1253,10 @@ impl Player {
         self.crossfade = None;
         self.pending_eof = false;
         self.request_flush();
+        // Device change / source switch: the filter state belongs to the old
+        // stream, not to the audio we are about to produce (contracts.md:66).
+        self.chain.reset();
+        self.refresh_gain();
         self.base_ms = position_ms;
         self.base_played = self.shared.played();
         self.state = if resume {
@@ -1193,6 +1270,19 @@ impl Player {
         self.emit(PlayerEvent::Track(Some(track)));
         self.emit(PlayerEvent::State(self.state));
         Ok(())
+    }
+
+    /// Re-apply `volume × 10^((normalization + track ReplayGain) / 20)`.
+    ///
+    /// The callback reads the gain atomically on every frame, so changing it
+    /// here takes effect immediately without touching the stream.
+    fn refresh_gain(&mut self) {
+        let track_db = self
+            .src
+            .as_ref()
+            .map(|source| source.replay_gain_db)
+            .unwrap_or(0.0);
+        self.shared.set_gain(gain_for_with(&self.settings, track_db));
     }
 
     /// Ask the callback to drop everything queued before the next frame.
@@ -1424,6 +1514,8 @@ impl Player {
         self.crossfade = None;
         self.pending_eof = false;
         self.request_flush();
+        self.chain.reset();
+        self.refresh_gain();
         self.base_ms = position;
         self.base_played = self.shared.played();
         self.emit(PlayerEvent::Track(Some(track)));
@@ -1517,7 +1609,7 @@ impl Player {
                 } else {
                     1.0
                 };
-                self.shared.set_gain(gain_for(&self.settings));
+                self.refresh_gain();
                 self.emit(PlayerEvent::Volume(self.settings.volume));
             }
             PlayerCommand::SetMuted(muted) => {
@@ -1544,7 +1636,9 @@ impl Player {
             }
             PlayerCommand::SetNormalization(gain_db) => {
                 self.settings.normalization_gain = gain_db.filter(|db| db.is_finite());
-                self.shared.set_gain(gain_for(&self.settings));
+                // Live: the callback picks the new gain up on its next frame.
+                // No stream rebuild, no position jump.
+                self.refresh_gain();
             }
             PlayerCommand::ApplyEq(eq) => {
                 self.eq = *eq;
@@ -1560,6 +1654,7 @@ impl Player {
             }
             PlayerCommand::CaptureReference => self.capture_reference(),
             PlayerCommand::MatchReference => self.match_reference(),
+            PlayerCommand::ClearReference => self.clear_reference(),
             PlayerCommand::SetDevice(name) => self.set_device(name)?,
             PlayerCommand::SwitchSource(path) => self.switch_source(path)?,
             PlayerCommand::Shutdown => {
@@ -1627,6 +1722,9 @@ impl Player {
         self.pending_eof = false;
         self.base_ms = 0.0;
         self.base_played = self.shared.played();
+        self.reference_job = None;
+        self.chain.reset();
+        self.refresh_gain();
         self.emit(PlayerEvent::State(PlaybackState::Stopped));
         self.emit(PlayerEvent::Position {
             position_ms: 0,
@@ -1647,6 +1745,9 @@ impl Player {
         self.next_blocked = None;
         self.pending_eof = false;
         self.request_flush();
+        // Seek: the filter/delay state describes the audio before the jump, not
+        // after it (contracts.md:66).
+        self.chain.reset();
         self.base_ms = target as f64;
         self.base_played = self.shared.played();
         self.emit(PlayerEvent::Position {
@@ -1760,36 +1861,35 @@ impl Player {
         Ok(())
     }
 
-    /// Capture the current pre-EQ spectrum as the reference profile.
+    /// Start the 250-frame capture of the post-EQ analyser spectrum (spec §9).
+    ///
+    /// The plugin reads `analyserOutput.getFloatFrequencyData()` once per
+    /// animation frame; here the player polls [`AudioChain::reference_spectrum`]
+    /// on its spectrum tick instead, so the capture takes 250 fresh windows.
     fn capture_reference(&mut self) {
-        let meters: Meters = self.chain.meters();
-        if meters.pre.is_empty() {
+        if self.state != PlaybackState::Playing {
             self.emit(PlayerEvent::Warning(
                 "还没有频谱数据，先播放一段音频再捕获参考".to_string(),
             ));
             return;
         }
-        let mut data = meters.pre;
-        let bins = SPECTRUM_BINS;
-        data.resize(bins, 0.0);
-        let profile = ReferenceProfile {
-            sample_rate: self.device_rate,
-            fft_size: (bins * 2) as u32,
-            frequency_data: data,
-            timestamp: unix_seconds(),
-            frame_count: 1,
+        let Some(spectrum) = self.chain.reference_spectrum() else {
+            self.emit(PlayerEvent::Warning(
+                "当前 DSP 链没有提供 EQ 之后的频谱，无法捕获参考".to_string(),
+            ));
+            return;
         };
-        self.eq.reference_profile = Some(profile);
-        self.chain.set_settings(&self.eq);
-        let eq = self.eq.clone();
-        self.emit(PlayerEvent::Eq(Box::new(eq)));
-        self.emit(PlayerEvent::ReferenceCaptured);
+        self.reference_job = Some(ReferenceJob::Capture(SpectrumAverage::new(
+            spectrum.sample_rate,
+            spectrum.fft_size,
+            reference::CAPTURE_FRAMES,
+        )));
     }
 
-    /// Move every EQ band towards the captured reference spectrum.
+    /// Start the 30-frame average used to match the stored reference (spec §9).
     ///
-    /// Spectrum values are 0..1 bars on a -90 dB scale, so a unit difference is 90 dB. The
-    /// correction is added to the existing gains and clamped to the plugin's ±6 dB UI range.
+    /// A `sampleRate`/`fftSize` mismatch is rejected here, before any command
+    /// reaches the EQ, exactly like the plugin's `sample_rate_mismatch` error.
     fn match_reference(&mut self) {
         let Some(reference) = self.eq.reference_profile.clone() else {
             self.emit(PlayerEvent::Warning(
@@ -1797,30 +1897,97 @@ impl Player {
             ));
             return;
         };
-        let meters = self.chain.meters();
-        if meters.pre.is_empty() || reference.frequency_data.is_empty() {
+        if self.state != PlaybackState::Playing {
             self.emit(PlayerEvent::Warning(
-                "频谱数据不足，无法匹配参考".to_string(),
+                "频谱数据不足，先播放一段音频再匹配".to_string(),
             ));
             return;
         }
-        let bins = reference.frequency_data.len();
-        let sample_rate = self.device_rate.max(8_000);
-        for (band, frequency) in EQ_FREQUENCIES.iter().enumerate().take(EQ_BAND_COUNT) {
-            let bin = nearest_bin(*frequency, bins, sample_rate);
-            let reference_level = reference
-                .frequency_data
-                .get(bin)
-                .copied()
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
-            let current_level = meters.pre.get(bin).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            let correction = (reference_level - current_level) * 90.0;
-            self.eq.gains[band] = (self.eq.gains[band] + correction).clamp(GAIN_MIN, GAIN_MAX);
+        let Some(spectrum) = self.chain.reference_spectrum() else {
+            self.emit(PlayerEvent::Warning(
+                "当前 DSP 链没有提供 EQ 之后的频谱，无法匹配参考".to_string(),
+            ));
+            return;
+        };
+        if reference.sample_rate != spectrum.sample_rate || reference.fft_size != spectrum.fft_size
+        {
+            self.emit(PlayerEvent::Warning(format!(
+                "参考频谱与当前设备不匹配（参考 {} Hz / {} 点，当前 {} Hz / {} 点），未发送匹配",
+                reference.sample_rate, reference.fft_size, spectrum.sample_rate, spectrum.fft_size
+            )));
+            return;
         }
+        self.reference_job = Some(ReferenceJob::Match(SpectrumAverage::new(
+            spectrum.sample_rate,
+            spectrum.fft_size,
+            reference::MATCH_FRAMES,
+        )));
+    }
+
+    /// Forget the stored reference profile (the plugin's `清除参考`).
+    fn clear_reference(&mut self) {
+        self.reference_job = None;
+        if self.eq.reference_profile.take().is_some() {
+            self.publish_eq();
+        }
+    }
+
+    /// Push the current EQ state to the chain and the UI.
+    fn publish_eq(&mut self) {
         self.chain.set_settings(&self.eq);
         let eq = self.eq.clone();
         self.emit(PlayerEvent::Eq(Box::new(eq)));
+    }
+
+    /// Feed one analyser window into the pending capture/match task.
+    ///
+    /// Called from the spectrum tick (~30 Hz). The chain's `sequence` makes a
+    /// repeated window a no-op, so the 250/30 frame counts are real analyses.
+    fn poll_reference(&mut self) {
+        let Some(mut job) = self.reference_job.take() else {
+            return;
+        };
+        let Some(spectrum) = self.chain.reference_spectrum() else {
+            self.emit(PlayerEvent::Warning(
+                "DSP 链不再提供频谱，已取消参考任务".to_string(),
+            ));
+            return;
+        };
+        {
+            let average = job.average();
+            if average.sample_rate() != spectrum.sample_rate
+                || average.fft_size() != spectrum.fft_size
+            {
+                self.emit(PlayerEvent::Warning(
+                    "分析长度在采集过程中变化，已取消参考任务".to_string(),
+                ));
+                return;
+            }
+            average.push(&spectrum.bins_db, Some(spectrum.sequence));
+            if !average.is_ready() {
+                self.reference_job = Some(job);
+                return;
+            }
+        }
+        match job {
+            ReferenceJob::Capture(average) => {
+                self.eq.reference_profile = Some(average.finish(unix_seconds()));
+                self.publish_eq();
+                self.emit(PlayerEvent::ReferenceCaptured);
+            }
+            ReferenceJob::Match(average) => {
+                let Some(reference) = self.eq.reference_profile.clone() else {
+                    return;
+                };
+                match reference::matched_gains(&reference, &average) {
+                    Ok(gains) => {
+                        self.eq.gains = gains;
+                        self.publish_eq();
+                    }
+                    Err(err) => self.emit(PlayerEvent::Warning(err.to_string())),
+                }
+            }
+        }
     }
 }
 
@@ -1871,6 +2038,13 @@ fn build_callback(
         }
         if produced < frames {
             shared.underruns.fetch_add(1, Ordering::Relaxed);
+            // CPAL hands the same buffer back on the next callback, so the
+            // frames we did not fill must be cleared or the device replays the
+            // tail of the previous block. Dropping whatever is left in the ring
+            // also removes a stray half frame: consuming only the left sample of
+            // a frame right before a short read would swap L/R from then on.
+            buffer[produced * 2..].fill(0.0);
+            while consumer.pop().is_ok() {}
         }
         if produced > 0 {
             shared
@@ -1882,11 +2056,23 @@ fn build_callback(
 
 /// Linear gain from volume and normalization.
 fn gain_for(settings: &AudioSettings) -> f32 {
-    let normalization = settings
+    gain_for_with(settings, 0.0)
+}
+
+/// [`gain_for`] plus a per-track gain in dB.
+///
+/// `track_db` is the ReplayGain value read from the file's tags; it is summed
+/// with the user's `normalization_gain` before the dB → linear conversion, so a
+/// track tagged `-6.00 dB` plays 6 dB quieter unless the user dials the global
+/// gain back up.
+fn gain_for_with(settings: &AudioSettings, track_db: f32) -> f32 {
+    let user_db = settings
         .normalization_gain
         .filter(|db| db.is_finite())
-        .map(|db| 10.0_f32.powf(db / 20.0))
-        .unwrap_or(1.0);
+        .unwrap_or(0.0);
+    let track_db = if track_db.is_finite() { track_db } else { 0.0 };
+    // Keep a corrupt tag from producing an inaudible or clipping stream.
+    let normalization = 10.0_f32.powf((user_db + track_db).clamp(-60.0, 24.0) / 20.0);
     let volume = if settings.volume.is_finite() {
         settings.volume
     } else {
@@ -1895,7 +2081,53 @@ fn gain_for(settings: &AudioSettings) -> f32 {
     (volume * normalization).clamp(0.0, 4.0)
 }
 
+/// Parse a ReplayGain tag value such as `-6.00 dB` into decibels.
+fn parse_replay_gain(raw: &str) -> Option<f32> {
+    let value = raw.trim();
+    let number = value
+        .strip_suffix("dB")
+        .or_else(|| value.strip_suffix("db"))
+        .or_else(|| value.strip_suffix("DB"))
+        .unwrap_or(value)
+        .trim();
+    number
+        .parse::<f32>()
+        .ok()
+        .filter(|db| db.is_finite() && (-60.0..=24.0).contains(db))
+}
+
+/// ReplayGain pre-gain for a file, preferring the track value over the album one.
+///
+/// Reads `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` from every tag block
+/// in the file (ID3v2, Vorbis comments, MP4 ilst, APE) through `lofty`.
+fn track_replay_gain(path: &Path) -> Option<f32> {
+    use lofty::file::TaggedFileExt;
+    use lofty::tag::ItemKey;
+
+    let tagged = lofty::read_from_path(path).ok()?;
+    let mut album = None;
+    for tag in tagged.tags() {
+        let track = tag
+            .get_string(ItemKey::ReplayGainTrackGain)
+            .and_then(parse_replay_gain);
+        if let Some(db) = track {
+            return Some(db);
+        }
+        if let Some(db) = tag
+            .get_string(ItemKey::ReplayGainAlbumGain)
+            .and_then(parse_replay_gain)
+        {
+            album = Some(db);
+        }
+    }
+    album
+}
+
 /// Bin index of `frequency` in the log-spaced spectrum grid.
+///
+/// Only the legacy display-grid test uses this now; reference capture and
+/// matching work on the analyser's linear grid ([`crate::reference`]).
+#[cfg(test)]
 fn nearest_bin(frequency: f32, bins: usize, sample_rate: u32) -> usize {
     if bins <= 1 {
         return 0;
@@ -1903,7 +2135,7 @@ fn nearest_bin(frequency: f32, bins: usize, sample_rate: u32) -> usize {
     let mut best = 0;
     let mut best_distance = f32::MAX;
     for bin in 0..bins {
-        let candidate = dsp::bin_frequency(bin, bins, sample_rate);
+        let candidate = crate::dsp::bin_frequency(bin, bins, sample_rate);
         let distance = (candidate - frequency).abs();
         if distance < best_distance {
             best_distance = distance;
@@ -2011,7 +2243,7 @@ mod tests {
         // 1 kHz sits in the upper half of the log grid.
         let bin = nearest_bin(1_000.0, bins, rate);
         assert!(bin > bins / 2, "1 kHz landed on bin {bin}");
-        assert!((dsp::bin_frequency(bin, bins, rate) - 1_000.0).abs() < 200.0);
+        assert!((crate::dsp::bin_frequency(bin, bins, rate) - 1_000.0).abs() < 200.0);
     }
 
     #[test]
@@ -2079,5 +2311,119 @@ mod tests {
         // Twice as fast means roughly half the device frames for the same source.
         assert!(frames > 8_000, "decoded {frames} frames at 2x");
         assert!(frames < 30_000, "decoded {frames} frames at 2x");
+    }
+
+    #[test]
+    fn source_flushes_the_resampler_tail_at_end_of_stream() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tail.wav");
+        // 0.05 s at 44.1 kHz = 2205 source frames = ~2400 frames at 48 kHz.
+        write_wav(&path, 0.05, 44_100, 300.0);
+        let track = Track::local(path);
+        let mut source = Source::new(&track, 48_000, 1.0).expect("source");
+        let mut buffer = vec![0.0_f32; 1024 * 2];
+        let mut all = Vec::new();
+        for _ in 0..2_048 {
+            let got = source.read(512, &mut buffer).expect("read");
+            if got == 0 {
+                break;
+            }
+            all.extend_from_slice(&buffer[..got * 2]);
+        }
+        assert!(source.exhausted());
+        let frames = all.len() / 2;
+        let expected = 2_205.0 * 48_000.0 / 44_100.0;
+
+        // Without `Resampler::flush` the last partial chunk stays inside rubato
+        // and the track ends ~557 device frames early (the reported 10.7 ms).
+        assert!(
+            frames as f64 >= expected - 8.0,
+            "the resampler tail must be flushed: produced {frames} frames, expected about {expected}"
+        );
+        // Flushing pads the last chunk, so it can overshoot by at most one
+        // chunk of output (<= 557 frames at this ratio), never more.
+        assert!(
+            frames as f64 <= expected + 600.0,
+            "flush must pad at most one chunk: produced {frames} frames"
+        );
+        // What the padding adds is silence, not the next track's audio or noise.
+        let skip = expected as usize + 256;
+        assert!(skip < frames, "not enough padding to check: {frames} frames");
+        let tail = &all[skip * 2..];
+        assert!(
+            tail.iter().all(|sample| sample.abs() < 0.02),
+            "the padded tail must be silence, loudest {:.4}",
+            tail.iter().fold(0.0_f32, |max, s| max.max(s.abs()))
+        );
+    }
+
+    #[test]
+    fn callback_zeroes_the_unfilled_tail_and_counts_one_underrun() {
+        let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(64);
+        let shared = Arc::new(SharedOutput::new());
+        shared.set_gain(1.0);
+        let mut fill = build_callback(consumer, Arc::clone(&shared));
+        // Only two stereo frames are queued; ask for eight.
+        for sample in [0.25_f32, -0.25, 0.5, -0.5] {
+            producer.push(sample).expect("push");
+        }
+        let mut buffer = vec![9.9_f32; 16];
+        fill(&mut buffer);
+        assert_eq!(
+            shared.underruns.load(Ordering::Relaxed),
+            1,
+            "one short callback counts as one underrun"
+        );
+        assert!(buffer[..4].iter().all(|v| *v != 9.9), "queued frames play");
+        assert!(
+            buffer[4..].iter().all(|v| *v == 0.0),
+            "the unfilled tail must be silence, not the previous callback's samples: {:?}",
+            &buffer[4..]
+        );
+    }
+
+    #[test]
+    fn replaygain_tags_scale_the_pre_gain() {
+        use lofty::config::WriteOptions;
+        use lofty::tag::{ItemKey, Tag, TagExt, TagType};
+
+        assert_eq!(parse_replay_gain("-6.00 dB"), Some(-6.0));
+        assert_eq!(parse_replay_gain(" +3.5 dB "), Some(3.5));
+        assert_eq!(parse_replay_gain("-6.00"), Some(-6.0));
+        assert_eq!(parse_replay_gain("loud"), None);
+        assert_eq!(parse_replay_gain("-120 dB"), None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tagged = dir.path().join("tagged.wav");
+        write_wav(&tagged, 0.1, 44_100, 440.0);
+        let mut tag = Tag::new(TagType::Id3v2);
+        assert!(tag.insert_text(
+            ItemKey::ReplayGainTrackGain,
+            "-6.00 dB".to_string()
+        ));
+        tag.save_to_path(&tagged, WriteOptions::default())
+            .expect("write replaygain tag");
+        assert!(
+            (track_replay_gain(&tagged).expect("tag") + 6.0).abs() < 1e-3,
+            "the tag must be read back"
+        );
+
+        // User normalization and the tag add up before the dB -> linear step.
+        let settings = AudioSettings {
+            volume: 1.0,
+            normalization_gain: Some(2.0),
+            ..AudioSettings::default()
+        };
+        let gain = gain_for_with(&settings, -6.0);
+        let expected = 10.0_f32.powf(-4.0 / 20.0);
+        assert!((gain - expected).abs() < 1e-5, "gain {gain}");
+        assert!(
+            (gain_for_with(&settings, 0.0) - gain_for(&settings)).abs() < 1e-6,
+            "untagged tracks keep the old behaviour"
+        );
+
+        let plain = dir.path().join("plain.wav");
+        write_wav(&plain, 0.1, 44_100, 440.0);
+        assert_eq!(track_replay_gain(&plain), None);
     }
 }

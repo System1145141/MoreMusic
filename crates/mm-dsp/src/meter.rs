@@ -142,6 +142,15 @@ impl SpectrumAnalyser {
         &self.mags_db
     }
 
+    /// Most recent per-bin magnitudes in dBFS (`fft_size / 2 + 1` values).
+    ///
+    /// This is the linear FFT grid the reference-profile capture/matching code
+    /// needs (`getFloatFrequencyData()` in the plugin), as opposed to the
+    /// 64 log-spaced display bars returned by [`SpectrumAnalyser::bars`].
+    pub fn db(&self) -> &[f32] {
+        &self.mags_db
+    }
+
     /// Fold the most recent analysis into 64 normalised bars.
     pub fn bars(&self, sample_rate: u32, out: &mut [f32]) {
         let ranges = bar_ranges(sample_rate);

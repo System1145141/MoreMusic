@@ -127,7 +127,16 @@ impl Queue {
     }
 
     /// Set the repeat mode.
+    ///
+    /// `RepeatMode::Shuffle` is EchoMusic's "random" play mode: it turns the
+    /// shuffle flag on (reshuffling when it was off) and wraps like `All`.
     pub fn set_repeat(&mut self, repeat: RepeatMode) {
+        if repeat == RepeatMode::Shuffle {
+            if !self.shuffle {
+                self.reshuffle();
+            }
+            self.shuffle = true;
+        }
         self.repeat = repeat;
     }
 
@@ -137,11 +146,18 @@ impl Queue {
     }
 
     /// Turn shuffle on (reshuffles with the stored seed) or off (order is kept but ignored).
+    ///
+    /// Turning it off while the queue is in `RepeatMode::Shuffle` demotes the
+    /// mode to `RepeatMode::All`: "random" without a shuffled order is just a
+    /// list loop, and the two must not disagree.
     pub fn set_shuffle(&mut self, shuffle: bool) {
         if shuffle && !self.shuffle {
             self.reshuffle();
         }
         self.shuffle = shuffle;
+        if !shuffle && self.repeat == RepeatMode::Shuffle {
+            self.repeat = RepeatMode::All;
+        }
     }
 
     /// Replace the whole queue; the current entry becomes `None`.
@@ -306,14 +322,14 @@ impl Queue {
                 return Some(*next);
             }
             return match self.repeat {
-                RepeatMode::All => self.order.first().copied(),
+                RepeatMode::All | RepeatMode::Shuffle => self.order.first().copied(),
                 _ => None,
             };
         }
         let after = cur + 1;
         if after < self.tracks.len() {
             Some(after)
-        } else if self.repeat == RepeatMode::All {
+        } else if matches!(self.repeat, RepeatMode::All | RepeatMode::Shuffle) {
             Some(0)
         } else {
             None
@@ -342,7 +358,7 @@ impl Queue {
                 self.current = Some(target);
                 return Some(target);
             }
-            if self.repeat == RepeatMode::All {
+            if matches!(self.repeat, RepeatMode::All | RepeatMode::Shuffle) {
                 let target = *self.order.last()?;
                 self.current = Some(target);
                 return Some(target);
@@ -352,7 +368,7 @@ impl Queue {
             let target = cur - 1;
             self.current = Some(target);
             Some(target)
-        } else if self.repeat == RepeatMode::All {
+        } else if matches!(self.repeat, RepeatMode::All | RepeatMode::Shuffle) {
             let target = self.tracks.len() - 1;
             self.current = Some(target);
             Some(target)
@@ -534,5 +550,36 @@ mod tests {
             queue.current().map(|t| t.title.clone()),
             Some("Track 0".to_string())
         );
+    }
+
+    #[test]
+    fn random_mode_owns_the_shuffle_flag_and_wraps() {
+        let mut queue = queue_of(4);
+        queue.set_repeat(RepeatMode::Shuffle);
+        assert!(queue.shuffle(), "random implies a shuffled order");
+        assert_eq!(queue.repeat(), RepeatMode::Shuffle);
+
+        let order = queue.order().to_vec();
+        queue.jump(order[0]);
+        assert_eq!(queue.next_index(), Some(order[1]));
+        queue.jump(*order.last().expect("order"));
+        assert_eq!(
+            queue.next_index(),
+            Some(order[0]),
+            "random wraps like the list loop"
+        );
+
+        // Turning the shuffle off cannot leave a "random" mode with a fixed
+        // order: it demotes to the plain list loop.
+        queue.set_shuffle(false);
+        assert_eq!(queue.repeat(), RepeatMode::All);
+        queue.jump(3);
+        assert_eq!(queue.next_index(), Some(0));
+
+        // The single-track loop still wins over the shuffled order.
+        let mut queue = queue_of(4);
+        queue.set_repeat(RepeatMode::One);
+        queue.jump(2);
+        assert_eq!(queue.next_index(), Some(2));
     }
 }

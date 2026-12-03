@@ -134,7 +134,13 @@ impl PlaybackState {
     }
 }
 
-/// Repeat behaviour, matching EchoMusic's four modes.
+/// Repeat behaviour.
+///
+/// EchoMusic ships four play modes in its `style-*.js` skins: `sequential`,
+/// `list`, `random` and `single`. Mapped onto this enum they are `Off`,
+/// `All`, `Shuffle` and `One`. `Shuffle` owns the queue's shuffle flag
+/// (selecting it turns shuffle on; turning shuffle off demotes it back to
+/// `All`, because a random order that is not shuffled is a list loop).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RepeatMode {
@@ -143,17 +149,20 @@ pub enum RepeatMode {
     Off,
     /// Wrap to the first track.
     All,
-    /// Repeat the current track.
+    /// Repeat the current track (EchoMusic `single`).
     One,
+    /// Shuffled order that wraps like `All` (EchoMusic `random`).
+    Shuffle,
 }
 
 impl RepeatMode {
-    /// Cycle Off -> All -> One -> Off.
+    /// Cycle Off -> All -> One -> Shuffle -> Off.
     pub fn next(self) -> Self {
         match self {
             Self::Off => Self::All,
             Self::All => Self::One,
-            Self::One => Self::Off,
+            Self::One => Self::Shuffle,
+            Self::Shuffle => Self::Off,
         }
     }
 
@@ -163,6 +172,7 @@ impl RepeatMode {
             Self::Off => "→",
             Self::All => "↻",
             Self::One => "↻1",
+            Self::Shuffle => "🔀",
         }
     }
 }
@@ -251,6 +261,23 @@ mod tests {
     fn repeat_cycles() {
         assert_eq!(RepeatMode::Off.next(), RepeatMode::All);
         assert_eq!(RepeatMode::All.next(), RepeatMode::One);
-        assert_eq!(RepeatMode::One.next(), RepeatMode::Off);
+        // The fourth play mode (EchoMusic `random`) sits after `single`, so the
+        // cycle is Off -> All -> One -> Shuffle -> Off.
+        assert_eq!(RepeatMode::One.next(), RepeatMode::Shuffle);
+        assert_eq!(RepeatMode::Shuffle.next(), RepeatMode::Off);
+        let mut mode = RepeatMode::default();
+        for _ in 0..4 {
+            mode = mode.next();
+        }
+        assert_eq!(mode, RepeatMode::default(), "four steps return to Off");
+    }
+
+    #[test]
+    fn repeat_modes_serialize_to_their_echo_names() {
+        assert_eq!(serde_json::to_string(&RepeatMode::Shuffle).unwrap(), "\"shuffle\"");
+        assert_eq!(serde_json::to_string(&RepeatMode::One).unwrap(), "\"one\"");
+        let parsed: RepeatMode = serde_json::from_str("\"shuffle\"").unwrap();
+        assert_eq!(parsed, RepeatMode::Shuffle);
+        assert_eq!(RepeatMode::Shuffle.glyph(), "🔀");
     }
 }
