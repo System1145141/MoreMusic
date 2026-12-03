@@ -54,7 +54,7 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
 | `?` / `0` | Help | keymap cheatsheet, about, licences |
 
 Eleven screens are reachable: the nine above on `1`-`9`, the account screen on
-`U`/the sidebar, and help on `?` (overlay) or `0` (screen). `Screen::Scan` is an
+`U`/the sidebar, and help on `?` or `0` (both open the Help screen). `Screen::Scan` is an
 unused variant - nothing navigates to it.
 
 Every screen renders into a shared frame: left sidebar (screens), main pane,
@@ -67,7 +67,7 @@ frame geometry feeds `mm_ui::mouse`, so clicks hit exactly what is drawn
 Global (where the active screen does not claim the key): `space` play/pause,
 `[`/`]` prev/next (`n`/`p` are the rebindable aliases), `+`/`-` volume,
 `m` mute, `s` shuffle, `r` repeat, `t` theme, `f` favourite, `l` lyrics,
-`e` EQ, `U` account, `/` search, `1`-`9` screens, `0` help, `?` help overlay,
+`e` EQ, `U` account, `/` search, `1`-`9` screens, `0`/`?` help screen,
 `R` rescan, `Tab`/`Shift-Tab` cycle screens, `Esc` back, `q` quit (with confirm).
 
 Player screen: `←`/`→` seek ±5 s (`Shift` ±30 s), `h` seek −5 s, `l` lyrics,

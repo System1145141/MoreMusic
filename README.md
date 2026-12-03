@@ -4,7 +4,7 @@ A terminal (TUI) music player in Rust, built to cover most of **EchoMusic**'s fe
 reproduce the **MoeKoe 31-band equalizer plugin** exactly - all 31 bands, all 23 effects, all 35
 presets, the share-code format and the plugin's quirks.
 
-![status](https://img.shields.io/badge/status-M0--M5%20complete-brightgreen) ![tests](https://img.shields.io/badge/tests-446%20passing-brightgreen)
+![status](https://img.shields.io/badge/status-M0--M5%20complete-brightgreen) ![tests](https://img.shields.io/badge/tests-543%20passing-brightgreen)
 
 ## What it does
 
@@ -23,7 +23,7 @@ presets, the share-code format and the plugin's quirks.
 
 | Check | Result |
 | --- | --- |
-| `cargo test --workspace` | 446 passing, 0 failing (2 ignored: live-network, 5 000-track perf gate); numbers re-measured after the feature-completion pass |
+| `cargo test --workspace` | 543 passing, 0 failing, 2 ignored (live-network, 5 000-track perf gate) — measured at `553efb0` |
 | `cargo clippy --workspace --all-targets -D warnings` | clean |
 | `scripts/smoke.sh` | indexes 2 files, EQ JSON round-trip, captures a 64-bin reference, lists devices |
 | 31-band plugin parity | 5 golden tests against the plugin's own constants (frequencies, 35 presets, 23 effects, advanced defaults, JSON keys) |
@@ -105,7 +105,7 @@ to (this path is not verified against a real member account). The player reports
 | d / J / K / o | remove, move queue entry down / up, cycle sort |
 | / | search (`s` also opens search on the online screen) |
 | 1-9 | screens: home, library, search, queue, player, lyrics, eq, online, settings |
-| 0 / ? | help (`0` opens the help screen, `?` toggles the overlay) |
+| 0 / ? | help screen (either key opens it; on it, `0` / `?` / `q` / esc return) |
 | e / l | equalizer / lyrics |
 | U | account (login / profile) |
 | tab / shift-tab, esc | next / previous screen (tabs on EQ and account, sections on settings), back |

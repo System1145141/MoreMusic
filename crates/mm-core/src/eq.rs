@@ -318,7 +318,7 @@ pub struct ReferenceProfile {
     pub frame_count: u32,
 }
 
-/// Complete equalizer state — the 24 keys of `DEFAULT_SETTINGS`.
+/// Complete equalizer state — the 21 keys of `DEFAULT_SETTINGS`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EqSettings {

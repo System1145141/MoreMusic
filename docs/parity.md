@@ -105,9 +105,12 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 ## 3. Verification gates
 
 `scripts/check.sh` runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
-and `cargo test --workspace` (446 tests, including 5 plugin-parity tests, 102 DSP tests,
-140 UI tests and 12 mouse hit-testing tests; the total is re-measured after the
-feature-completion pass).
+and `cargo test --workspace`: 543 passed, 0 failed, 2 ignored at `553efb0`
+(`cargo test --workspace`). Per target: mm-app 23, mm-audio 42, mm-core 26, plugin_parity 5,
+mm-dsp 102, mm-library 41, features_it 13, library_it 10 (+1 ignored), mm-lyrics 38,
+mm-provider 92 (+1 ignored), mm-secret 3, mm-ui 143 (12 of them mouse hit-testing),
+doctests 5. `cargo clippy --workspace --all-targets -- -D warnings` and
+`cargo fmt --all -- --check` both exit 0.
 
 ## Online playback: quality tiers and trial clip
 
