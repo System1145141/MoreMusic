@@ -32,15 +32,19 @@ use crate::cli::Cli;
 use crate::ipc::{IpcReply, IpcRequest, IpcServer, try_send};
 use crate::login::{LoginEvent, LoginService};
 use crate::session;
-use crate::stream_cache::{FetchEvent, StreamCache, spawn_fetch};
+use crate::stream_cache::{FetchEvent, StreamCache, spawn_fetch, stream_label};
+
 use crate::term::TermGuard;
 /// Adapter that plugs the DSP chain into the audio feeder thread.
-struct DspAdapter {
+///
+/// Shared with the headless `--play-online` probe (`main.rs`) so the diagnostic
+/// path runs the same master chain as the TUI instead of a passthrough.
+pub(crate) struct DspAdapter {
     chain: mm_dsp::Chain,
 }
 
 impl DspAdapter {
-    fn new(sample_rate: u32) -> Self {
+    pub(crate) fn new(sample_rate: u32) -> Self {
         Self {
             chain: mm_dsp::Chain::new(sample_rate),
         }
@@ -103,12 +107,21 @@ impl AudioChain for DspAdapter {
 }
 /// Replies from the detached provider/search threads.
 enum ProviderEvent {
-    Search { page: SearchPage, append: bool },
+    Search {
+        page: SearchPage,
+        append: bool,
+    },
     Album(Box<AlbumDetail>),
     Playlist(Box<PlaylistDetail>),
     Ranks(Vec<RankList>),
     Account(Box<ProviderAccount>),
     Lyrics(Box<Lyrics>),
+    /// Delivery quality of the stream that just resolved (`stream_label`).
+    Quality(Option<String>),
+    /// The expired token was exchanged for a fresh one.
+    AuthRefreshed(Box<AuthMaterial>),
+    /// The refresh failed; the stored token is still installed and usable.
+    AuthRefreshFailed(String),
     Error(String),
 }
 
@@ -162,11 +175,7 @@ impl App {
             .iter()
             .map(|p| (p.id.clone(), p.name.clone()))
             .collect();
-        let session = if cli.no_restore {
-            SessionState::default()
-        } else {
-            session::load(&paths)
-        };
+        let session = session_for_start(&paths, cli);
         let (library, lib_events) = LibraryWorker::spawn(&paths, config.library.clone())
             .context("cannot start the library worker")?;
         let (player, player_events) = mm_audio::spawn_with_chain(
@@ -196,6 +205,11 @@ impl App {
             }
             Ok(None) => {}
             Err(err) => tracing::warn!("cannot read account.json: {err}"),
+        }
+        // An expired token is exchanged in the background: the network round trip
+        // must not delay the first frame, and a failure keeps the stored one.
+        if let Some(provider) = provider.clone() {
+            spawn_token_refresh(provider, provider_tx.clone(), paths.clone());
         }
         let (ipc, ipc_events) = match IpcServer::start(&paths) {
             Ok((server, rx)) => (Some(server), Some(rx)),
@@ -304,6 +318,8 @@ impl App {
         self.player.set_repeat(self.config.playback.repeat);
         self.player.set_shuffle(self.config.playback.shuffle);
         self.player.apply_eq(self.eq.clone());
+        self.player
+            .set_normalization(self.config.audio.normalization_gain);
         if self.config.library.scan_on_start {
             self.library.scan(self.config.library.roots.clone());
         }
@@ -314,7 +330,8 @@ impl App {
             self.state.set_toast(format!("目录监视未启动：{err}"));
         }
         self.state.set_now_track(None);
-        if !self.initial_paths.is_empty() {
+        let cli_paths = !self.initial_paths.is_empty();
+        if cli_paths {
             let paths = std::mem::take(&mut self.initial_paths);
             self.enqueue_paths(paths, true);
         }
@@ -322,6 +339,64 @@ impl App {
         self.state.now.speed = self.config.playback.speed;
         self.state.repeat = self.config.playback.repeat;
         self.state.shuffle = self.config.playback.shuffle;
+        // Explicit CLI paths win over the saved queue.
+        self.resume_session(!cli_paths);
+    }
+
+    /// Reapply the session read at start-up (`--no-restore` leaves it empty).
+    ///
+    /// `playback.resumeOnStart` restores the queue, `playback.rememberPosition`
+    /// restores the play head inside the current track and `ui.restoreScreen`
+    /// restores the last screen. Restoring never starts playback: the queue is
+    /// handed to the player and paused immediately, like every other player that
+    /// remembers where you stopped.
+    fn resume_session(&mut self, restore_queue: bool) {
+        let plan = restore_plan(&self.session, &self.config);
+        if let Some(volume) = plan.volume {
+            self.player.set_volume(volume);
+            self.state.now.volume = volume;
+        }
+        if let Some(screen) = plan.screen {
+            self.state.navigate(screen);
+        }
+        if !restore_queue || plan.queue.is_empty() {
+            return;
+        }
+        let by_id: std::collections::HashMap<i64, Track> = self
+            .library
+            .tracks(TrackQuery::new())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|track| (track.id.0, track))
+            .collect();
+        let tracks: Vec<Track> = plan
+            .queue
+            .iter()
+            .filter_map(|id| by_id.get(id).cloned())
+            .collect();
+        let missing = plan.queue.len().saturating_sub(tracks.len());
+        if tracks.is_empty() {
+            return;
+        }
+        let index = plan.index.min(tracks.len() - 1);
+        self.state.set_queue(tracks.clone());
+        self.state.queue_selection = index;
+        self.player.play_queue(tracks.clone(), index);
+        self.player.pause();
+        if plan.position_ms > 0 {
+            self.player.seek(Duration::from_millis(plan.position_ms));
+        }
+        self.state.set_now_track(tracks.get(index).cloned());
+        let note = if missing > 0 {
+            format!(
+                "已恢复上次队列（{} 首，{} 首已不在库中）",
+                tracks.len(),
+                missing
+            )
+        } else {
+            format!("已恢复上次队列（{} 首，已暂停）", tracks.len())
+        };
+        self.state.set_toast(note);
     }
 
     fn query(&self) -> TrackQuery {
@@ -441,6 +516,15 @@ impl App {
     }
 
     fn on_player_event(&mut self, event: PlayerEvent) {
+        // The player publishes the EQ it is actually running: a reference match
+        // (or a preset applied inside the chain) has to land back in the app and
+        // in eq.json, otherwise `--export-eq` would write the pre-match curve.
+        if let PlayerEvent::Eq(settings) = &event {
+            let settings = (**settings).clone();
+            self.eq = settings.clone();
+            self.state.eq.settings = settings;
+            self.persist_eq();
+        }
         if let PlayerEvent::Track(Some(track)) = &event {
             if let Some(remote) = self.remote_now.clone()
                 && remote.path == track.path
@@ -491,6 +575,9 @@ impl App {
 
     fn after_track_change(&mut self, track: &Track) {
         if track.source == mm_core::SourceKind::Local {
+            // Local files have no delivery quality: clear the label a previous
+            // online track left in the status bar.
+            self.state.set_stream_quality(None);
             if let Some(lyrics) = mm_lyrics::load_lyrics(track, &self.config.lyrics) {
                 self.state.set_lyrics(lyrics);
             } else {
@@ -546,11 +633,27 @@ impl App {
                 self.scan_started = None;
                 self.reload_library();
             }
-            LibEvent::Watch(_) => self.reload_library(),
+            LibEvent::Watch(event) => {
+                // The worker already wrote the batch to SQLite (`Cmd::WatchBatch`
+                // → `LibEvent::Indexed`); this per-path feed only drives the
+                // status line, so nothing is applied twice.
+                self.state.status = format!("{} {}", event.label(), event.path().display());
+                self.reload_library();
+            }
             LibEvent::Indexed(report) => {
                 if !report.is_clean() {
                     self.state.last_error =
                         Some(format!("{} watched path(s) failed", report.errors.len()));
+                    self.state.set_toast(format!(
+                        "监听入库：{} 首，{} 个错误",
+                        report.indexed,
+                        report.errors.len()
+                    ));
+                } else if report.indexed > 0 || report.removed > 0 {
+                    self.state.set_toast(format!(
+                        "监听入库：更新 {} 首，移除 {} 首",
+                        report.indexed, report.removed
+                    ));
                 }
                 self.reload_library();
             }
@@ -608,6 +711,19 @@ impl App {
             }
             ProviderEvent::Account(account) => self.state.set_account(*account),
             ProviderEvent::Lyrics(lyrics) => self.state.set_lyrics(*lyrics),
+            ProviderEvent::Quality(label) => self.state.set_stream_quality(label),
+            ProviderEvent::AuthRefreshed(auth) => {
+                // The thread already saved the token and installed it on the
+                // provider; only the UI snapshot is left.
+                self.state.set_auth_material(*auth);
+                self.state.account.busy = false;
+                self.state.set_toast("登录凭证已自动续期");
+            }
+            ProviderEvent::AuthRefreshFailed(message) => {
+                tracing::warn!("token refresh failed; keeping the stored session: {message}");
+                self.state
+                    .set_toast(format!("登录凭证续期失败，仍使用旧凭证：{message}"));
+            }
             ProviderEvent::Error(message) => {
                 self.state.online.loading = false;
                 self.state.search.loading = false;
@@ -694,7 +810,17 @@ impl App {
                 self.library.scan(self.config.library.roots.clone());
                 self.state.set_toast("开始扫描音乐库");
             }
-            Action::Refresh => self.refresh(),
+            Action::Refresh => {
+                // The search box's `Enter` on the local tab emits this action
+                // (`mm-ui::keymap`), so the query has to reach the FTS index
+                // instead of a plain redraw.
+                if self.state.screen == mm_ui::Screen::Search {
+                    let query = self.state.search.query.clone();
+                    self.search_local(&query);
+                } else {
+                    self.refresh();
+                }
+            }
             Action::ExportShareCode => self.export_share_code(),
             Action::ImportShareCode(code) => self.import_share_code(&code),
             Action::SetSleepTimer(minutes) => self.set_sleep_timer(minutes),
@@ -720,9 +846,52 @@ impl App {
             Action::RenameCustomPreset(name) => self.rename_custom_preset(&name),
             Action::Login(action) => self.on_login_action(action),
             Action::Navigate(screen) => self.on_navigate(screen),
-            Action::Back | Action::Confirm | Action::ToggleHelp | Action::None => {}
+            // Mouse "取消" (and Esc the mouse never saw closed): the dialog is
+            // still open here, so closing it is the whole side effect.
+            Action::Back => self.cancel_dialog(),
+            // Mouse "确定": the keyboard path already resolved the dialog in
+            // `mm-ui`, the mouse path only reports the click, so this is the one
+            // place that runs the confirmations (see `confirm_dialog`).
+            Action::Confirm => self.confirm_dialog(),
+            Action::ClearReference => self.clear_reference(),
+            Action::ToggleHelp | Action::None => {}
             Action::Quit => self.quit = true,
         }
+    }
+
+    /// Close the open dialog without accepting it (`取消`, `Esc` via mouse).
+    fn cancel_dialog(&mut self) {
+        if self.state.has_dialog() {
+            self.state.close_dialog();
+        }
+    }
+
+    /// Accept the open dialog and run exactly one side effect for it.
+    ///
+    /// `AppState::take_dialog_confirm` is the single dialog state machine: it
+    /// clears `state.dialog` before returning, so the keyboard path (`Enter`,
+    /// which calls the same method in `mm-ui`) and this one cannot both run the
+    /// same quit / queue-clear / playlist-delete / backup-import.
+    fn confirm_dialog(&mut self) {
+        let actions = self.state.confirm_dialog();
+        for action in actions {
+            if !action.is_none() {
+                self.dispatch(action);
+            }
+        }
+    }
+
+    /// Drop the captured reference profile (the EQ screen's `清除参考` row).
+    ///
+    /// The UI clears its own copy before emitting [`Action::ClearReference`];
+    /// the player owns the live chain, and `eq.json` must not resurrect the
+    /// profile on the next start either.
+    fn clear_reference(&mut self) {
+        self.player.clear_reference();
+        self.state.eq.settings.reference_profile = None;
+        self.eq.reference_profile = None;
+        self.persist_eq();
+        self.state.set_toast("参考曲线已清除");
     }
 
     fn on_navigate(&mut self, screen: mm_ui::Screen) {
@@ -733,9 +902,10 @@ impl App {
                     self.load_ranks();
                 }
             }
-            mm_ui::Screen::Search => self
-                .state
-                .set_search_results(self.library.search("", 50).unwrap_or_default()),
+            mm_ui::Screen::Search => {
+                let query = self.state.search.query.clone();
+                self.search_local(&query);
+            }
             mm_ui::Screen::Settings => {}
             mm_ui::Screen::Account => {
                 if self.state.account.is_logged_in() {
@@ -819,17 +989,20 @@ impl App {
                     self.state.set_toast(format!("评分失败：{err}"));
                 }
             }
-            LibraryAction::ExportBackup => match self.library.backup() {
+            LibraryAction::ExportBackup => match self.library.export_backup() {
                 Ok(path) => self
                     .state
                     .set_toast(format!("备份已写入 {}", path.display())),
                 Err(err) => self.state.set_toast(format!("备份失败：{err}")),
             },
-            LibraryAction::ImportBackup(path) => match self.library.restore(path) {
+            LibraryAction::ImportBackup(path) => match self.library.import_backup(path) {
                 Ok(report) => {
-                    self.state
-                        .set_toast(format!("恢复完成：{} 首曲目", report.tracks_linked));
-                    self.reload_library();
+                    self.state.set_toast(format!(
+                        "恢复完成：{} 个歌单，{} 首关联，{} 首未找到",
+                        report.playlists, report.tracks_linked, report.missing
+                    ));
+                    // Playlists, favourites, ratings and history all moved.
+                    self.refresh();
                 }
                 Err(err) => self.state.set_toast(format!("恢复失败：{err}")),
             },
@@ -937,8 +1110,12 @@ impl App {
                     .filter(|part| !part.is_empty())
                     .map(PathBuf::from)
                     .collect();
+                self.sync_watch();
             }
-            SettingsKey::Watch => self.config.library.watch = truthy(value),
+            SettingsKey::Watch => {
+                self.config.library.watch = truthy(value);
+                self.sync_watch();
+            }
             SettingsKey::ScanOnStart => self.config.library.scan_on_start = truthy(value),
             SettingsKey::FollowSymlinks => self.config.library.follow_symlinks = truthy(value),
             SettingsKey::IgnoreHidden => self.config.library.ignore_hidden = truthy(value),
@@ -957,7 +1134,12 @@ impl App {
                 self.config.ui.tick_ms = num_u64(value, self.config.ui.tick_ms).max(16)
             }
             SettingsKey::Spectrum => self.config.ui.spectrum = truthy(value),
-            SettingsKey::CoverMode => self.config.ui.cover_mode = value.to_string(),
+            SettingsKey::CoverMode => {
+                self.config.ui.cover_mode = value.to_string();
+                // Re-pick the terminal image protocol right away instead of on
+                // the next start.
+                self.state.apply_cover_mode(value);
+            }
             SettingsKey::ShowHints => self.config.ui.show_hints = truthy(value),
             SettingsKey::ScrollLines => {
                 self.config.ui.scroll_lines =
@@ -968,9 +1150,18 @@ impl App {
             SettingsKey::StartScreen => self.config.ui.start_screen = value.to_string(),
             SettingsKey::LyricsOffsetMs => {
                 self.config.lyrics.offset_ms =
-                    num_i64(value, i64::from(self.config.lyrics.offset_ms)) as i32
+                    num_i64(value, i64::from(self.config.lyrics.offset_ms)) as i32;
+                // The offset is read at lookup time, so the current lyrics shift
+                // on the next frame without reloading the document.
+                self.apply_lyrics_settings();
             }
-            SettingsKey::LyricsScript => self.config.lyrics.script = parse_script(value),
+            SettingsKey::LyricsScript => {
+                self.config.lyrics.script = parse_script(value);
+                // Re-derived from the untouched document: switching back to
+                // “原文” always restores the original characters.
+                self.apply_lyrics_settings();
+            }
+
             SettingsKey::ShowTranslation => self.config.lyrics.show_translation = truthy(value),
             SettingsKey::Karaoke => self.config.lyrics.karaoke = truthy(value),
             SettingsKey::PreferEmbedded => self.config.lyrics.prefer_embedded = truthy(value),
@@ -1009,6 +1200,40 @@ impl App {
         }
         self.state.config = self.config.clone();
         self.save_config();
+    }
+
+    /// Re-derive the visible lyrics from `lyrics.*` (`script` conversion and the
+    /// global offset) without waiting for the next track.
+    fn apply_lyrics_settings(&mut self) {
+        let changed = mm_lyrics::apply_settings(&mut self.state.lyrics, &self.config.lyrics);
+        if !changed {
+            return;
+        }
+        let lines = self.state.lyrics.lines.len();
+        self.state.lyrics_selection = self.state.lyrics_selection.min(lines.saturating_sub(1));
+    }
+
+    /// Start, restart or stop the directory watcher after `library.watch` or
+    /// `library.roots` changed, so the setting takes effect now.
+    ///
+    /// The worker owns the watcher: it writes each debounced batch to SQLite and
+    /// reports `LibEvent::Indexed`; the app only redraws. `mm-library` has no
+    /// “stop” command, so disabling restarts the watch with no roots, which
+    /// tears the previous one down (`Cmd::Watch` stops the old relay first).
+    fn sync_watch(&mut self) {
+        if !self.config.library.watch || self.config.library.roots.is_empty() {
+            if self.config.library.watch {
+                return;
+            }
+            if let Err(err) = self.library.start_watch(Vec::new()) {
+                tracing::warn!("cannot stop the directory watcher: {err}");
+            }
+            return;
+        }
+        match self.library.start_watch(self.config.library.roots.clone()) {
+            Ok(()) => self.state.set_toast("目录监视已开启"),
+            Err(err) => self.state.set_toast(format!("目录监视未启动：{err}")),
+        }
     }
 
     fn save_config(&mut self) {
@@ -1060,6 +1285,29 @@ impl App {
         self.reload_playlists();
         if self.state.screen == mm_ui::Screen::Online && self.state.online.ranks.is_empty() {
             self.load_ranks();
+        }
+    }
+
+    /// Local search for the search screen's local tab.
+    ///
+    /// The query goes to the database (`search_tracks`: CJK bigrams, FTS5, LIKE
+    /// fallback) instead of filtering the in-memory track list, so a query the
+    /// browser pane never loaded still hits. An empty query lists the library in
+    /// the configured order — clearing the box never clears the database.
+    fn search_local(&mut self, query: &str) {
+        let limit = LOCAL_SEARCH_LIMIT;
+        match local_search(&self.library, query, limit, self.config.ui.sort) {
+            Ok(tracks) => {
+                let hits = tracks.len();
+                self.state.set_search_results(tracks);
+                if query.trim().is_empty() {
+                    self.state.set_toast(format!("本地曲库：{hits} 首"));
+                } else {
+                    self.state
+                        .set_toast(format!("本地命中 {hits} 首：{}", query.trim()));
+                }
+            }
+            Err(err) => self.state.set_toast(format!("搜索失败：{err}")),
         }
     }
 
@@ -1131,7 +1379,9 @@ impl App {
                 page,
                 page_size,
             };
-            match provider.search(&request) {
+            // An expired session is retried once after a token exchange instead
+            // of failing the search.
+            match provider.with_auth_retry(|| provider.search(&request)) {
                 Ok(results) => {
                     let _ = tx.send(ProviderEvent::Search {
                         page: results,
@@ -1162,19 +1412,24 @@ impl App {
         let fetch_tx = self.fetch_tx.clone();
         let cache = self.cache.clone();
         let id = remote.id.clone();
-        std::thread::spawn(move || match provider.stream(&id, quality) {
-            Ok(info) => {
-                if let Err(err) = spawn_fetch(cache, key, info, fetch_tx) {
-                    let _ = tx.send(ProviderEvent::Error(format!("下载失败：{err}")));
+        std::thread::spawn(move || {
+            match provider.with_auth_retry(|| provider.stream(&id, quality)) {
+                Ok(info) => {
+                    // What was actually delivered, not what was asked for: the status
+                    // bar shows `requested → delivered` (W8).
+                    let _ = tx.send(ProviderEvent::Quality(Some(stream_label(&info))));
+                    if let Err(err) = spawn_fetch(cache, key, info, fetch_tx) {
+                        let _ = tx.send(ProviderEvent::Error(format!("下载失败：{err}")));
+                    }
+                    if let Ok(lyric) = provider.lyric(&id)
+                        && let Some(parsed) = remote_lyrics(&lyric)
+                    {
+                        let _ = tx.send(ProviderEvent::Lyrics(Box::new(parsed)));
+                    }
                 }
-                if let Ok(lyric) = provider.lyric(&id)
-                    && let Some(parsed) = remote_lyrics(&lyric)
-                {
-                    let _ = tx.send(ProviderEvent::Lyrics(Box::new(parsed)));
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::Error(format!("无法播放：{err}")));
                 }
-            }
-            Err(err) => {
-                let _ = tx.send(ProviderEvent::Error(format!("无法播放：{err}")));
             }
         });
     }
@@ -1453,6 +1708,105 @@ fn provider_display_name(provider: &KugouProvider) -> String {
     provider.display_name().to_string()
 }
 
+/// Upper bound on the rows the local search tab keeps in memory.
+const LOCAL_SEARCH_LIMIT: usize = 200;
+
+/// Query the local index for the search screen.
+///
+/// Non-empty queries go through the database (`search_tracks`: CJK bigrams,
+/// FTS5 and the LIKE fallback), so a query still matches tracks the browser
+/// pane never loaded. An empty query lists the library in the configured order
+/// — clearing the box shows everything again instead of clearing the database.
+fn local_search(
+    library: &LibraryHandle,
+    query: &str,
+    limit: usize,
+    sort: mm_core::SortKey,
+) -> mm_core::Result<Vec<Track>> {
+    let query = query.trim();
+    if query.is_empty() {
+        library.tracks(TrackQuery::new().sort(sort).take(limit))
+    } else {
+        library.search_tracks(query, limit)
+    }
+}
+
+/// What the saved session should restore, after the config flags are applied.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct RestorePlan {
+    /// Persisted queue ids, in play order.
+    queue: Vec<i64>,
+    /// Index of the track that was playing.
+    index: usize,
+    /// Play head inside that track (0 when positions are not remembered).
+    position_ms: u64,
+    /// Volume at exit.
+    volume: Option<f32>,
+    /// Screen to reopen.
+    screen: Option<mm_ui::Screen>,
+}
+
+/// Decide what to restore: `playback.resumeOnStart` gates the queue,
+/// `playback.rememberPosition` the play head, `ui.restoreScreen` the screen.
+fn restore_plan(session: &SessionState, config: &Config) -> RestorePlan {
+    let screen = if config.ui.restore_screen {
+        session.screen.as_deref().and_then(mm_ui::Screen::from_key)
+    } else {
+        None
+    };
+    if !config.playback.resume_on_start {
+        return RestorePlan {
+            screen,
+            ..RestorePlan::default()
+        };
+    }
+    RestorePlan {
+        queue: session.queue.clone(),
+        index: session.index,
+        position_ms: if config.playback.remember_position {
+            session.position_ms
+        } else {
+            0
+        },
+        volume: session.volume,
+        screen,
+    }
+}
+
+/// The session the app starts from: `--no-restore` ignores the saved file
+/// instead of loading it and pretending not to.
+fn session_for_start(paths: &AppPaths, cli: &Cli) -> SessionState {
+    if cli.no_restore {
+        SessionState::default()
+    } else {
+        session::load(paths)
+    }
+}
+
+/// Exchange an expired token off the UI thread.
+///
+/// `Ok(None)` means the token was still fresh (no network). A failed refresh
+/// leaves the stored token installed — the thread only reports it, and
+/// `mm-provider` guarantees the old session survives (`ensure_fresh`).
+fn spawn_token_refresh(provider: Arc<KugouProvider>, tx: Sender<ProviderEvent>, paths: AppPaths) {
+    if !provider.auth_needs_refresh() {
+        return;
+    }
+    std::thread::spawn(move || match provider.ensure_fresh() {
+        Ok(Some(auth)) => {
+            if let Err(err) = AccountFile::save(&paths, &auth) {
+                tracing::warn!("cannot save the refreshed token: {err}");
+            }
+            let _ = tx.send(ProviderEvent::AuthRefreshed(Box::new(auth)));
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!("token refresh failed; keeping the stored session: {err}");
+            let _ = tx.send(ProviderEvent::AuthRefreshFailed(err.to_string()));
+        }
+    });
+}
+
 fn remote_lyrics(lyric: &mm_core::RemoteLyric) -> Option<Lyrics> {
     if let Some(krc) = &lyric.krc {
         let parsed = mm_lyrics::parse_krc(krc);
@@ -1499,6 +1853,9 @@ fn parse_repeat(value: &str) -> RepeatMode {
     match value.trim().to_ascii_lowercase().as_str() {
         "all" | "列表循环" => RepeatMode::All,
         "one" | "单曲循环" => RepeatMode::One,
+        // `RepeatMode::Shuffle` is the fourth step of the repeat cycle and is
+        // what `playback.repeat = "shuffle"` in config.toml means.
+        "shuffle" | "random" | "rnd" | "随机播放" => RepeatMode::Shuffle,
         _ => RepeatMode::Off,
     }
 }
@@ -1572,4 +1929,196 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
     let result = app.run(terminal);
     guard.restore();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm_core::{LibrarySettings, SessionState};
+    use mm_ui::{DialogState, Screen};
+
+    /// Focus the confirming (last) button, which is what a mouse click on
+    /// 「确定」 does before it emits `Action::Confirm`.
+    fn focus_confirm(state: &mut AppState) {
+        if let Some(dialog) = state.dialog.as_mut() {
+            dialog.focus = dialog.button_count().saturating_sub(1);
+        }
+    }
+
+    #[test]
+    fn repeat_setting_covers_shuffle() {
+        assert_eq!(parse_repeat("shuffle"), RepeatMode::Shuffle);
+        assert_eq!(parse_repeat("随机播放"), RepeatMode::Shuffle);
+        assert_eq!(parse_repeat("one"), RepeatMode::One);
+        assert_eq!(parse_repeat("all"), RepeatMode::All);
+        assert_eq!(parse_repeat("nonsense"), RepeatMode::Off);
+        // The four-step cycle the `repeat` key walks must include it.
+        assert_eq!(RepeatMode::One.next(), RepeatMode::Shuffle);
+        assert_eq!(RepeatMode::Shuffle.next(), RepeatMode::Off);
+    }
+
+    #[test]
+    fn dialog_confirm_runs_exactly_once() {
+        let mut state = AppState::default();
+        state.open_dialog(DialogState::quit());
+        focus_confirm(&mut state);
+        let actions = state.confirm_dialog();
+        assert!(
+            matches!(actions.as_slice(), [Action::Quit]),
+            "quit dialog must become Action::Quit: {actions:?}"
+        );
+        assert!(state.dialog.is_none(), "accepting consumes the dialog");
+
+        // Second confirmation (keyboard Enter after a mouse click, or the
+        // reverse) finds nothing to run, so the side effect cannot happen twice.
+        let again = state.confirm_dialog();
+        assert!(
+            matches!(again.as_slice(), [Action::None]),
+            "a consumed dialog must not run again: {again:?}"
+        );
+    }
+
+    #[test]
+    fn dialog_cancel_closes_without_running() {
+        let mut state = AppState::default();
+        state.open_dialog(DialogState::clear_queue());
+        // Mouse 「取消」: `cancel_dialog` only closes.
+        if state.has_dialog() {
+            state.close_dialog();
+        }
+        assert!(!state.has_dialog());
+        let actions = state.confirm_dialog();
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert!(!state.should_quit);
+    }
+
+    #[test]
+    fn dialog_confirm_reaches_the_library_actions() {
+        let mut state = AppState::default();
+        state.open_dialog(DialogState::delete_playlist(7, "夜跑"));
+        focus_confirm(&mut state);
+        let actions = state.confirm_dialog();
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Library(LibraryAction::DeletePlaylist(7))]
+            ),
+            "delete-playlist dialog: {actions:?}"
+        );
+
+        state.open_dialog(DialogState::rescan());
+        focus_confirm(&mut state);
+        assert!(matches!(
+            state.confirm_dialog().as_slice(),
+            [Action::Rescan]
+        ));
+
+        // A text dialog must hand the typed path/name back to the app.
+        state.open_dialog(DialogState::create_playlist());
+        if let Some(dialog) = state.dialog.as_mut()
+            && let Some(input) = dialog.input.as_mut()
+        {
+            input.buffer = "通勤".to_string();
+        }
+        let actions = state.confirm_dialog();
+        match actions.as_slice() {
+            [Action::Library(LibraryAction::CreatePlaylist(name))] => {
+                assert_eq!(name, "通勤")
+            }
+            other => panic!("create-playlist dialog: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_start_honours_no_restore() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::at(dir.path());
+        paths.ensure().expect("paths");
+        let saved = SessionState {
+            queue: vec![11, 12, 13],
+            index: 2,
+            position_ms: 9_500,
+            screen: Some("eq".to_string()),
+            volume: Some(0.4),
+        };
+        session::save(&paths, &saved).expect("save session");
+
+        let restored = session_for_start(&paths, &Cli::default());
+        assert_eq!(restored.queue, vec![11, 12, 13]);
+        assert_eq!(restored.position_ms, 9_500);
+
+        // `--no-restore` must ignore the file, not load it and hide it.
+        let cli = Cli {
+            no_restore: true,
+            ..Cli::default()
+        };
+        let ignored = session_for_start(&paths, &cli);
+        assert!(ignored.queue.is_empty());
+        assert_eq!(ignored.position_ms, 0);
+        assert_eq!(ignored.screen, None);
+    }
+
+    #[test]
+    fn restore_plan_follows_the_config_flags() {
+        let session = SessionState {
+            queue: vec![4, 5],
+            index: 1,
+            position_ms: 4_200,
+            screen: Some("queue".to_string()),
+            volume: Some(0.5),
+        };
+        let mut config = Config::default();
+        config.playback.resume_on_start = true;
+        config.playback.remember_position = true;
+        config.ui.restore_screen = true;
+
+        let plan = restore_plan(&session, &config);
+        assert_eq!(plan.queue, vec![4, 5]);
+        assert_eq!(plan.index, 1);
+        assert_eq!(plan.position_ms, 4_200);
+        assert_eq!(plan.volume, Some(0.5));
+        assert_eq!(plan.screen, Some(Screen::Queue));
+
+        config.playback.remember_position = false;
+        assert_eq!(restore_plan(&session, &config).position_ms, 0);
+
+        config.ui.restore_screen = false;
+        assert_eq!(restore_plan(&session, &config).screen, None);
+
+        config.playback.resume_on_start = false;
+        let plan = restore_plan(&session, &config);
+        assert!(plan.queue.is_empty(), "no queue without resumeOnStart");
+        assert_eq!(plan.index, 0);
+        assert_eq!(plan.position_ms, 0);
+        assert_eq!(plan.volume, None);
+    }
+
+    #[test]
+    fn local_search_routes_the_query_to_the_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::at(dir.path());
+        paths.ensure().expect("paths");
+        let (library, _events) =
+            LibraryWorker::spawn(&paths, LibrarySettings::default()).expect("library worker");
+
+        let mut track = Track::local("C:/Music/叶惠美/晴天.flac");
+        track.title = "晴天".to_string();
+        track.artist = "周杰伦".to_string();
+        track.album = "叶惠美".to_string();
+        track.duration_ms = 269_000;
+        library.upsert(track).expect("insert track");
+
+        // The query has to reach the database (CJK bigrams), not an in-memory
+        // substring filter: `杰伦` is not a substring of the title.
+        let hits = local_search(&library, "杰伦", 50, mm_core::SortKey::Title).expect("search");
+        assert!(
+            hits.iter().any(|track| track.artist.contains("周杰伦")),
+            "expected 周杰伦 in {hits:?}"
+        );
+
+        // Clearing the box lists the library, it never clears it.
+        let all = local_search(&library, "   ", 50, mm_core::SortKey::Title).expect("list");
+        assert_eq!(all.len(), 1);
+        library.shutdown();
+    }
 }

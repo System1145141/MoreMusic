@@ -11,7 +11,7 @@ mod term;
 
 use std::process::ExitCode;
 
-use mm_core::{AppPaths, Config, WORKSPACE_CRATES};
+use mm_core::{AppPaths, Config};
 
 fn main() -> ExitCode {
     match run() {
@@ -288,7 +288,17 @@ fn play_online(
     );
 
     let eq = session::load_eq(&paths.eq_file()).unwrap_or_default();
-    let (player, events) = mm_audio::spawn(paths.clone(), config.audio.clone(), eq);
+    // Same master chain the TUI runs, so the probe exercises the EQ, dynamics,
+    // limiter and dither instead of a passthrough. The chain is built at the
+    // configured (or nominal 48 kHz) rate; the callback still hands it the real
+    // device rate for every buffer.
+    let chain_rate = config.audio.sample_rate.unwrap_or(48_000);
+    let (player, events) = mm_audio::spawn_with_chain(
+        paths.clone(),
+        config.audio.clone(),
+        eq,
+        Box::new(crate::app::DspAdapter::new(chain_rate)),
+    );
     let mut track = Track::local(file);
     track.title = remote.title.clone();
     track.artist = remote.artist.clone();
@@ -411,6 +421,9 @@ fn capture_only(paths: &AppPaths, config: &Config, cli: &cli::Cli) -> anyhow::Re
                 profile.map(|p| p.fft_size).unwrap_or(0),
                 paths.eq_file().display()
             );
+            if let Some(file) = &cli.capture_file {
+                write_spectrum(file, profile)?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         None => {
@@ -425,10 +438,59 @@ fn selftest(paths: &AppPaths, config: &Config, cli: &cli::Cli) -> anyhow::Result
     println!("config dir: {}", paths.root().display());
     println!("database:   {}", paths.db_file().display());
     println!("theme:      {}", config.ui.theme);
-    println!("crates:     {}", WORKSPACE_CRATES.join(", "));
+    println!("crates:     {}", linked_crates().join(", "));
     println!("eq presets: {}", mm_core::BUILTIN_PRESETS.len());
     println!("eq bands:   {}", mm_core::EQ_BAND_COUNT);
     println!("effects:    {}", mm_core::EFFECT_DEFS.len());
     println!("inputs:     {}", cli.paths.len());
     Ok(ExitCode::SUCCESS)
+}
+
+/// Every workspace crate linked into this binary.
+///
+/// `mm_core::WORKSPACE_CRATES` names the crates mm-app calls directly;
+/// `mm-secret` reaches the binary through `mm-core` (it owns the DPAPI /
+/// AES-GCM helpers behind `AccountFile`), so `--selftest` has to count it too.
+fn linked_crates() -> Vec<&'static str> {
+    let mut crates = mm_core::WORKSPACE_CRATES.to_vec();
+    if !crates.contains(&"mm-secret") {
+        crates.push("mm-secret");
+    }
+    crates
+}
+
+/// Write the captured reference profile as JSON (`--capture FILE`).
+fn write_spectrum(
+    file: &std::path::Path,
+    profile: Option<&mm_core::eq::ReferenceProfile>,
+) -> anyhow::Result<()> {
+    let profile = profile.ok_or_else(|| anyhow::anyhow!("没有可写出的参考频谱"))?;
+    let bins = &profile.frequency_data;
+    let payload = serde_json::json!({
+        "sampleRate": profile.sample_rate,
+        "fftSize": profile.fft_size,
+        "frameCount": profile.frame_count,
+        "bins": bins,
+    });
+    let text = serde_json::to_vec_pretty(&payload)?;
+    mm_core::config::write_atomic(file, &text)?;
+    println!("wrote {} bins to {}", bins.len(), file.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selftest_names_every_linked_crate() {
+        let crates = linked_crates();
+        assert_eq!(
+            crates.len(),
+            9,
+            "expected nine workspace crates: {crates:?}"
+        );
+        assert!(crates.contains(&"mm-secret"));
+        assert!(crates.contains(&"mm-app"));
+    }
 }
