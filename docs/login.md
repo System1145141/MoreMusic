@@ -26,8 +26,9 @@ MoreMusic 使用酷狗「概念版」（lite）接口登录，与 EchoMusic 的�
 - `guid`：随机 UUID 形状的十六进制串，每个安装一份；
 - `mid`：`guid` 的 MD5 十进制值（与参考客户端 `calculateMid` 一致），
   默认 guid 对应 `308741372901437977228425563242293240765`；
-- `dfid`、`dev`、`mac`、`webgl`：请求头与签名需要的辅助字段，mac 取首个非虚拟网卡，
-  可用环境变量 `MOREMUSIC_MAC` / `MOREMUSIC_DEV` 覆盖。
+- `dfid`、`dev`、`mac`、`webgl`：请求头与签名需要的辅助字段。`mac` 目前是常量占位
+  `02:00:00:00:00:00`（没有读取真实网卡），可用环境变量 `MOREMUSIC_MAC` / `MOREMUSIC_DEV`
+  覆盖。
 
 设备身份参与每一次签名，因此登录后不要随意删除 `device.json`；删除会生成新设备，
 旧 token 仍可使用，但风控记录会变化。
@@ -37,10 +38,12 @@ MoreMusic 使用酷狗「概念版」（lite）接口登录，与 EchoMusic 的�
 登录成功后写入 `account.json`：
 
 ```json
-{ "version": 1, "enc": "dpapi-current-user", "data": "<base64>" }
+{ "version": 1, "enc": "dpapi-current-user", "data": "<hex>" }
 ```
 
-- `data` 是 `AuthMaterial` 的 JSON：平台、userid、token、t1、vip_type、vip_token、
+- `data` 是**十六进制**字符串（不是 base64）。DPAPI 分支里它是密文；只有
+  `enc: "plain"` 时才是 `AuthMaterial` 的裸 JSON 字节；
+- 明文内容是 `AuthMaterial` 的 JSON：平台、userid、token、t1、vip_type、vip_token、
   昵称、头像、设备身份与保存时间；
 - Windows 上使用 DPAPI（当前用户）加密，只有同一 Windows 账户能解开；系统不支持时
   退回明文并在日志中告警（`enc: "plain"`）；
@@ -64,8 +67,10 @@ MoreMusic 使用酷狗「概念版」（lite）接口登录，与 EchoMusic 的�
 ## 手机号登录
 
 `send_code(mobile)` 请求短信；`login_code(mobile, code, userid)` 提交 6 位验证码。
-手机号必须为 11 位大陆号码（`is_mobile`），验证码只接受 6 位数字。短信接口带加密的
-`secu_params`，与扫码共用同一套 lite 签名。
+手机号必须为 11 位大陆号码（`is_mobile`）；**provider 只接受严格的 6 位数字**
+（`is_sms_code`），界面输入框放宽到 4–6 位（提示「请输入 4-6 位验证码」），不足 6 位
+的验证码会在提交时被 provider 拒绝。短信接口带加密的 `secu_params`，与扫码共用同一套
+lite 签名。
 
 ## 与播放器的集成
 

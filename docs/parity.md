@@ -26,7 +26,7 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Effects relay quirk (any non-default engages the segment) | done | `effects::defaults_are_inactive_and_engage_as_a_relay` |
 | 35 built-in presets | done | `plugin_parity::every_plugin_preset_is_present_with_identical_gains` |
 | Custom presets (save/apply/rename/delete, duplicate-name error) | done | `presets_store` tests + EQ panel F2–F5 |
-| Share code `MEQ:2.0:<lzbase64>`, 10 optional groups | done | `sharecode` 12 tests, all six Chinese error strings |
+| Share code `MEQ:2.0:<lzbase64>`, 10 optional groups | done | `sharecode` 12 tests, all seven Chinese error strings |
 | Spectrum 64 log bars + 31-point gain curve | done | `meter` tests, `widgets/spectrum.rs`, `curve_points` |
 | Reference profile capture (250 frames) / match (30 frames ±2 bins) | done | `PlayerCommand::{CaptureReference,MatchReference}`, `EqSettings::reference_profile` |
 | Plugin disable / EQ bypass | done | `plugin_disabled`, `chain::plugin_disabled_bypasses_the_effects_relay` |
@@ -41,7 +41,11 @@ Every row is traceable to a constant table or a test. Full constant provenance l
    prose spec's "64" was wrong.
 4. **Stereo panner**: unity gain at centre (WebAudio), not the mono pan formula in the doc.
 5. **Dither**: a single TPDF generator; the plugin double-scales because it builds two.
-6. **Q mapping**: linear in Q (the plugin passes Q through), no bilinear warping.
+6. **Q mapping**: linear in Q for the 31 peaking bands (the plugin passes Q through), no
+   bilinear warping. Only the low-pass/high-pass nodes (DC filter, surround HP, sub-harmonic LP,
+   crossfeed LP, multiband crossover) follow WebAudio's dB rule, `Q_linear = 10^(Q_db/20)`;
+   shelves ignore Q. That is what `mm-dsp` implements (`Biquad::set_params` vs
+   `Biquad::set_params_webaudio`).
 
 ## 2. EchoMusic
 
@@ -51,10 +55,10 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | --- | --- |
 | Play/pause/seek/next/prev, volume, mute | done — `PlayerCommand` + `mm-audio` queue |
 | Speed 0.1–5.0x | done — `Resampler` pitch-following speed |
-| Repeat off/all/one, shuffle | done — `RepeatMode`, seeded Fisher–Yates |
+| Repeat off/all/one/shuffle | done — `RepeatMode`, seeded Fisher–Yates |
 | Gapless + crossfade | done — preload next decoder, equal-power crossfade |
 | Fade on pause/resume | partial — short fade only on pause/stop (no per-mode fade settings) |
-| ReplayGain-style normalisation | done — `SetNormalization` + `normalization_gain` |
+| ReplayGain-style normalisation | done — `SetNormalization` + `normalization_gain`, plus `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` tags |
 | Output device selection | done — cpal enumeration, `--list-devices`, settings row |
 | Exclusive/WASAPI mode | partial — cpal 0.18 exposes no exclusive flag; setting is accepted and warns |
 | Sleep timer, stop after queue | done — `SetSleepTimer`, `stop_after_queue`, `sleep_stop_after_current` |
@@ -69,7 +73,7 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Favorites, play history (cap 1000), ratings | done — `favorites`, `history`, `set_rating`, tabs 收藏/历史 |
 | Album/artist grouping | done — library tabs and online detail views |
 | Cover art cache, embedded lyrics | done — JPEG q85 cache keyed by album+artist, `index_embedded_lyrics` |
-| Scan with progress, incremental rescan, folder watch | done — `--scan`, scan screen, `notify` watcher |
+| Scan with progress, incremental rescan, folder watch | done — `--scan`, rescan dialog, progress in the status bar, `notify` watcher (the `Scan` screen variant is unused) |
 | Backup/restore settings + database | done — `--export-eq`/`--import-eq`, `LibraryAction::{ExportBackup,ImportBackup}` |
 | Tag editing | out of scope — `write_tags` is stored but no editor UI |
 
@@ -101,8 +105,9 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 ## 3. Verification gates
 
 `scripts/check.sh` runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
-and `cargo test --workspace` (433 tests, including 5 plugin-parity tests, 101 DSP tests,
-121 UI tests and 8 mouse hit-testing tests).
+and `cargo test --workspace` (446 tests, including 5 plugin-parity tests, 102 DSP tests,
+140 UI tests and 12 mouse hit-testing tests; the total is re-measured after the
+feature-completion pass).
 
 ## Online playback: quality tiers and trial clip
 

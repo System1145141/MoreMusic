@@ -1,6 +1,6 @@
 # MoreMusic crate contracts
 
-Frozen interfaces between the eight workspace crates. Everything below is
+Frozen interfaces between the nine workspace crates. Everything below is
 authoritative: if a change is needed, the lead edits this file first, then the
 crate, then everyone rebases.
 
@@ -136,5 +136,5 @@ holds the extracted plugin constants used by the golden tests.
 - **M1** three codecs × 1 h playback without xrun; seek < 30 ms; speed 0.1–5×; gapless + crossfade.
 - **M2** DSP golden tests (per-band, per-effect, limiter/true-peak/dither, linear phase, dynamic EQ, share code), CPU < 15 % of one core at 48 kHz.
 - **M3** 5 000-file scan < 3 min, playlists/history/favorites/search, LRC + KRC word lyrics, backup/restore.
-- **M4** Kugou search/stream/lyric/album/playlist/rank, 12 signing unit tests.
+- **M4** Kugou search/stream/lyric/album/playlist/rank, 29 signing unit tests.
 - **M5** SMTC, named-pipe single instance, release build, docs, screenshot-driven TUI smoke test.

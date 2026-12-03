@@ -5,7 +5,7 @@ manifest v2.1.1 · `plugin_id: moekoe-equalizer` · `minversion 1.6.0` · 作者
 目标：按此文档可在原生 Rust 音频引擎 + TUI 中复刻同等功能与听感。**所有公式为源码原文数值**，`v` = 滑杆 0..100。
 
 ## 0. 一句话总览
-31 段 ISO 三分之一倍频程 peaking biquad（±6 dB）串在宿主 `<audio>` 的 `MediaElementSource` 之后；EQ 后接一个**固定并行总线式**效果段（22 个效果各自挂载、默认干路直通），再经 loudnessMax → limiter → 真峰值软削波 → 声像 → dither 输出；另有"不插入图"的线性相位模式用 4096 点 FIR Convolver 取代 31 个 biquad。
+31 段 ISO 三分之一倍频程 peaking biquad（±6 dB）串在宿主 `<audio>` 的 `MediaElementSource` 之后；EQ 后接一个**固定并行总线式**效果段（23 个效果滑杆：21 个可听效果 + outputGain/stereoBalance，默认干路直通），再经 loudnessMax → limiter → 真峰值软削波 → 声像 → dither 输出；另有"不插入图"的线性相位模式用 4096 点 FIR Convolver 取代 31 个 biquad。
 
 ## 1. 进程与世界模型
 两个 content_script 形成双世界：
@@ -176,7 +176,7 @@ performIFFT(realCopy, imagCopy);                    // 自带 1/n 归一化
 时域化（`AudioBuffer(2, 4096, sampleRate)`，两声道完全相同的实数对称核）：
 
 ```js
-taperLen = min(64, floor(4096*0.01)) = 64;
+taperLen = min(64, floor(4096*0.01)) = 40;
 for (i = 0; i < 4096; i++) {
   srcIdx = (i + 2048) % 4096;                        // 圆周移位把核中心搬到 2048
   val = realCopy[srcIdx];
@@ -207,7 +207,7 @@ eqInputNode → eqBypassGain → eqOutputNode           // 保留，但 eqBypass
 - 更新：`updateLinearPhase()` 用 rAF 合并（`_doLinearPhaseUpdate`），每次重算核 + 补偿，一次拖动只重建一次 impulse。
 - 代价：2×4096 taps 卷积，Chrome 用分块 FFT 卷积；4096 点、约 85 ms 长度，CPU 明显高于 31 biquad，且**每个声道双份**。M/S 被禁用即因卷积会破坏 `L=M+S` 的相位关系。
 
-## 6. 22 个效果（代码实际 23 个键，含 outputGain / stereoBalance）
+## 6. 23 个效果（21 个可听效果 + outputGain / stereoBalance）
 `AUDIO_EFFECTS_DEFAULT` 全 0，唯 `outputGain: 50`、`stereoBalance: 50`。`EFFECTS_CATEGORIES` 分 4 组：basic（bassBoost, dynamicBass, warmth, vocalEnhance, presence, clarity, trebleBoost）、spatial（dynamicEnhance, ambiance, surround, reverb, stereoWidener, crossfeed）、professional（harmonicExciter, tubeSaturation, subHarmonic, tapeEmulation, deEsser, multibandComp）、master（loudnessMaximizer, loudnessCompensation, outputGain, stereoBalance）。
 
 ### 6.1 总表
@@ -342,7 +342,7 @@ disabled: curve = null; oversample = 'none'; ratio = 1; threshold = 0; ceilingGa
 ## 9. 参考曲线（referenceProfile）
 - 捕获 `captureReferenceProfile()`：连续 **250 帧** `requestAnimationFrame` 读取 `analyserOutput.getFloatFrequencyData()`，跳过 `!isFinite` 与 `-Infinity`，逐 bin 平均 → `{sampleRate, fftSize, frequencyData:Array, timestamp, frameCount}`；无有效帧则回 `error:'no_valid_audio'`。
 - 匹配 `matchReferenceProfile()`：取 **30 帧**平均（`sampleRate`/`fftSize` 必须与参考一致，否则 `error:'sample_rate_mismatch'`），逐段在 `centerBin ± 2` 平均，`diff = ref − cur`，`gain = clamp(diff*0.5, ±6)`，写入 `setEQGains`。
-- 存储：随 settings 存 `referenceProfile`（24 键之一，默认 `null`）。清除即置 null。
+- 存储：随 settings 存 `referenceProfile`（21 键之一，默认 `null`）。清除即置 null。
 
 ## 10. 死代码 / 未实现（重建时不要"补全"成现有行为）
 
@@ -357,7 +357,7 @@ disabled: curve = null; oversample = 'none'; ratio = 1; threshold = 0; ceilingGa
 | `LIMITER_DEFAULT` 兜底常量 | inject/background | 与 constants.js 不一致（见 8.1） |
 
 ## 11. 设置状态模型
-`DEFAULT_SETTINGS`（24 键，注意有 3 个 `null` 槽位需在应用前展开）：
+`DEFAULT_SETTINGS`（21 键，注意有 6 个 `null` 槽位需在应用前展开：effects / dynamicEQ / referenceProfile / dcFilter / dither / truePeakLimiter）：
 ```js
 { enabled:true, gains:Array(31).fill(0), qValues:Array(31).fill(1.4), preset:'flat',
   pluginDisabled:false, effects:null, effectsEnabled:true, channelMode:'stereo',
@@ -465,7 +465,7 @@ analyser 配置：输入/输出 `fftSize 2048`、`smoothingTimeConstant 0.8`、`
 
 ## 15. Rust 重建映射与坑位
 **DSP 映射**：① 31 biquad 直接照抄 WebAudio 的 RBJ 变体（`peaking` 的 Q 是线性 Q；`lowshelf/highshelf` 的 Q 被规范忽略，本插件也没用 shelf 做 EQ）；系数每块（128 样本）重算一次即可对齐感知。② 线性相位：预计算 4096-tap 实数对称核（同上式），用 512 点分块 FFT 卷积 + 2048 样本延迟线；两声道各一份核。③ Convolver（reverb）：2048-tap 内直接卷积或统一做分块卷积，2 s IR 只在启动时生成一次。④ `waveshaper`：4x 过采样建议 polyphase 半带插值（Chrome 的核不可考，听感差异主要在混叠）。⑤ `DynamicsCompressor`：按 WebAudio 规范实现——dB 域增益计算机 + 软拐点 `knee` 三次插值 + 攻击/释放在**线性增益**上的一阶平滑，`ratio` 上限 20。⑥ `StereoPanner`：等功率。⑦ `setTargetAtTime`：`y[n] = target + (y[n-1]-target)*exp(-1/(τ*fs))`，动态 EQ 的 τ=0.03 s 必须一致。
-**状态映射**：settings JSON 可直接沿用（24 键 + 5 个默认对象），TUI 用同一份 schema 序列化即可与浏览器插件互通；分享码需要移植 lz-string 的 `compressToBase64/decompressFromBase64`（自有 LZ 变体 + Base64 字母表，**不要**换成 deflate，否则与现有分享码不互通）。
+**状态映射**：settings JSON 可直接沿用（21 键 + 5 个默认对象），TUI 用同一份 schema 序列化即可与浏览器插件互通；分享码需要移植 lz-string 的 `compressToBase64/decompressFromBase64`（自有 LZ 变体 + Base64 字母表，**不要**换成 deflate，否则与现有分享码不互通）。
 **坑位（按踩坑概率排序）**：
 1. `effectsMixGain` 是求和总线，不是干湿比；把效果当"wet/dry 混合"实现会得到完全不同（更小）的听感。
 2. 效果段是继电器：任一效果非默认 → 整段（含 outputGain / balance / loudnessComp / deEsser / reverb）一起接入；全默认 → 全部绕过。
