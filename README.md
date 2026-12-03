@@ -34,9 +34,14 @@ presets, the share-code format and the plugin's quirks.
 
 ## Install
 
+<!-- Once this repository has a GitHub remote, replace OWNER/REPO and uncomment:
+
 ![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)
 
-CI runs `fmt` / `clippy` / `test` on Windows and Linux; pushing a `v*` tag publishes prebuilt binaries.
+-->
+
+CI runs `fmt` / `clippy` / `test` on Windows and Linux (see `.github/workflows/ci.yml`);
+pushing a `v*` tag publishes prebuilt binaries (see `.github/workflows/release.yml`).
 
 ```powershell
 cargo build --release -p mm-app
