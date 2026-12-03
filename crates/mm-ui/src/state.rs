@@ -2403,6 +2403,13 @@ pub fn build_section(
                 "从标签读取歌词",
             );
             push(
+                SettingsKey::PruneMissing,
+                "扫描后清理缺失曲目",
+                SettingKind::Toggle,
+                on_off(config.library.prune_missing),
+                "文件被删除后，下次扫描把它从资料库移除",
+            );
+            push(
                 SettingsKey::Key("action.rescan".to_string()),
                 "立即扫描",
                 SettingKind::Action,

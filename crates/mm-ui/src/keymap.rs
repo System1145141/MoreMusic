@@ -369,7 +369,7 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
         Screen::Lyrics => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 't')),
         Screen::Player => arrows || matches!(ch, Some('c')),
         Screen::Home => enter || arrows || esc || tab || digit,
-        Screen::Help | Screen::Scan => esc || enter,
+        Screen::Help | Screen::Scan => esc || enter || matches!(key.code, KeyCode::Char('?' | 'q')),
     }
 }
 
@@ -437,7 +437,10 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
         Screen::Account => account_key(state, key),
         Screen::Settings => settings_key(state, key),
         Screen::Help | Screen::Scan => {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?')
+            ) {
                 state.back();
             }
             vec![Action::None]
@@ -512,7 +515,9 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
             vec![Action::None]
         }
         "help" => {
-            state.toggle_help();
+            // `0` and `?` both open the Help screen (README). The compact
+            // overlay stays available to `mm-app` through `Action::ToggleHelp`.
+            state.navigate(Screen::Help);
             vec![Action::None]
         }
         "quit" => {
@@ -741,6 +746,13 @@ fn settings_action(state: &mut AppState, edit: SettingsEdit) -> Action {
                 state.lyrics.offset_ms = offset;
                 state.config.lyrics.offset_ms = offset;
             }
+            Action::Settings(edit)
+        }
+        // The scan-time prune switch mirrors the config the scanner reads.
+        SettingsEdit::Set(SettingsKey::PruneMissing, value) => {
+            let on = value.trim() == "true";
+            state.config.library.prune_missing = on;
+            rebuild_settings(state);
             Action::Settings(edit)
         }
         _ => Action::Settings(edit),
@@ -1841,7 +1853,13 @@ pub fn handle_global_navigation(state: &mut AppState, key: KeyEvent) -> Vec<Acti
     match key.code {
         KeyCode::Char(c @ '1'..='9') if c <= '9' => screen_switch_key(state, c as u8 - b'0'),
         KeyCode::Char('0') => {
-            state.navigate(Screen::Help);
+            // `0` opens the Help screen, and closes it again when it is already
+            // the active screen (`?` does the same through the key binding).
+            if state.screen == Screen::Help {
+                state.back();
+            } else {
+                state.navigate(Screen::Help);
+            }
             vec![Action::None]
         }
         KeyCode::Tab => {
@@ -2370,6 +2388,42 @@ mod tests {
     }
 
     #[test]
+    fn question_mark_and_zero_both_open_and_close_help() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Library);
+        let actions = handle_key(&mut state, key(KeyCode::Char('?')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert_eq!(state.screen, Screen::Help, "? should open the Help screen");
+        handle_key(&mut state, key(KeyCode::Char('?')), &keymap);
+        assert_eq!(state.screen, Screen::Library, "? again should go back");
+        assert!(!state.help_visible);
+
+        handle_key(&mut state, key(KeyCode::Char('0')), &keymap);
+        assert_eq!(state.screen, Screen::Help);
+        handle_key(&mut state, key(KeyCode::Char('0')), &keymap);
+        assert_eq!(state.screen, Screen::Library, "0 again should go back");
+    }
+
+    #[test]
+    fn digits_still_switch_screens_and_zero_is_not_one_of_them() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        for (digit, screen) in [
+            ('1', Screen::Home),
+            ('5', Screen::Player),
+            ('9', Screen::Settings),
+        ] {
+            state.navigate(Screen::Player);
+            handle_key(&mut state, key(KeyCode::Char(digit)), &keymap);
+            assert_eq!(state.screen, screen, "digit {digit}");
+            assert_ne!(state.screen, Screen::Help);
+        }
+        handle_key(&mut state, key(KeyCode::Char('0')), &keymap);
+        assert_eq!(state.screen, Screen::Help, "0 maps to Help, not a screen");
+    }
+
+    #[test]
     fn library_d_asks_before_removing_a_track_from_a_playlist() {
         let keymap = Keymap::default();
         let mut state = state();
@@ -2578,6 +2632,53 @@ mod tests {
         assert_eq!(state.config.ui.cover_mode, "sixel");
         state.apply_cover_mode("auto");
         assert_eq!(state.cover_mode, "auto");
+    }
+
+    #[test]
+    fn prune_missing_row_toggles_the_config_it_scans_with() {
+        let keymap = Keymap::default();
+        let mut config = mm_core::Config::default();
+        config.library.prune_missing = true;
+        let mut state = AppState::with_config(None, &config);
+        state.screen = Screen::Settings;
+        state.settings.section = crate::state::SettingsSection::Library;
+        state
+            .settings
+            .rebuild(&state.config.clone(), &state.config.keys);
+
+        let index = state
+            .settings
+            .items
+            .iter()
+            .position(|item| item.key == SettingsKey::PruneMissing)
+            .expect("prune-missing row");
+        let item = &state.settings.items[index];
+        assert_eq!(item.label, "扫描后清理缺失曲目");
+        assert_eq!(item.value, "开启");
+        state.settings.row = index;
+
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Settings(SettingsEdit::Set(SettingsKey::PruneMissing, value))]
+                    if value == "false"
+            ),
+            "enter should flip the switch: {actions:?}"
+        );
+        assert!(!state.config.library.prune_missing);
+        assert_eq!(state.settings.items[index].value, "关闭");
+
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Settings(SettingsEdit::Set(
+                SettingsKey::PruneMissing,
+                _
+            ))]
+        ));
+        assert!(state.config.library.prune_missing);
+        assert_eq!(state.settings.items[index].value, "开启");
     }
 
     #[test]

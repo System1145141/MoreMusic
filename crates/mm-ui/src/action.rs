@@ -174,6 +174,8 @@ pub enum SettingsKey {
     IgnoreHidden,
     MinDurationSecs,
     IndexEmbeddedLyrics,
+    /// Drop database rows whose file no longer exists after a scan.
+    PruneMissing,
     Theme,
     TickMs,
     Spectrum,
@@ -227,6 +229,7 @@ impl SettingsKey {
             SettingsKey::IgnoreHidden => "library.ignoreHidden",
             SettingsKey::MinDurationSecs => "library.minDurationSecs",
             SettingsKey::IndexEmbeddedLyrics => "library.indexEmbeddedLyrics",
+            SettingsKey::PruneMissing => "library.pruneMissing",
             SettingsKey::Theme => "ui.theme",
             SettingsKey::TickMs => "ui.tickMs",
             SettingsKey::Spectrum => "ui.spectrum",

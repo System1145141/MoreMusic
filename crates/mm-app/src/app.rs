@@ -1126,6 +1126,8 @@ impl App {
             SettingsKey::IndexEmbeddedLyrics => {
                 self.config.library.index_embedded_lyrics = truthy(value)
             }
+            // Read by the scanner on the next run (`LibrarySettings::prune_missing`).
+            SettingsKey::PruneMissing => self.config.library.prune_missing = truthy(value),
             SettingsKey::Theme => {
                 self.state.set_theme(value);
                 self.config.ui.theme = value.to_string();
