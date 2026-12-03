@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use crossterm::event::{self, Event, KeyEventKind};
 use mm_audio::PlayerHandle;
-use mm_audio::dsp::{AudioChain, Meters};
+use mm_audio::dsp::{AudioChain, Meters, ReferenceSpectrum};
 use mm_core::MusicProvider as _;
 use mm_core::{
     AccountFile, AlbumDetail, AppPaths, AudioQuality, AuthMaterial, Config, DeviceIdentity,
@@ -81,6 +81,16 @@ impl AudioChain for DspAdapter {
             pre: inner.pre,
             post: inner.post,
         }
+    }
+
+    /// Post-EQ analyser spectrum for reference capture/matching (spec §9).
+    fn reference_spectrum(&self) -> Option<ReferenceSpectrum> {
+        Some(ReferenceSpectrum {
+            sample_rate: self.chain.sample_rate(),
+            fft_size: self.chain.spectrum_fft_size() as u32,
+            bins_db: self.chain.output_spectrum_db().to_vec(),
+            sequence: self.chain.spectrum_sequence(),
+        })
     }
 
     fn reset(&mut self) {
@@ -893,6 +903,10 @@ impl App {
             SettingsKey::DitherOutput => self.config.audio.dither_output = truthy(value),
             SettingsKey::NormalizationGain => {
                 self.config.audio.normalization_gain = value.trim().parse().ok();
+                // Live: the player multiplies it with the track's ReplayGain gain
+                // in the callback, so no stream rebuild is needed.
+                self.player
+                    .set_normalization(self.config.audio.normalization_gain);
             }
             SettingsKey::Speed => {
                 let speed = num_f32(value, self.config.playback.speed).clamp(0.1, 5.0);

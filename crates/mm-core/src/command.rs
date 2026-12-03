@@ -76,6 +76,8 @@ pub enum PlayerCommand {
     CaptureReference,
     /// Match the current EQ against the stored reference profile.
     MatchReference,
+    /// Forget the stored reference profile (`清除参考` in the plugin's advanced tab).
+    ClearReference,
     /// Select the audio output device by name.
     SetDevice(Option<String>),
     /// Seek within the current stream, loading a new source file if needed.

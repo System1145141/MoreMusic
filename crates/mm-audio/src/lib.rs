@@ -50,6 +50,7 @@ pub mod device;
 pub mod dsp;
 pub mod player;
 pub mod queue;
+pub mod reference;
 pub mod resample;
 
 /// Crate identity, useful in `--selftest` output.
@@ -63,7 +64,8 @@ pub use device::{
     DeviceInfo, OpenOutcome, OutputConfig, OutputStream, default_device_name, find_output_device,
     list_output_devices, open_output_stream,
 };
-pub use dsp::{AudioChain, Meters, PassthroughChain, SPECTRUM_BINS};
+pub use dsp::{AudioChain, Meters, PassthroughChain, ReferenceSpectrum, SPECTRUM_BINS};
 pub use player::{PlayerHandle, crossfade_gains, frames_to_ms, spawn, spawn_with_chain};
 pub use queue::{DEFAULT_SEED, Queue, shuffle_order};
+pub use reference::{CAPTURE_FRAMES, MATCH_FRAMES, MatchError, SpectrumAverage, matched_gains};
 pub use resample::{MAX_SPEED, MIN_SPEED, Resampler};

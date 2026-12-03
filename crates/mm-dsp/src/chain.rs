@@ -59,6 +59,7 @@ pub struct Chain {
     pre_acc: Vec<f32>,
     post_acc: Vec<f32>,
     meter_fill: usize,
+    spectrum_seq: u64,
 }
 
 impl Chain {
@@ -94,6 +95,7 @@ impl Chain {
             pre_acc: vec![0.0; 2048 + BLOCK],
             post_acc: vec![0.0; 2048 + BLOCK],
             meter_fill: 0,
+            spectrum_seq: 0,
         };
         chain.set_settings(&EqSettings::default());
         chain
@@ -273,6 +275,10 @@ impl Chain {
                 self.pre_acc.copy_within(2048..2048 + rem, 0);
                 self.post_acc.copy_within(2048..2048 + rem, 0);
                 self.meter_fill = rem;
+                // Monotonic counter so consumers can tell a fresh analysis from
+                // the previous one (an accumulator must not average a window
+                // twice just because it was polled faster than the FFT runs).
+                self.spectrum_seq = self.spectrum_seq.wrapping_add(1);
             }
 
             self.meters.peak_l_db = to_db(peak_l);
@@ -297,6 +303,27 @@ impl Chain {
         self.meters.clone()
     }
 
+    /// Post-EQ analyser magnitudes in dBFS, one value per linear FFT bin
+    /// (`spectrum_fft_size() / 2 + 1` of them).
+    ///
+    /// The tap sits on `eqOutputNode` in the plugin graph: after the 31-band EQ
+    /// and its compensation gain, before the effects bus. That is exactly the
+    /// `analyserOutput` node the reference-profile capture reads, so this is the
+    /// spectrum the player must average for capture and matching.
+    pub fn output_spectrum_db(&self) -> &[f32] {
+        self.post_analyser.db()
+    }
+
+    /// FFT size behind [`Chain::output_spectrum_db`] (2048, like the plugin).
+    pub fn spectrum_fft_size(&self) -> usize {
+        self.post_analyser.size()
+    }
+
+    /// Counter that advances every time the analysers produce a new window.
+    pub fn spectrum_sequence(&self) -> u64 {
+        self.spectrum_seq
+    }
+
     /// Clear all state (filters, delays, analyser history, meters).
     pub fn reset(&mut self) {
         self.eq.reset();
@@ -309,6 +336,9 @@ impl Chain {
         self.dither.reset();
         self.meters = Meters::new();
         self.meters.latency_frames = self.latency_frames(self.sample_rate as u32);
+        // Make sure a reference accumulator that is mid-capture cannot keep
+        // averaging the window that was measured before the reset.
+        self.spectrum_seq = self.spectrum_seq.wrapping_add(1);
     }
 
     /// Latency of the active graph in frames.
@@ -675,6 +705,56 @@ mod tests {
             chain.process(&mut buf, 48_000);
         }
         assert!(buf.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn output_spectrum_tap_is_post_eq_and_monotonic() {
+        const SR: u32 = 48_000;
+        let bin_of = |f: f32| ((f * 2048.0 / SR as f32).round() as usize).min(1024);
+        let tone = |frames: usize, amp: f32| -> Vec<f32> {
+            let mut buf = vec![0.0_f32; frames * 2];
+            for i in 0..frames {
+                let s = amp * (std::f32::consts::TAU * 1_000.0 * i as f32 / SR as f32).sin();
+                buf[2 * i] = s;
+                buf[2 * i + 1] = s;
+            }
+            buf
+        };
+
+        let mut chain = Chain::new(SR);
+        assert_eq!(chain.spectrum_fft_size(), 2048);
+        assert_eq!(chain.output_spectrum_db().len(), 2048 / 2 + 1);
+
+        let mut buf = tone(16_384, 0.05);
+        chain.process(&mut buf, SR);
+        let flat = chain.output_spectrum_db()[bin_of(1_000.0)];
+        let seq = chain.spectrum_sequence();
+
+        // Boosting the band nearest 1 kHz must move the tap: it reads the EQ
+        // output, not the input the plugin's `analyserInput` would see.
+        let mut eq = EqSettings::default();
+        let band = mm_core::eq::EQ_FREQUENCIES
+            .iter()
+            .enumerate()
+            .min_by(|a, b| {
+                (a.1 - 1_000.0)
+                    .abs()
+                    .partial_cmp(&(b.1 - 1_000.0).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(15);
+        eq.gains[band] = 6.0;
+        chain.set_settings(&eq);
+        let mut buf = tone(16_384, 0.05);
+        chain.process(&mut buf, SR);
+        let boosted = chain.output_spectrum_db()[bin_of(1_000.0)];
+
+        assert!(
+            boosted > flat + 3.0,
+            "post-EQ tap must follow the EQ: flat {flat} dB, boosted {boosted} dB"
+        );
+        assert!(chain.spectrum_sequence() > seq, "the tap must report progress");
     }
 
     #[test]
