@@ -1130,11 +1130,11 @@ impl AdvancedKey {
             AdvancedKey::DynAttack => "  启动时间",
             AdvancedKey::DynRelease => "  释放时间",
             AdvancedKey::MidSide => "中/侧处理",
-        AdvancedKey::MidGain => "中置增益",
-        AdvancedKey::SideGain => "侧置增益",
+            AdvancedKey::MidGain => "中置增益",
+            AdvancedKey::SideGain => "侧置增益",
             AdvancedKey::LinearPhase => "线性相位模式",
             AdvancedKey::Reference => "参考曲线",
-        AdvancedKey::ClearReference => "  清除参考",
+            AdvancedKey::ClearReference => "  清除参考",
             AdvancedKey::Dither => "抖动输出",
             AdvancedKey::DitherBits => "  目标位深",
             AdvancedKey::NoiseShaping => "  噪声整形",
@@ -1557,14 +1557,12 @@ impl EqPanel {
             AdvancedKey::DynAttack => format!("{:.0} ms", s.dynamic_eq().attack * 1000.0),
             AdvancedKey::DynRelease => format!("{:.0} ms", s.dynamic_eq().release * 1000.0),
             AdvancedKey::MidSide => on_off(s.mid_side_enabled),
-            AdvancedKey::MidGain => format!(
-                "{:+.1} dB",
-                s.mid_gains[self.band.min(EQ_BAND_COUNT - 1)]
-            ),
-            AdvancedKey::SideGain => format!(
-                "{:+.1} dB",
-                s.side_gains[self.band.min(EQ_BAND_COUNT - 1)]
-            ),
+            AdvancedKey::MidGain => {
+                format!("{:+.1} dB", s.mid_gains[self.band.min(EQ_BAND_COUNT - 1)])
+            }
+            AdvancedKey::SideGain => {
+                format!("{:+.1} dB", s.side_gains[self.band.min(EQ_BAND_COUNT - 1)])
+            }
             AdvancedKey::LinearPhase => on_off(s.linear_phase_enabled),
             AdvancedKey::Reference => match &s.reference_profile {
                 Some(p) => format!("已捕获 {} 帧 / {} Hz", p.frame_count, p.sample_rate),
@@ -1601,15 +1599,13 @@ impl EqPanel {
             }
             AdvancedKey::MidGain => {
                 let band = self.band.min(EQ_BAND_COUNT - 1);
-                self.settings.mid_gains[band] = (self.settings.mid_gains[band]
-                    + delta as f32 * 0.5)
-                    .clamp(GAIN_MIN, GAIN_MAX);
+                self.settings.mid_gains[band] =
+                    (self.settings.mid_gains[band] + delta as f32 * 0.5).clamp(GAIN_MIN, GAIN_MAX);
             }
             AdvancedKey::SideGain => {
                 let band = self.band.min(EQ_BAND_COUNT - 1);
-                self.settings.side_gains[band] = (self.settings.side_gains[band]
-                    + delta as f32 * 0.5)
-                    .clamp(GAIN_MIN, GAIN_MAX);
+                self.settings.side_gains[band] =
+                    (self.settings.side_gains[band] + delta as f32 * 0.5).clamp(GAIN_MIN, GAIN_MAX);
             }
             AdvancedKey::LinearPhase => {
                 self.settings.linear_phase_enabled = !self.settings.linear_phase_enabled;
@@ -2961,7 +2957,9 @@ impl DialogConfirm {
         match self {
             DialogConfirm::Quit => vec![Action::Quit],
             DialogConfirm::ClearQueue => vec![Action::Player(PlayerCommand::ClearQueue)],
-            DialogConfirm::DeletePlaylist(id) => vec![Action::Library(LibraryAction::DeletePlaylist(id))],
+            DialogConfirm::DeletePlaylist(id) => {
+                vec![Action::Library(LibraryAction::DeletePlaylist(id))]
+            }
             DialogConfirm::RemoveTrack { track, playlist } => {
                 vec![Action::Library(LibraryAction::RemoveFromPlaylist {
                     track: TrackId(track),
@@ -2969,7 +2967,9 @@ impl DialogConfirm {
                 })]
             }
             DialogConfirm::Rescan => vec![Action::Rescan],
-            DialogConfirm::ImportBackup(path) => vec![Action::Library(LibraryAction::ImportBackup(path))],
+            DialogConfirm::ImportBackup(path) => {
+                vec![Action::Library(LibraryAction::ImportBackup(path))]
+            }
             DialogConfirm::ImportShareCode(code) => vec![Action::ImportShareCode(code)],
             DialogConfirm::CreatePlaylist(name) => {
                 vec![Action::Library(LibraryAction::CreatePlaylist(name))]

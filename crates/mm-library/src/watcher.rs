@@ -526,9 +526,12 @@ mod tests {
     #[test]
     fn watcher_hands_back_whole_batches() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut watcher =
-            Watcher::watch_with(&[dir.path().to_path_buf()], None, Duration::from_millis(120))
-                .expect("watch");
+        let mut watcher = Watcher::watch_with(
+            &[dir.path().to_path_buf()],
+            None,
+            Duration::from_millis(120),
+        )
+        .expect("watch");
         assert!(watcher.try_recv_changes().is_none(), "nothing yet");
         std::fs::write(dir.path().join("one.mp3"), b"id3").expect("write");
         std::fs::write(dir.path().join("two.flac"), b"fLaC").expect("write");

@@ -146,7 +146,12 @@ impl StreamInfo {
     /// One line describing what was asked for and what arrived, for the TUI
     /// status bar and the `--play-online` report.
     pub fn describe_quality(&self) -> String {
-        let delivered = format!("{} {} kbps {}", self.quality.label(), self.bitrate_kbps, self.format);
+        let delivered = format!(
+            "{} {} kbps {}",
+            self.quality.label(),
+            self.bitrate_kbps,
+            self.format
+        );
         let head = match self.requested {
             Some(requested) if requested != self.quality => {
                 format!("请求 {} · 实得 {delivered}", requested.label())

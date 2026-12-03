@@ -443,7 +443,8 @@ fn run(
                                     };
                                     // Keep the per-path event stream for the UI...
                                     for event in changes.events() {
-                                        let _ = relay_events.try_send(LibEvent::Watch(event.clone()));
+                                        let _ =
+                                            relay_events.try_send(LibEvent::Watch(event.clone()));
                                     }
                                     // ...and let the worker write the batch to SQLite.
                                     if relay_cmds.send(Cmd::WatchBatch(changes)).is_err() {

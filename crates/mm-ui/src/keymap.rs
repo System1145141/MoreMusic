@@ -16,8 +16,8 @@ use crate::action::{
 };
 use crate::state::{
     AccountField, AccountTab, AccountView, AppState, DialogKind, EqTab, LibraryTab, LibraryView,
-    OnlineTab, Screen, SearchTab, SettingsSection, TextEdit, clamp_index, now_ms, scroll_window,
-    script_from_str,
+    OnlineTab, Screen, SearchTab, SettingsSection, TextEdit, clamp_index, now_ms, script_from_str,
+    scroll_window,
 };
 
 /// Action ids that may be rebound, with their default keys.
@@ -304,9 +304,7 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
                     )
                 )
         }
-        Screen::Queue => {
-            enter || arrows || esc || matches!(ch, Some('j' | 'k' | 'g' | 'd' | 'c'))
-        }
+        Screen::Queue => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 'g' | 'd' | 'c')),
         Screen::Eq => {
             // 1..=3 select the EQ tabs; 4..=9 switch screens.
             fn_key
@@ -537,7 +535,11 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
 /// in [`AppState::take_dialog_confirm`] / [`AppState::close_dialog`], the same
 /// one the mouse path and `mm-app` use for [`Action::Confirm`] / [`Action::Back`].
 fn dialog_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
-    if let Some(input) = state.dialog.as_mut().and_then(|dialog| dialog.input.as_mut()) {
+    if let Some(input) = state
+        .dialog
+        .as_mut()
+        .and_then(|dialog| dialog.input.as_mut())
+    {
         match key.code {
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 input.push(c);
@@ -766,9 +768,7 @@ pub fn activate_settings_row(state: &mut AppState) -> Vec<Action> {
     let kind = state.settings.current().map(|item| item.kind.clone());
     let key = state.settings.current().map(|item| item.key.clone());
     match (kind, key) {
-        (Some(crate::state::SettingKind::Action), Some(key)) => {
-            settings_action_row(state, &key)
-        }
+        (Some(crate::state::SettingKind::Action), Some(key)) => settings_action_row(state, &key),
         (Some(crate::state::SettingKind::Text), _) => {
             state.settings.begin_edit();
             vec![Action::None]
@@ -2362,7 +2362,8 @@ mod tests {
     }
 
     #[test]
-    fn zero_opens_the_help_screen() {        let keymap = Keymap::default();
+    fn zero_opens_the_help_screen() {
+        let keymap = Keymap::default();
         let mut state = state();
         handle_key(&mut state, key(KeyCode::Char('0')), &keymap);
         assert_eq!(state.screen, Screen::Help);
@@ -2580,18 +2581,19 @@ mod tests {
     }
 
     #[test]
-    fn settings_backup_rows_are_actionable() {        let keymap = Keymap::default();
+    fn settings_backup_rows_are_actionable() {
+        let keymap = Keymap::default();
         let mut state = AppState::with_config(None, &mm_core::Config::default());
         state.screen = Screen::Settings;
         state.settings.section = crate::state::SettingsSection::Library;
-        state.settings.rebuild(&state.config.clone(), &state.config.keys);
+        state
+            .settings
+            .rebuild(&state.config.clone(), &state.config.keys);
         let index = state
             .settings
             .items
             .iter()
-            .position(|item| {
-                item.key == SettingsKey::Key("action.backupImport".to_string())
-            })
+            .position(|item| item.key == SettingsKey::Key("action.backupImport".to_string()))
             .expect("restore-backup row");
         state.settings.row = index;
         let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
@@ -2606,9 +2608,7 @@ mod tests {
             .settings
             .items
             .iter()
-            .position(|item| {
-                item.key == SettingsKey::Key("action.backupExport".to_string())
-            })
+            .position(|item| item.key == SettingsKey::Key("action.backupExport".to_string()))
             .expect("export-backup row");
         state.settings.row = export;
         let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);

@@ -1007,8 +1007,10 @@ impl Player {
         if self.next.is_some() {
             return Ok(());
         }
-        let Some((duration, reached_end)) =
-            self.src.as_ref().map(|source| (source.duration_ms(), source.eof))
+        let Some((duration, reached_end)) = self
+            .src
+            .as_ref()
+            .map(|source| (source.duration_ms(), source.eof))
         else {
             return Ok(());
         };
@@ -1282,7 +1284,8 @@ impl Player {
             .as_ref()
             .map(|source| source.replay_gain_db)
             .unwrap_or(0.0);
-        self.shared.set_gain(gain_for_with(&self.settings, track_db));
+        self.shared
+            .set_gain(gain_for_with(&self.settings, track_db));
     }
 
     /// Ask the callback to drop everything queued before the next frame.
@@ -2348,7 +2351,10 @@ mod tests {
         );
         // What the padding adds is silence, not the next track's audio or noise.
         let skip = expected as usize + 256;
-        assert!(skip < frames, "not enough padding to check: {frames} frames");
+        assert!(
+            skip < frames,
+            "not enough padding to check: {frames} frames"
+        );
         let tail = &all[skip * 2..];
         assert!(
             tail.iter().all(|sample| sample.abs() < 0.02),
@@ -2397,10 +2403,7 @@ mod tests {
         let tagged = dir.path().join("tagged.wav");
         write_wav(&tagged, 0.1, 44_100, 440.0);
         let mut tag = Tag::new(TagType::Id3v2);
-        assert!(tag.insert_text(
-            ItemKey::ReplayGainTrackGain,
-            "-6.00 dB".to_string()
-        ));
+        assert!(tag.insert_text(ItemKey::ReplayGainTrackGain, "-6.00 dB".to_string()));
         tag.save_to_path(&tagged, WriteOptions::default())
             .expect("write replaygain tag");
         assert!(

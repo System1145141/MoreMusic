@@ -355,7 +355,10 @@ mod tests {
             rows.filter_map(|row| row.ok()).collect()
         };
         assert!(names.iter().any(|name| name == "tracks_cjk"), "{names:?}");
-        assert!(names.iter().any(|name| name == "tracks_cjk_ad"), "{names:?}");
+        assert!(
+            names.iter().any(|name| name == "tracks_cjk_ad"),
+            "{names:?}"
+        );
         // The marker starts at "0" so the first open rebuilds it.
         assert_eq!(
             conn.query_row("SELECT value FROM kv WHERE key = 'cjk-index'", [], |row| {

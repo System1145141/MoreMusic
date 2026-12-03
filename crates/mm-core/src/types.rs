@@ -274,7 +274,10 @@ mod tests {
 
     #[test]
     fn repeat_modes_serialize_to_their_echo_names() {
-        assert_eq!(serde_json::to_string(&RepeatMode::Shuffle).unwrap(), "\"shuffle\"");
+        assert_eq!(
+            serde_json::to_string(&RepeatMode::Shuffle).unwrap(),
+            "\"shuffle\""
+        );
         assert_eq!(serde_json::to_string(&RepeatMode::One).unwrap(), "\"one\"");
         let parsed: RepeatMode = serde_json::from_str("\"shuffle\"").unwrap();
         assert_eq!(parsed, RepeatMode::Shuffle);

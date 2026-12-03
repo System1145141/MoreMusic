@@ -210,7 +210,11 @@ impl LoginClient {
     ///
     /// Returns the body plus the AES key that decrypts `secu_params` (None for
     /// the plaintext body), so tests can prove the payload round-trips.
-    fn sms_body(&self, mobile: &str, now_ms: i64) -> Result<(Value, Option<String>), ProviderError> {
+    fn sms_body(
+        &self,
+        mobile: &str,
+        now_ms: i64,
+    ) -> Result<(Value, Option<String>), ProviderError> {
         let businessid = 5;
         let plat = 3;
         if self.plain_sms {

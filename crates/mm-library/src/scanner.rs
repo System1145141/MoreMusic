@@ -561,15 +561,22 @@ mod tests {
     #[test]
     fn different_covers_of_one_album_get_different_files() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let a: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, b'c', b'o', b'v', b'e', b'r', b'-', b'a'];
-        let b: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, b'c', b'o', b'v', b'e', b'r', b'-', b'b'];
+        let a: &[u8] = &[
+            0xFF, 0xD8, 0xFF, 0xE0, b'c', b'o', b'v', b'e', b'r', b'-', b'a',
+        ];
+        let b: &[u8] = &[
+            0xFF, 0xD8, 0xFF, 0xE0, b'c', b'o', b'v', b'e', b'r', b'-', b'b',
+        ];
         let first = write_cover(a, "叶惠美", "周杰伦", dir.path()).expect("a");
         let second = write_cover(b, "叶惠美", "周杰伦", dir.path()).expect("b");
         assert_ne!(first, second, "same album, different art");
         // The same image from another album/artist reuses one file.
         let again = write_cover(a, "七里香", "周杰伦", dir.path()).expect("again");
         assert_eq!(first, again);
-        assert_eq!(cover_file_name_for(a), first.file_name().unwrap().to_string_lossy());
+        assert_eq!(
+            cover_file_name_for(a),
+            first.file_name().unwrap().to_string_lossy()
+        );
     }
 
     #[test]
@@ -584,7 +591,10 @@ mod tests {
         let stale: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, b's', b't', b'a', b'l', b'e'];
         let fresh = write_cover(stale, "Album", "Artist", dir.path()).expect("fresh");
         assert_ne!(fresh, legacy, "a stale legacy file is never served");
-        assert_ne!(std::fs::read(&fresh).expect("read"), std::fs::read(&legacy).expect("read"));
+        assert_ne!(
+            std::fs::read(&fresh).expect("read"),
+            std::fs::read(&legacy).expect("read")
+        );
     }
 
     #[test]

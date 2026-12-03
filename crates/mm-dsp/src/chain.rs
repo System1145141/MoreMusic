@@ -754,7 +754,10 @@ mod tests {
             boosted > flat + 3.0,
             "post-EQ tap must follow the EQ: flat {flat} dB, boosted {boosted} dB"
         );
-        assert!(chain.spectrum_sequence() > seq, "the tap must report progress");
+        assert!(
+            chain.spectrum_sequence() > seq,
+            "the tap must report progress"
+        );
     }
 
     #[test]

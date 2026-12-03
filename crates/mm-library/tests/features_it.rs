@@ -70,7 +70,8 @@ fn prune_removes_missing_tracks_and_orphan_browse_rows() {
     std::fs::create_dir_all(&music).expect("mkdir");
     write_wav(&music.join("keep.wav"), 2);
     lib.set_settings(settings_for(&music));
-    lib.scan(std::slice::from_ref(&music), &|_| {}).expect("scan");
+    lib.scan(std::slice::from_ref(&music), &|_| {})
+        .expect("scan");
     assert_eq!(lib.count_tracks().expect("count"), 1);
 
     // A tagged track inside the root whose file is gone.
@@ -138,7 +139,8 @@ fn pruning_can_be_switched_off_and_needs_a_real_root() {
     let mut settings = settings_for(&music);
     settings.prune_missing = false;
     lib.set_settings(settings);
-    lib.scan(std::slice::from_ref(&music), &|_| {}).expect("scan");
+    lib.scan(std::slice::from_ref(&music), &|_| {})
+        .expect("scan");
     std::fs::remove_file(music.join("gone.wav")).expect("delete");
     let report = lib.scan(&[music], &|_| {}).expect("rescan");
     assert_eq!(report.removed, 0);
@@ -213,7 +215,12 @@ fn cjk_bigram_search_finds_a_substring_of_a_name() {
         ("4.flac", "杰伦的歌", "群星", "合辑"),
         ("5.flac", "Sunny Day", "Jay Chou", "Common Jasmin"),
     ] {
-        let mut t = track(&PathBuf::from(format!("C:/Music/{file}")), title, artist, album);
+        let mut t = track(
+            &PathBuf::from(format!("C:/Music/{file}")),
+            title,
+            artist,
+            album,
+        );
         lib.upsert_track(&mut t).expect("insert");
     }
 
@@ -221,7 +228,8 @@ fn cjk_bigram_search_finds_a_substring_of_a_name() {
     let hits = lib.search("杰伦", 10).expect("search 杰伦");
     assert_eq!(hits.len(), 4, "three songs plus the title: {hits:?}");
     assert!(
-        hits.iter().all(|hit| hit.artist == "周杰伦" || hit.title == "杰伦的歌"),
+        hits.iter()
+            .all(|hit| hit.artist == "周杰伦" || hit.title == "杰伦的歌"),
         "unexpected hits: {hits:?}"
     );
     // Title matches rank before artist-only matches.
@@ -253,7 +261,10 @@ fn cjk_index_is_rebuilt_on_open_for_an_existing_database() {
     // Re-opening must not duplicate or lose index rows.
     let lib = Library::open(&paths).expect("reopen");
     assert_eq!(lib.search("杰伦", 10).expect("search").len(), 1);
-    assert_eq!(lib.schema_version().expect("version"), mm_library::SCHEMA_VERSION);
+    assert_eq!(
+        lib.schema_version().expect("version"),
+        mm_library::SCHEMA_VERSION
+    );
 }
 
 #[test]
@@ -270,7 +281,12 @@ fn cjk_index_backfills_after_a_schema_upgrade() {
     paths.ensure().expect("paths");
     {
         let mut lib = Library::open(&paths).expect("open");
-        let mut t = track(&PathBuf::from("C:/Music/x.flac"), "晴天", "周杰伦", "叶惠美");
+        let mut t = track(
+            &PathBuf::from("C:/Music/x.flac"),
+            "晴天",
+            "周杰伦",
+            "叶惠美",
+        );
         lib.upsert_track(&mut t).expect("insert");
     }
     // Simulate a database written before the CJK index existed: empty table and
@@ -339,23 +355,18 @@ fn playlist_rename_move_and_delete_are_public_and_correct() {
     // Rename: accepted once, rejected when it collides, rejected when empty.
     lib.rename_playlist(first.id, "  开车  ").expect("rename");
     assert_eq!(
-        lib.playlist(first.id)
-            .expect("get")
-            .expect("present")
-            .name,
+        lib.playlist(first.id).expect("get").expect("present").name,
         "开车"
     );
-    assert!(
-        lib.rename_playlist(first.id, second.name.as_str())
-            .is_err()
-    );
+    assert!(lib.rename_playlist(first.id, second.name.as_str()).is_err());
     assert!(lib.rename_playlist(first.id, "  ").is_err());
     // Renaming to the same name is allowed.
     lib.rename_playlist(first.id, "开车").expect("same name");
 
     // Removing a track that is not there reports 0.
     assert_eq!(
-        lib.remove_from_playlist(second.id, &[ids[0]]).expect("remove"),
+        lib.remove_from_playlist(second.id, &[ids[0]])
+            .expect("remove"),
         0
     );
 
@@ -390,7 +401,10 @@ fn import_backup_merges_and_keeps_local_data() {
     lib.record_play(ids[1], 42).expect("play");
     let file = lib.export_backup(dir.path()).expect("export");
     let doc = lib.preview_backup(&file).expect("preview");
-    assert_eq!(doc.schema_version, mm_library::backup::BACKUP_SCHEMA_VERSION);
+    assert_eq!(
+        doc.schema_version,
+        mm_library::backup::BACKUP_SCHEMA_VERSION
+    );
 
     // Now change the library: the playlist disappears, the rating is cleared and
     // an unrelated local playlist appears.
@@ -465,7 +479,10 @@ fn a_broken_backup_never_damages_the_library() {
     assert_eq!(lib.playlists().expect("playlists").len(), 1);
     assert_eq!(lib.count_tracks().expect("count"), 1);
     assert_eq!(
-        lib.playlist(playlist.id).expect("get").expect("present").name,
+        lib.playlist(playlist.id)
+            .expect("get")
+            .expect("present")
+            .name,
         "保留"
     );
 }

@@ -458,10 +458,7 @@ impl MusicProvider for KugouProvider {
         let platform = self.client.platform();
         let mut pairs: Vec<(String, String)> = vec![
             ("appid".to_string(), platform.appid().to_string()),
-            (
-                "clientver".to_string(),
-                platform.clientver().to_string(),
-            ),
+            ("clientver".to_string(), platform.clientver().to_string()),
             ("hash".to_string(), hash),
             ("lrctxt".to_string(), "1".to_string()),
             ("man".to_string(), "no".to_string()),
@@ -1452,13 +1449,15 @@ mod login_tests {
                 .iter()
                 .map(|(key, item)| (key.as_str(), item.as_str()))
                 .collect();
-            let signed = provider.client().signed_url(
-                &format!("{HOST_GATEWAY}/v5/url"),
-                &pairs,
-                b"",
-            );
+            let signed =
+                provider
+                    .client()
+                    .signed_url(&format!("{HOST_GATEWAY}/v5/url"), &pairs, b"");
             assert_eq!(signed.matches("clientver=").count(), 1, "{signed}");
-            assert!(signed.contains(&format!("clientver={clientver}")), "{signed}");
+            assert!(
+                signed.contains(&format!("clientver={clientver}")),
+                "{signed}"
+            );
             assert!(signed.contains(&format!("version={clientver}")), "{signed}");
             assert!(
                 signed.contains(&format!("appid={}", platform.appid())),
@@ -1491,7 +1490,10 @@ mod login_tests {
             .expect("refresh");
         let installed = first.expect("a refresh happened");
         assert_eq!(installed.token, "token-new");
-        assert_eq!(provider.auth().map(|item| item.token), Some("token-new".to_string()));
+        assert_eq!(
+            provider.auth().map(|item| item.token),
+            Some("token-new".to_string())
+        );
         assert!(!provider.auth_needs_refresh());
 
         // Second call: nothing to do, no refresh.
@@ -1512,7 +1514,10 @@ mod login_tests {
         let kept = provider.auth().expect("session kept");
         assert_eq!(kept.token, "token-abc");
         assert_eq!(kept.userid, 7);
-        assert!(provider.auth_needs_refresh(), "still expired, retried later");
+        assert!(
+            provider.auth_needs_refresh(),
+            "still expired, retried later"
+        );
     }
 
     #[test]
@@ -1546,7 +1551,10 @@ mod login_tests {
         );
         assert_eq!(result.expect("retried"), "payload");
         assert_eq!(attempts, 2);
-        assert_eq!(provider.auth().map(|item| item.token), Some("token-new".to_string()));
+        assert_eq!(
+            provider.auth().map(|item| item.token),
+            Some("token-new".to_string())
+        );
     }
 
     #[test]

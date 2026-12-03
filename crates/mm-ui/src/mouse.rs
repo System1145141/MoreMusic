@@ -892,15 +892,7 @@ fn push_home(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
     let (_, recent) = split_top(left, 6.min(left.height));
     let inner = widgets::inner(recent);
     let len = state.home.recent.len();
-    push_window_rows(
-        map,
-        inner,
-        0,
-        state.home.selection,
-        len,
-        Pane::Home,
-        1,
-    );
+    push_window_rows(map, inner, 0, state.home.selection, len, Pane::Home, 1);
 }
 
 /// Lyrics screen: the centred 76-column pane.
@@ -1093,7 +1085,8 @@ fn split_top(area: Rect, height: u16) -> (Rect, Rect) {
     )
 }
 
-fn split_bottom(area: Rect, height: u16) -> (Rect, Rect) {    let height = height.min(area.height);
+fn split_bottom(area: Rect, height: u16) -> (Rect, Rect) {
+    let height = height.min(area.height);
     (
         Rect {
             height: area.height - height,
@@ -1442,7 +1435,9 @@ mod tests {
     fn settings_rows_and_sections_are_clickable() {
         let mut state = AppState::demo();
         state.screen = Screen::Settings;
-        state.settings.rebuild(&state.config.clone(), &state.config.keys);
+        state
+            .settings
+            .rebuild(&state.config.clone(), &state.config.keys);
         draw(&mut state, 100, 30);
 
         let row = rect_of(
