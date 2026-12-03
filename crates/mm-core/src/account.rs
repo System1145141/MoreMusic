@@ -18,6 +18,14 @@ use crate::paths::AppPaths;
 /// Current `account.json` schema version.
 pub const ACCOUNT_VERSION: u32 = 1;
 
+/// Assumed session lifetime when the service does not state one.
+///
+/// Tokens older than this are refreshed before the next authenticated request
+/// (`KugouProvider::ensure_fresh`). Seven days is deliberately shorter than the
+/// observed server lifetime: refreshing early costs one request, refreshing
+/// late costs the user a re-login.
+pub const TOKEN_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// Stable per-install device identity sent to the login endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -147,6 +155,12 @@ pub struct AuthMaterial {
     /// Unix seconds when the token was stored.
     #[serde(default)]
     pub saved_at: u64,
+    /// Unix milliseconds after which the token should be refreshed.
+    ///
+    /// Absent in files written before automatic refresh existed; the expiry is
+    /// then derived from `saved_at` plus [`TOKEN_TTL_SECS`].
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
 }
 
 impl AuthMaterial {
@@ -168,7 +182,62 @@ impl AuthMaterial {
             avatar: None,
             device,
             saved_at: now_secs(),
+            expires_at_ms: Some(now_millis().saturating_add(TOKEN_TTL_SECS * 1000)),
         }
+    }
+
+    /// Unix milliseconds at which this token should be refreshed.
+    ///
+    /// Uses the stored `expires_at_ms` when present, else `saved_at` plus
+    /// [`TOKEN_TTL_SECS`] so that files written before expiry existed still get
+    /// an expiry. `None` means nothing at all is known about the age.
+    pub fn effective_expires_at_ms(&self) -> Option<u64> {
+        if let Some(ms) = self.expires_at_ms {
+            return Some(ms);
+        }
+        if self.saved_at == 0 {
+            return None;
+        }
+        Some(
+            self.saved_at
+                .saturating_add(TOKEN_TTL_SECS)
+                .saturating_mul(1000),
+        )
+    }
+
+    /// Whether the token is past its expiry at `now_ms`.
+    ///
+    /// An unknown timestamp counts as expired: refreshing once is cheap, using a
+    /// token of unknown age is not.
+    pub fn is_expired_at(&self, now_ms: u64) -> bool {
+        match self.effective_expires_at_ms() {
+            Some(at) => now_ms >= at,
+            None => true,
+        }
+    }
+
+    /// `is_expired_at` against the current clock.
+    pub fn is_expired(&self) -> bool {
+        self.is_expired_at(now_millis())
+    }
+
+    /// Restart the expiry window from now (call after a successful refresh).
+    pub fn renew(&mut self) -> &mut Self {
+        self.saved_at = now_secs();
+        self.expires_at_ms = Some(now_millis().saturating_add(TOKEN_TTL_SECS * 1000));
+        self
+    }
+
+    /// Builder-style `renew`.
+    pub fn with_renewed_expiry(mut self) -> Self {
+        self.renew();
+        self
+    }
+
+    /// Builder-style explicit expiry, for tests and server-provided lifetimes.
+    pub fn with_expiry_ms(mut self, at_ms: u64) -> Self {
+        self.expires_at_ms = Some(at_ms);
+        self
     }
 
     /// `Cookie` header value for the provider.
@@ -415,6 +484,14 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Milliseconds since the Unix epoch.
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,5 +595,74 @@ mod tests {
         std::fs::create_dir_all(paths.root()).unwrap();
         std::fs::write(paths.account_file(), "{not json}").unwrap();
         assert!(AccountFile::load(&paths).is_err());
+    }
+
+    fn material_for(expiry_ms: Option<u64>, saved_at: u64) -> AuthMaterial {
+        let mut material = AuthMaterial::new(Platform::Lite, 9, "tok", DeviceIdentity::generate());
+        material.expires_at_ms = expiry_ms;
+        material.saved_at = saved_at;
+        material
+    }
+
+    #[test]
+    fn a_fresh_login_expires_after_the_ttl() {
+        let material = AuthMaterial::new(Platform::Lite, 9, "tok", DeviceIdentity::generate());
+        let expiry = material.effective_expires_at_ms().expect("expiry");
+        let now = now_millis();
+        assert!(expiry > now, "expiry must be in the future");
+        assert!(expiry <= now + TOKEN_TTL_SECS * 1000);
+        assert!(!material.is_expired());
+        assert!(!material.is_expired_at(expiry - 1));
+        assert!(material.is_expired_at(expiry));
+    }
+
+    #[test]
+    fn old_files_derive_the_expiry_from_saved_at() {
+        let material = material_for(None, 1_700_000_000);
+        assert_eq!(
+            material.effective_expires_at_ms(),
+            Some((1_700_000_000 + TOKEN_TTL_SECS) * 1000)
+        );
+        assert!(!material.is_expired_at((1_700_000_000 + TOKEN_TTL_SECS) * 1000 - 1));
+        assert!(material.is_expired_at((1_700_000_000 + TOKEN_TTL_SECS) * 1000));
+    }
+
+    #[test]
+    fn a_file_without_any_timestamp_counts_as_expired() {
+        let material = material_for(None, 0);
+        assert_eq!(material.effective_expires_at_ms(), None);
+        assert!(material.is_expired_at(0));
+    }
+
+    #[test]
+    fn renewing_restarts_the_window() {
+        let mut material = material_for(Some(1), 1);
+        assert!(material.is_expired_at(now_millis()));
+        material.renew();
+        assert!(!material.is_expired());
+    }
+
+    #[test]
+    fn older_credentials_files_still_load() {
+        // Files written before automatic refresh have no expiresAtMs key.
+        let json = r#"{
+            "platform": "lite",
+            "userid": 7,
+            "token": "tok_abcdef",
+            "t1": "",
+            "vip_type": 0,
+            "vip_token": "",
+            "nickname": null,
+            "avatar": null,
+            "device": {"guid": "g", "mid": "1", "dfid": "-", "dev": "MoreMusic", "mac": "02:00:00:00:00:00", "webgl": "1"},
+            "savedAt": 1700000000
+        }"#;
+        let material: AuthMaterial = serde_json::from_str(json).expect("legacy file");
+        assert_eq!(material.saved_at, 1_700_000_000);
+        assert_eq!(material.expires_at_ms, None);
+        assert_eq!(
+            material.effective_expires_at_ms(),
+            Some((1_700_000_000 + TOKEN_TTL_SECS) * 1000)
+        );
     }
 }

@@ -225,10 +225,9 @@ impl KugouClient {
             .collect();
         let signature = match sign {
             SignMode::Android => {
-                let salt = match self.platform {
-                    Platform::Lite => signing::ANDROID_SALT_LITE,
-                    Platform::Standard => signing::ANDROID_SALT,
-                };
+                // One source of truth: the salt lives on `Platform` so the
+                // config table and the signer can never disagree.
+                let salt = self.platform.android_salt();
                 signing::signature_android_with_salt(&pairs, data, salt)
             }
             SignMode::Web => signing::signature_web(&pairs, data),

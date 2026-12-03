@@ -117,14 +117,49 @@ impl SearchRequest {
 #[derive(Debug, Clone, Default)]
 pub struct StreamInfo {
     pub url: String,
+    /// Quality actually delivered, derived from the container and bitrate.
     pub quality: AudioQuality,
+    /// Quality that was asked for, so the UI can say "requested X, got Y".
+    pub requested: Option<AudioQuality>,
     pub bitrate_kbps: u32,
     /// Container/codec hint ("mp3", "flac").
     pub format: String,
+    /// Length of the audio behind `url`, in seconds, when the provider reports it.
+    pub duration_secs: Option<u32>,
+    /// Seconds of trial audio in `url`; `None` means the full track.
+    ///
+    /// Providers only hand out a clip to accounts that may not play the whole
+    /// song, so this is the number the "试听片段" hint must show.
+    pub audition_secs: Option<u32>,
     /// Unix expiry timestamp when the provider signs its URLs.
     pub expires_at: Option<i64>,
     /// Headers the HTTP client must send (Referer, UA, ...).
     pub headers: Vec<(String, String)>,
+}
+
+impl StreamInfo {
+    /// True when the provider only returned a trial clip.
+    pub fn is_audition(&self) -> bool {
+        self.audition_secs.unwrap_or(0) > 0
+    }
+
+    /// One line describing what was asked for and what arrived, for the TUI
+    /// status bar and the `--play-online` report.
+    pub fn describe_quality(&self) -> String {
+        let delivered = format!("{} {} kbps {}", self.quality.label(), self.bitrate_kbps, self.format);
+        let head = match self.requested {
+            Some(requested) if requested != self.quality => {
+                format!("请求 {} · 实得 {delivered}", requested.label())
+            }
+            Some(_) => delivered,
+            None => delivered,
+        };
+        match (self.audition_secs, self.duration_secs) {
+            (Some(secs), _) => format!("{head} · 试听 {secs} 秒"),
+            (None, Some(secs)) => format!("{head} · {secs} 秒"),
+            (None, None) => head,
+        }
+    }
 }
 
 /// Lyrics as delivered by a provider (raw text; parsing lives in `mm-lyrics`).
