@@ -25,6 +25,8 @@ pub struct Cli {
     pub import_eq: Option<PathBuf>,
     /// Capture a reference spectrum then exit.
     pub capture: bool,
+    /// Also write the captured 64-bin spectrum to this JSON file (`--capture FILE`).
+    pub capture_file: Option<PathBuf>,
     /// Run headless diagnostics and exit.
     pub selftest: bool,
     /// Search the online provider, play the first hit headlessly, then exit.
@@ -82,10 +84,20 @@ fn value<I: Iterator<Item = String>>(it: &mut I, option: &str) -> Result<String,
         .ok_or_else(|| CliError::MissingValue(option.to_string()))
 }
 
+/// True when the token can only be the `--capture` output file: a plain name
+/// ending in `.json` (audio files never do).
+fn is_json_path(arg: &str) -> bool {
+    !arg.starts_with('-')
+        && std::path::Path::new(arg)
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
 /// Parse command line arguments (without the program name).
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
     let mut cli = Cli::default();
-    let mut it = args.into_iter();
+    let mut it = args.into_iter().peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => cli.help = true,
@@ -93,7 +105,15 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
             "--selftest" => cli.selftest = true,
             "--no-restore" => cli.no_restore = true,
             "--scan" => cli.scan = true,
-            "--capture" => cli.capture = true,
+            "--capture" => {
+                cli.capture = true;
+                // `--capture FILE.json` also drops the raw 64-bin spectrum.
+                // Only a `.json` token is taken as the output, so the documented
+                // `--capture song.flac` (source file) keeps working.
+                if it.peek().is_some_and(|next| is_json_path(next)) {
+                    cli.capture_file = Some(PathBuf::from(value(&mut it, "--capture")?));
+                }
+            }
             "--no-mouse" => cli.no_mouse = true,
             "--login-qr" => cli.login_qr = true,
             "--login-status" | "--whoami" => cli.login_status = true,
@@ -161,7 +181,8 @@ OPTIONS:
         --scan              scan library roots, report, then exit
         --export-eq FILE    write EQ settings (plugin-compatible JSON) to FILE
         --import-eq FILE    load EQ settings from FILE and save them
-        --capture           capture a reference spectrum, then exit
+        --capture [FILE]    capture a reference spectrum, then exit;
+                            with FILE (.json) also write the raw FFT bins
         --play-online WORD  play the first online search hit headlessly, then exit
         --seconds N         how long the headless probe plays (default 8)
         --login-qr          log in with the Kugou concept app QR code (headless)
@@ -229,6 +250,21 @@ mod tests {
             p(&["--log-level", "loud"]).unwrap_err(),
             CliError::InvalidValue { .. }
         ));
+    }
+
+    #[test]
+    fn capture_takes_an_optional_json_output() {
+        // `--capture` alone keeps the "play this file and capture" behaviour...
+        let c = p(&["--capture", "song.flac"]).unwrap();
+        assert!(c.capture);
+        assert_eq!(c.capture_file, None);
+        assert_eq!(c.paths, vec![PathBuf::from("song.flac")]);
+
+        // ...and `--capture out.json` writes the raw spectrum there.
+        let c = p(&["--capture", "out.json", "song.flac"]).unwrap();
+        assert!(c.capture);
+        assert_eq!(c.capture_file, Some(PathBuf::from("out.json")));
+        assert_eq!(c.paths, vec![PathBuf::from("song.flac")]);
     }
 
     #[test]
