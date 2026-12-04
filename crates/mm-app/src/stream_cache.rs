@@ -9,10 +9,37 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
+use mm_audio::StreamProgress;
 use mm_core::{AppPaths, StreamInfo};
 
+/// Bytes that must be on disk before playback starts from the growing file.
+///
+/// Covers the FLAC header plus roughly ten seconds of 320 kbps audio: symphonia
+/// must be able to parse the header before it can report a duration, and the
+/// decoder must not catch up with the download on its first read.
+pub const READY_BYTES: u64 = 384 * 1024;
+
+/// Environment switch that turns progressive playback off (`MOREMUSIC_NO_STREAMING=1`).
+///
+/// The natural home for this is `config.provider.streaming`, but
+/// `ProviderSettings` lives in `mm-core` and the app layer must not change it;
+/// the environment switch is the least invasive equivalent until that field
+/// exists (see the hand-off note in the commit message).
+pub const NO_STREAMING_ENV: &str = "MOREMUSIC_NO_STREAMING";
+
+/// True unless the user asked for whole-file downloads.
+pub fn streaming_enabled() -> bool {
+    match std::env::var(NO_STREAMING_ENV) {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ),
+        Err(_) => true,
+    }
+}
+
 /// Progress of one background fetch.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum FetchEvent {
     /// Bytes written so far (total is 0 when the server sent no length).
     Progress {
@@ -20,7 +47,17 @@ pub enum FetchEvent {
         received: u64,
         total: u64,
     },
-    /// Download finished; the file is ready for the decoder.
+    /// Enough bytes arrived to start decoding the growing `.part` file.
+    ///
+    /// Sent at most once per download, and never for a format that has to be
+    /// downloaded whole. The [`StreamProgress`] is carried along because the
+    /// decoder side needs the very same slot the download thread publishes into.
+    Ready {
+        key: String,
+        path: PathBuf,
+        progress: Arc<StreamProgress>,
+    },
+    /// Download finished and the file was moved to its final name.
     Done { key: String, path: PathBuf },
     /// Download failed; the message is user facing.
     Failed { key: String, message: String },
@@ -84,6 +121,37 @@ impl StreamCache {
         info: &StreamInfo,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<PathBuf, String> {
+        self.fetch_inner(key, info, None, progress, &mut |_| {})
+    }
+
+    /// Download synchronously while a decoder reads the growing `.part` file.
+    ///
+    /// `progress` is published after every write, so the decoder blocks on the
+    /// end of the file instead of seeing an early end of stream. `on_ready` is
+    /// called once, as soon as enough bytes are on disk (see
+    /// [`should_emit_ready`]); the final path is returned once the file is
+    /// complete and renamed.
+    pub fn fetch_streaming(
+        &self,
+        key: &str,
+        info: &StreamInfo,
+        progress: Arc<StreamProgress>,
+        on_progress: &mut dyn FnMut(u64, u64),
+        on_ready: &mut dyn FnMut(&Path),
+    ) -> Result<PathBuf, String> {
+        self.fetch_inner(key, info, Some(progress), on_progress, on_ready)
+    }
+
+    /// Shared download loop. `streaming` is `Some` only when the caller wants
+    /// progressive playback, which also gates [`FetchEvent::Ready`].
+    fn fetch_inner(
+        &self,
+        key: &str,
+        info: &StreamInfo,
+        streaming: Option<Arc<StreamProgress>>,
+        progress: &mut dyn FnMut(u64, u64),
+        on_ready: &mut dyn FnMut(&Path),
+    ) -> Result<PathBuf, String> {
         if let Some(hit) = self.cached(key) {
             return Ok(hit);
         }
@@ -108,6 +176,7 @@ impl StreamCache {
         let mut file = std::fs::File::create(&part_path).map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; 64 * 1024];
         let mut received = 0u64;
+        let mut ready_sent = false;
         loop {
             let n = body.read(&mut buf).map_err(|e| {
                 let _ = std::fs::remove_file(&part_path);
@@ -121,6 +190,16 @@ impl StreamCache {
                 e.to_string()
             })?;
             received += n as u64;
+            // Publish before announcing: the decoder must never seek past the
+            // bytes the download thread claims to have written. `File` writes go
+            // straight to the OS, so the reader sees them without a flush.
+            if let Some(stream) = streaming.as_ref() {
+                stream.set_len(received);
+                if ready_allowed(info, received, total, ready_sent) {
+                    ready_sent = true;
+                    on_ready(&part_path);
+                }
+            }
             progress(received, total);
         }
         file.flush().map_err(|e| e.to_string())?;
@@ -128,6 +207,12 @@ impl StreamCache {
         if received == 0 {
             let _ = std::fs::remove_file(&part_path);
             return Err("服务器返回了空数据".to_string());
+        }
+        if let Some(stream) = streaming.as_ref() {
+            // The file stops growing *before* the rename: a reader that is still
+            // inside the file must see a normal end of track, not a stall.
+            stream.set_len(received);
+            stream.finish();
         }
         std::fs::rename(&part_path, &final_path).map_err(|e| e.to_string())?;
         Ok(final_path)
@@ -204,35 +289,107 @@ fn extension_for(info: &StreamInfo) -> &'static str {
     "mp3"
 }
 
+/// Formats that can be decoded from a file that is still growing.
+///
+/// MP4 keeps its `moov` index at the end more often than not, so m4a/mp4/aac
+/// always take the whole-file route; everything else streams.
+fn streamable_format(ext: &str) -> bool {
+    matches!(ext, "mp3" | "flac" | "ogg" | "wav")
+}
+
+/// Whether playback may start from the bytes received so far.
+///
+/// `total` is the announced `content-length` (0 when the server sent none). A
+/// file shorter than [`READY_BYTES`] would never reach the threshold, so it is
+/// announced once it is complete instead of waiting forever.
+fn should_emit_ready(received: u64, total: u64, already_emitted: bool) -> bool {
+    if already_emitted || received == 0 {
+        return false;
+    }
+    received >= READY_BYTES || (total > 0 && total < READY_BYTES && received >= total)
+}
+
+/// [`should_emit_ready`] for a resolved stream, format policy included: a
+/// container that may not be playable incrementally never emits `Ready`.
+fn ready_allowed(info: &StreamInfo, received: u64, total: u64, already_emitted: bool) -> bool {
+    streamable_format(extension_for(info)) && should_emit_ready(received, total, already_emitted)
+}
+
+/// Report download progress, throttled to one event per quarter megabyte.
+fn report_progress(tx: &Sender<FetchEvent>, key: &str, last: &mut u64, received: u64, total: u64) {
+    if received.saturating_sub(*last) >= 256 * 1024 || received == total {
+        *last = received;
+        let _ = tx.try_send(FetchEvent::Progress {
+            key: key.to_string(),
+            received,
+            total,
+        });
+    }
+}
+
 /// Fetch in a background thread, reporting progress on a channel.
+///
+/// `streaming` starts playback from the growing `.part` file as soon as
+/// [`READY_BYTES`] arrived (`FetchEvent::Ready`). It is only honoured for
+/// formats that tolerate it; a stream that cannot be played incrementally
+/// merely sends `Done` at the end, exactly like before.
 pub fn spawn_fetch(
     cache: Arc<StreamCache>,
     key: String,
     info: StreamInfo,
     tx: Sender<FetchEvent>,
+    streaming: bool,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let key_for_thread = key.clone();
     std::thread::Builder::new()
         .name(format!("fetch-{key_for_thread}"))
         .spawn(move || {
-            let progress_tx = tx.clone();
             let progress_key = key.clone();
+            let progress_tx = tx.clone();
             let mut last = 0u64;
-            let result = cache.fetch_with(&key, &info, &mut |received, total| {
-                if received.saturating_sub(last) >= 256 * 1024 || received == total {
-                    last = received;
-                    let _ = progress_tx.try_send(FetchEvent::Progress {
-                        key: progress_key.clone(),
-                        received,
-                        total,
-                    });
+            let stream =
+                (streaming && streamable_format(extension_for(&info))).then(StreamProgress::new);
+            let result = match stream.clone() {
+                Some(progress) => {
+                    let ready_tx = tx.clone();
+                    let ready_key = key.clone();
+                    cache.fetch_streaming(
+                        &progress_key,
+                        &info,
+                        Arc::clone(&progress),
+                        &mut |received, total| {
+                            report_progress(
+                                &progress_tx,
+                                &progress_key,
+                                &mut last,
+                                received,
+                                total,
+                            );
+                        },
+                        &mut |part| {
+                            let _ = ready_tx.try_send(FetchEvent::Ready {
+                                key: ready_key.clone(),
+                                path: part.to_path_buf(),
+                                progress: Arc::clone(&progress),
+                            });
+                        },
+                    )
                 }
-            });
+                None => cache.fetch_with(&progress_key, &info, &mut |received, total| {
+                    report_progress(&progress_tx, &progress_key, &mut last, received, total);
+                }),
+            };
             match result {
                 Ok(path) => {
                     let _ = tx.send(FetchEvent::Done { key, path });
                 }
                 Err(message) => {
+                    // Unblock the decoder immediately: otherwise a stream that
+                    // failed mid-download would keep the player thread waiting
+                    // until its stall timeout.
+                    if let Some(progress) = stream.as_ref() {
+                        progress.fail(message.clone());
+                    }
                     let _ = tx.send(FetchEvent::Failed { key, message });
                 }
             }
@@ -323,6 +480,93 @@ mod tests {
         info.format = String::new();
         info.url = "https://example.com/a.m4a?token=1".into();
         assert_eq!(extension_for(&info), "m4a");
+    }
+
+    #[test]
+    fn ready_fires_once_after_threshold() {
+        // One byte short of the threshold is not enough...
+        assert!(!should_emit_ready(READY_BYTES - 1, 0, false));
+        // ...the threshold itself is.
+        assert!(should_emit_ready(READY_BYTES, 0, false));
+        assert!(should_emit_ready(READY_BYTES * 4, 20 * 1024 * 1024, false));
+        // Never a second time, however much has arrived since.
+        assert!(!should_emit_ready(READY_BYTES * 4, 20 * 1024 * 1024, true));
+        // A file smaller than the threshold is announced when it is complete,
+        // otherwise it would wait for bytes that never come.
+        assert!(!should_emit_ready(1_000, 900 * 1024, false));
+        assert!(should_emit_ready(1_000, 1_000, false));
+        // No length from the server and too few bytes: keep waiting.
+        assert!(!should_emit_ready(1_000, 0, false));
+        assert!(!should_emit_ready(0, 0, false));
+    }
+
+    #[test]
+    fn m4a_never_emits_ready() {
+        let mut info = StreamInfo::default();
+        info.url = "https://example.com/song.m4a".into();
+        info.format = "m4a".into();
+        assert_eq!(extension_for(&info), "m4a");
+        assert!(!ready_allowed(
+            &info,
+            READY_BYTES * 8,
+            8 * 1024 * 1024,
+            false
+        ));
+        assert!(!ready_allowed(&info, 4_096, 4_096, false));
+        assert!(!streamable_format("m4a"));
+        // The formats that do stream are the ones the policy lists.
+        for ext in ["mp3", "flac", "ogg", "wav"] {
+            assert!(streamable_format(ext), "{ext} must stream");
+        }
+    }
+
+    #[test]
+    fn streaming_download_publishes_ready_then_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path());
+        paths.ensure().unwrap();
+        let cache = StreamCache::new(&paths);
+        let body: &'static [u8] =
+            Box::leak(vec![0x5A; (READY_BYTES + 128 * 1024) as usize].into_boxed_slice());
+        let (url, server) = serve_once(body, "MoreMusic");
+        let info = StreamInfo {
+            url,
+            format: "mp3".into(),
+            ..StreamInfo::default()
+        };
+
+        let progress = StreamProgress::new();
+        let mut ready_paths = Vec::new();
+        let mut seen = (0u64, 0u64);
+        let path = cache
+            .fetch_streaming(
+                "kugou:stream",
+                &info,
+                Arc::clone(&progress),
+                &mut |received, total| {
+                    seen = (received, total);
+                    // The decoder can read everything the download published.
+                    assert!(progress.len() >= received || progress.is_done());
+                },
+                &mut |part| ready_paths.push(part.to_path_buf()),
+            )
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(ready_paths.len(), 1, "exactly one Ready per download");
+        assert!(
+            ready_paths[0].to_string_lossy().ends_with(".part"),
+            "Ready must point at the growing file: {:?}",
+            ready_paths[0]
+        );
+        assert!(
+            !ready_paths[0].exists(),
+            "the part file is renamed away when the download ends"
+        );
+        assert!(progress.is_done());
+        assert_eq!(progress.len(), body.len() as u64);
+        assert_eq!(seen, (body.len() as u64, body.len() as u64));
+        assert_eq!(std::fs::read(&path).unwrap().len(), body.len());
     }
 
     #[test]
