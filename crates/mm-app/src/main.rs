@@ -274,6 +274,7 @@ fn play_online(
 
     let cache = std::sync::Arc::new(stream_cache::StreamCache::new(paths));
     let key = format!("{}-probe", remote.id);
+    println!("mode: {}", probe_mode(&info));
     let started = std::time::Instant::now();
     let source = match probe_source(&cache, &key, &info) {
         Ok(source) => source,
@@ -370,6 +371,23 @@ fn play_online(
     Ok(ExitCode::SUCCESS)
 }
 
+/// One line saying which route the probe will take, and why.
+fn probe_mode(info: &mm_core::StreamInfo) -> String {
+    if !stream_cache::streaming_enabled() {
+        format!(
+            "whole file ({}: MOREMUSIC_NO_STREAMING is set)",
+            info.format
+        )
+    } else if !stream_cache::streamable(info) {
+        format!(
+            "whole file ({}: the index usually sits at the end)",
+            info.format
+        )
+    } else {
+        format!("streaming ({}), playback starts at 384 KiB", info.format)
+    }
+}
+
 /// Where a `--play-online` probe reads its audio from.
 struct ProbeSource {
     /// The file to hand the decoder: the growing `.part` when streaming, else
@@ -400,6 +418,15 @@ fn probe_source(
             progress: None,
             ready_ms: 0,
         });
+    }
+
+    // A cached copy would come back before the threshold and the probe would
+    // report a "download" that never happened (40 ms for a 1 MB file), which is
+    // exactly the measurement this command exists to take. Drop it and fetch
+    // again; the probe key is never used by the player, so nothing else is lost.
+    if let Some(hit) = cache.cached(key) {
+        println!("note: dropping cached copy to measure a real download");
+        let _ = std::fs::remove_file(&hit);
     }
 
     let progress = mm_audio::StreamProgress::new();

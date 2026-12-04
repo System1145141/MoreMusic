@@ -577,6 +577,46 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_hit_never_emits_ready() {
+        // The trap `--play-online` fell into: a complete file returns before the
+        // threshold, so no Ready is sent and the caller sees a "download" that
+        // took a few milliseconds. Only a growing file may announce itself.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path());
+        paths.ensure().unwrap();
+        let cache = StreamCache::new(&paths);
+        let body: &'static [u8] =
+            Box::leak(vec![0x5A; (READY_BYTES + 64 * 1024) as usize].into_boxed_slice());
+        let (url, server) = serve_once(body, "MoreMusic");
+        let info = StreamInfo {
+            url,
+            format: "mp3".into(),
+            ..StreamInfo::default()
+        };
+        let cached = cache.fetch("kugou:cached", &info).unwrap();
+        server.join().unwrap();
+
+        let progress = StreamProgress::new();
+        let mut ready = 0u32;
+        let path = cache
+            .fetch_streaming(
+                "kugou:cached",
+                &info,
+                Arc::clone(&progress),
+                &mut |_, _| {},
+                &mut |_| ready += 1,
+            )
+            .unwrap();
+
+        assert_eq!(path, cached);
+        assert_eq!(ready, 0, "a cache hit must not announce a stream");
+        assert!(
+            !progress.is_done(),
+            "nothing was downloaded, so the slot stays untouched"
+        );
+    }
+
+    #[test]
     fn sanitiser_keeps_safe_characters() {
         assert_eq!(sanitise("kugou:12/34"), "kugou_12_34");
         assert_eq!(sanitise(""), "stream");
