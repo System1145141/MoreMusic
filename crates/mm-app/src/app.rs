@@ -5,7 +5,7 @@
 //! only ever drains those channels and redraws.
 
 use crossbeam_channel::Receiver as CbReceiver;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use crossterm::event::{self, Event, KeyEventKind};
 use mm_audio::PlayerHandle;
+use mm_audio::StreamProgress;
 use mm_audio::dsp::{AudioChain, Meters, ReferenceSpectrum};
 use mm_core::MusicProvider as _;
 use mm_core::{
@@ -32,7 +33,7 @@ use crate::cli::Cli;
 use crate::ipc::{IpcReply, IpcRequest, IpcServer, try_send};
 use crate::login::{LoginEvent, LoginService};
 use crate::session;
-use crate::stream_cache::{FetchEvent, StreamCache, spawn_fetch, stream_label};
+use crate::stream_cache::{FetchEvent, StreamCache, spawn_fetch, stream_label, streaming_enabled};
 
 use crate::term::TermGuard;
 /// Adapter that plugs the DSP chain into the audio feeder thread.
@@ -146,6 +147,11 @@ pub struct App {
     ipc: Option<IpcServer>,
     ipc_events: Option<CbReceiver<IpcRequest>>,
     pending_remote: Option<(String, Track)>,
+    /// Key of the remote track that currently plays from a growing `.part` file.
+    stream_key: Option<String>,
+    /// Progress slot of that download. Dropped when the file is complete, which
+    /// is what re-enables seeking.
+    stream_progress: Option<Arc<StreamProgress>>,
     remote_now: Option<Track>,
     search_page: u32,
     search_query: String,
@@ -239,6 +245,8 @@ impl App {
             ipc,
             ipc_events,
             pending_remote: None,
+            stream_key: None,
+            stream_progress: None,
             remote_now: None,
             search_page: 1,
             search_query: String::new(),
@@ -736,8 +744,20 @@ impl App {
     fn on_fetch_event(&mut self, event: FetchEvent) {
         match event {
             FetchEvent::Progress {
-                received, total, ..
+                key,
+                received,
+                total,
             } => {
+                // Ignore a download the user already moved away from: its
+                // percentage would overwrite the status of the current one.
+                if self
+                    .pending_remote
+                    .as_ref()
+                    .map(|(pending_key, _)| pending_key != &key)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 let text = if total > 0 {
                     format!("缓冲中 {:.0}%", received as f64 * 100.0 / total as f64)
                 } else {
@@ -746,36 +766,113 @@ impl App {
                 self.state.online.message = Some(text.clone());
                 self.state.set_toast(text);
             }
-            FetchEvent::Done { key, path } => {
-                let pending = self.pending_remote.take();
-                let Some((pending_key, mut track)) = pending else {
-                    return;
-                };
-                if pending_key != key {
-                    self.pending_remote = Some((pending_key, track));
-                    return;
-                }
-                track.path = Some(path.clone());
-                self.remote_now = Some(track.clone());
-                self.trial_warned = false;
-                self.state.online.message = None;
-                self.player.load(track.clone());
-                self.player.play();
-                self.state.set_now_track(Some(track));
-                self.state.set_toast("正在播放在线曲目");
-            }
-            FetchEvent::Failed { key, message } => {
-                if self
-                    .pending_remote
-                    .as_ref()
-                    .map(|(k, _)| k == &key)
-                    .unwrap_or(false)
-                {
-                    self.pending_remote = None;
-                }
-                self.state.set_toast(message);
-            }
+            FetchEvent::Ready {
+                key,
+                path,
+                progress,
+            } => self.on_stream_ready(key, path, progress),
+            FetchEvent::Done { key, path } => self.on_fetch_done(key, path),
+            FetchEvent::Failed { key, message } => self.on_fetch_failed(key, message),
         }
+    }
+
+    /// Enough bytes to start: hand the growing `.part` file to the decoder.
+    ///
+    /// `pending_remote` is **kept** — the download still has to report `Done`
+    /// so the path can be promoted to its final name.
+    fn on_stream_ready(&mut self, key: String, path: PathBuf, progress: Arc<StreamProgress>) {
+        let Some((pending_key, mut track)) = self.pending_remote.clone() else {
+            return;
+        };
+        if pending_key != key {
+            return;
+        }
+        if !is_partial_path(&path) {
+            // `Ready` is only meaningful for a file that is still growing.
+            return;
+        }
+        track.path = Some(path);
+        self.remote_now = Some(track.clone());
+        self.trial_warned = false;
+        self.stream_key = Some(key);
+        self.stream_progress = Some(Arc::clone(&progress));
+        self.state.online.message = None;
+        self.player.load_stream(track.clone(), progress);
+        self.player.play();
+        self.state.set_now_track(Some(track));
+        self.state.set_toast("正在缓冲播放");
+    }
+
+    /// The cache file is complete and renamed.
+    ///
+    /// When the track already plays from its `.part` file it must **not** be
+    /// loaded again (that would restart it); only the path is promoted.
+    fn on_fetch_done(&mut self, key: String, path: PathBuf) {
+        if !done_needs_reload(self.stream_key.as_deref(), &key) {
+            self.stream_key = None;
+            self.stream_progress = None;
+            if self
+                .pending_remote
+                .as_ref()
+                .map(|(pending_key, _)| pending_key == &key)
+                .unwrap_or(false)
+            {
+                self.pending_remote = None;
+            }
+            if let Some(mut track) = self.remote_now.clone() {
+                track.path = Some(path);
+                self.remote_now = Some(track.clone());
+                // Update the path in place: `set_now_track` would reset the
+                // position display and the lyrics mid-track.
+                self.state.now.track = Some(track);
+            }
+            self.state.online.message = None;
+            self.state.set_toast("已缓存整曲");
+            return;
+        }
+        let pending = self.pending_remote.take();
+        let Some((pending_key, mut track)) = pending else {
+            return;
+        };
+        if pending_key != key {
+            self.pending_remote = Some((pending_key, track));
+            return;
+        }
+        track.path = Some(path.clone());
+        self.remote_now = Some(track.clone());
+        self.trial_warned = false;
+        self.state.online.message = None;
+        self.player.load(track.clone());
+        self.player.play();
+        self.state.set_now_track(Some(track));
+        self.state.set_toast("正在播放在线曲目");
+    }
+
+    /// The download died: unblock the decoder, forget the pending play and say why.
+    fn on_fetch_failed(&mut self, key: String, message: String) {
+        if self.stream_key.as_deref() == Some(key.as_str()) {
+            fail_stream(&self.stream_progress, &message);
+            self.stream_key = None;
+            self.stream_progress = None;
+        }
+        if self
+            .pending_remote
+            .as_ref()
+            .map(|(k, _)| k == &key)
+            .unwrap_or(false)
+        {
+            self.pending_remote = None;
+        }
+        self.state.online.message = None;
+        self.state.set_toast(message);
+    }
+
+    /// True while the current track is still downloading into its cache file.
+    fn buffering(&self) -> bool {
+        self.stream_progress
+            .as_ref()
+            .map(|progress| !progress.is_done())
+            .unwrap_or(false)
     }
 
     fn on_ipc(&mut self, request: IpcRequest) {
@@ -933,7 +1030,36 @@ impl App {
             }
             PlayerCommand::Load(track) => {
                 self.remote_now = None;
+                self.stream_key = None;
+                self.stream_progress = None;
                 self.player.load(track);
+            }
+            // Seeking inside a file that is still being written would silently
+            // do nothing (or seek past the buffered bytes): say so instead.
+            PlayerCommand::Seek(position) => {
+                if self.buffering() {
+                    self.state.set_toast("缓冲中，暂不能跳转");
+                } else {
+                    self.player.seek(position);
+                }
+            }
+            PlayerCommand::SeekBy(delta) => {
+                if self.buffering() {
+                    self.state.set_toast("缓冲中，暂不能跳转");
+                } else {
+                    self.player.seek_by(delta);
+                }
+            }
+            // A `.part` file belongs to a download thread; queueing it would let
+            // the gapless/crossfade preload open a second reader on it.
+            PlayerCommand::PlayQueue { tracks, start } => {
+                self.player.play_queue(without_partial(tracks), start);
+            }
+            PlayerCommand::Enqueue(tracks) => {
+                self.player.enqueue(without_partial(tracks));
+            }
+            PlayerCommand::InsertAt { index, tracks } => {
+                self.player.insert_at(index, without_partial(tracks));
             }
             other => {
                 self.player.send(other);
@@ -1407,12 +1533,15 @@ impl App {
         let mut track = provider.to_track(&remote);
         track.source = mm_core::SourceKind::Remote;
         self.pending_remote = Some((key.clone(), track));
+        self.stream_key = None;
+        self.stream_progress = None;
         self.remote_now = None;
         self.state.set_toast(format!("正在解析：{}", remote.title));
         self.state.online.message = Some("解析播放地址…".to_string());
         let tx = self.provider_tx.clone();
         let fetch_tx = self.fetch_tx.clone();
         let cache = self.cache.clone();
+        let streaming = streaming_enabled();
         let id = remote.id.clone();
         std::thread::spawn(move || {
             match provider.with_auth_retry(|| provider.stream(&id, quality)) {
@@ -1420,7 +1549,7 @@ impl App {
                     // What was actually delivered, not what was asked for: the status
                     // bar shows `requested → delivered` (W8).
                     let _ = tx.send(ProviderEvent::Quality(Some(stream_label(&info))));
-                    if let Err(err) = spawn_fetch(cache, key, info, fetch_tx) {
+                    if let Err(err) = spawn_fetch(cache, key, info, fetch_tx, streaming) {
                         let _ = tx.send(ProviderEvent::Error(format!("下载失败：{err}")));
                     }
                     if let Ok(lyric) = provider.lyric(&id)
@@ -1708,6 +1837,42 @@ impl App {
 fn provider_display_name(provider: &KugouProvider) -> String {
     use mm_core::MusicProvider as _;
     provider.display_name().to_string()
+}
+
+/// True when a `Done` for `key` must still hand the file to the player.
+///
+/// A track that already started from its `.part` file is playing; loading it
+/// again would restart it from the first second.
+fn done_needs_reload(stream_key: Option<&str>, key: &str) -> bool {
+    stream_key != Some(key)
+}
+
+/// A `.part` path is a cache file the download thread still owns.
+fn is_partial_path(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()) == Some("part")
+}
+
+/// Drop tracks that still live in a `.part` file before they reach the player
+/// queue, where gapless/crossfade would pre-open them.
+fn without_partial(tracks: Vec<Track>) -> Vec<Track> {
+    tracks
+        .into_iter()
+        .filter(|track| {
+            track
+                .path
+                .as_deref()
+                .map(|path| !is_partial_path(path))
+                .unwrap_or(true)
+        })
+        .collect()
+}
+
+/// Tell the decoder side that the download died, so it reports an error instead
+/// of waiting for bytes that will never arrive.
+fn fail_stream(progress: &Option<Arc<StreamProgress>>, message: &str) {
+    if let Some(progress) = progress {
+        progress.fail(message.to_string());
+    }
 }
 
 /// Upper bound on the rows the local search tab keeps in memory.
@@ -2093,6 +2258,43 @@ mod tests {
         assert_eq!(plan.index, 0);
         assert_eq!(plan.position_ms, 0);
         assert_eq!(plan.volume, None);
+    }
+
+    #[test]
+    fn done_does_not_reload_after_ready() {
+        // Ready → Done for the same key: the track is already playing from the
+        // growing file, so `Done` must only promote the path.
+        assert!(!done_needs_reload(Some("id-320"), "id-320"));
+        // A download that never emitted Ready (m4a, a cached hit, a file
+        // smaller than the threshold) still has to hand the file to the player.
+        assert!(done_needs_reload(None, "id-320"));
+        assert!(done_needs_reload(Some("other"), "id-320"));
+    }
+
+    #[test]
+    fn failed_marks_progress_failed() {
+        let progress = StreamProgress::new();
+        assert!(!progress.is_failed());
+        fail_stream(&Some(Arc::clone(&progress)), "下载失败：连接被重置");
+        assert!(
+            progress.is_failed(),
+            "a failed download must wake the decoder instead of letting it block"
+        );
+        // No stream was ever started: nothing to unblock, and no panic.
+        fail_stream(&None, "ignored");
+    }
+
+    #[test]
+    fn part_files_never_reach_the_preload_queue() {
+        let mut streaming = Track::local("C:/cache/streams/song.flac.part");
+        streaming.title = "晴天".to_string();
+        let cached = Track::local("C:/cache/streams/song.flac");
+        let local = Track::local("C:/Music/晴天.flac");
+        assert!(is_partial_path(Path::new("C:/cache/song.flac.part")));
+        assert!(!is_partial_path(Path::new("C:/cache/song.flac")));
+        let kept = without_partial(vec![streaming, cached.clone(), local.clone()]);
+        assert_eq!(kept.len(), 2, "the .part entry must be dropped: {kept:?}");
+        assert!(kept.contains(&cached) && kept.contains(&local));
     }
 
     #[test]
