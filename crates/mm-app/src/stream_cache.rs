@@ -312,7 +312,15 @@ fn should_emit_ready(received: u64, total: u64, already_emitted: bool) -> bool {
 /// [`should_emit_ready`] for a resolved stream, format policy included: a
 /// container that may not be playable incrementally never emits `Ready`.
 fn ready_allowed(info: &StreamInfo, received: u64, total: u64, already_emitted: bool) -> bool {
-    streamable_format(extension_for(info)) && should_emit_ready(received, total, already_emitted)
+    streamable(info) && should_emit_ready(received, total, already_emitted)
+}
+
+/// Whether this stream may be decoded while it is still being downloaded.
+///
+/// Exposed so the command line probe (`--play-online`) applies exactly the same
+/// format policy as the TUI instead of keeping its own copy.
+pub fn streamable(info: &StreamInfo) -> bool {
+    streamable_format(extension_for(info))
 }
 
 /// Report download progress, throttled to one event per quarter megabyte.
@@ -347,8 +355,7 @@ pub fn spawn_fetch(
             let progress_key = key.clone();
             let progress_tx = tx.clone();
             let mut last = 0u64;
-            let stream =
-                (streaming && streamable_format(extension_for(&info))).then(StreamProgress::new);
+            let stream = (streaming && streamable(&info)).then(StreamProgress::new);
             let result = match stream.clone() {
                 Some(progress) => {
                     let ready_tx = tx.clone();

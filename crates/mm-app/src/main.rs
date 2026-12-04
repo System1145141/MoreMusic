@@ -272,20 +272,32 @@ fn play_online(
         return Ok(ExitCode::FAILURE);
     };
 
-    let cache = stream_cache::StreamCache::new(paths);
+    let cache = std::sync::Arc::new(stream_cache::StreamCache::new(paths));
     let key = format!("{}-probe", remote.id);
-    let file = match cache.fetch(&key, &info) {
-        Ok(path) => path,
+    let started = std::time::Instant::now();
+    let source = match probe_source(&cache, &key, &info) {
+        Ok(source) => source,
         Err(e) => {
             eprintln!("{e}");
             return Ok(ExitCode::FAILURE);
         }
     };
-    println!(
-        "cached: {} ({} bytes)",
-        file.display(),
-        std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0)
-    );
+    match source.progress.as_ref() {
+        Some(progress) => println!(
+            "streaming: {} bytes on disk after {} ms -> {}",
+            progress.len(),
+            source.ready_ms,
+            source.path.display()
+        ),
+        None => println!(
+            "cached: {} ({} bytes, whole file, {} ms)",
+            source.path.display(),
+            std::fs::metadata(&source.path)
+                .map(|m| m.len())
+                .unwrap_or(0),
+            started.elapsed().as_millis()
+        ),
+    }
 
     let eq = session::load_eq(&paths.eq_file()).unwrap_or_default();
     // Same master chain the TUI runs, so the probe exercises the EQ, dynamics,
@@ -299,11 +311,20 @@ fn play_online(
         eq,
         Box::new(crate::app::DspAdapter::new(chain_rate)),
     );
-    let mut track = Track::local(file);
+    let mut track = Track::local(source.path.clone());
     track.title = remote.title.clone();
     track.artist = remote.artist.clone();
     track.duration_ms = remote.duration_ms;
-    player.load(track);
+    match source.progress.as_ref() {
+        // The `.part` file is still growing: hand the same progress slot to the
+        // decoder so it waits for bytes instead of seeing an early end of stream.
+        Some(progress) => {
+            player.load_stream(track, std::sync::Arc::clone(progress));
+        }
+        None => {
+            player.load(track);
+        }
+    }
     player.play();
 
     let seconds = cli.seconds.unwrap_or(8);
@@ -311,11 +332,20 @@ fn play_online(
     let mut spectra = 0u32;
     let mut last_pos = 0u64;
     let mut peak = 0f32;
+    let mut first_audio_ms: Option<u128> = None;
     while std::time::Instant::now() < deadline {
         match events.recv_timeout(std::time::Duration::from_millis(250)) {
-            Ok(PlayerEvent::Position { position_ms, .. }) => last_pos = position_ms,
+            Ok(PlayerEvent::Position { position_ms, .. }) => {
+                last_pos = position_ms;
+                if position_ms > 0 && first_audio_ms.is_none() {
+                    first_audio_ms = Some(started.elapsed().as_millis());
+                }
+            }
             Ok(PlayerEvent::Spectrum(frame)) => {
                 spectra += 1;
+                if first_audio_ms.is_none() {
+                    first_audio_ms = Some(started.elapsed().as_millis());
+                }
                 for value in frame.output.iter() {
                     peak = peak.max(*value);
                 }
@@ -332,8 +362,85 @@ fn play_online(
         "played {seconds}s · position {last_pos} ms · {spectra} spectrum frames · spectrum peak {peak:.3} · underruns {}",
         player.underruns()
     );
+    match first_audio_ms {
+        Some(ms) => println!("first audio after {ms} ms (download start -> first decoded frame)"),
+        None => println!("first audio: never (no frame decoded within {seconds}s)"),
+    }
     player.shutdown();
     Ok(ExitCode::SUCCESS)
+}
+
+/// Where a `--play-online` probe reads its audio from.
+struct ProbeSource {
+    /// The file to hand the decoder: the growing `.part` when streaming, else
+    /// the complete cache file.
+    path: std::path::PathBuf,
+    /// Present only when the file is still being downloaded; the decoder needs
+    /// this exact slot to wait for bytes.
+    progress: Option<std::sync::Arc<mm_audio::StreamProgress>>,
+    /// Milliseconds until enough bytes were on disk (0 for a whole-file fetch).
+    ready_ms: u128,
+}
+
+/// Resolve the audio for the command line probe, progressively when allowed.
+///
+/// Mirrors the TUI: same `MOREMUSIC_NO_STREAMING` switch and the same format
+/// policy (`stream_cache::streamable`), so `--play-online` is a fair measurement
+/// of what the interface does. Formats that cannot stream, and downloads that
+/// fail before the threshold, fall back to the whole file.
+fn probe_source(
+    cache: &std::sync::Arc<stream_cache::StreamCache>,
+    key: &str,
+    info: &mm_core::StreamInfo,
+) -> Result<ProbeSource, String> {
+    if !stream_cache::streaming_enabled() || !stream_cache::streamable(info) {
+        let path = cache.fetch(key, info)?;
+        return Ok(ProbeSource {
+            path,
+            progress: None,
+            ready_ms: 0,
+        });
+    }
+
+    let progress = mm_audio::StreamProgress::new();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<std::path::PathBuf>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<std::path::PathBuf, String>>();
+    let thread_cache = std::sync::Arc::clone(cache);
+    let thread_key = key.to_string();
+    let thread_info = info.clone();
+    let thread_progress = std::sync::Arc::clone(&progress);
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let result = thread_cache.fetch_streaming(
+            &thread_key,
+            &thread_info,
+            std::sync::Arc::clone(&thread_progress),
+            &mut |_, _| {},
+            &mut |part| {
+                let _ = ready_tx.send(part.to_path_buf());
+            },
+        );
+        let _ = done_tx.send(result);
+    });
+
+    // Generous: the threshold is 384 KiB, so even a slow line gets there quickly;
+    // this only guards against a server that stalls before the first buffer.
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(path) => Ok(ProbeSource {
+            path,
+            progress: Some(progress),
+            ready_ms: started.elapsed().as_millis(),
+        }),
+        Err(_) => match done_rx.recv_timeout(std::time::Duration::from_secs(600)) {
+            Ok(Ok(path)) => Ok(ProbeSource {
+                path,
+                progress: None,
+                ready_ms: 0,
+            }),
+            Ok(Err(message)) => Err(message),
+            Err(_) => Err("下载超时".to_string()),
+        },
+    }
 }
 
 fn scan_only(paths: &AppPaths, config: &Config, cli: &cli::Cli) -> anyhow::Result<ExitCode> {

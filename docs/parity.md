@@ -83,6 +83,7 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | --- | --- |
 | Song search with paging | done — `/v2/search/song` |
 | Playback URL resolution, quality tiers | done — `/v5/url` candidate walk, 128/320/flac/hires |
+| Progressive (start-before-complete) playback | done for mp3/flac/ogg/wav — the decoder reads the growing `.part` file (see [Progressive online playback](#progressive-online-playback)); m4a/mp4/aac stay whole-file |
 | Album / playlist / rank browsing | done — online screen with detail views |
 | Lyrics LRC + KRC word timing, translation, 简繁 | done — `mm-lyrics`, offset, karaoke highlight |
 | Login (phone/QR/QQ/WeChat) | done for the concept version — QR + SMS with lite signing, DPAPI storage; QQ/WeChat login out of scope |
@@ -105,11 +106,11 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 ## 3. Verification gates
 
 `scripts/check.sh` runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
-and `cargo test --workspace`: 543 passed, 0 failed, 2 ignored at `553efb0`
-(`cargo test --workspace`). Per target: mm-app 23, mm-audio 42, mm-core 26, plugin_parity 5,
-mm-dsp 102, mm-library 41, features_it 13, library_it 10 (+1 ignored), mm-lyrics 38,
-mm-provider 92 (+1 ignored), mm-secret 3, mm-ui 143 (12 of them mouse hit-testing),
-doctests 5. `cargo clippy --workspace --all-targets -- -D warnings` and
+and `cargo test --workspace`: 556 passed, 0 failed, 2 ignored at `master` (2026-12-04, after the
+progressive-playback merge; `cargo test --workspace`). Per target: mm-app 29, mm-audio 48,
+mm-core 26, plugin_parity 5, mm-dsp 102, mm-library 41, features_it 13, library_it 10 (+1 ignored),
+mm-lyrics 38, mm-provider 92 (+1 ignored), mm-secret 3, mm-ui 143 (12 of them mouse hit-testing),
+doctests 6. `cargo clippy --workspace --all-targets -- -D warnings` and
 `cargo fmt --all -- --check` both exit 0.
 
 ## Online playback: quality tiers and trial clip
@@ -138,6 +139,34 @@ Verified end-to-end with `moremusic --play-online 晴天 --seconds 5`
 `--play-online b529ac4852b0262f39e2a3332e3be436` (full 128 kbps rendition, 4 083 257 bytes).
 After the layer-profile fix the resolved URL itself carries the concept-version identity
 (`ap3116_mi…_pi411_…_pa967177915`), so server-side tier decisions match the official app.
+
+## Progressive online playback
+
+The download thread writes into `<key>.part` and publishes each chunk through a
+`mm_audio::StreamProgress` slot; the decoder reads that file through
+`GrowableFile` (a `Read + Seek + MediaSource` view that blocks at the end of the
+file instead of reporting an early end of stream). Playback therefore starts as
+soon as `READY_BYTES` (384 KiB — the FLAC header plus roughly ten seconds of
+320 kbps audio) are on disk, instead of after the whole track:
+
+| Piece | Where |
+| --- | --- |
+| `StreamProgress` / `GrowableFile` / `Decoder::open_stream` / `PlayerHandle::load_stream` | `crates/mm-audio/src/{stream_source.rs,decode.rs,player.rs}` |
+| `FetchEvent::Ready`, `READY_BYTES`, format policy, `MOREMUSIC_NO_STREAMING` | `crates/mm-app/src/stream_cache.rs` |
+| Start-on-`Ready`, promote path on `Done` without reloading, block seek while buffering | `crates/mm-app/src/app.rs` (`on_stream_ready` / `on_fetch_done` / `buffering`) |
+
+Format policy: mp3, flac, ogg and wav stream. m4a/mp4/aac always download whole,
+because MP4 usually keeps its `moov` index at the end of the file. A file smaller
+than the threshold announces itself when complete. Seeking while
+`is_done() == false` is refused with the toast `缓冲中，暂不能跳转`; once the
+download finishes (`finish()` before the rename) `is_seekable()` becomes true and
+seeking works normally. `.part` tracks are filtered out of the queue commands so
+gapless/crossfade never opens a second reader on a file the downloader owns.
+
+What is **not** verified: first-play latency on a real network. The unit and
+integration tests cover the threshold, the one-shot `Ready`, the rename, the
+`Done`-without-reload decision and the failure path, but the "sub-second start"
+claim needs a real run of `moremusic --play-online <song>` on the user's machine.
 
 Login (see [docs/login.md](login.md)) uses the same profile: `--login-qr` draws the Kugou
 concept-app QR code in the terminal, `--login-status` prints the stored profile and `--logout`

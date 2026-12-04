@@ -4,13 +4,13 @@ A terminal (TUI) music player in Rust, built to cover most of **EchoMusic**'s fe
 reproduce the **MoeKoe 31-band equalizer plugin** exactly - all 31 bands, all 23 effects, all 35
 presets, the share-code format and the plugin's quirks.
 
-![status](https://img.shields.io/badge/status-M0--M5%20complete-brightgreen) ![tests](https://img.shields.io/badge/tests-543%20passing-brightgreen)
+![status](https://img.shields.io/badge/status-M0--M5%20complete-brightgreen) ![tests](https://img.shields.io/badge/tests-556%20passing-brightgreen)
 
 ## What it does
 
 | Area | Features |
 | --- | --- |
-| Playback | Local library + Kugou online (the whole track is downloaded to the cache first, then played - not progressive), gapless, equal-power crossfade, seek, speed 0.1-5x, 4 repeat modes (off / all / one / shuffle), shuffle with history, ReplayGain-style normalization (user pre-gain plus track/album gain tags), device selection |
+| Playback | Local library + Kugou online (mp3/flac/ogg/wav start playing from the growing cache file once 384 KiB arrived; m4a/mp4/aac still download whole because their index sits at the end; `MOREMUSIC_NO_STREAMING=1` forces the old whole-file behaviour), gapless, equal-power crossfade, seek, speed 0.1-5x, 4 repeat modes (off / all / one / shuffle), shuffle with history, ReplayGain-style normalization (user pre-gain plus track/album gain tags), device selection |
 | Equalizer | 31 peaking bands (20 Hz - 20 kHz, +-6 dB, Q 0.1-18), stereo / left / right / independent / mid-side, linear-phase mode, dynamic EQ, 23 effect sliders (21 audible plus output gain and stereo balance), 35 presets, custom presets, MEQ share codes |
 | Master chain | DC high-pass -> 31-band EQ -> dynamic EQ -> effects bus -> loudness maximizer (with make-up) -> master limiter -> 4x true-peak limiter -> ceiling -> pan -> TPDF dither. The effects bus itself is 7 serial biquads -> dynamic enhancer -> crossfeed -> stereo widener -> loudness compensation -> de-esser -> output gain |
 | Library | Recursive scan with tag reading and cover extraction, incremental rescan, folder watch, FTS5 search, albums/artists/playlists, favourites, ratings, history (1000 plays), backup/restore |
@@ -57,7 +57,7 @@ Requires Rust 1.90+. Windows 10/11 is the primary target; Linux/macOS build from
 | Flag | Effect |
 | --- | --- |
 | `--scan [DIR...]` | index the given folders (or `library.roots`) and exit |
-| `--play-online <QUERY or HASH>` | search Kugou, resolve + download the first hit, play it headlessly, report underruns |
+| `--play-online <QUERY or HASH>` | search Kugou, resolve the first hit, and play it headlessly from the growing cache file when the format allows (reports bytes-at-start and first-audio latency, then underruns) |
 | `--seconds N` | how long `--play-online` plays (default 8) |
 | `--capture [FILE]` | capture a 64-bin reference spectrum while a track plays |
 | `--export-eq / --import-eq FILE` | read/write the plugin's 21-key EQ JSON |
