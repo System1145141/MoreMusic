@@ -4,7 +4,7 @@ A terminal (TUI) music player in Rust, built to cover most of **EchoMusic**'s fe
 reproduce the **MoeKoe 31-band equalizer plugin** exactly - all 31 bands, all 23 effects, all 35
 presets, the share-code format and the plugin's quirks.
 
-![status](https://img.shields.io/badge/status-M0--M5%20complete-brightgreen) ![tests](https://img.shields.io/badge/tests-557%20passing-brightgreen)
+![status](https://img.shields.io/badge/status-M0--M5%20complete-brightgreen) ![tests](https://img.shields.io/badge/tests-560%20passing-brightgreen)
 
 ## What it does
 

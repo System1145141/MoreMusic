@@ -159,6 +159,12 @@ impl StreamCache {
         let ext = extension_for(info);
         let final_path = self.dir.join(format!("{}.{ext}", sanitise(key)));
         let part_path = final_path.with_extension(format!("{ext}.part"));
+        if let Some(stream) = streaming.as_ref() {
+            // Announce the name the file gets after the rename *before* writing anything, so a
+            // reader that finds `.part` already gone can open the finished file instead of
+            // failing with NotFound (see `GrowableFile::open`).
+            stream.set_final_path(final_path.clone());
+        }
 
         let mut request = ureq::get(&info.url).header("User-Agent", USER_AGENT);
         for (name, value) in &info.headers {
@@ -614,6 +620,52 @@ mod tests {
             !progress.is_done(),
             "nothing was downloaded, so the slot stays untouched"
         );
+    }
+
+    #[test]
+    fn a_fast_download_still_leaves_the_ready_path_openable() {
+        // Real-network sequence that failed once: the download is faster than the player thread,
+        // so by the time the decoder opens the `Ready` path the file has been renamed to its
+        // final name. `GrowableFile::open` must follow the announced final path instead of
+        // reporting NotFound.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path());
+        paths.ensure().unwrap();
+        let cache = StreamCache::new(&paths);
+        let body: &'static [u8] =
+            Box::leak(vec![0x33; (READY_BYTES + 8 * 1024) as usize].into_boxed_slice());
+        let (url, server) = serve_once(body, "MoreMusic");
+        let info = StreamInfo {
+            url,
+            format: "mp3".into(),
+            ..StreamInfo::default()
+        };
+
+        let progress = StreamProgress::new();
+        let mut ready = Vec::new();
+        let final_path = cache
+            .fetch_streaming(
+                "kugou:fast",
+                &info,
+                Arc::clone(&progress),
+                &mut |_, _| {},
+                &mut |part| ready.push(part.to_path_buf()),
+            )
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(ready.len(), 1);
+        assert!(!ready[0].exists(), "the part file was renamed away");
+        assert!(progress.is_done());
+
+        // Exactly what the decoder does after the ready event, only later in time.
+        let mut source =
+            mm_audio::stream_source::GrowableFile::open(&ready[0], Arc::clone(&progress))
+                .expect("a renamed file must open through the announced final path");
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut source, &mut data).unwrap();
+        assert_eq!(data.len(), body.len());
+        assert_eq!(final_path, cache.cached("kugou:fast").unwrap());
     }
 
     #[test]

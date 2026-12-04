@@ -34,7 +34,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -63,6 +63,9 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Debug, Default)]
 struct Gate {
     failed: Option<String>,
+    /// Where the downloader will move the finished file. Published **before** the first byte is
+    /// written, so a reader can never see the growing file disappear without an alternative.
+    final_path: Option<PathBuf>,
 }
 
 /// Progress of the download feeding a [`GrowableFile`].
@@ -101,6 +104,26 @@ impl StreamProgress {
     pub fn finish(&self) {
         self.done.store(true, Ordering::Release);
         self.wake_all();
+    }
+
+    /// Download thread: announce the name the file will have once complete.
+    ///
+    /// Call this **before** the first byte is written. The downloader renames `<key>.part` to its
+    /// final name when it is done; a download fast enough to finish before the decoder opened the
+    /// `.part` file would otherwise leave the decoder with `NotFound` — which is exactly what
+    /// happened on the first real-network run. With this published up front, [`GrowableFile::open`]
+    /// can fall back to the finished file.
+    pub fn set_final_path(&self, path: PathBuf) {
+        {
+            let mut gate = self.lock();
+            gate.final_path = Some(path);
+        }
+        self.wake_all();
+    }
+
+    /// The final name of the file, when the downloader announced one.
+    pub fn final_path(&self) -> Option<PathBuf> {
+        self.lock().final_path.clone()
     }
 
     /// Download failed: reads return an [`io::Error`] instead of blocking.
@@ -182,8 +205,26 @@ pub struct GrowableFile {
 
 impl GrowableFile {
     /// Open `path` read-only; never creates or truncates it (the download thread owns writing).
+    ///
+    /// If `path` is already gone because the downloader finished and renamed it, the file is
+    /// opened under the name announced by [`StreamProgress::set_final_path`]. A download can beat
+    /// the decoder to the rename (a 1 MB file over a fast line takes about a hundred milliseconds,
+    /// less than it takes to spawn the player thread), and failing there would mean the very
+    /// feature this module exists for never starts.
     pub fn open(path: &Path, progress: Arc<StreamProgress>) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match progress
+                    .final_path()
+                    .filter(|final_path| final_path.exists())
+                {
+                    Some(final_path) => File::open(final_path)?,
+                    None => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             file,
             progress,
@@ -418,6 +459,38 @@ mod tests {
             reader.join().expect("reader thread")
         });
         assert_eq!(result.expect("finished stream must report EOF"), 0);
+    }
+
+    #[test]
+    fn open_survives_the_rename_that_ends_a_fast_download() {
+        // The first real-network run failed here: the download finished and renamed the file
+        // before the player thread got to `open`, so the decoder saw NotFound and nothing played.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("track.mp3.part");
+        let final_path = dir.path().join("track.mp3");
+        std::fs::write(&part, vec![7u8; 4096]).expect("write part file");
+
+        let progress = StreamProgress::new();
+        progress.set_final_path(final_path.clone());
+        // The downloader completes and renames, all before anyone opens the file.
+        progress.set_len(4096);
+        progress.finish();
+        std::fs::rename(&part, &final_path).expect("rename");
+
+        let mut file = GrowableFile::open(&part, Arc::clone(&progress))
+            .expect("a renamed file must still open through the final path");
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).expect("read the whole file");
+        assert_eq!(buf.len(), 4096);
+        assert_eq!(buf, vec![7u8; 4096]);
+    }
+
+    #[test]
+    fn open_still_fails_when_nothing_was_announced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("never-written.mp3.part");
+        let error = GrowableFile::open(&missing, StreamProgress::new()).expect_err("must fail");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
