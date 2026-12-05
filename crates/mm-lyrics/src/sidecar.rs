@@ -19,7 +19,7 @@ use lofty::file::TaggedFileExt;
 use lofty::tag::ItemKey;
 use mm_core::{Lyrics, LyricsSettings, Track};
 
-use crate::krc::{decrypt_krc, parse_krc};
+use crate::krc::{decrypt_krc, encrypt_krc, parse_krc};
 use crate::lrc::parse_lrc;
 
 /// Where a lyric document came from.
@@ -211,6 +211,71 @@ pub fn sidecar_lyrics(audio_path: &Path) -> Option<(PathBuf, LyricKind, String)>
         }
     }
     None
+}
+
+/// Parse a provider payload into a document, preferring KRC over LRC.
+///
+/// A blank or unparsable KRC payload falls through to the LRC text, so a provider
+/// that returns an empty "krc" field with usable LRC still yields lyrics.
+pub(crate) fn parse_provider(krc: Option<&str>, lrc: Option<&str>) -> Option<Lyrics> {
+    if let Some(text) = non_blank(krc) {
+        let lyrics = parse_krc(text);
+        if !lyrics.lines.is_empty() {
+            return Some(lyrics);
+        }
+    }
+    if let Some(text) = non_blank(lrc) {
+        let lyrics = parse_lrc(text);
+        if !lyrics.lines.is_empty() {
+            return Some(lyrics);
+        }
+    }
+    None
+}
+
+/// Write `<stem>.krc` (encrypted) and `<stem>.lrc` (UTF-8) next to `audio`.
+///
+/// Existing files are never replaced and a failing write is simply skipped, so a
+/// read-only music folder does not turn into an error. Directories are not created:
+/// the payload belongs next to an audio file that already exists.
+pub(crate) fn write_alongside(audio: &Path, krc: Option<&str>, lrc: Option<&str>) -> Vec<PathBuf> {
+    let Some(parent) = audio.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = audio.file_stem() else {
+        return Vec::new();
+    };
+
+    let mut written: Vec<PathBuf> = Vec::new();
+    if let Some(text) = non_blank(krc) {
+        let target = sibling(parent, stem, "krc");
+        if !target.exists() {
+            let payload = encrypt_krc(text);
+            if !payload.is_empty() && std::fs::write(&target, payload).is_ok() {
+                written.push(target);
+            }
+        }
+    }
+    if let Some(text) = non_blank(lrc) {
+        let target = sibling(parent, stem, "lrc");
+        if !target.exists() && std::fs::write(&target, text.as_bytes()).is_ok() {
+            written.push(target);
+        }
+    }
+    written
+}
+
+/// `<parent>/<stem>.<extension>`, built without touching the stem's own dots.
+fn sibling(parent: &Path, stem: &std::ffi::OsStr, extension: &str) -> PathBuf {
+    let mut name = stem.to_os_string();
+    name.push(".");
+    name.push(extension);
+    parent.join(name)
+}
+
+/// `Some(text)` unless the payload is missing or whitespace-only.
+fn non_blank(text: Option<&str>) -> Option<&str> {
+    text.filter(|text| !text.trim().is_empty())
 }
 
 #[cfg(test)]

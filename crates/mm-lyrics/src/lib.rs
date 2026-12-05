@@ -92,6 +92,40 @@ pub fn to_plain_text(lyrics: &Lyrics) -> String {
     out
 }
 
+/// True when at least one line carries timing (a start offset or word timings).
+///
+/// A line counts as timed when it starts after zero, when it has a known duration,
+/// or when it carries per-word timings. A document that is only plain text — no
+/// stamps anywhere — has none of those and reports false.
+pub fn has_timing(lyrics: &Lyrics) -> bool {
+    lyrics
+        .lines
+        .iter()
+        .any(|line| line.start_ms > 0 || line.end_ms > line.start_ms || !line.words.is_empty())
+}
+
+/// Parse a provider payload into a lyric document. KRC wins; LRC is the fallback.
+///
+/// Returns `None` when both are empty or parse to nothing.
+pub fn parse_online(krc: Option<&str>, lrc: Option<&str>) -> Option<Lyrics> {
+    sidecar::parse_provider(krc, lrc)
+}
+
+/// Write `<stem>.krc` and `<stem>.lrc` next to `audio`.
+///
+/// The KRC file is written as an encrypted payload, so the normal sidecar lookup can
+/// read it back; the LRC file is written as plain UTF-8. An existing file is never
+/// overwritten and a failed write is skipped rather than propagated, which keeps a
+/// read-only or full disk from breaking playback. Directories are not created.
+/// Returns the paths actually written.
+pub fn save_alongside(
+    audio: &std::path::Path,
+    krc: Option<&str>,
+    lrc: Option<&str>,
+) -> Vec<std::path::PathBuf> {
+    sidecar::write_alongside(audio, krc, lrc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +185,146 @@ mod tests {
     fn plain_text_includes_translations() {
         let lyrics = parse_krc("[00:01,000]<0,400,0>Hello\n");
         assert_eq!(to_plain_text(&lyrics), "Hello");
+    }
+
+    #[test]
+    fn untimed_document_has_no_timing() {
+        use mm_core::LyricLine;
+
+        let lyrics = Lyrics {
+            lines: vec![
+                LyricLine {
+                    text: "just words".to_string(),
+                    ..LyricLine::default()
+                },
+                LyricLine {
+                    text: "no stamps at all".to_string(),
+                    ..LyricLine::default()
+                },
+            ],
+            format: "txt".to_string(),
+            offset_ms: 0,
+            script: ScriptVariant::Original,
+        };
+        assert!(!has_timing(&lyrics));
+        assert!(!has_timing(&Lyrics::default()));
+    }
+
+    #[test]
+    fn lrc_stamps_count_as_timing() {
+        assert!(has_timing(&sample()));
+    }
+
+    #[test]
+    fn krc_word_timings_count_as_timing() {
+        let lyrics = parse_krc("[00:00,000]<0,300,0>Hello<300,200,0> world\n");
+        assert_eq!(lyrics.lines[0].start_ms, 0, "the line starts at zero");
+        assert_eq!(lyrics.lines[0].words.len(), 2);
+        assert!(has_timing(&lyrics));
+    }
+
+    #[test]
+    fn parse_online_prefers_krc() {
+        let lyrics = parse_online(
+            Some("[00:02,000]<0,300,0>from krc\n"),
+            Some("[00:01.00]from lrc\n"),
+        )
+        .expect("lyrics");
+        assert_eq!(lyrics.format, "krc");
+        assert_eq!(lyrics.lines.len(), 1);
+        assert_eq!(lyrics.lines[0].text, "from krc");
+        assert_eq!(lyrics.lines[0].words.len(), 1);
+    }
+
+    #[test]
+    fn parse_online_falls_back_to_lrc() {
+        for blank in [None, Some(""), Some("   \n\t")] {
+            let lyrics = parse_online(blank, Some("[00:01.00]from lrc\n")).expect("lyrics");
+            assert_eq!(lyrics.format, "lrc");
+            assert_eq!(lyrics.lines[0].text, "from lrc");
+        }
+        // An unparsable KRC payload also falls through instead of winning empty.
+        let lyrics =
+            parse_online(Some("not a krc document"), Some("[00:01.00]from lrc\n")).expect("lyrics");
+        assert_eq!(lyrics.format, "lrc");
+    }
+
+    #[test]
+    fn parse_online_needs_at_least_one_source() {
+        assert!(parse_online(None, None).is_none());
+        assert!(parse_online(Some(""), Some("  ")).is_none());
+        assert!(parse_online(Some("\n\n"), None).is_none());
+    }
+
+    #[test]
+    fn save_alongside_writes_both_files_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio = dir.path().join("song.mp3");
+        std::fs::write(&audio, b"not really audio").expect("audio");
+
+        let krc = "[00:01,000]<0,300,0>word\n";
+        let lrc = "[00:01.00]word\n";
+        let written = save_alongside(&audio, Some(krc), Some(lrc));
+        assert_eq!(written.len(), 2);
+        let expected_krc = dir.path().join("song.krc");
+        let expected_lrc = dir.path().join("song.lrc");
+        assert!(written.contains(&expected_krc));
+        assert!(written.contains(&expected_lrc));
+
+        // The KRC file is encrypted and reads back through the sidecar path.
+        let raw = std::fs::read(&expected_krc).expect("krc bytes");
+        assert_eq!(&raw[..4], b"krc1");
+        let source = sidecar::sidecar_lyrics(&audio).expect("sidecar");
+        assert_eq!(source.0, expected_krc);
+        assert_eq!(source.2, krc);
+
+        let second = save_alongside(&audio, Some(krc), Some(lrc));
+        assert!(second.is_empty(), "existing files must not be rewritten");
+        assert_eq!(std::fs::read(&expected_krc).expect("krc bytes"), raw);
+        assert_eq!(
+            std::fs::read_to_string(&expected_lrc).expect("lrc"),
+            lrc,
+            "the lrc file keeps its original contents"
+        );
+    }
+
+    #[test]
+    fn save_alongside_lrc_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio = dir.path().join("no-ext");
+        std::fs::write(&audio, b"x").expect("audio");
+
+        let written = save_alongside(&audio, None, Some("[00:01.00]only lrc\n"));
+        assert_eq!(written, vec![dir.path().join("no-ext.lrc")]);
+        assert!(!dir.path().join("no-ext.krc").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("no-ext.lrc")).expect("lrc"),
+            "[00:01.00]only lrc\n"
+        );
+    }
+
+    #[test]
+    fn save_alongside_skips_blank_input_and_never_creates_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio = dir.path().join("song.flac");
+        std::fs::write(&audio, b"x").expect("audio");
+
+        assert!(save_alongside(&audio, None, Some("   ")).is_empty());
+        assert!(save_alongside(&audio, Some(""), None).is_empty());
+        assert!(save_alongside(&audio, None, None).is_empty());
+
+        let missing = dir.path().join("gone").join("song.flac");
+        assert!(save_alongside(&missing, Some("[00:01,000]<0,10,0>x\n"), None).is_empty());
+        assert!(!dir.path().join("gone").exists());
+    }
+
+    #[test]
+    fn save_alongside_keeps_dots_in_the_stem() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio = dir.path().join("01. intro.mp3");
+        std::fs::write(&audio, b"x").expect("audio");
+
+        let written = save_alongside(&audio, None, Some("[00:01.00]hi\n"));
+        assert_eq!(written, vec![dir.path().join("01. intro.lrc")]);
     }
 }
