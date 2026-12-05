@@ -167,6 +167,23 @@ impl StreamInfo {
     }
 }
 
+/// What the caller knows about a track when asking for its lyrics.
+///
+/// Online tracks carry the rendition hash, which lets a provider answer
+/// without searching; local tracks only have tags, so the provider has to
+/// match on title/artist and disambiguate by length.
+#[derive(Debug, Clone, Default)]
+pub struct LyricRequest {
+    /// Known rendition hash (online tracks only).
+    pub hash: Option<String>,
+    /// Track title, as stored locally.
+    pub title: String,
+    /// Track artist, as stored locally.
+    pub artist: String,
+    /// Duration in milliseconds; 0 means unknown.
+    pub duration_ms: u64,
+}
+
 /// Lyrics as delivered by a provider (raw text; parsing lives in `mm-lyrics`).
 #[derive(Debug, Clone, Default)]
 pub struct RemoteLyric {
@@ -176,6 +193,12 @@ pub struct RemoteLyric {
     pub krc: Option<String>,
     /// Chinese translation, if any.
     pub translation: Option<String>,
+    /// Title of the rendition actually matched, when the provider had to search.
+    pub matched_title: Option<String>,
+    /// Artist of the rendition actually matched, when the provider had to search.
+    pub matched_artist: Option<String>,
+    /// Duration of the rendition actually matched, in milliseconds.
+    pub matched_duration_ms: Option<u64>,
 }
 
 /// Album metadata plus its track list.
@@ -258,6 +281,12 @@ pub trait MusicProvider: Send + Sync {
     /// Fetch lyrics.
     fn lyric(&self, id: &str) -> Result<RemoteLyric, ProviderError>;
 
+    /// Fetch lyrics, resolving by hash when known and by title/artist/duration otherwise.
+    fn lyric_for(&self, request: &LyricRequest) -> Result<RemoteLyric, ProviderError> {
+        let _ = request;
+        Err(ProviderError::Unsupported("lyric_for".to_string()))
+    }
+
     /// Album detail.
     fn album(&self, _id: &str) -> Result<AlbumDetail, ProviderError> {
         Err(ProviderError::Unsupported("album".to_string()))
@@ -295,5 +324,72 @@ pub trait MusicProvider: Send + Sync {
             duration_ms: remote.duration_ms,
             ..Track::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal provider that implements only the required methods, so the
+    /// defaulted trait methods can be exercised.
+    struct StubProvider;
+
+    impl MusicProvider for StubProvider {
+        fn id(&self) -> &'static str {
+            "stub"
+        }
+
+        fn display_name(&self) -> &'static str {
+            "Stub"
+        }
+
+        fn search(&self, _request: &SearchRequest) -> Result<SearchPage, ProviderError> {
+            Ok(SearchPage::default())
+        }
+
+        fn stream(&self, _id: &str, _quality: AudioQuality) -> Result<StreamInfo, ProviderError> {
+            Err(ProviderError::NotFound)
+        }
+
+        fn lyric(&self, _id: &str) -> Result<RemoteLyric, ProviderError> {
+            Ok(RemoteLyric::default())
+        }
+    }
+
+    #[test]
+    fn lyric_for_default_is_unsupported() {
+        let provider = StubProvider;
+        let request = LyricRequest {
+            hash: Some("abc".to_string()),
+            title: "夜曲".to_string(),
+            artist: "周杰伦".to_string(),
+            duration_ms: 227_000,
+        };
+        let error = provider.lyric_for(&request).unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Unsupported(method) if method == "lyric_for"),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn lyric_request_default_is_empty() {
+        let request = LyricRequest::default();
+        assert!(request.hash.is_none());
+        assert!(request.title.is_empty());
+        assert!(request.artist.is_empty());
+        assert_eq!(request.duration_ms, 0);
+    }
+
+    #[test]
+    fn remote_lyric_default_has_no_match_metadata() {
+        let lyric = RemoteLyric::default();
+        assert!(lyric.lrc.is_none());
+        assert!(lyric.krc.is_none());
+        assert!(lyric.translation.is_none());
+        assert!(lyric.matched_title.is_none());
+        assert!(lyric.matched_artist.is_none());
+        assert!(lyric.matched_duration_ms.is_none());
     }
 }
