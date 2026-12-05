@@ -366,7 +366,7 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
         Screen::Search => {
             tab || esc || enter || arrows || matches!(ch, Some('j' | 'k' | 'n' | 'i'))
         }
-        Screen::Lyrics => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 't')),
+        Screen::Lyrics => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 't' | 'r')),
         Screen::Player => arrows || matches!(ch, Some('c')),
         Screen::Home => enter || arrows || esc || tab || digit,
         Screen::Help | Screen::Scan => esc || enter || matches!(key.code, KeyCode::Char('?' | 'q')),
@@ -1164,6 +1164,12 @@ fn lyrics_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 SettingsKey::ShowTranslation,
                 state.show_translation.to_string(),
             ))]
+        }
+        KeyCode::Char('r') => {
+            // Refresh the lyrics of the current track; the app decides whether
+            // that means a re-read or an online lookup, and reports progress
+            // through `AppState::set_lyrics_status`.
+            vec![Action::Refresh]
         }
         KeyCode::Esc => {
             state.back();
@@ -2093,6 +2099,28 @@ mod tests {
             actions.as_slice(),
             [Action::Player(PlayerCommand::SetRepeat(_))]
         ));
+    }
+
+    #[test]
+    fn lyrics_r_refreshes_instead_of_toggling_repeat() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Lyrics);
+        let before = state.repeat;
+        let actions = handle_key(&mut state, key(KeyCode::Char('r')), &keymap);
+        assert!(
+            matches!(actions.as_slice(), [Action::Refresh]),
+            "r on the lyrics screen should refresh: {actions:?}"
+        );
+        assert_eq!(state.repeat, before, "r must not touch the repeat mode");
+        assert!(
+            !matches!(
+                actions.as_slice(),
+                [Action::Player(PlayerCommand::SetRepeat(_))]
+            ),
+            "r must not emit a repeat command: {actions:?}"
+        );
+        assert_eq!(state.screen, Screen::Lyrics, "r must not navigate away");
     }
 
     #[test]

@@ -2561,6 +2561,20 @@ pub fn build_section(
                 on_off(config.lyrics.scan_sidecar),
                 "lrc 文件",
             );
+            push(
+                SettingsKey::FetchOnlineLyrics,
+                "在线获取歌词",
+                SettingKind::Toggle,
+                on_off(config.lyrics.fetch_online),
+                "本地无同步歌词时到酷狗查找",
+            );
+            push(
+                SettingsKey::SaveOnlineLyrics,
+                "回写歌词文件",
+                SettingKind::Toggle,
+                on_off(config.lyrics.save_online),
+                "保存到音频同目录，不覆盖已有文件",
+            );
         }
         SettingsSection::Provider => {
             push(
@@ -3118,6 +3132,41 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Where the lyrics currently shown came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LyricOrigin {
+    /// Unknown or not reported yet.
+    #[default]
+    None,
+    /// Read from the audio file's tags.
+    Embedded,
+    /// Read from a sidecar `.lrc` / `.krc` file.
+    Sidecar,
+    /// Fetched from the online provider.
+    Online,
+}
+
+/// Load state of the lyrics for the current track.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LyricsStatus {
+    /// Nothing has been requested yet.
+    #[default]
+    Idle,
+    /// A lookup is in flight.
+    Loading,
+    /// Lyrics were loaded; `detail` is a short human label for the footer.
+    Loaded {
+        /// Where the document came from.
+        origin: LyricOrigin,
+        /// Short label such as `在线 KRC · 发如雪`.
+        detail: String,
+    },
+    /// The lookup finished but produced no usable lyrics.
+    Empty,
+    /// The lookup failed with this message.
+    Failed(String),
+}
+
 /// The whole user interface state.
 #[derive(Default)]
 pub struct AppState {
@@ -3141,6 +3190,8 @@ pub struct AppState {
     pub lyrics: Lyrics,
     /// Lyrics cursor (browsing mode).
     pub lyrics_selection: usize,
+    /// Load state of the lyrics for the current track.
+    pub lyrics_status: LyricsStatus,
     /// Show the translation line.
     pub show_translation: bool,
     /// Equalizer panel.
@@ -3563,12 +3614,19 @@ impl AppState {
         self.now.position_ms = 0;
         self.lyrics_selection = 0;
         self.lyrics = Lyrics::default();
+        self.lyrics_status = LyricsStatus::Idle;
     }
 
     /// Replace the lyrics.
     pub fn set_lyrics(&mut self, lyrics: Lyrics) {
         self.lyrics = lyrics;
         self.lyrics_selection = 0;
+        self.lyrics_status = LyricsStatus::Idle;
+    }
+
+    /// Replace the lyric load state (the app reports progress here).
+    pub fn set_lyrics_status(&mut self, status: LyricsStatus) {
+        self.lyrics_status = status;
     }
 
     /// Decode cover bytes into the state; returns false when the image is invalid.
@@ -3693,6 +3751,7 @@ impl AppState {
                 self.now.position_ms = 0;
                 self.lyrics = Lyrics::default();
                 self.lyrics_selection = 0;
+                self.lyrics_status = LyricsStatus::Idle;
                 self.cover = None;
             }
             PlayerEvent::Position {
@@ -4179,5 +4238,89 @@ mod tests {
         state.queue_selection = 9;
         state.set_queue(demo_tracks().into_iter().take(3).collect());
         assert_eq!(state.queue_selection, 2);
+    }
+
+    #[test]
+    fn lyrics_section_lists_the_online_rows() {
+        let config = Config::default();
+        let items = build_section(SettingsSection::Lyrics, &config, &config.keys);
+        let keys: Vec<&SettingsKey> = items.iter().map(|item| &item.key).collect();
+        assert!(
+            keys.contains(&&SettingsKey::FetchOnlineLyrics),
+            "the lyrics section should list 在线获取歌词"
+        );
+        assert!(
+            keys.contains(&&SettingsKey::SaveOnlineLyrics),
+            "the lyrics section should list 回写歌词文件"
+        );
+        assert_eq!(
+            SettingsKey::FetchOnlineLyrics.as_str(),
+            "lyrics.fetchOnline"
+        );
+        assert_eq!(SettingsKey::SaveOnlineLyrics.as_str(), "lyrics.saveOnline");
+
+        let fetch = items
+            .iter()
+            .find(|item| item.key == SettingsKey::FetchOnlineLyrics)
+            .expect("fetch row");
+        assert_eq!(fetch.label, "在线获取歌词");
+        assert!(fetch.hint.contains("酷狗"));
+        assert_eq!(fetch.value, "开启");
+
+        let save = items
+            .iter()
+            .find(|item| item.key == SettingsKey::SaveOnlineLyrics)
+            .expect("save row");
+        assert_eq!(save.label, "回写歌词文件");
+        assert!(save.hint.contains("不覆盖"));
+        assert_eq!(save.value, "开启");
+
+        // The new rows come right after 扫描同目录歌词.
+        let scan = items
+            .iter()
+            .position(|item| item.key == SettingsKey::ScanSidecar)
+            .expect("scan-sidecar row");
+        assert_eq!(keys[scan + 1], &SettingsKey::FetchOnlineLyrics);
+        assert_eq!(keys[scan + 2], &SettingsKey::SaveOnlineLyrics);
+    }
+
+    #[test]
+    fn lyrics_status_starts_idle_and_is_reset_by_a_track_change() {
+        let mut state = AppState::default();
+        assert_eq!(state.lyrics_status, LyricsStatus::Idle);
+
+        state.set_lyrics(sample_lyrics());
+        state.set_lyrics_status(LyricsStatus::Loaded {
+            origin: LyricOrigin::Online,
+            detail: "在线 KRC · 发如雪".to_string(),
+        });
+        assert!(matches!(
+            state.lyrics_status,
+            LyricsStatus::Loaded {
+                origin: LyricOrigin::Online,
+                ..
+            }
+        ));
+
+        let tracks = demo_tracks();
+        state.apply_event(PlayerEvent::Track(Some(tracks[0].clone())));
+        assert_eq!(
+            state.lyrics_status,
+            LyricsStatus::Idle,
+            "a new track must clear the lyric load state"
+        );
+
+        state.set_lyrics_status(LyricsStatus::Loading);
+        state.set_now_track(Some(tracks[1].clone()));
+        assert_eq!(
+            state.lyrics_status,
+            LyricsStatus::Idle,
+            "set_now_track must clear the lyric load state"
+        );
+
+        // Replacing the document also drops the old status.
+        state.set_lyrics_status(LyricsStatus::Failed("网络超时".to_string()));
+        state.set_lyrics(sample_lyrics());
+        assert_eq!(state.lyrics_status, LyricsStatus::Idle);
     }
 }
