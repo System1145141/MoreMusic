@@ -5,3 +5,5 @@ dist/
 *.db-shm
 *.log
 testmedia/
+# A separate upstream clone used for reference; not part of this workspace.
+music-tui/
