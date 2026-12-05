@@ -191,6 +191,10 @@ pub enum SettingsKey {
     Karaoke,
     PreferEmbedded,
     ScanSidecar,
+    /// Look lyrics up online when the local ones are missing or untimed.
+    FetchOnlineLyrics,
+    /// Write fetched lyrics next to the audio file.
+    SaveOnlineLyrics,
     ProviderEnabled,
     ProviderQuality,
     ProviderPageSize,
@@ -245,6 +249,8 @@ impl SettingsKey {
             SettingsKey::Karaoke => "lyrics.karaoke",
             SettingsKey::PreferEmbedded => "lyrics.preferEmbedded",
             SettingsKey::ScanSidecar => "lyrics.scanSidecar",
+            SettingsKey::FetchOnlineLyrics => "lyrics.fetchOnline",
+            SettingsKey::SaveOnlineLyrics => "lyrics.saveOnline",
             SettingsKey::ProviderEnabled => "provider.enabled",
             SettingsKey::ProviderQuality => "provider.quality",
             SettingsKey::ProviderPageSize => "provider.pageSize",
@@ -278,5 +284,14 @@ mod tests {
         assert!(!Action::Refresh.is_none());
         let cmd = Action::from(PlayerCommand::Toggle);
         assert!(matches!(cmd, Action::Player(PlayerCommand::Toggle)));
+    }
+
+    #[test]
+    fn online_lyric_keys_use_dotted_paths() {
+        assert_eq!(
+            SettingsKey::FetchOnlineLyrics.as_str(),
+            "lyrics.fetchOnline"
+        );
+        assert_eq!(SettingsKey::SaveOnlineLyrics.as_str(), "lyrics.saveOnline");
     }
 }
