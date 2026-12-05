@@ -584,7 +584,14 @@ impl App {
             }
             self.remote_now = None;
             let track = track.clone();
+            // `apply_event` starts a new track from scratch — it clears the
+            // lyric pane and the cover — so it has to run *before* the lyrics
+            // are loaded. Folding it afterwards wiped every local document the
+            // instant it was read, leaving the pane on "暂无歌词".
+            self.state
+                .apply_event(PlayerEvent::Track(Some(track.clone())));
             self.after_track_change(&track);
+            return;
         }
         if let PlayerEvent::Position {
             position_ms,
@@ -628,24 +635,15 @@ impl App {
             // online track left in the status bar.
             self.state.set_stream_quality(None);
             let local = mm_lyrics::load_lyrics(track, &self.config.lyrics);
-            match local {
-                // Local timed lyrics win over a lookup: only a document without
-                // any timing sends the pipeline to the provider.
-                Some(lyrics) if mm_lyrics::has_timing(&lyrics) => {
-                    let origin = local_origin(&lyrics);
-                    let detail = format!("本地 {}", lyrics.format.to_uppercase());
-                    self.state.set_lyrics(lyrics);
-                    self.state
-                        .set_lyrics_status(mm_ui::LyricsStatus::Loaded { origin, detail });
-                    // An in-flight lookup for the previous track is stale now.
-                    self.lyrics_pending = None;
-                }
-                other => {
-                    // Nothing, or only untimed text: show it (untimed text still
-                    // beats a blank pane) and let the fetch replace it.
-                    self.state.set_lyrics(other.unwrap_or_else(Lyrics::default));
-                    self.state.set_lyrics_status(mm_ui::LyricsStatus::Empty);
-                }
+            let (lyrics, status) = local_lyric_state(local);
+            // Local timed lyrics win over a lookup: only a document without any
+            // timing sends the pipeline to the provider.
+            let timed = matches!(status, mm_ui::LyricsStatus::Loaded { .. });
+            self.state.set_lyrics(lyrics);
+            self.state.set_lyrics_status(status);
+            if timed {
+                // An in-flight lookup for the previous track is stale now.
+                self.lyrics_pending = None;
             }
             if let Some(cover) = &track.cover
                 && let Ok(bytes) = std::fs::read(cover)
@@ -667,19 +665,24 @@ impl App {
     /// pressed the key because the current document is not what they wanted.
     fn maybe_fetch_online_lyrics(&mut self, track: &Track, force: bool) {
         if !self.config.lyrics.fetch_online {
+            // A lookup started before the setting was switched off still has a
+            // thread in flight; forgetting the key makes its answer a straggler
+            // instead of something the handler would accept.
+            self.lyrics_pending = None;
             return;
         }
         let Some(provider) = self.provider.clone() else {
+            // Same for a provider that disappeared: nothing will answer.
+            self.lyrics_pending = None;
             return;
         };
         let key = track_lyric_key(track);
-        if !force && self.lyrics_attempted.contains_key(&key) {
-            return;
-        }
-        if !force
-            && track.source == mm_core::SourceKind::Local
-            && mm_lyrics::has_timing(&self.state.lyrics)
-        {
+        if !online_fetch_wanted(
+            force,
+            track.source == mm_core::SourceKind::Local,
+            mm_lyrics::has_timing(&self.state.lyrics),
+            self.lyrics_attempted.contains_key(&key),
+        ) {
             return;
         }
         self.lyrics_pending = Some(key.clone());
@@ -866,33 +869,12 @@ impl App {
                 self.state.set_ranks(ranks);
             }
             ProviderEvent::Account(account) => self.state.set_account(*account),
-            ProviderEvent::Lyrics(result) => {
-                // Late news about a track the user already left: dropping it is
-                // what keeps the current lyrics from being replaced mid-song.
-                if self.lyrics_pending.as_deref() != Some(result.key.as_str()) {
-                    return;
-                }
-                self.lyrics_pending = None;
-                let result = *result;
-                match result.lyrics {
-                    Some(lyrics) => {
-                        let detail = result.detail;
-                        self.state.set_lyrics(lyrics);
-                        self.state.set_lyrics_status(mm_ui::LyricsStatus::Loaded {
-                            origin: mm_ui::LyricOrigin::Online,
-                            detail: detail.clone(),
-                        });
-                        self.lyrics_attempted.insert(result.key, (true, detail));
-                    }
-                    None => {
-                        let error = result.error.unwrap_or_else(|| "未找到歌词".to_string());
-                        self.state
-                            .set_lyrics_status(mm_ui::LyricsStatus::Failed(error.clone()));
-                        self.state.set_toast(format!("未找到歌词：{error}"));
-                        self.lyrics_attempted.insert(result.key, (false, error));
-                    }
-                }
-            }
+            ProviderEvent::Lyrics(result) => apply_lyric_result(
+                &mut self.state,
+                &mut self.lyrics_pending,
+                &mut self.lyrics_attempted,
+                *result,
+            ),
             ProviderEvent::Quality(label) => self.state.set_stream_quality(label),
             ProviderEvent::Audition { secs } => {
                 // Known before a single byte is decoded, so the limit is not a
@@ -1624,6 +1606,10 @@ impl App {
         // track is remote); `force` clears a remembered failure.
         self.maybe_fetch_online_lyrics(&track, true);
         if !self.config.lyrics.fetch_online || self.provider.is_none() {
+            // Nothing was started, so no answer is coming for the key a
+            // previous lookup left behind: forget it, or that answer would
+            // still be accepted.
+            self.lyrics_pending = None;
             self.state.set_toast("在线获取歌词已关闭");
         }
     }
@@ -2216,6 +2202,93 @@ fn spawn_token_refresh(provider: Arc<KugouProvider>, tx: Sender<ProviderEvent>, 
 /// Stable key for a track's lyrics: the local path when there is one, else the
 /// provider id.
 ///
+/// What the lyrics pane should hold for a freshly loaded local track.
+///
+/// A document with timing is final: it is shown as `Loaded` and no lookup runs.
+/// Anything else (nothing at all, or plain text without a single timestamp)
+/// shows what there is and reports `Empty`, which is the signal that the online
+/// pipeline may take over.
+fn local_lyric_state(local: Option<Lyrics>) -> (Lyrics, mm_ui::LyricsStatus) {
+    match local {
+        Some(lyrics) if mm_lyrics::has_timing(&lyrics) => {
+            let status = mm_ui::LyricsStatus::Loaded {
+                origin: local_origin(&lyrics),
+                detail: format!("本地 {}", lyrics.format.to_uppercase()),
+            };
+            (lyrics, status)
+        }
+        // Untimed text still beats a blank pane, so it is shown while the
+        // lookup replaces it.
+        other => (other.unwrap_or_default(), mm_ui::LyricsStatus::Empty),
+    }
+}
+
+/// Whether this track is worth an online lookup right now.
+///
+/// `force` (the lyrics screen's `r`) is the user saying the document on screen
+/// is not what they wanted: it overrides both the memory of an earlier attempt
+/// and the rule that local timed lyrics win.
+fn online_fetch_wanted(
+    force: bool,
+    local_track: bool,
+    local_timed: bool,
+    already_attempted: bool,
+) -> bool {
+    if force {
+        return true;
+    }
+    if already_attempted {
+        return false;
+    }
+    !(local_track && local_timed)
+}
+
+/// Fold one finished lookup into the pane.
+///
+/// Split out of [`App::on_provider_event`] so the late-result rule can be
+/// exercised without a terminal or an audio device: an answer whose key no
+/// longer matches `pending` is dropped, because it describes a track the user
+/// has already left.
+fn apply_lyric_result(
+    state: &mut AppState,
+    pending: &mut Option<String>,
+    attempted: &mut HashMap<String, (bool, String)>,
+    result: LyricsResult,
+) {
+    if !lyric_result_applies(pending.as_deref(), &result.key) {
+        return;
+    }
+    *pending = None;
+    match result.lyrics {
+        Some(lyrics) => {
+            let detail = result.detail;
+            state.set_lyrics(lyrics);
+            state.set_lyrics_status(mm_ui::LyricsStatus::Loaded {
+                origin: mm_ui::LyricOrigin::Online,
+                detail: detail.clone(),
+            });
+            attempted.insert(result.key, (true, detail));
+        }
+        None => {
+            let error = result.error.unwrap_or_else(|| "未找到歌词".to_string());
+            state.set_lyrics_status(mm_ui::LyricsStatus::Failed(error.clone()));
+            state.set_toast(format!("未找到歌词：{error}"));
+            attempted.insert(result.key, (false, error));
+        }
+    }
+}
+
+/// Whether an answer that just arrived belongs to the lookup still awaited.
+///
+/// A track switch overwrites `pending` without cancelling the old thread, so two
+/// lookups can be in flight at once; this is what keeps the older answer from
+/// clobbering the newer track's lyrics.
+fn lyric_result_applies(pending: Option<&str>, key: &str) -> bool {
+    pending == Some(key)
+}
+
+/// Stable identity of a track for lyric bookkeeping.
+///
 /// Used to remember attempts ([`App::lyrics_attempted`]) and to recognise a
 /// result that belongs to a track the user already left.
 fn track_lyric_key(track: &Track) -> String {
@@ -2670,20 +2743,150 @@ mod tests {
 
     #[test]
     fn lyric_result_for_another_track_is_dropped() {
-        // The guard `on_provider_event` uses: a result whose key no longer
-        // matches the track on screen must not replace the current lyrics.
+        // Drives the real handler (`apply_lyric_result`, the body of the
+        // `ProviderEvent::Lyrics` arm), so the late-result rule is exercised
+        // rather than merely asserted about.
         let mut state = AppState::default();
         state.set_lyrics(mm_lyrics::parse_lrc("[00:01.00]当前曲目"));
-        let pending = Some("B".to_string());
-        let late = LyricsResult {
-            lyrics: Some(mm_lyrics::parse_lrc("[00:01.00]上一首")),
-            detail: "在线 KRC · 旧".to_string(),
-            error: None,
-            key: "A".to_string(),
-        };
-        assert_ne!(pending.as_deref(), Some(late.key.as_str()));
+        let mut pending = Some("B".to_string());
+        let mut attempted = HashMap::new();
+
+        // The answer for the track the user left arrives late.
+        apply_lyric_result(
+            &mut state,
+            &mut pending,
+            &mut attempted,
+            LyricsResult {
+                lyrics: Some(mm_lyrics::parse_lrc("[00:01.00]上一首")),
+                detail: "在线 KRC · 旧".to_string(),
+                error: None,
+                key: "A".to_string(),
+            },
+        );
         assert_eq!(state.lyrics.lines.len(), 1);
         assert_eq!(state.lyrics.lines[0].text, "当前曲目");
+        assert_eq!(pending.as_deref(), Some("B"), "the awaited key survives");
+        assert!(attempted.is_empty(), "a dropped result is not remembered");
+
+        // The answer that is awaited is applied, with its origin and detail.
+        apply_lyric_result(
+            &mut state,
+            &mut pending,
+            &mut attempted,
+            LyricsResult {
+                lyrics: Some(mm_lyrics::parse_lrc("[00:02.00]这一首")),
+                detail: "在线 KRC · 晴天 · 周杰伦".to_string(),
+                error: None,
+                key: "B".to_string(),
+            },
+        );
+        assert_eq!(state.lyrics.lines[0].text, "这一首");
+        assert_eq!(pending, None, "the lookup is finished");
+        assert!(matches!(
+            state.lyrics_status,
+            mm_ui::LyricsStatus::Loaded {
+                origin: mm_ui::LyricOrigin::Online,
+                ..
+            }
+        ));
+        assert!(attempted.contains_key("B"));
+
+        // A failure is remembered as one, so it is not retried automatically.
+        let mut pending = Some("C".to_string());
+        apply_lyric_result(
+            &mut state,
+            &mut pending,
+            &mut attempted,
+            LyricsResult {
+                lyrics: None,
+                detail: String::new(),
+                error: Some("网络错误".to_string()),
+                key: "C".to_string(),
+            },
+        );
+        assert!(matches!(
+            state.lyrics_status,
+            mm_ui::LyricsStatus::Failed(_)
+        ));
+        assert_eq!(attempted.get("C").map(|(ok, _)| *ok), Some(false));
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn local_timed_sidecar_is_loaded_and_blocks_the_fetch() {
+        // Regression for the bug where the pane showed a timed document for one
+        // line and then went empty: the load must survive and must keep the
+        // pipeline from starting.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio = dir.path().join("晴天.flac");
+        std::fs::write(&audio, b"not really audio").expect("audio file");
+        std::fs::write(
+            dir.path().join("晴天.lrc"),
+            "[00:01.00]故事的小黄花\n[00:05.00]从出生那年就飘着\n",
+        )
+        .expect("sidecar");
+
+        let mut track = Track::local(&audio);
+        track.title = "晴天".to_string();
+        track.artist = "周杰伦".to_string();
+
+        let local = mm_lyrics::load_lyrics(&track, &mm_core::config::LyricsSettings::default());
+        let (lyrics, status) = local_lyric_state(local);
+
+        assert_eq!(lyrics.lines.len(), 2, "the sidecar must be read");
+        assert!(
+            matches!(
+                status,
+                mm_ui::LyricsStatus::Loaded {
+                    origin: mm_ui::LyricOrigin::Sidecar,
+                    ..
+                }
+            ),
+            "a timed sidecar must end Loaded/Sidecar: {status:?}"
+        );
+
+        // The second guard, evaluated against what was just loaded.
+        assert!(
+            !online_fetch_wanted(false, true, mm_lyrics::has_timing(&lyrics), false),
+            "a timed local document must not start a lookup"
+        );
+        // `r` is the user overriding that on purpose.
+        assert!(online_fetch_wanted(true, true, true, false));
+    }
+
+    #[test]
+    fn untimed_local_text_lets_the_fetch_run() {
+        // Plain text with no timestamps: shown, but the pane reports Empty so
+        // the provider gets a chance to supply timing.
+        let mut lyrics = Lyrics {
+            format: "embedded".to_string(),
+            ..Lyrics::default()
+        };
+        lyrics.lines.push(mm_core::LyricLine {
+            text: "没有时间轴的一行".to_string(),
+            ..mm_core::LyricLine::default()
+        });
+        let (shown, status) = local_lyric_state(Some(lyrics));
+        assert_eq!(
+            shown.lines.len(),
+            1,
+            "untimed text still beats a blank pane"
+        );
+        assert!(matches!(status, mm_ui::LyricsStatus::Empty));
+        assert!(!mm_lyrics::has_timing(&shown));
+        assert!(online_fetch_wanted(false, true, false, false));
+    }
+
+    #[test]
+    fn a_remembered_attempt_stops_the_fetch_until_forced() {
+        assert!(!online_fetch_wanted(false, false, false, true));
+        assert!(online_fetch_wanted(true, false, false, true));
+    }
+
+    #[test]
+    fn remote_tracks_always_get_a_lookup() {
+        // Nothing local to lose: the first track change looks it up.
+        assert!(online_fetch_wanted(false, false, false, false));
     }
 
     #[test]
