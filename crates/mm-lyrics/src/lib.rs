@@ -327,4 +327,45 @@ mod tests {
         let written = save_alongside(&audio, None, Some("[00:01.00]hi\n"));
         assert_eq!(written, vec![dir.path().join("01. intro.lrc")]);
     }
+
+    #[test]
+    fn save_alongside_sees_upper_case_files_it_can_read_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio = dir.path().join("song.flac");
+        std::fs::write(&audio, b"x").expect("audio");
+
+        // Is this filesystem case-sensitive? (Windows and default macOS: no.)
+        std::fs::write(dir.path().join("Probe.x"), b"p").expect("probe");
+        let case_sensitive = !dir.path().join("probe.x").exists();
+
+        // The reader accepts `.KRC`/`.LRC`, so those must block a write too.
+        let krc = "[00:01,000]<0,300,0>word\n";
+        let upper_krc = crate::encrypt_krc(krc);
+        std::fs::write(dir.path().join("song.KRC"), &upper_krc).expect("upper krc");
+        let upper_lrc = "[00:01.00]word\n";
+        std::fs::write(dir.path().join("song.LRC"), upper_lrc).expect("upper lrc");
+
+        let written = save_alongside(
+            &audio,
+            Some("[00:09,000]<0,300,0>x\n"),
+            Some("[00:09.00]x\n"),
+        );
+        assert!(
+            written.is_empty(),
+            "upper-case sidecars must block the write"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("song.KRC")).expect("upper krc bytes"),
+            upper_krc,
+            "the existing file is untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("song.LRC")).expect("upper lrc"),
+            upper_lrc
+        );
+        if case_sensitive {
+            assert!(!dir.path().join("song.krc").exists());
+            assert!(!dir.path().join("song.lrc").exists());
+        }
+    }
 }
