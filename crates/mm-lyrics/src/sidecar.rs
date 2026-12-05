@@ -249,7 +249,7 @@ pub(crate) fn write_alongside(audio: &Path, krc: Option<&str>, lrc: Option<&str>
     let mut written: Vec<PathBuf> = Vec::new();
     if let Some(text) = non_blank(krc) {
         let target = sibling(parent, stem, "krc");
-        if !target.exists() {
+        if !exists_ignoring_case(parent, stem, "krc") {
             let payload = encrypt_krc(text);
             if !payload.is_empty() && std::fs::write(&target, payload).is_ok() {
                 written.push(target);
@@ -258,7 +258,9 @@ pub(crate) fn write_alongside(audio: &Path, krc: Option<&str>, lrc: Option<&str>
     }
     if let Some(text) = non_blank(lrc) {
         let target = sibling(parent, stem, "lrc");
-        if !target.exists() && std::fs::write(&target, text.as_bytes()).is_ok() {
+        if !exists_ignoring_case(parent, stem, "lrc")
+            && std::fs::write(&target, text.as_bytes()).is_ok()
+        {
             written.push(target);
         }
     }
@@ -271,6 +273,18 @@ fn sibling(parent: &Path, stem: &std::ffi::OsStr, extension: &str) -> PathBuf {
     name.push(".");
     name.push(extension);
     parent.join(name)
+}
+
+/// Whether `<stem>.<extension>` is already present in either casing this crate writes.
+///
+/// [sidecar_lyrics] accepts both `<stem>.krc` and `<stem>.KRC`, so an existing
+/// upper-case file must block writing a lower-case duplicate on a case-sensitive
+/// filesystem. Only the lower-case name and its upper-case twin are probed — that is
+/// the pair the reader (and therefore this app) can have produced; the directory is
+/// not scanned for other spellings.
+fn exists_ignoring_case(parent: &Path, stem: &std::ffi::OsStr, extension: &str) -> bool {
+    sibling(parent, stem, extension).exists()
+        || sibling(parent, stem, &extension.to_ascii_uppercase()).exists()
 }
 
 /// `Some(text)` unless the payload is missing or whitespace-only.
