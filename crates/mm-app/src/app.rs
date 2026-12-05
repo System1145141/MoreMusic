@@ -1564,9 +1564,18 @@ impl App {
         let cache = self.cache.clone();
         let streaming = streaming_enabled();
         let id = remote.id.clone();
+        let advertised_ms = remote.duration_ms;
         std::thread::spawn(move || {
             match provider.with_auth_retry(|| provider.stream(&id, quality)) {
-                Ok(info) => {
+                Ok(mut info) => {
+                    // An excerpt can also arrive from the normal request shape, where
+                    // the provider has no flag to report it: fall back to the length
+                    // the track advertises.
+                    if !info.is_audition()
+                        && let Some(secs) = excerpt_secs(advertised_ms, info.duration_secs)
+                    {
+                        info.audition_secs = Some(u32::try_from(secs).unwrap_or(u32::MAX));
+                    }
                     // What was actually delivered, not what was asked for: the status
                     // bar shows `requested → delivered` (W8).
                     let _ = tx.send(ProviderEvent::Quality(Some(stream_label(&info))));
@@ -1863,6 +1872,23 @@ impl App {
 fn provider_display_name(provider: &KugouProvider) -> String {
     use mm_core::MusicProvider as _;
     provider.display_name().to_string()
+}
+
+/// Length of a rendition that is clearly shorter than the track advertises.
+///
+/// The provider only marks an excerpt when it answered through `IsFreePart=1`.
+/// A restricted track can also come back as a clip from the normal request, in
+/// which case the only evidence is the advertised length against the delivered
+/// one. The bar is deliberately wide (more than 20 s short **and** below 70 %),
+/// so a slightly wrong catalogue duration is not mistaken for a paywall.
+fn excerpt_secs(advertised_ms: u64, delivered_secs: Option<u32>) -> Option<u64> {
+    let delivered = u64::from(delivered_secs.filter(|secs| *secs > 0)?);
+    if advertised_ms == 0 {
+        return None;
+    }
+    let advertised = advertised_ms / 1000;
+    let short_by = advertised.saturating_sub(delivered);
+    (short_by > 20 && delivered * 10 < advertised * 7).then_some(delivered)
 }
 
 /// True when a `Done` for `key` must still hand the file to the player.
@@ -2284,6 +2310,23 @@ mod tests {
         assert_eq!(plan.index, 0);
         assert_eq!(plan.position_ms, 0);
         assert_eq!(plan.volume, None);
+    }
+
+    #[test]
+    fn an_excerpt_is_recognised_from_the_advertised_length() {
+        // 269 s track delivered as a 60 s clip: the paywall, even though the
+        // provider never answered through IsFreePart.
+        assert_eq!(excerpt_secs(269_000, Some(60)), Some(60));
+        // A complete rendition.
+        assert_eq!(excerpt_secs(269_000, Some(268)), None);
+        // Catalogue metadata slightly off: not a paywall.
+        assert_eq!(excerpt_secs(269_000, Some(255)), None);
+        // 20 s or less short is within the noise of tag durations.
+        assert_eq!(excerpt_secs(100_000, Some(85)), None);
+        // Nothing to compare.
+        assert_eq!(excerpt_secs(0, Some(60)), None);
+        assert_eq!(excerpt_secs(269_000, None), None);
+        assert_eq!(excerpt_secs(269_000, Some(0)), None);
     }
 
     #[test]
