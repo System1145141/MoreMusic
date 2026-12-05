@@ -28,6 +28,17 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
   feeder thread; the callback only sees ready samples.
 - Library and provider work run on dedicated workers; results come back as
   events, so the UI never blocks on I/O.
+- Lyrics have their own pipeline on top of the provider worker: a track whose
+  local document has no timing (or an online track) spawns one detached thread
+  that builds a `LyricRequest` — the rendition hash from the encoded `TrackId`
+  for online tracks, artist + title + duration for local ones — calls
+  `lyric_for`, parses the answer with `parse_online` (KRC wins over LRC), applies
+  the `lyrics.*` settings and optionally writes `<stem>.krc`/`<stem>.lrc` next
+  to the file. The result comes back as `ProviderEvent::Lyrics(LyricsResult)`
+  and is dropped when its key no longer matches the track on screen
+  (`App::lyrics_pending`), so a slow answer cannot overwrite newer lyrics.
+  `lyrics.fetchOnline` gates the whole path and `lyrics.saveOnline` the write;
+  `r` on the lyrics screen re-runs it for the current track.
 
 ## Runtime flow
 
@@ -46,7 +57,7 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
 | `3` | Search | local search (FTS) + online provider tab |
 | `4` | Queue | current queue, reorder, remove, jump |
 | `5` | Player | big cover, progress, spectrum, transport |
-| `6` | Lyrics | synced LRC/KRC, karaoke highlight, translation toggle |
+| `6` | Lyrics | synced LRC/KRC, karaoke highlight, translation toggle, load state (loading / no lyrics / failed + `r` re-fetch), origin label (local embedded / sidecar / online) in the footer |
 | `7` | EQ | tabs: 31-band / effects / advanced (mirrors the plugin panel) |
 | `8` | Online | provider browse: ranks, playlists, albums, account |
 | `9` | Settings | all config sections, keymap editor, backup/restore |
@@ -73,6 +84,10 @@ Global (where the active screen does not claim the key): `space` play/pause,
 Player screen: `←`/`→` seek ±5 s (`Shift` ±30 s), `h` seek −5 s, `l` lyrics,
 `↑`/`↓` volume, `c` queue. Seek is screen-local: `←`/`→` do not seek on the
 other screens.
+
+Lyrics screen: `j`/`k` or `↑`/`↓` browse, `Enter` jump to the line, `t`
+translation, `r` re-fetch (re-read the local document, then ask the provider
+again even if the earlier lookup failed), `Esc` back.
 
 Lists: `j/k` or `↑/↓` move, `g/G` top/bottom, `Ctrl-d/u` page (library),
 `Enter` play, `a` enqueue, `A` play next, `d` remove, `J/K` move queue entry,

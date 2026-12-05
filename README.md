@@ -14,7 +14,7 @@ presets, the share-code format and the plugin's quirks.
 | Equalizer | 31 peaking bands (20 Hz - 20 kHz, +-6 dB, Q 0.1-18), stereo / left / right / independent / mid-side, linear-phase mode, dynamic EQ, 23 effect sliders (21 audible plus output gain and stereo balance), 35 presets, custom presets, MEQ share codes |
 | Master chain | DC high-pass -> 31-band EQ -> dynamic EQ -> effects bus -> loudness maximizer (with make-up) -> master limiter -> 4x true-peak limiter -> ceiling -> pan -> TPDF dither. The effects bus itself is 7 serial biquads -> dynamic enhancer -> crossfeed -> stereo widener -> loudness compensation -> de-esser -> output gain |
 | Library | Recursive scan with tag reading and cover extraction, incremental rescan, folder watch, FTS5 search, albums/artists/playlists, favourites, ratings, history (1000 plays), backup/restore |
-| Lyrics | LRC and KRC (word-level karaoke), sidecar or embedded, translation, offset, Simplified/Traditional conversion |
+| Lyrics | LRC and KRC (word-level karaoke), sidecar or embedded, translation, offset, Simplified/Traditional conversion; **online loading** — a track with no timed lyrics is looked up on Kugou by rendition hash (online tracks) or artist + title + duration (local tracks), KRC preferred over LRC, and written next to the file when `lyrics.saveOnline` is on (existing files are never overwritten). `r` on the lyrics screen re-fetches |
 | Online | Kugou search, albums, playlists, ranks, stream URL resolution with quality selection |
 | Account | Kugou **concept version** (概念版) login: QR code or phone + SMS, DPAPI-protected credentials, profile/VIP display, token refresh when the token expires (whether the server accepts a refreshed token is not verified - needs a real account) |
 | TUI | 11 screens (9 on number keys, plus account and help), keyboard **and mouse**, cover art (sixel/kitty/iTerm2/halfblocks), 64-bar spectrum, EQ curve, themes, configurable keys |
@@ -59,6 +59,7 @@ Requires Rust 1.90+. Windows 10/11 is the primary target; Linux/macOS build from
 | `--scan [DIR...]` | index the given folders (or `library.roots`) and exit |
 | `--play-online <QUERY or HASH>` | search Kugou, resolve the first hit, and play it headlessly from the growing cache file when the format allows (reports bytes-at-start and first-audio latency, then underruns) |
 | `--seconds N` | how long `--play-online` plays (default 8) |
+| `--fetch-lyric <QUERY or HASH>` | print the online lyrics of one track: a bare hash (or a full `TrackId` wire form) is fetched directly, anything else is searched and the first hit used. Prints the format, the matched title/artist and the duration difference, the line count and whether the timing is per word, then the first 20 lines. Exits 1 when there is nothing |
 | `--capture [FILE]` | capture a 64-bin reference spectrum while a track plays |
 | `--export-eq / --import-eq FILE` | read/write the plugin's 21-key EQ JSON |
 | `--login-qr` | sign in to the Kugou concept version with a QR code (headless; prints the code as ASCII) |
@@ -121,6 +122,7 @@ to (this path is not verified against a real member account). The player reports
 | q | quit (with confirm) |
 | EQ keys | `1 2 3` tab, `h l` band, `H L` +-5 bands, `u d` gain +-0.5 dB, `y t` Q, `p P` preset, `x X` reset band / all, `b` or space bypass, `o` / `s` export share code, `i` import share code, `c` capture reference, `v` / `M` match reference, `m` channel mode, `C` edit channel, `F2`-`F5` custom presets |
 | account keys | `tab` / `shift-tab` tabs, `r` new QR code or send the SMS code, `i` / `enter` fetch the QR code, `l` logout |
+| lyrics keys | `enter` jump to the line, `t` translation, `r` re-fetch (local read + online lookup), `esc` back |
 | mouse | click sidebar / tabs / rows, double-click to play, drag EQ sliders and the progress bar, wheel to scroll (see [docs/mouse.md](docs/mouse.md)) |
 
 ## Equalizer parity
