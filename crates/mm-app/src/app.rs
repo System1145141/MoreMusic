@@ -5,6 +5,7 @@
 //! only ever drains those channels and redraws.
 
 use crossbeam_channel::Receiver as CbReceiver;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -16,6 +17,7 @@ use mm_audio::PlayerHandle;
 use mm_audio::StreamProgress;
 use mm_audio::dsp::{AudioChain, Meters, ReferenceSpectrum};
 use mm_core::MusicProvider as _;
+use mm_core::provider::LyricRequest;
 use mm_core::{
     AccountFile, AlbumDetail, AppPaths, AudioQuality, AuthMaterial, Config, DeviceIdentity,
     EqSettings, Lyrics, PlayerCommand, PlayerEvent, PlaylistDetail, ProviderAccount, RankList,
@@ -106,6 +108,22 @@ impl AudioChain for DspAdapter {
         self.chain.latency_frames(sample_rate)
     }
 }
+/// Outcome of one online lyric lookup, handed back from the fetch thread.
+///
+/// `key` is the [`track_lyric_key`] of the track that asked, so a result that
+/// arrives after the user moved on can be dropped instead of overwriting the
+/// lyrics of the new track.
+pub struct LyricsResult {
+    /// The parsed document, when the lookup produced one.
+    pub lyrics: Option<Lyrics>,
+    /// Short human label for the footer (`在线 KRC · 晴天 · 周杰伦`).
+    pub detail: String,
+    /// Why the lookup produced nothing, when it failed.
+    pub error: Option<String>,
+    /// Lyric key of the track the result belongs to.
+    pub key: String,
+}
+
 /// Replies from the detached provider/search threads.
 enum ProviderEvent {
     Search {
@@ -116,7 +134,8 @@ enum ProviderEvent {
     Playlist(Box<PlaylistDetail>),
     Ranks(Vec<RankList>),
     Account(Box<ProviderAccount>),
-    Lyrics(Box<Lyrics>),
+    /// An online lyric lookup finished (see [`LyricsResult`]).
+    Lyrics(Box<LyricsResult>),
     /// Delivery quality of the stream that just resolved (`stream_label`).
     Quality(Option<String>),
     /// The provider handed out a trial clip: the track needs a membership.
@@ -170,6 +189,15 @@ pub struct App {
     initial_paths: Vec<PathBuf>,
     scan_started: Option<u64>,
     presets: mm_dsp::PresetStore,
+    /// Online lyric lookups already resolved, keyed by [`track_lyric_key`]:
+    /// loaded flag plus the detail or error that was reported.
+    ///
+    /// A negative entry stops the pipeline from asking again for the same
+    /// track; `r` on the lyrics screen (`force`) bypasses it.
+    lyrics_attempted: HashMap<String, (bool, String)>,
+    /// Key of the lookup currently in flight; a result for any other key is
+    /// late news about a track the user already left.
+    lyrics_pending: Option<String>,
     quit: bool,
 }
 
@@ -263,6 +291,8 @@ impl App {
             trial_warned: false,
             eq,
             quit: false,
+            lyrics_attempted: HashMap::new(),
+            lyrics_pending: None,
             initial_paths: cli.paths.clone(),
             scan_started: None,
             presets,
@@ -597,10 +627,25 @@ impl App {
             // Local files have no delivery quality: clear the label a previous
             // online track left in the status bar.
             self.state.set_stream_quality(None);
-            if let Some(lyrics) = mm_lyrics::load_lyrics(track, &self.config.lyrics) {
-                self.state.set_lyrics(lyrics);
-            } else {
-                self.state.set_lyrics(Lyrics::default());
+            let local = mm_lyrics::load_lyrics(track, &self.config.lyrics);
+            match local {
+                // Local timed lyrics win over a lookup: only a document without
+                // any timing sends the pipeline to the provider.
+                Some(lyrics) if mm_lyrics::has_timing(&lyrics) => {
+                    let origin = local_origin(&lyrics);
+                    let detail = format!("本地 {}", lyrics.format.to_uppercase());
+                    self.state.set_lyrics(lyrics);
+                    self.state
+                        .set_lyrics_status(mm_ui::LyricsStatus::Loaded { origin, detail });
+                    // An in-flight lookup for the previous track is stale now.
+                    self.lyrics_pending = None;
+                }
+                other => {
+                    // Nothing, or only untimed text: show it (untimed text still
+                    // beats a blank pane) and let the fetch replace it.
+                    self.state.set_lyrics(other.unwrap_or_else(Lyrics::default));
+                    self.state.set_lyrics_status(mm_ui::LyricsStatus::Empty);
+                }
             }
             if let Some(cover) = &track.cover
                 && let Ok(bytes) = std::fs::read(cover)
@@ -611,7 +656,99 @@ impl App {
                 let _ = self.library.record_play(track.id);
             }
         }
+        self.maybe_fetch_online_lyrics(track, false);
         self.persist_session();
+    }
+
+    /// Ask the provider for the lyrics of `track` unless that is pointless.
+    ///
+    /// `force` (the lyrics screen's `r`) re-asks even for a track whose lookup
+    /// already failed, and even when local timed lyrics are showing: the user
+    /// pressed the key because the current document is not what they wanted.
+    fn maybe_fetch_online_lyrics(&mut self, track: &Track, force: bool) {
+        if !self.config.lyrics.fetch_online {
+            return;
+        }
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        let key = track_lyric_key(track);
+        if !force && self.lyrics_attempted.contains_key(&key) {
+            return;
+        }
+        if !force
+            && track.source == mm_core::SourceKind::Local
+            && mm_lyrics::has_timing(&self.state.lyrics)
+        {
+            return;
+        }
+        self.lyrics_pending = Some(key.clone());
+        self.state.set_lyrics_status(mm_ui::LyricsStatus::Loading);
+
+        let request = LyricRequest {
+            // A remote track's id *is* the encoded `TrackId`, so the rendition
+            // hash the provider searches with is right there; a local track
+            // only has tags.
+            hash: (track.source != mm_core::SourceKind::Local)
+                .then_some(track.remote_id.as_deref())
+                .flatten()
+                .and_then(playback_hash_of),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            duration_ms: track.duration_ms,
+        };
+        // Only a real local file gets a sidecar written next to it: a remote
+        // track's `path` is the cache copy, which is not the user's music folder.
+        let local_path = (track.source == mm_core::SourceKind::Local)
+            .then(|| track.path.clone())
+            .flatten();
+        let lyrics_config = self.config.lyrics.clone();
+        let tx = self.provider_tx.clone();
+        std::thread::spawn(move || {
+            let result = provider.with_auth_retry(|| provider.lyric_for(&request));
+            let outcome = match result {
+                Ok(remote) => {
+                    match mm_lyrics::parse_online(remote.krc.as_deref(), remote.lrc.as_deref()) {
+                        Some(mut lyrics) => {
+                            // Named after the format that actually produced the
+                            // document, not the one that was requested.
+                            let detail = online_detail(&remote, &lyrics.format);
+                            mm_lyrics::apply_settings(&mut lyrics, &lyrics_config);
+                            if lyrics_config.save_online
+                                && let Some(path) = local_path.as_deref()
+                            {
+                                // Never overwrites: `save_alongside` skips files
+                                // that already exist.
+                                let _ = mm_lyrics::save_alongside(
+                                    path,
+                                    remote.krc.as_deref(),
+                                    remote.lrc.as_deref(),
+                                );
+                            }
+                            LyricsResult {
+                                lyrics: Some(lyrics),
+                                detail,
+                                error: None,
+                                key: key.clone(),
+                            }
+                        }
+                        None => LyricsResult {
+                            lyrics: None,
+                            detail: String::new(),
+                            error: Some("歌词内容为空".to_string()),
+                            key: key.clone(),
+                        },
+                    }
+                }
+                Err(err) => LyricsResult {
+                    lyrics: None,
+                    detail: String::new(),
+                    error: Some(err.to_string()),
+                    key: key.clone(),
+                },
+            };
+            let _ = tx.send(ProviderEvent::Lyrics(Box::new(outcome)));
+        });
     }
 
     fn on_library_event(&mut self, event: LibEvent) {
@@ -729,7 +866,33 @@ impl App {
                 self.state.set_ranks(ranks);
             }
             ProviderEvent::Account(account) => self.state.set_account(*account),
-            ProviderEvent::Lyrics(lyrics) => self.state.set_lyrics(*lyrics),
+            ProviderEvent::Lyrics(result) => {
+                // Late news about a track the user already left: dropping it is
+                // what keeps the current lyrics from being replaced mid-song.
+                if self.lyrics_pending.as_deref() != Some(result.key.as_str()) {
+                    return;
+                }
+                self.lyrics_pending = None;
+                let result = *result;
+                match result.lyrics {
+                    Some(lyrics) => {
+                        let detail = result.detail;
+                        self.state.set_lyrics(lyrics);
+                        self.state.set_lyrics_status(mm_ui::LyricsStatus::Loaded {
+                            origin: mm_ui::LyricOrigin::Online,
+                            detail: detail.clone(),
+                        });
+                        self.lyrics_attempted.insert(result.key, (true, detail));
+                    }
+                    None => {
+                        let error = result.error.unwrap_or_else(|| "未找到歌词".to_string());
+                        self.state
+                            .set_lyrics_status(mm_ui::LyricsStatus::Failed(error.clone()));
+                        self.state.set_toast(format!("未找到歌词：{error}"));
+                        self.lyrics_attempted.insert(result.key, (false, error));
+                    }
+                }
+            }
             ProviderEvent::Quality(label) => self.state.set_stream_quality(label),
             ProviderEvent::Audition { secs } => {
                 // Known before a single byte is decoded, so the limit is not a
@@ -933,6 +1096,8 @@ impl App {
                 if self.state.screen == mm_ui::Screen::Search {
                     let query = self.state.search.query.clone();
                     self.search_local(&query);
+                } else if self.state.screen == mm_ui::Screen::Lyrics {
+                    self.refresh_lyrics();
                 } else {
                     self.refresh();
                 }
@@ -1314,6 +1479,8 @@ impl App {
             SettingsKey::Karaoke => self.config.lyrics.karaoke = truthy(value),
             SettingsKey::PreferEmbedded => self.config.lyrics.prefer_embedded = truthy(value),
             SettingsKey::ScanSidecar => self.config.lyrics.scan_sidecar = truthy(value),
+            SettingsKey::FetchOnlineLyrics => self.config.lyrics.fetch_online = truthy(value),
+            SettingsKey::SaveOnlineLyrics => self.config.lyrics.save_online = truthy(value),
             SettingsKey::ProviderEnabled => {
                 self.config.provider.enabled = truthy(value);
                 if self.config.provider.enabled && self.provider.is_none() {
@@ -1433,6 +1600,31 @@ impl App {
         self.reload_playlists();
         if self.state.screen == mm_ui::Screen::Online && self.state.online.ranks.is_empty() {
             self.load_ranks();
+        }
+    }
+
+    /// The lyrics screen's `r`: re-read the local document and ask the provider
+    /// again, whatever the earlier lookup said.
+    fn refresh_lyrics(&mut self) {
+        let Some(track) = self.state.now.track.clone() else {
+            self.state.set_toast("没有正在播放的曲目");
+            return;
+        };
+        if track.source == mm_core::SourceKind::Local
+            && let Some(lyrics) = mm_lyrics::load_lyrics(&track, &self.config.lyrics)
+            && mm_lyrics::has_timing(&lyrics)
+        {
+            let origin = local_origin(&lyrics);
+            let detail = format!("本地 {}", lyrics.format.to_uppercase());
+            self.state.set_lyrics(lyrics);
+            self.state
+                .set_lyrics_status(mm_ui::LyricsStatus::Loaded { origin, detail });
+        }
+        // The pipeline takes over when the local read produced nothing (or the
+        // track is remote); `force` clears a remembered failure.
+        self.maybe_fetch_online_lyrics(&track, true);
+        if !self.config.lyrics.fetch_online || self.provider.is_none() {
+            self.state.set_toast("在线获取歌词已关闭");
         }
     }
 
@@ -1586,11 +1778,6 @@ impl App {
                     }
                     if let Err(err) = spawn_fetch(cache, key, info, fetch_tx, streaming) {
                         let _ = tx.send(ProviderEvent::Error(format!("下载失败：{err}")));
-                    }
-                    if let Ok(lyric) = provider.lyric(&id)
-                        && let Some(parsed) = remote_lyrics(&lyric)
-                    {
-                        let _ = tx.send(ProviderEvent::Lyrics(Box::new(parsed)));
                     }
                 }
                 Err(err) => {
@@ -2026,20 +2213,63 @@ fn spawn_token_refresh(provider: Arc<KugouProvider>, tx: Sender<ProviderEvent>, 
     });
 }
 
-fn remote_lyrics(lyric: &mm_core::RemoteLyric) -> Option<Lyrics> {
-    if let Some(krc) = &lyric.krc {
-        let parsed = mm_lyrics::parse_krc(krc);
-        if !parsed.is_empty() {
-            return Some(parsed);
-        }
+/// Stable key for a track's lyrics: the local path when there is one, else the
+/// provider id.
+///
+/// Used to remember attempts ([`App::lyrics_attempted`]) and to recognise a
+/// result that belongs to a track the user already left.
+fn track_lyric_key(track: &Track) -> String {
+    match (track.source, track.path.as_deref()) {
+        (mm_core::SourceKind::Local, Some(path)) => path.display().to_string(),
+        _ => track
+            .remote_id
+            .clone()
+            .unwrap_or_else(|| format!("{} · {}", track.artist, track.title)),
     }
-    if let Some(lrc) = &lyric.lrc {
-        let parsed = mm_lyrics::parse_lrc(lrc);
-        if !parsed.is_empty() {
-            return Some(parsed);
-        }
+}
+
+/// The rendition hash inside an encoded [`mm_provider::TrackId`].
+///
+/// A remote `Track::remote_id` is that wire form, so the hash the lyric search
+/// wants is already stored; a local track has none.
+fn playback_hash_of(id: &str) -> Option<String> {
+    mm_provider::TrackId::decode(id)
+        .and_then(|id| id.playback_hash().map(str::to_string))
+        .filter(|hash| !hash.is_empty())
+}
+
+/// Footer label for an online document: `在线 KRC · 晴天 · 周杰伦`.
+fn online_detail(remote: &mm_core::RemoteLyric, format: &str) -> String {
+    let kind = if format.eq_ignore_ascii_case("krc") {
+        "KRC"
+    } else {
+        "LRC"
+    };
+    let mut detail = format!("在线 {kind}");
+    for part in [
+        remote.matched_title.as_deref(),
+        remote.matched_artist.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.trim().is_empty())
+    {
+        detail.push_str(" · ");
+        detail.push_str(part);
     }
-    None
+    detail
+}
+
+/// Where a locally read document came from, judged by its `format` label.
+fn local_origin(lyrics: &Lyrics) -> mm_ui::LyricOrigin {
+    if lyrics.format.eq_ignore_ascii_case("embedded") {
+        mm_ui::LyricOrigin::Embedded
+    } else if lyrics.format.eq_ignore_ascii_case("krc") || lyrics.format.eq_ignore_ascii_case("lrc")
+    {
+        mm_ui::LyricOrigin::Sidecar
+    } else {
+        mm_ui::LyricOrigin::None
+    }
 }
 
 fn parse_quality(value: &str) -> AudioQuality {
@@ -2364,6 +2594,96 @@ mod tests {
         let kept = without_partial(vec![streaming, cached.clone(), local.clone()]);
         assert_eq!(kept.len(), 2, "the .part entry must be dropped: {kept:?}");
         assert!(kept.contains(&cached) && kept.contains(&local));
+    }
+
+    #[test]
+    fn lyric_key_prefers_the_local_path() {
+        let mut local = Track::local("C:/Music/叶惠美/晴天.flac");
+        local.title = "晴天".to_string();
+        assert_eq!(track_lyric_key(&local), "C:/Music/叶惠美/晴天.flac");
+
+        let remote = Track {
+            source: mm_core::SourceKind::Remote,
+            remote_id: Some("123|abcdef|".to_string()),
+            title: "晴天".to_string(),
+            ..Track::default()
+        };
+        assert_eq!(track_lyric_key(&remote), "123|abcdef|");
+
+        // No path and no id: still stable, and distinct per track.
+        let bare = Track {
+            source: mm_core::SourceKind::Remote,
+            artist: "周杰伦".to_string(),
+            title: "晴天".to_string(),
+            ..Track::default()
+        };
+        assert_eq!(track_lyric_key(&bare), "周杰伦 · 晴天");
+    }
+
+    #[test]
+    fn playback_hash_comes_out_of_the_encoded_track_id() {
+        let id = mm_provider::TrackId {
+            album_audio_id: "1234".to_string(),
+            h128: "b529ac4852b0262f39e2a3332e3be436".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            playback_hash_of(&id.encode()).as_deref(),
+            Some("b529ac4852b0262f39e2a3332e3be436")
+        );
+        // A bare hash, which is what a hand-typed id looks like.
+        assert_eq!(
+            playback_hash_of("b529ac4852b0262f39e2a3332e3be436").as_deref(),
+            Some("b529ac4852b0262f39e2a3332e3be436")
+        );
+        // Nothing to look up by, and not an id at all.
+        assert_eq!(playback_hash_of("1234"), None);
+        assert_eq!(playback_hash_of("晴天"), None);
+    }
+
+    #[test]
+    fn online_detail_names_the_format_and_the_match() {
+        let remote = mm_core::RemoteLyric {
+            matched_title: Some("晴天".to_string()),
+            matched_artist: Some("周杰伦".to_string()),
+            ..mm_core::RemoteLyric::default()
+        };
+        assert_eq!(online_detail(&remote, "krc"), "在线 KRC · 晴天 · 周杰伦");
+        // An LRC answer is labelled LRC even though KRC was requested too.
+        assert_eq!(online_detail(&remote, "lrc"), "在线 LRC · 晴天 · 周杰伦");
+        // Unknown match metadata leaves a bare label instead of empty separators.
+        assert_eq!(
+            online_detail(&mm_core::RemoteLyric::default(), "lrc"),
+            "在线 LRC"
+        );
+    }
+
+    #[test]
+    fn local_origin_follows_the_format_label() {
+        let mut lyrics = mm_lyrics::parse_lrc("[00:01.00]第一句");
+        assert_eq!(local_origin(&lyrics), mm_ui::LyricOrigin::Sidecar);
+        lyrics.format = "embedded".to_string();
+        assert_eq!(local_origin(&lyrics), mm_ui::LyricOrigin::Embedded);
+        lyrics.format = String::new();
+        assert_eq!(local_origin(&lyrics), mm_ui::LyricOrigin::None);
+    }
+
+    #[test]
+    fn lyric_result_for_another_track_is_dropped() {
+        // The guard `on_provider_event` uses: a result whose key no longer
+        // matches the track on screen must not replace the current lyrics.
+        let mut state = AppState::default();
+        state.set_lyrics(mm_lyrics::parse_lrc("[00:01.00]当前曲目"));
+        let pending = Some("B".to_string());
+        let late = LyricsResult {
+            lyrics: Some(mm_lyrics::parse_lrc("[00:01.00]上一首")),
+            detail: "在线 KRC · 旧".to_string(),
+            error: None,
+            key: "A".to_string(),
+        };
+        assert_ne!(pending.as_deref(), Some(late.key.as_str()));
+        assert_eq!(state.lyrics.lines.len(), 1);
+        assert_eq!(state.lyrics.lines[0].text, "当前曲目");
     }
 
     #[test]

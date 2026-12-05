@@ -96,6 +96,10 @@ fn run() -> anyhow::Result<ExitCode> {
         return play_online(&paths, &config, &cli, &query);
     }
 
+    if let Some(query) = cli.fetch_lyric.clone() {
+        return fetch_lyric_only(&paths, &config, &query);
+    }
+
     if cli.logout {
         return logout_only(&paths);
     }
@@ -369,6 +373,115 @@ fn play_online(
     }
     player.shutdown();
     Ok(ExitCode::SUCCESS)
+}
+
+/// `--fetch-lyric <QUERY|HASH>`: resolve one track's lyrics online and print
+/// them without starting the interface.
+///
+/// The query is a TrackId wire form (a bare 32-hex hash, or the full
+/// `album_audio_id|h128|...` string) when it decodes to a rendition hash;
+/// anything else is searched and the first hit is used, so a title works as
+/// well as a hash.
+fn fetch_lyric_only(_paths: &AppPaths, config: &Config, query: &str) -> anyhow::Result<ExitCode> {
+    use mm_core::MusicProvider as _;
+    use mm_core::provider::LyricRequest;
+
+    let provider = mm_provider::kugou(&config.provider);
+    let decoded = mm_provider::TrackId::decode(query)
+        .and_then(|id| id.playback_hash().map(str::to_string))
+        .filter(|hash| !hash.is_empty());
+
+    let (request, matched_from_search) = match decoded {
+        Some(hash) => (
+            LyricRequest {
+                hash: Some(hash),
+                ..LyricRequest::default()
+            },
+            None,
+        ),
+        None => {
+            let page = provider.search(&mm_core::SearchRequest::new(query))?;
+            let Some(hit) = page.items.first().cloned() else {
+                println!("未找到歌词: 搜索无结果：{query}");
+                return Ok(ExitCode::from(1));
+            };
+            println!("匹配曲目: {} — {}", hit.title, hit.artist);
+            (
+                LyricRequest {
+                    hash: mm_provider::TrackId::decode(&hit.id)
+                        .and_then(|id| id.playback_hash().map(str::to_string)),
+                    title: hit.title.clone(),
+                    artist: hit.artist.clone(),
+                    duration_ms: hit.duration_ms,
+                },
+                Some(hit),
+            )
+        }
+    };
+
+    let remote = match provider.with_auth_retry(|| provider.lyric_for(&request)) {
+        Ok(remote) => remote,
+        Err(err) => {
+            println!("未找到歌词: {err}");
+            return Ok(ExitCode::from(1));
+        }
+    };
+    let Some(mut lyrics) = mm_lyrics::parse_online(remote.krc.as_deref(), remote.lrc.as_deref())
+    else {
+        println!("未找到歌词: 歌词内容为空");
+        return Ok(ExitCode::from(1));
+    };
+    mm_lyrics::apply_settings(&mut lyrics, &config.lyrics);
+
+    let kind = if lyrics.format.eq_ignore_ascii_case("krc") {
+        "KRC"
+    } else {
+        "LRC"
+    };
+    let title = remote
+        .matched_title
+        .clone()
+        .or_else(|| matched_from_search.as_ref().map(|hit| hit.title.clone()))
+        .unwrap_or_default();
+    let artist = remote
+        .matched_artist
+        .clone()
+        .or_else(|| matched_from_search.as_ref().map(|hit| hit.artist.clone()))
+        .unwrap_or_default();
+    let matched_ms = remote.matched_duration_ms.unwrap_or(lyrics_end_ms(&lyrics));
+    let requested_ms = if request.duration_ms > 0 {
+        request.duration_ms
+    } else {
+        matched_from_search
+            .as_ref()
+            .map(|hit| hit.duration_ms)
+            .unwrap_or(0)
+    };
+    let mut head = format!("来源: {kind} · {title} · {artist} ({}s", matched_ms / 1000);
+    if requested_ms > 0 && matched_ms > 0 {
+        let diff = matched_ms as i64 - requested_ms as i64;
+        head.push_str(&format!(", 差 {:+.0}s", diff as f64 / 1000.0));
+    }
+    head.push(')');
+    println!("{head}");
+    println!(
+        "行数: {} (逐字: {})",
+        lyrics.lines.len(),
+        if lyrics.lines.iter().any(|line| !line.words.is_empty()) {
+            "是"
+        } else {
+            "否"
+        }
+    );
+    for line in mm_lyrics::to_plain_text(&lyrics).lines().take(20) {
+        println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// End of the last timed line, used when the provider did not report a length.
+fn lyrics_end_ms(lyrics: &mm_core::Lyrics) -> u64 {
+    lyrics.lines.last().map(|line| line.end_ms).unwrap_or(0)
 }
 
 /// One line saying which route the probe will take, and why.

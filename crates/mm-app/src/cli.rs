@@ -31,6 +31,8 @@ pub struct Cli {
     pub selftest: bool,
     /// Search the online provider, play the first hit headlessly, then exit.
     pub play_online: Option<String>,
+    /// Look up the lyrics of `<QUERY|HASH>` online, print them, then exit.
+    pub fetch_lyric: Option<String>,
     /// Disable mouse capture (terminal-native selection keeps working).
     pub no_mouse: bool,
     /// Run the QR login flow in the terminal, then exit.
@@ -121,6 +123,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
             "--play-online" => {
                 cli.play_online = Some(value(&mut it, "--play-online")?);
             }
+            "--fetch-lyric" => {
+                cli.fetch_lyric = Some(value(&mut it, "--fetch-lyric")?);
+            }
             "--seconds" => {
                 let v = value(&mut it, "--seconds")?;
                 match v.parse::<u32>() {
@@ -184,6 +189,7 @@ OPTIONS:
         --capture [FILE]    capture a reference spectrum, then exit;
                             with FILE (.json) also write the raw FFT bins
         --play-online WORD  play the first online search hit headlessly, then exit
+        --fetch-lyric QUERY look up lyrics online (QUERY, or a track HASH) and print them
         --seconds N         how long the headless probe plays (default 8)
         --login-qr          log in with the Kugou concept app QR code (headless)
         --login-status      print the stored account profile, then exit
@@ -265,6 +271,28 @@ mod tests {
         assert!(c.capture);
         assert_eq!(c.capture_file, Some(PathBuf::from("out.json")));
         assert_eq!(c.paths, vec![PathBuf::from("song.flac")]);
+    }
+
+    #[test]
+    fn fetch_lyric_takes_a_query_or_hash() {
+        let c = p(&["--fetch-lyric", "晴天 周杰伦"]).unwrap();
+        assert_eq!(c.fetch_lyric.as_deref(), Some("晴天 周杰伦"));
+        assert!(c.paths.is_empty(), "the query is not a path");
+        assert_eq!(c.play_online, None);
+
+        // A bare hash is just the value; the command decides what it means.
+        let c = p(&["--fetch-lyric", "b529ac4852b0262f39e2a3332e3be436"]).unwrap();
+        assert_eq!(
+            c.fetch_lyric.as_deref(),
+            Some("b529ac4852b0262f39e2a3332e3be436")
+        );
+
+        assert_eq!(
+            p(&["--fetch-lyric"]).unwrap_err(),
+            CliError::MissingValue("--fetch-lyric".into())
+        );
+        // The help table documents it.
+        assert!(HELP.contains("--fetch-lyric"));
     }
 
     #[test]

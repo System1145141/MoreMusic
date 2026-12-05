@@ -85,7 +85,7 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Playback URL resolution, quality tiers | done — `/v5/url` candidate walk, 128/320/flac/hires |
 | Progressive (start-before-complete) playback | done for mp3/flac/ogg/wav — the decoder reads the growing `.part` file (see [Progressive online playback](#progressive-online-playback)); m4a/mp4/aac stay whole-file |
 | Album / playlist / rank browsing | done — online screen with detail views |
-| Lyrics LRC + KRC word timing, translation, 简繁 | done — `mm-lyrics`, offset, karaoke highlight |
+| Lyrics LRC + KRC word timing, translation, 简繁 | done — `mm-lyrics`, offset, karaoke highlight; online loading fills in a track whose local copy has no timing (`lyric_for`: rendition hash for online tracks, artist + title + duration match for local ones, KRC preferred over LRC), `<stem>.krc`/`<stem>.lrc` written alongside when `lyrics.saveOnline` is on (never overwriting), `r` re-fetches |
 | Login (phone/QR/QQ/WeChat) | done for the concept version — QR + SMS with lite signing, DPAPI storage; QQ/WeChat login out of scope |
 | Personal FM, 一起听, 云盘, 已购, 评论, MV, 识曲 | out of scope — social/account surfaces, not core playback |
 | DLNA/AirPlay casting | out of scope — desktop cast stack |
