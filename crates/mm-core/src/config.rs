@@ -276,6 +276,10 @@ pub struct LyricsSettings {
     pub prefer_embedded: bool,
     /// Look for `.lrc` next to the audio file.
     pub scan_sidecar: bool,
+    /// Look up lyrics online when the local ones are missing or untimed.
+    pub fetch_online: bool,
+    /// Write fetched lyrics next to the audio file (never overwriting).
+    pub save_online: bool,
 }
 
 impl Default for LyricsSettings {
@@ -287,6 +291,8 @@ impl Default for LyricsSettings {
             karaoke: true,
             prefer_embedded: false,
             scan_sidecar: true,
+            fetch_online: true,
+            save_online: true,
         }
     }
 }
