@@ -5,6 +5,7 @@ pub mod auth;
 pub mod client;
 pub mod kugou;
 pub mod lyric_codec;
+pub mod lyric_match;
 pub mod models;
 pub mod signing;
 
