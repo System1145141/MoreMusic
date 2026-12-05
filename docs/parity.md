@@ -106,8 +106,8 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 ## 3. Verification gates
 
 `scripts/check.sh` runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
-and `cargo test --workspace`: 560 passed, 0 failed, 2 ignored at `master` (2026-12-05, after the
-progressive-playback merge; `cargo test --workspace`). Per target: mm-app 31, mm-audio 50,
+and `cargo test --workspace`: 562 passed, 0 failed, 2 ignored at `master` (2026-12-05, after the
+progressive-playback merge; `cargo test --workspace`). Per target: mm-app 33, mm-audio 50,
 mm-core 26, plugin_parity 5, mm-dsp 102, mm-library 41, features_it 13, library_it 10 (+1 ignored),
 mm-lyrics 38, mm-provider 92 (+1 ignored), mm-secret 3, mm-ui 143 (12 of them mouse hit-testing),
 doctests 6. `cargo clippy --workspace --all-targets -- -D warnings` and
@@ -167,6 +167,29 @@ What is **not** verified: first-play latency on a real network. The unit and
 integration tests cover the threshold, the one-shot `Ready`, the rename, the
 `Done`-without-reload decision and the failure path, but the "sub-second start"
 claim needs a real run of `moremusic --play-online <song>` on the user's machine.
+
+## Trial clips (60 seconds)
+
+Some tracks are served as a 60-second excerpt. This is decided by the server from
+the account's entitlement, not by the player: a signed-in non-member account
+receives `IsFreePart=1` renditions (or a clip from the normal request) for tracks
+that need a membership, and there is no client-side way around it — the full
+recording is simply not sent.
+
+What the app does about it:
+
+| Behaviour | Where |
+| --- | --- |
+| Reports it as soon as the stream resolves, before playback starts: `试听片段（N 秒）· 完整版需要会员` | `ProviderEvent::Audition` → `App::on_provider_event` |
+| Keeps the same message in the online banner and the status-bar label (`stream_label`) | `app.rs`, `stream_cache::stream_label` |
+| Stores an excerpt under its own cache key, so a later full rendition is never served from a 60-second file | `stream_cache::cache_key` (`<key>-trial`) |
+| Drops a cached file that is far shorter than the announced duration (200 ms per 4 MB, half-size bar) instead of replaying it | `stream_cache::looks_truncated` |
+| `--play-online` prints the excerpt length in its `mode:` line | `main.rs::probe_mode` |
+
+To get the whole recording, play it after signing in to an account that holds the
+entitlement (the account screen, `U`); the app re-resolves the stream per play, so
+the next attempt asks the server again. Whether a given account is entitled is a
+server decision, and it is **not verified** here — no member account was used.
 
 Login (see [docs/login.md](login.md)) uses the same profile: `--login-qr` draws the Kugou
 concept-app QR code in the terminal, `--login-status` prints the stored profile and `--logout`

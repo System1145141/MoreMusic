@@ -373,7 +373,7 @@ fn play_online(
 
 /// One line saying which route the probe will take, and why.
 fn probe_mode(info: &mm_core::StreamInfo) -> String {
-    if !stream_cache::streaming_enabled() {
+    let route = if !stream_cache::streaming_enabled() {
         format!(
             "whole file ({}: MOREMUSIC_NO_STREAMING is set)",
             info.format
@@ -385,6 +385,12 @@ fn probe_mode(info: &mm_core::StreamInfo) -> String {
         )
     } else {
         format!("streaming ({}), playback starts at 384 KiB", info.format)
+    };
+    match info.audition_secs {
+        Some(secs) if secs > 0 => {
+            format!("{route} · 试听片段 {secs} 秒（服务端按账号权限下发，完整版需要会员）")
+        }
+        _ => route,
     }
 }
 
@@ -411,8 +417,10 @@ fn probe_source(
     key: &str,
     info: &mm_core::StreamInfo,
 ) -> Result<ProbeSource, String> {
+    // A trial clip is stored under its own key, exactly like the TUI does.
+    let store_key = stream_cache::cache_key(key, info);
     if !stream_cache::streaming_enabled() || !stream_cache::streamable(info) {
-        let path = cache.fetch(key, info)?;
+        let path = cache.fetch(&store_key, info)?;
         return Ok(ProbeSource {
             path,
             progress: None,
@@ -424,7 +432,7 @@ fn probe_source(
     // report a "download" that never happened (40 ms for a 1 MB file), which is
     // exactly the measurement this command exists to take. Drop it and fetch
     // again; the probe key is never used by the player, so nothing else is lost.
-    if let Some(hit) = cache.cached(key) {
+    if let Some(hit) = cache.cached(&store_key) {
         println!("note: dropping cached copy to measure a real download");
         let _ = std::fs::remove_file(&hit);
     }
@@ -433,7 +441,7 @@ fn probe_source(
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<std::path::PathBuf>();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<std::path::PathBuf, String>>();
     let thread_cache = std::sync::Arc::clone(cache);
-    let thread_key = key.to_string();
+    let thread_key = store_key.clone();
     let thread_info = info.clone();
     let thread_progress = std::sync::Arc::clone(&progress);
     let started = std::time::Instant::now();

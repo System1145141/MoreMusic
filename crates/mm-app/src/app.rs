@@ -119,6 +119,10 @@ enum ProviderEvent {
     Lyrics(Box<Lyrics>),
     /// Delivery quality of the stream that just resolved (`stream_label`).
     Quality(Option<String>),
+    /// The provider handed out a trial clip: the track needs a membership.
+    Audition {
+        secs: u64,
+    },
     /// The expired token was exchanged for a fresh one.
     AuthRefreshed(Box<AuthMaterial>),
     /// The refresh failed; the stored token is still installed and usable.
@@ -155,6 +159,11 @@ pub struct App {
     remote_now: Option<Track>,
     search_page: u32,
     search_query: String,
+    /// Length of the trial clip the provider announced for the current track.
+    ///
+    /// Known from the resolve response, so the limit can be shown before playback
+    /// starts; `trial_warned` covers the cuts detected from the decoded duration.
+    audition_secs: Option<u64>,
     /// True once a shorter-than-advertised remote rendition was announced.
     trial_warned: bool,
     eq: EqSettings,
@@ -250,6 +259,7 @@ impl App {
             remote_now: None,
             search_page: 1,
             search_query: String::new(),
+            audition_secs: None,
             trial_warned: false,
             eq,
             quit: false,
@@ -552,6 +562,7 @@ impl App {
         } = event
         {
             if let Some(remote) = self.remote_now.clone()
+                && self.audition_secs.is_none()
                 && !self.trial_warned
                 && duration_ms > 0
                 && remote.duration_ms > duration_ms + 5_000
@@ -720,6 +731,14 @@ impl App {
             ProviderEvent::Account(account) => self.state.set_account(*account),
             ProviderEvent::Lyrics(lyrics) => self.state.set_lyrics(*lyrics),
             ProviderEvent::Quality(label) => self.state.set_stream_quality(label),
+            ProviderEvent::Audition { secs } => {
+                // Known before a single byte is decoded, so the limit is not a
+                // surprise 60 seconds in.
+                self.audition_secs = Some(secs);
+                let message = format!("试听片段（{secs} 秒）· 完整版需要会员");
+                self.state.online.message = Some(message.clone());
+                self.state.set_toast(message);
+            }
             ProviderEvent::AuthRefreshed(auth) => {
                 // The thread already saved the token and installed it on the
                 // provider; only the UI snapshot is left.
@@ -1032,6 +1051,7 @@ impl App {
                 self.remote_now = None;
                 self.stream_key = None;
                 self.stream_progress = None;
+                self.audition_secs = None;
                 self.player.load(track);
             }
             // Seeking inside a file that is still being written would silently
@@ -1535,6 +1555,7 @@ impl App {
         self.pending_remote = Some((key.clone(), track));
         self.stream_key = None;
         self.stream_progress = None;
+        self.audition_secs = None;
         self.remote_now = None;
         self.state.set_toast(format!("正在解析：{}", remote.title));
         self.state.online.message = Some("解析播放地址…".to_string());
@@ -1549,6 +1570,11 @@ impl App {
                     // What was actually delivered, not what was asked for: the status
                     // bar shows `requested → delivered` (W8).
                     let _ = tx.send(ProviderEvent::Quality(Some(stream_label(&info))));
+                    // A trial clip is knowable from the resolve response, so say it
+                    // before playback instead of 60 seconds in.
+                    if let Some(secs) = info.audition_secs.filter(|secs| *secs > 0) {
+                        let _ = tx.send(ProviderEvent::Audition { secs: secs.into() });
+                    }
                     if let Err(err) = spawn_fetch(cache, key, info, fetch_tx, streaming) {
                         let _ = tx.send(ProviderEvent::Error(format!("下载失败：{err}")));
                     }

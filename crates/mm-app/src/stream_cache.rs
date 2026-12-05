@@ -153,7 +153,13 @@ impl StreamCache {
         on_ready: &mut dyn FnMut(&Path),
     ) -> Result<PathBuf, String> {
         if let Some(hit) = self.cached(key) {
-            return Ok(hit);
+            // Earlier builds stored a 60 s trial clip under the full track's own
+            // name, so a hit is not proof that the whole song is there. A file far
+            // smaller than the announced duration is a leftover excerpt.
+            if !looks_truncated(&hit, info) {
+                return Ok(hit);
+            }
+            let _ = std::fs::remove_file(&hit);
         }
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let ext = extension_for(info);
@@ -329,6 +335,29 @@ pub fn streamable(info: &StreamInfo) -> bool {
     streamable_format(extension_for(info))
 }
 
+/// True when a cached file cannot possibly hold the announced duration.
+///
+/// Only used to drop leftovers: a cached 60 s excerpt stored under the full
+/// track's name (what older builds did), or a download that was cut short. The
+/// bar is deliberately loose — less than half of the smallest plausible size —
+/// because a reported bitrate is an average, not an exact frame rate, and FLAC
+/// and VBR files vary. Any answer here costs one re-download, so a false
+/// negative (keeping a suspicious file) would be the worse mistake.
+fn looks_truncated(path: &Path, info: &StreamInfo) -> bool {
+    let Some(duration) = info.duration_secs.filter(|secs| *secs > 0) else {
+        return false;
+    };
+    if info.bitrate_kbps == 0 {
+        return false;
+    }
+    let actual = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    if actual == 0 {
+        return false;
+    }
+    let expected = u64::from(info.bitrate_kbps) * 1000 / 8 * u64::from(duration);
+    actual < expected / 2
+}
+
 /// Report download progress, throttled to one event per quarter megabyte.
 fn report_progress(tx: &Sender<FetchEvent>, key: &str, last: &mut u64, received: u64, total: u64) {
     if received.saturating_sub(*last) >= 256 * 1024 || received == total {
@@ -341,12 +370,30 @@ fn report_progress(tx: &Sender<FetchEvent>, key: &str, last: &mut u64, received:
     }
 }
 
+/// Cache key for a resolved stream.
+///
+/// A trial rendition (`IsFreePart=1`, or a 60 s clip the server handed out because
+/// the track needs a membership) is stored under its own key. Sharing one key would
+/// mean that the first play of a restricted track leaves a 60-second file behind,
+/// and every later play — including one after signing in with a member account —
+/// would be served from that stale clip instead of asking the server again.
+pub fn cache_key(key: &str, info: &StreamInfo) -> String {
+    if info.is_audition() {
+        format!("{key}-trial")
+    } else {
+        key.to_string()
+    }
+}
+
 /// Fetch in a background thread, reporting progress on a channel.
 ///
 /// `streaming` starts playback from the growing `.part` file as soon as
 /// [`READY_BYTES`] arrived (`FetchEvent::Ready`). It is only honoured for
 /// formats that tolerate it; a stream that cannot be played incrementally
 /// merely sends `Done` at the end, exactly like before.
+///
+/// `key` is the identity the caller matches events against; the cache stores the
+/// bytes under [`cache_key`], which separates a trial clip from the full track.
 pub fn spawn_fetch(
     cache: Arc<StreamCache>,
     key: String,
@@ -358,26 +405,23 @@ pub fn spawn_fetch(
     std::thread::Builder::new()
         .name(format!("fetch-{key_for_thread}"))
         .spawn(move || {
-            let progress_key = key.clone();
+            // Where the bytes are stored vs. which key the events carry: the caller
+            // matches events against `key`, while a trial clip is stored apart.
+            let store_key = cache_key(&key, &info);
+            let event_key = key;
             let progress_tx = tx.clone();
             let mut last = 0u64;
             let stream = (streaming && streamable(&info)).then(StreamProgress::new);
             let result = match stream.clone() {
                 Some(progress) => {
                     let ready_tx = tx.clone();
-                    let ready_key = key.clone();
+                    let ready_key = event_key.clone();
                     cache.fetch_streaming(
-                        &progress_key,
+                        &store_key,
                         &info,
                         Arc::clone(&progress),
                         &mut |received, total| {
-                            report_progress(
-                                &progress_tx,
-                                &progress_key,
-                                &mut last,
-                                received,
-                                total,
-                            );
+                            report_progress(&progress_tx, &event_key, &mut last, received, total);
                         },
                         &mut |part| {
                             let _ = ready_tx.try_send(FetchEvent::Ready {
@@ -388,13 +432,16 @@ pub fn spawn_fetch(
                         },
                     )
                 }
-                None => cache.fetch_with(&progress_key, &info, &mut |received, total| {
-                    report_progress(&progress_tx, &progress_key, &mut last, received, total);
+                None => cache.fetch_with(&store_key, &info, &mut |received, total| {
+                    report_progress(&progress_tx, &event_key, &mut last, received, total);
                 }),
             };
             match result {
                 Ok(path) => {
-                    let _ = tx.send(FetchEvent::Done { key, path });
+                    let _ = tx.send(FetchEvent::Done {
+                        key: event_key,
+                        path,
+                    });
                 }
                 Err(message) => {
                     // Unblock the decoder immediately: otherwise a stream that
@@ -403,7 +450,10 @@ pub fn spawn_fetch(
                     if let Some(progress) = stream.as_ref() {
                         progress.fail(message.clone());
                     }
-                    let _ = tx.send(FetchEvent::Failed { key, message });
+                    let _ = tx.send(FetchEvent::Failed {
+                        key: event_key,
+                        message,
+                    });
                 }
             }
         })
@@ -666,6 +716,65 @@ mod tests {
         std::io::Read::read_to_end(&mut source, &mut data).unwrap();
         assert_eq!(data.len(), body.len());
         assert_eq!(final_path, cache.cached("kugou:fast").unwrap());
+    }
+
+    #[test]
+    fn a_trial_clip_is_cached_apart_from_the_full_track() {
+        // The 60-second clip a non-member receives must not occupy the full
+        // track's cache slot: after signing in with a member account the same
+        // track has to be fetched again, not replayed from the clip.
+        let full = StreamInfo {
+            format: "mp3".into(),
+            bitrate_kbps: 320,
+            ..StreamInfo::default()
+        };
+        let mut trial = full.clone();
+        trial.audition_secs = Some(60);
+
+        assert_eq!(cache_key("id-320", &full), "id-320");
+        assert_eq!(cache_key("id-320", &trial), "id-320-trial");
+        assert_ne!(cache_key("id-320", &full), cache_key("id-320", &trial));
+        // A rendition with no known length is still a full track.
+        assert_eq!(cache_key("id-320", &full), "id-320");
+    }
+
+    #[test]
+    fn a_leftover_trial_is_not_served_as_the_whole_song() {
+        // What the streams directory actually contained: a 960 KB file stored
+        // under the full track's name, because the 60 s excerpt used to be cached
+        // as if it were the song. Playing it again must re-download, not replay
+        // 60 seconds of it.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path());
+        paths.ensure().unwrap();
+        let cache = StreamCache::new(&paths);
+
+        let full = StreamInfo {
+            format: "mp3".into(),
+            bitrate_kbps: 128,
+            duration_secs: Some(269),
+            ..StreamInfo::default()
+        };
+        let leftover = cache.dir.join(format!("{}.mp3", sanitise("id-full")));
+        std::fs::write(&leftover, vec![0u8; 960_116]).unwrap();
+        assert!(
+            looks_truncated(&leftover, &full),
+            "269 s at 128 kbps is ~4 MB"
+        );
+
+        // A real 4 MB file, and an excerpt whose own length was reported as 60 s,
+        // are both plausible.
+        std::fs::write(&leftover, vec![0u8; 4_083_257]).unwrap();
+        assert!(!looks_truncated(&leftover, &full));
+        let mut excerpt = full.clone();
+        excerpt.duration_secs = Some(60);
+        std::fs::write(&leftover, vec![0u8; 960_116]).unwrap();
+        assert!(!looks_truncated(&leftover, &excerpt));
+
+        // Nothing to compare against: keep the file rather than thrash.
+        let mut unknown = full.clone();
+        unknown.duration_secs = None;
+        assert!(!looks_truncated(&leftover, &unknown));
     }
 
     #[test]
