@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use mm_core::{PlayerCommand, RemoteTrack, TrackId};
 
-use crate::state::Screen;
+use crate::state::{Screen, SettingsSection};
 
 /// Everything the UI asks the application to do.
 #[derive(Debug)]
@@ -145,6 +145,9 @@ pub enum SettingsEdit {
     Set(SettingsKey, String),
     /// Reset the current section to its defaults.
     Reset,
+    /// Reset only this settings section to its defaults (see
+    /// [`AppState::reset_section`](crate::state::AppState::reset_section)).
+    ResetSection(SettingsSection),
     /// Write `config.toml` now.
     Save,
 }

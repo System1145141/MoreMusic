@@ -27,6 +27,8 @@ pub enum PlayerCommand {
         /// Tracks to insert.
         tracks: Vec<Track>,
     },
+    /// Insert tracks immediately after the currently playing entry (or at the end when nothing plays).
+    InsertNext(Vec<Track>),
     /// Remove the entry at `index`.
     RemoveAt(usize),
     /// Move an entry from `from` to `to`.

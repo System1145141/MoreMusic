@@ -1671,6 +1671,11 @@ impl Player {
                 self.drop_prepared();
                 self.emit(PlayerEvent::Queue(self.queue.tracks().to_vec()));
             }
+            PlayerCommand::InsertNext(tracks) => {
+                self.queue.insert_next(tracks);
+                self.drop_prepared();
+                self.emit(PlayerEvent::Queue(self.queue.tracks().to_vec()));
+            }
             PlayerCommand::RemoveAt(index) => self.remove_at(index)?,
             PlayerCommand::Move { from, to } => {
                 if self.queue.move_entry(from, to) {

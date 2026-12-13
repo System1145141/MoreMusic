@@ -1332,6 +1332,17 @@ impl App {
                 self.save_config();
                 self.state.set_toast("设置已重置");
             }
+            SettingsEdit::ResetSection(section) => {
+                AppState::reset_section(&mut self.config, section);
+                self.keymap = Keymap::from_config(&self.config.keys);
+                self.state.apply_config(&self.config);
+                self.player.set_volume(self.config.audio.volume);
+                self.player.set_speed(self.config.playback.speed);
+                self.player.set_repeat(self.config.playback.repeat);
+                self.player.set_shuffle(self.config.playback.shuffle);
+                self.save_config();
+                self.state.set_toast(format!("{} 已重置", section.title()));
+            }
             SettingsEdit::Save => {
                 self.save_config();
                 self.persist_eq();

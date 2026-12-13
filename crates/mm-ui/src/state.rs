@@ -18,7 +18,7 @@ use mm_core::{
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
 
-use crate::action::{Action, LibraryAction, SettingsEdit, SettingsKey};
+use crate::action::{Action, LibraryAction, LoginAction, SettingsEdit, SettingsKey};
 use crate::mouse::MouseRuntime;
 use crate::theme::{THEME_KEYS, Theme};
 use crate::widgets::cover::CoverState;
@@ -2711,6 +2711,8 @@ pub enum DialogKind {
     RemoveTrack(i64),
     /// Start a library rescan.
     Rescan,
+    /// Sign out of the concept-version account.
+    Logout,
     /// Import a backup archive (mm-app performs the file read).
     ImportBackup,
     /// Create a playlist from a typed name.
@@ -2742,6 +2744,9 @@ pub struct DialogState {
     pub focus: usize,
     /// Optional text field shown above the buttons.
     pub input: Option<TextEdit>,
+    /// Playlist the dialog acts on, when it is about one playlist's contents
+    /// (`remove_track`); carried into [`DialogConfirm::RemoveTrack`].
+    pub playlist: Option<i64>,
 }
 
 impl DialogState {
@@ -2759,6 +2764,7 @@ impl DialogState {
             buttons,
             focus: 0,
             input: None,
+            playlist: None,
         }
     }
 
@@ -2803,13 +2809,19 @@ impl DialogState {
     }
 
     /// The track removal confirmation.
-    pub fn remove_track(id: i64, title: &str) -> Self {
-        Self::new(
-            DialogKind::RemoveTrack(id),
+    ///
+    /// `playlist_id` is the playlist the row was removed from; the caller resolves
+    /// it (the playlists tab knows its own selection), so the confirm payload never
+    /// has to guess with `playlists.first()`.
+    pub fn remove_track(track_id: i64, playlist_id: i64, title: &str) -> Self {
+        let mut dialog = Self::new(
+            DialogKind::RemoveTrack(track_id),
             "移出播放列表",
             format!("将「{title}」移出当前播放列表？"),
             vec!["取消".to_string(), "移出".to_string()],
-        )
+        );
+        dialog.playlist = Some(playlist_id);
+        dialog
     }
 
     /// The rescan confirmation.
@@ -2819,6 +2831,19 @@ impl DialogState {
             "重新扫描",
             "扫描期间界面仍可操作，已存在的曲目会增量更新。",
             vec!["取消".to_string(), "开始扫描".to_string()],
+        )
+    }
+
+    /// The logout confirmation.
+    ///
+    /// Signing out cannot be undone: the stored session is deleted, so getting
+    /// back in needs a fresh QR scan or SMS code.
+    pub fn logout() -> Self {
+        Self::new(
+            DialogKind::Logout,
+            "退出登录",
+            "退出后需要重新扫码或短信验证才能登录，本地资料库与设置不受影响。",
+            vec!["取消".to_string(), "退出登录".to_string()],
         )
     }
 
@@ -2958,6 +2983,8 @@ pub enum DialogConfirm {
     RemoveTrack { track: i64, playlist: i64 },
     /// Start a library rescan.
     Rescan,
+    /// Sign out of the concept-version account.
+    Logout,
     /// Restore a backup from this path.
     ImportBackup(PathBuf),
     /// Apply this `MEQ:2.0:` share code.
@@ -2988,6 +3015,7 @@ impl DialogConfirm {
                 })]
             }
             DialogConfirm::Rescan => vec![Action::Rescan],
+            DialogConfirm::Logout => vec![Action::Login(LoginAction::Logout)],
             DialogConfirm::ImportBackup(path) => {
                 vec![Action::Library(LibraryAction::ImportBackup(path))]
             }
@@ -3168,7 +3196,9 @@ pub enum LyricsStatus {
 }
 
 /// The whole user interface state.
-#[derive(Default)]
+///
+/// `Default` is written out by hand instead of derived so that
+/// [`lyrics_follow`](AppState::lyrics_follow) starts enabled.
 pub struct AppState {
     /// Active screen.
     pub screen: Screen,
@@ -3190,6 +3220,10 @@ pub struct AppState {
     pub lyrics: Lyrics,
     /// Lyrics cursor (browsing mode).
     pub lyrics_selection: usize,
+    /// Keep the lyric view on the playing line; `j`/`k` turn following off.
+    pub lyrics_follow: bool,
+    /// Scroll offset of the help overlay.
+    pub help_offset: usize,
     /// Load state of the lyrics for the current track.
     pub lyrics_status: LyricsStatus,
     /// Show the translation line.
@@ -3269,6 +3303,63 @@ pub struct AppState {
     pub mouse: MouseRuntime,
 }
 
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            screen: Screen::default(),
+            screen_stack: Vec::new(),
+            should_quit: false,
+            library: LibraryView::default(),
+            queue: Vec::new(),
+            queue_selection: 0,
+            queue_offset: 0,
+            now: NowPlaying::default(),
+            lyrics: Lyrics::default(),
+            lyrics_selection: 0,
+            lyrics_follow: true,
+            help_offset: 0,
+            lyrics_status: LyricsStatus::default(),
+            show_translation: false,
+            eq: EqPanel::default(),
+            online: OnlineView::default(),
+            account: AccountView::default(),
+            account_selected: 0,
+            search: SearchView::default(),
+            settings: SettingsView::default(),
+            spectrum: SpectrumFrame::default(),
+            home: HomeView::default(),
+            device: None,
+            status: String::new(),
+            sleep_deadline_ms: None,
+            scan: None,
+            help_visible: false,
+            cover: None,
+            theme: Theme::default(),
+            theme_name: String::new(),
+            tick: 0,
+            toast: None,
+            repeat: RepeatMode::default(),
+            shuffle: false,
+            provider_name: String::new(),
+            config: Config::default(),
+            dialog: None,
+            picker: None,
+            detected_protocol: None,
+            show_sidebar: false,
+            show_spectrum: false,
+            show_hints: false,
+            eq_curve: false,
+            cover_mode: String::new(),
+            paths: None,
+            last_error: None,
+            stream_quality: None,
+            key_bindings: Vec::new(),
+            viewport: Rect::default(),
+            mouse: MouseRuntime::default(),
+        }
+    }
+}
+
 impl std::fmt::Debug for AppState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppState")
@@ -3321,6 +3412,75 @@ impl AppState {
             .iter()
             .map(|(action, key)| (action.clone(), key.clone()))
             .collect();
+    }
+
+    /// Restore one settings section to its defaults, leaving the other sections
+    /// (and every field the settings screen cannot edit) untouched.
+    ///
+    /// Only the rows [`build_section`] puts on screen for `section` are reset:
+    /// `audio.volume`, `library.extensions`, `library.writeTags`,
+    /// `ui.sort`, `ui.mouse` and `playback.sleepStopAfterCurrent` have no settings
+    /// row, so they keep their current value.
+    ///
+    /// `About` is read-only and does nothing; `Keys` drops the binding overrides,
+    /// which restores the built-in defaults — the caller has to rebuild its
+    /// [`Keymap`](crate::keymap::Keymap) afterwards.
+    pub fn reset_section(config: &mut Config, section: SettingsSection) {
+        let defaults = Config::default();
+        match section {
+            SettingsSection::Audio => {
+                config.audio.device = defaults.audio.device;
+                config.audio.sample_rate = defaults.audio.sample_rate;
+                config.audio.buffer_ms = defaults.audio.buffer_ms;
+                config.audio.exclusive = defaults.audio.exclusive;
+                config.audio.crossfade_ms = defaults.audio.crossfade_ms;
+                config.audio.gapless = defaults.audio.gapless;
+                config.audio.dither_output = defaults.audio.dither_output;
+                config.audio.normalization_gain = defaults.audio.normalization_gain;
+            }
+            SettingsSection::Playback => {
+                config.playback.speed = defaults.playback.speed;
+                config.playback.repeat = defaults.playback.repeat;
+                config.playback.shuffle = defaults.playback.shuffle;
+                config.playback.resume_on_start = defaults.playback.resume_on_start;
+                config.playback.remember_position = defaults.playback.remember_position;
+                config.playback.stop_after_queue = defaults.playback.stop_after_queue;
+                config.playback.sleep_timer_min = defaults.playback.sleep_timer_min;
+            }
+            SettingsSection::Library => {
+                config.library.roots = defaults.library.roots;
+                config.library.watch = defaults.library.watch;
+                config.library.scan_on_start = defaults.library.scan_on_start;
+                config.library.follow_symlinks = defaults.library.follow_symlinks;
+                config.library.ignore_hidden = defaults.library.ignore_hidden;
+                config.library.min_duration_secs = defaults.library.min_duration_secs;
+                config.library.index_embedded_lyrics = defaults.library.index_embedded_lyrics;
+                config.library.prune_missing = defaults.library.prune_missing;
+            }
+            SettingsSection::Ui => {
+                config.ui.theme = defaults.ui.theme;
+                config.ui.tick_ms = defaults.ui.tick_ms;
+                config.ui.spectrum = defaults.ui.spectrum;
+                config.ui.cover_mode = defaults.ui.cover_mode;
+                config.ui.show_hints = defaults.ui.show_hints;
+                config.ui.scroll_lines = defaults.ui.scroll_lines;
+                config.ui.restore_screen = defaults.ui.restore_screen;
+                config.ui.eq_curve = defaults.ui.eq_curve;
+                config.ui.start_screen = defaults.ui.start_screen;
+            }
+            SettingsSection::Lyrics => config.lyrics = defaults.lyrics,
+            SettingsSection::Provider => {
+                config.provider.enabled = defaults.provider.enabled;
+                config.provider.quality = defaults.provider.quality;
+                config.provider.page_size = defaults.provider.page_size;
+                config.provider.timeout_secs = defaults.provider.timeout_secs;
+                config.provider.stream_cache_secs = defaults.provider.stream_cache_secs;
+                config.provider.cookie = defaults.provider.cookie;
+                config.provider.proxy = defaults.provider.proxy;
+            }
+            SettingsSection::Keys => config.keys = defaults.keys,
+            SettingsSection::About => {}
+        }
     }
 
     /// Switch the theme by key.
@@ -3447,7 +3607,7 @@ impl AppState {
     /// is not focused, or a required text field is empty); the dialog stays open
     /// and a toast explains why.
     pub fn take_dialog_confirm(&mut self) -> Option<DialogConfirm> {
-        let (kind, input, button_count, focused_confirm, has_input) = {
+        let (kind, input, button_count, focused_confirm, has_input, dialog_playlist) = {
             let dialog = self.dialog.as_ref()?;
             (
                 dialog.kind.clone(),
@@ -3459,6 +3619,7 @@ impl AppState {
                 dialog.button_count(),
                 dialog.is_confirm(),
                 dialog.input.is_some(),
+                dialog.playlist,
             )
         };
         if button_count > 1 && !focused_confirm && !has_input {
@@ -3471,14 +3632,12 @@ impl AppState {
             DialogKind::DeletePlaylist(id) => DialogConfirm::DeletePlaylist(id),
             DialogKind::RemoveTrack(id) => DialogConfirm::RemoveTrack {
                 track: id,
-                playlist: self
-                    .library
-                    .playlists
-                    .first()
-                    .map(|playlist| playlist.id)
-                    .unwrap_or(0),
+                // The playlist travels with the dialog: `remove_track` took it from
+                // the caller instead of guessing with `playlists.first()`.
+                playlist: dialog_playlist.unwrap_or(0),
             },
             DialogKind::Rescan => DialogConfirm::Rescan,
+            DialogKind::Logout => DialogConfirm::Logout,
             DialogKind::ImportBackup => {
                 if value.is_empty() {
                     self.set_toast("请输入备份文件路径");
@@ -3577,6 +3736,28 @@ impl AppState {
         self.library.selected_track().cloned()
     }
 
+    /// Index of `id` in the play queue.
+    ///
+    /// Lets a "play this track" key jump to a track that is already queued instead
+    /// of replacing the queue.
+    pub fn queue_index_of(&self, id: TrackId) -> Option<usize> {
+        self.queue.iter().position(|track| track.id == id)
+    }
+
+    /// The playlist under the cursor on the library's playlists tab, as `(id, name)`.
+    ///
+    /// `None` when another tab is active or the tab is empty, so a key handler can
+    /// tell "a playlist is selected" from "the cursor is somewhere else".
+    pub fn playlist_at_selection(&self) -> Option<(i64, String)> {
+        if self.library.tab != LibraryTab::Playlists {
+            return None;
+        }
+        self.library
+            .playlists
+            .get(self.library.selection)
+            .map(|playlist| (playlist.id, playlist.name.clone()))
+    }
+
     /// The track loaded in the player.
     pub fn current_track(&self) -> Option<&Track> {
         self.now.track.as_ref()
@@ -3613,6 +3794,8 @@ impl AppState {
         self.now.duration_ms = self.now.track.as_ref().map(|t| t.duration_ms).unwrap_or(0);
         self.now.position_ms = 0;
         self.lyrics_selection = 0;
+        self.lyrics_follow = true;
+        self.help_offset = 0;
         self.lyrics = Lyrics::default();
         self.lyrics_status = LyricsStatus::Idle;
     }
@@ -3621,6 +3804,8 @@ impl AppState {
     pub fn set_lyrics(&mut self, lyrics: Lyrics) {
         self.lyrics = lyrics;
         self.lyrics_selection = 0;
+        self.lyrics_follow = true;
+        self.help_offset = 0;
         self.lyrics_status = LyricsStatus::Idle;
     }
 
@@ -3751,6 +3936,8 @@ impl AppState {
                 self.now.position_ms = 0;
                 self.lyrics = Lyrics::default();
                 self.lyrics_selection = 0;
+                self.lyrics_follow = true;
+                self.help_offset = 0;
                 self.lyrics_status = LyricsStatus::Idle;
                 self.cover = None;
             }
@@ -4282,6 +4469,125 @@ mod tests {
             .expect("scan-sidecar row");
         assert_eq!(keys[scan + 1], &SettingsKey::FetchOnlineLyrics);
         assert_eq!(keys[scan + 2], &SettingsKey::SaveOnlineLyrics);
+    }
+
+    #[test]
+    fn reset_section_only_touches_the_rows_it_owns() {
+        let mut config = Config::default();
+        config.audio.buffer_ms = 200;
+        config.audio.volume = 0.31;
+        config.playback.speed = 1.75;
+        config.ui.theme = "moekoe".to_string();
+
+        AppState::reset_section(&mut config, SettingsSection::Audio);
+        assert_eq!(config.audio.buffer_ms, 40, "audio rows go back to defaults");
+        assert_eq!(config.ui.theme, "moekoe", "other sections keep their value");
+        assert!(
+            (config.audio.volume - 0.31).abs() < 1e-6,
+            "audio.volume has no settings row, so it must survive"
+        );
+        assert!((config.playback.speed - 1.75).abs() < 1e-6);
+
+        AppState::reset_section(&mut config, SettingsSection::Ui);
+        assert_eq!(config.ui.theme, "default");
+        assert!((config.audio.volume - 0.31).abs() < 1e-6);
+
+        config.keys.insert("playPause".to_string(), "x".to_string());
+        AppState::reset_section(&mut config, SettingsSection::Keys);
+        assert!(config.keys.is_empty(), "keys reset drops the overrides");
+
+        AppState::reset_section(&mut config, SettingsSection::About);
+        assert!(config.keys.is_empty(), "About is read-only");
+    }
+
+    #[test]
+    fn logout_dialog_confirms_into_a_logout_action() {
+        let mut state = AppState::default();
+        let dialog = DialogState::logout();
+        assert_eq!(dialog.kind, DialogKind::Logout);
+        assert_eq!(dialog.title, "退出登录");
+        assert!(dialog.message.contains("扫码"));
+        assert_eq!(
+            dialog.buttons,
+            vec!["取消".to_string(), "退出登录".to_string()]
+        );
+
+        state.open_dialog(dialog);
+        state.dialog.as_mut().expect("dialog").focus = 1;
+        let actions = state.confirm_dialog();
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Login(LoginAction::Logout)]
+        ));
+        assert!(state.dialog.is_none());
+        assert!(!state.should_quit, "logging out must not quit the app");
+    }
+
+    #[test]
+    fn remove_track_dialog_carries_the_playlist_it_was_opened_from() {
+        let mut state = AppState::default();
+        state.library.playlists = vec![Playlist {
+            id: 3,
+            name: "喜欢".to_string(),
+            ..Default::default()
+        }];
+        state.open_dialog(DialogState::remove_track(42, 9, "发如雪"));
+        state.dialog.as_mut().expect("dialog").focus = 1;
+        assert!(
+            matches!(
+                state.take_dialog_confirm(),
+                Some(DialogConfirm::RemoveTrack {
+                    track: 42,
+                    playlist: 9
+                })
+            ),
+            "the confirm payload must use the playlist the dialog was opened from"
+        );
+    }
+
+    #[test]
+    fn queue_and_playlist_lookups() {
+        let mut state = AppState::default();
+        let tracks = demo_tracks();
+        state.set_queue(tracks.clone());
+        assert_eq!(state.queue_index_of(tracks[2].id), Some(2));
+        assert_eq!(state.queue_index_of(TrackId(999)), None);
+
+        state.library.tab = LibraryTab::Playlists;
+        state.library.playlists = vec![
+            Playlist {
+                id: 5,
+                name: "深夜".to_string(),
+                ..Default::default()
+            },
+            Playlist {
+                id: 6,
+                name: "通勤".to_string(),
+                ..Default::default()
+            },
+        ];
+        state.library.selection = 1;
+        assert_eq!(state.playlist_at_selection(), Some((6, "通勤".to_string())));
+
+        state.library.tab = LibraryTab::Tracks;
+        assert_eq!(
+            state.playlist_at_selection(),
+            None,
+            "only the playlists tab has a playlist under the cursor"
+        );
+    }
+
+    #[test]
+    fn lyric_follow_and_help_offset_reset_with_the_track() {
+        let mut state = AppState::default();
+        assert!(state.lyrics_follow, "following is on by default");
+        assert_eq!(state.help_offset, 0);
+
+        state.lyrics_follow = false;
+        state.help_offset = 7;
+        state.set_now_track(Some(demo_tracks()[0].clone()));
+        assert!(state.lyrics_follow);
+        assert_eq!(state.help_offset, 0);
     }
 
     #[test]

@@ -226,6 +226,15 @@ impl Queue {
         }
     }
 
+    /// Insert tracks immediately after the current entry (at the end when nothing plays).
+    ///
+    /// The index bookkeeping (shuffle order, history and the current pointer) is done by
+    /// [`Queue::insert_at`], so a "play next" insert cannot drift from a plain insert.
+    pub fn insert_next(&mut self, tracks: Vec<Track>) {
+        let at = self.current.map_or(self.tracks.len(), |cur| cur + 1);
+        self.insert_at(at, tracks);
+    }
+
     /// Remove the entry at `index`.
     ///
     /// When the removed entry was current, the following entry (now at the same index) becomes
@@ -519,6 +528,114 @@ mod tests {
         let titles: Vec<String> = queue.tracks().iter().map(|t| t.title.clone()).collect();
         assert_eq!(titles, vec!["Track 0", "Track 2", "Track 3", "Track 1"]);
         assert!(!queue.move_entry(0, 9), "out of range moves are rejected");
+    }
+
+    #[test]
+    fn insert_next_lands_right_after_the_current_entry() {
+        let mut queue = queue_of(4);
+        queue.jump(1);
+        queue.insert_next(vec![track(90), track(91)]);
+        let titles: Vec<String> = queue.tracks().iter().map(|t| t.title.clone()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Track 0", "Track 1", "Track 90", "Track 91", "Track 2", "Track 3"
+            ],
+            "the new tracks must come straight after the playing entry"
+        );
+        assert_eq!(
+            queue.current_index(),
+            Some(1),
+            "the current entry stays put"
+        );
+        assert_eq!(
+            queue.current().map(|t| t.title.clone()),
+            Some("Track 1".to_string())
+        );
+        assert_eq!(queue.next_index(), Some(2), "play-next is the first insert");
+    }
+
+    #[test]
+    fn insert_next_appends_when_nothing_plays() {
+        let mut queue = Queue::new();
+        queue.insert_next(vec![track(1), track(2)]);
+        let titles: Vec<String> = queue.tracks().iter().map(|t| t.title.clone()).collect();
+        assert_eq!(titles, vec!["Track 1", "Track 2"]);
+
+        // With entries loaded but no current (after `replace`), it still appends.
+        let mut queue = queue_of(2);
+        queue.replace(queue.tracks().to_vec());
+        assert_eq!(queue.current_index(), None);
+        queue.insert_next(vec![track(50)]);
+        let titles: Vec<String> = queue.tracks().iter().map(|t| t.title.clone()).collect();
+        assert_eq!(titles, vec!["Track 0", "Track 1", "Track 50"]);
+        assert_eq!(
+            queue.current_index(),
+            Some(2),
+            "insert_at makes the first inserted entry current when nothing was playing"
+        );
+    }
+
+    #[test]
+    fn insert_next_keeps_the_shuffle_order_and_current_valid() {
+        let mut queue = queue_of(5);
+        queue.set_shuffle(true);
+        let order = queue.order().to_vec();
+        queue.jump(order[1]);
+        let current = order[2];
+        queue.jump(current);
+        let history_before = queue.history().to_vec();
+        assert!(!history_before.is_empty(), "history must be non-trivial");
+
+        queue.insert_next(vec![track(80)]);
+        assert_eq!(queue.len(), 6);
+        assert_eq!(
+            queue.current_index(),
+            Some(current),
+            "inserting after the current entry must not move it"
+        );
+        assert_eq!(
+            queue.current().map(|t| t.title.clone()),
+            Some(format!("Track {current}"))
+        );
+
+        let mut slots = queue.order().to_vec();
+        let len = slots.len();
+        slots.sort_unstable();
+        assert_eq!(
+            slots,
+            (0..len).collect::<Vec<_>>(),
+            "the shuffle order must stay a permutation of every slot"
+        );
+        let history: Vec<usize> = queue
+            .history()
+            .iter()
+            .map(|slot| {
+                assert!(*slot < len, "history slots must stay in range");
+                *slot
+            })
+            .collect();
+        // History entries at or after the insertion point shift by one, exactly like insert_at.
+        let at = current + 1;
+        let expected: Vec<usize> = history_before
+            .iter()
+            .map(|slot| if *slot >= at { slot + 1 } else { *slot })
+            .collect();
+        assert_eq!(history, expected);
+
+        // Under shuffle the new entry is queued at the tail of the shuffled order, so the
+        // playing entry and what comes next are untouched.
+        let pos = queue
+            .order()
+            .iter()
+            .position(|slot| *slot == current)
+            .expect("current must be in the order");
+        assert_eq!(queue.next_index(), queue.order().get(pos + 1).copied());
+        assert_eq!(
+            queue.order().last().copied(),
+            Some(current + 1),
+            "the inserted slot is appended to the shuffled order"
+        );
     }
 
     #[test]

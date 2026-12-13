@@ -907,8 +907,11 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 if state.library.playlists.is_empty() {
                     state.set_toast("还没有播放列表 · 按 n 新建");
                 } else {
+                    // TODO(p0): use the selected playlist on the playlists tab
+                    let playlist = state.library.playlists.first().map(|p| p.id).unwrap_or(0);
                     state.open_dialog(crate::state::DialogState::remove_track(
                         track.id.0,
+                        playlist,
                         &track.title,
                     ));
                 }
