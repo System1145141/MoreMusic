@@ -11,14 +11,16 @@ use ratatui::layout::Rect;
 use std::time::Duration;
 
 use mm_core::PlayerCommand;
+use mm_core::presets::EFFECT_DEFS;
 
 use crate::action::{Action, ProviderAction};
+use crate::screens::lyrics as lyrics_screen;
 use crate::state::{
-    AccountTab, AppState, EqTab, LibraryTab, OnlineTab, Screen, SearchTab, clamp_index, now_ms,
-    scroll_window,
+    AccountTab, AdvancedKey, AppState, EqTab, LibraryTab, OnlineTab, Screen, SearchTab,
+    clamp_index, now_ms, scroll_window,
 };
 use crate::widgets;
-use crate::widgets::{dialog, eq_panel, help, progress, sidebar, tabs, track_list};
+use crate::widgets::{dialog, eq_panel, help, progress, sidebar, status_bar, tabs, track_list};
 
 /// The tab strips that accept mouse input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +92,13 @@ pub enum Target {
         /// Band index.
         band: usize,
     },
+    /// One equalizer effect slider row.
+    EqEffect {
+        /// Index into `EFFECT_DEFS`.
+        index: usize,
+    },
+    /// One equalizer advanced row.
+    AdvancedRow(AdvancedKey),
     /// The playback progress bar.
     Progress,
     /// A dialog button.
@@ -98,10 +107,17 @@ pub enum Target {
     DialogInput,
     /// The dialog background (blocks clicks through it).
     Dialog,
-    /// The help overlay (blocks clicks through it).
+    /// The help panel: the overlay itself, or the whole Help screen.
     HelpPanel,
-    /// The status bar.
-    StatusBar,
+    /// The status bar's info row (screen name, device, hints).
+    Status,
+    /// The status bar's transport section: glyph, title, state label.
+    Transport,
+    /// The status bar's volume readout (click / drag to set it).
+    Volume,
+    /// A body-wide blocker under a modal: swallows everything the modal does
+    /// not itself claim, so the screen below never sees the click.
+    Blocked,
 }
 
 /// Transient mouse state kept on AppState.
@@ -135,7 +151,9 @@ pub(crate) struct Click {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Drag {
     Eq { band: usize, rect: Rect },
+    Effect { index: usize, rect: Rect },
     Progress { rect: Rect },
+    Volume { rect: Rect },
 }
 
 /// Build every clickable region for one frame.
@@ -149,7 +167,10 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
     }
 
     let (body, bar) = split_bottom(area, 2.min(area.height));
-    map.push((bar, Target::StatusBar));
+    let bar_hits = status_bar::hits(bar, &state.now);
+    map.push((bar_hits.status, Target::Status));
+    map.push((bar_hits.transport, Target::Transport));
+    map.push((bar_hits.volume, Target::Volume));
 
     let mut shell = body;
     if state.show_sidebar && body.width >= 88 {
@@ -179,9 +200,15 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
         Screen::Home => push_home(&mut map, state, main),
         Screen::Lyrics => push_lyrics(&mut map, state, main),
         Screen::Settings => push_settings(&mut map, state, main),
-        Screen::Help | Screen::Scan => {}
+        Screen::Help => map.push((main, Target::HelpPanel)),
+        Screen::Scan => {}
     }
 
+    // A modal owns the whole frame. Everything the modal does not claim lands on
+    // this blocker instead of the screen (or status bar) underneath.
+    if state.dialog.is_some() || state.help_visible {
+        map.push((area, Target::Blocked));
+    }
     if state.help_visible {
         map.push((help::overlay_rect(area), Target::HelpPanel));
     }
@@ -245,8 +272,15 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
                 at_ms: now,
             });
             select_row(state, pane, index);
+            if pane == Pane::Lyrics {
+                // Touching a lyric line is a manual action: stop following.
+                state.lyrics_follow = false;
+            }
             if double {
                 state.mouse.last_click = None;
+                activate(state, target)
+            } else if pane == Pane::Lyrics {
+                // A single click on a lyric line seeks to it.
                 activate(state, target)
             } else {
                 vec![Action::None]
@@ -260,13 +294,66 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             state.mouse.drag = Some(Drag::Eq { band, rect });
             vec![state.eq_action()]
         }
+        Target::EqEffect { index } => {
+            let bar = effect_bar_rect(rect);
+            if event.column >= bar.x && event.column < bar.right() {
+                state.mouse.drag = Some(Drag::Effect { index, rect: bar });
+                set_effect(state, index, bar, event.column)
+            } else {
+                // Clicking the name/label only moves the cursor onto the row.
+                if index < EFFECT_DEFS.len() {
+                    state.eq.effects_index = index;
+                }
+                vec![Action::None]
+            }
+        }
+        Target::AdvancedRow(key) => {
+            let items = state.eq.advanced_items();
+            let Some(index) = items.iter().position(|item| item.key == key) else {
+                return vec![Action::None];
+            };
+            let now = now_ms();
+            let double = state.mouse.last_click.is_some_and(|last| {
+                last.target == target
+                    && now.saturating_sub(last.at_ms) <= 400
+                    && last.column.abs_diff(event.column) <= 1
+                    && last.row.abs_diff(event.row) <= 1
+            });
+            state.eq.advanced_index = index;
+            state.mouse.last_click = Some(Click {
+                target,
+                column: event.column,
+                row: event.row,
+                at_ms: now,
+            });
+            if double {
+                state.mouse.last_click = None;
+                state
+                    .eq
+                    .activate_advanced()
+                    .map_or_else(|| vec![Action::None], |action| vec![action])
+            } else {
+                vec![Action::None]
+            }
+        }
         Target::Progress => {
             state.mouse.drag = Some(Drag::Progress { rect });
             vec![Action::None]
         }
         Target::DialogButton(index) => dialog_button(state, index),
-        Target::StatusBar => vec![Action::Player(PlayerCommand::Toggle)],
-        Target::DialogInput | Target::Dialog | Target::HelpPanel => {
+        Target::Transport => vec![Action::Player(PlayerCommand::Toggle)],
+        Target::Volume => {
+            state.mouse.drag = Some(Drag::Volume { rect });
+            set_volume(state, rect, event.column)
+        }
+        Target::Status | Target::DialogInput | Target::Dialog => vec![Action::None],
+        Target::HelpPanel => help_click(state),
+        Target::Blocked => {
+            // Under a dialog every stray click is swallowed; under the help
+            // overlay a click outside the panel closes it.
+            if state.help_visible && state.dialog.is_none() {
+                state.help_visible = false;
+            }
             vec![Action::None]
         }
     }
@@ -288,7 +375,9 @@ fn release(state: &mut AppState, event: MouseEvent) -> Vec<Action> {
     }
     match state.mouse.drag.take() {
         Some(Drag::Progress { rect }) => seek(state, rect, event.column, false),
-        Some(Drag::Eq { .. }) | None => vec![Action::None],
+        Some(Drag::Effect { .. }) | Some(Drag::Volume { .. }) | Some(Drag::Eq { .. }) | None => {
+            vec![Action::None]
+        }
     }
 }
 
@@ -301,7 +390,9 @@ fn drag(state: &mut AppState, event: MouseEvent) -> Vec<Action> {
                 .set_gain(band, eq_panel::y_to_gain(rect, event.row));
             vec![state.eq_action()]
         }
+        Some(Drag::Effect { index, rect }) => set_effect(state, index, rect, event.column),
         Some(Drag::Progress { rect }) => seek(state, rect, event.column, true),
+        Some(Drag::Volume { rect }) => set_volume(state, rect, event.column),
         None => vec![Action::None],
     }
 }
@@ -324,6 +415,10 @@ fn scroll(
                 )
                 .count()
                 .max(1);
+            if pane == Pane::Lyrics {
+                // Scrolling the wheel leaves follow mode, exactly like j/k.
+                leave_follow(state);
+            }
             scroll_pane(state, pane, down, visible);
             vec![Action::None]
         }
@@ -332,7 +427,16 @@ fn scroll(
             state.eq.nudge_gain(if down { 1 } else { -1 });
             vec![state.eq_action()]
         }
-        Target::StatusBar => {
+        Target::EqEffect { index } => {
+            if index < EFFECT_DEFS.len() {
+                state.eq.effects_index = index;
+                state.eq.nudge_effect(if down { 5.0 } else { -5.0 });
+                vec![state.eq_action()]
+            } else {
+                vec![Action::None]
+            }
+        }
+        Target::Status | Target::Transport | Target::Volume => {
             let volume = if down {
                 (state.now.volume + 0.05).min(1.0)
             } else {
@@ -341,6 +445,15 @@ fn scroll(
             state.now.volume = volume;
             vec![Action::Player(PlayerCommand::SetVolume(volume))]
         }
+        Target::HelpPanel => {
+            state.help_offset = if down {
+                state.help_offset.saturating_add(3)
+            } else {
+                state.help_offset.saturating_sub(3)
+            };
+            vec![Action::None]
+        }
+        Target::Blocked => vec![Action::None],
         _ => vec![Action::None],
     }
 }
@@ -523,7 +636,43 @@ fn dialog_button(state: &mut AppState, index: usize) -> Vec<Action> {
     }
 }
 
+/// Leave follow mode, parking the cursor on the line the view was centred on so
+/// the first scroll moves from what the user is looking at.
+fn leave_follow(state: &mut AppState) {
+    if state.lyrics_follow {
+        state.lyrics_selection = lyrics_screen::anchor(state);
+        state.lyrics_follow = false;
+    }
+}
+
+/// Set the volume from a column inside the status bar's volume readout.
+///
+/// The readout is also the drag handle, so a press and a drag share this path.
+fn set_volume(state: &mut AppState, rect: Rect, column: u16) -> Vec<Action> {
+    let width = rect.width.max(1) as f32;
+    let ratio = ((column.saturating_sub(rect.x)) as f32 + 0.5) / width;
+    let volume = ratio.clamp(0.0, 1.0);
+    state.now.volume = volume;
+    vec![Action::Player(PlayerCommand::SetVolume(volume))]
+}
+
+/// Click on the help panel: close the Help screen; the overlay itself ignores it.
+fn help_click(state: &mut AppState) -> Vec<Action> {
+    if state.help_visible {
+        return vec![Action::None];
+    }
+    // Click anywhere on the help page closes it, like music-tui's help dialog.
+    state.help_offset = 0;
+    state.back();
+    vec![Action::None]
+}
+
 fn seek(state: &mut AppState, rect: Rect, column: u16, throttle: bool) -> Vec<Action> {
+    // A stream with no known duration has nothing to seek to; seeking would
+    // otherwise jump the position to 0:00.
+    if state.now.duration_ms == 0 {
+        return vec![Action::None];
+    }
     let width = rect.width.max(1) as f32;
     let ratio = ((column.saturating_sub(rect.x)) as f32 + 0.5) / width;
     let ratio = ratio.clamp(0.0, 1.0);
@@ -747,11 +896,100 @@ fn push_eq(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
             },
         ));
     }
-    if state.eq.tab == EqTab::Bands {
-        for (band, rect) in eq_panel::slider_rects(main, state.eq.tab, &state.eq) {
-            map.push((rect, Target::EqSlider { band }));
+    if main.height <= 1 || main.width == 0 {
+        return;
+    }
+    // The tab strip takes the first row; the body below it matches what
+    // `tabs::render` hands to the tab renderers.
+    let body = Rect::new(main.x, main.y + 1, main.width, main.height - 1);
+    match state.eq.tab {
+        EqTab::Bands => {
+            for (band, rect) in eq_panel::slider_rects(main, state.eq.tab, &state.eq) {
+                map.push((rect, Target::EqSlider { band }));
+            }
+        }
+        EqTab::Effects => push_eq_effects(map, state, body),
+        EqTab::Advanced => push_eq_advanced(map, state, body),
+    }
+}
+
+/// Effect tab rows: a heading marker before each new category, in the same
+/// order `eq_panel::render_effects` draws them.
+fn effect_rows() -> Vec<Option<usize>> {
+    let mut rows = Vec::new();
+    let mut current = "";
+    for (index, def) in EFFECT_DEFS.iter().enumerate() {
+        if def.category != current {
+            current = def.category;
+            rows.push(None);
+        }
+        rows.push(Some(index));
+    }
+    rows
+}
+
+/// The value-bar cells inside one effect row (`effect_line` in `eq_panel`).
+fn effect_bar_rect(row: Rect) -> Rect {
+    let bar_w = row.width.saturating_sub(34).clamp(6, 24);
+    let x = row.x.saturating_add(22);
+    Rect::new(x, row.y, bar_w.min(row.right().saturating_sub(x)), 1)
+}
+
+/// The value (0..100) a column of an effect's bar maps to.
+fn effect_x_to_value(bar: Rect, column: u16) -> f32 {
+    let width = bar.width.max(1) as f32;
+    let ratio = ((column.saturating_sub(bar.x)) as f32 + 0.5) / width;
+    ratio.clamp(0.0, 1.0) * 100.0
+}
+
+fn push_eq_effects(map: &mut Vec<(Rect, Target)>, state: &AppState, body: Rect) {
+    let rows = effect_rows();
+    let focus_row = rows
+        .iter()
+        .position(|row| matches!(row, Some(index) if *index == state.eq.effects_index))
+        .unwrap_or(0);
+    let visible = usize::from(body.height.saturating_sub(1));
+    let offset = scroll_window(0, focus_row, visible, rows.len());
+    for (step, row) in rows.iter().skip(offset).take(visible).enumerate() {
+        let y = body.y.saturating_add(step as u16);
+        if y >= body.bottom().saturating_sub(1) {
+            break;
+        }
+        if let Some(index) = row {
+            map.push((
+                Rect::new(body.x, y, body.width, 1),
+                Target::EqEffect { index: *index },
+            ));
         }
     }
+}
+
+fn push_eq_advanced(map: &mut Vec<(Rect, Target)>, state: &AppState, body: Rect) {
+    let items = state.eq.advanced_items();
+    let visible = usize::from(body.height.saturating_sub(4));
+    let offset = scroll_window(0, state.eq.advanced_index, visible, items.len());
+    for (step, item) in items.iter().skip(offset).take(visible).enumerate() {
+        let y = body.y.saturating_add(step as u16);
+        if y >= body.bottom().saturating_sub(4) {
+            break;
+        }
+        map.push((
+            Rect::new(body.x, y, body.width, 1),
+            Target::AdvancedRow(item.key),
+        ));
+    }
+}
+
+/// Set one effect slider from a column of its bar and push the new EQ.
+fn set_effect(state: &mut AppState, index: usize, bar: Rect, column: u16) -> Vec<Action> {
+    let Some(def) = EFFECT_DEFS.get(index) else {
+        return vec![Action::None];
+    };
+    state.eq.effects_index = index;
+    let target = effect_x_to_value(bar, column);
+    let current = state.eq.effect_value(def.key);
+    state.eq.nudge_effect(target - current);
+    vec![state.eq_action()]
 }
 
 fn push_online(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
@@ -904,26 +1142,26 @@ fn push_lyrics(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let per_line = if state.show_translation { 2 } else { 1 };
-    let visible = usize::from(inner.height) / per_line;
-    let half = visible / 2;
     let total = state.lyrics.lines.len();
-    let cursor = clamp_index(state.lyrics_selection, total);
-    let first = cursor.saturating_sub(half);
+    let per_line = if state.show_translation { 2 } else { 1 };
+    // The renderer reserves the footer row and follows the active line; the hit
+    // rows use the same window so a click never lands on a hidden lyric.
+    let (first, visible) = lyrics_screen::window(state, inner);
+    let body = lyrics_screen::body_rect(inner);
     for row in 0..visible {
         let index = first + row;
         if index >= total {
             break;
         }
-        let y = inner.y + (row * per_line) as u16;
-        if y >= inner.bottom() {
+        let y = body.y + (row * per_line) as u16;
+        if y.saturating_add(1) > body.bottom() {
             break;
         }
         map.push((
             Rect {
                 y,
                 height: 1,
-                ..inner
+                ..body
             },
             Target::ListRow {
                 pane: Pane::Lyrics,
@@ -1360,25 +1598,62 @@ mod tests {
     // ---- Home, lyrics, settings and the status bar ----
 
     #[test]
-    fn status_bar_click_toggles_playback_and_wheel_changes_volume() {
+    fn status_bar_splits_transport_volume_and_status() {
         let mut state = AppState::demo();
         draw(&mut state, 120, 30);
 
-        let rect = rect_of(&state, Target::StatusBar);
-        let x = rect.x + 2;
-        let actions = handle_mouse(&mut state, down(x, rect.y));
+        let transport = rect_of(&state, Target::Transport);
+        let actions = handle_mouse(&mut state, down(transport.x + 1, transport.y));
         assert!(matches!(
             actions.as_slice(),
             [Action::Player(PlayerCommand::Toggle)]
         ));
 
+        // The info row is inert: it only reports.
+        let status = rect_of(&state, Target::Status);
+        let actions = handle_mouse(&mut state, down(status.x + 1, status.y));
+        assert!(matches!(actions.as_slice(), [Action::None]));
+
+        // Click on the volume readout jumps it to the clicked column.
+        let volume = rect_of(&state, Target::Volume);
+        assert!(volume.width >= 4, "volume must be clickable: {volume:?}");
+        assert_eq!(volume.y, transport.y);
         let before = state.now.volume;
-        let actions = handle_mouse(&mut state, mouse(MouseEventKind::ScrollDown, x, rect.y));
-        assert!(state.now.volume > before, "wheel should raise the volume");
+        let mid = volume.x + volume.width / 2;
+        let actions = handle_mouse(&mut state, down(mid, volume.y));
         assert!(matches!(
             actions.as_slice(),
             [Action::Player(PlayerCommand::SetVolume(_))]
         ));
+        let clicked = state.now.volume;
+        assert!(
+            (clicked - 0.5).abs() < 0.2,
+            "click should land near half: {clicked}"
+        );
+        assert_ne!(before, clicked);
+
+        // Dragging keeps setting it, and releasing does not seek.
+        let right = volume.right() - 1;
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Drag(MouseButton::Left), right, volume.y),
+        );
+        assert!(state.now.volume > clicked, "drag right should raise it");
+        let raised = state.now.volume;
+        let actions = handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Up(MouseButton::Left), right, volume.y),
+        );
+        assert!(
+            matches!(actions.as_slice(), [Action::None]),
+            "releasing a volume drag must not seek: {actions:?}"
+        );
+
+        // The wheel over the bar is the documented volume control.
+        handle_mouse(&mut state, mouse(MouseEventKind::ScrollDown, mid, volume.y));
+        assert!(state.now.volume > raised, "wheel should raise the volume");
+        handle_mouse(&mut state, mouse(MouseEventKind::ScrollUp, mid, volume.y));
+        assert!((state.now.volume - raised).abs() < 1e-5);
     }
 
     #[test]
@@ -1406,28 +1681,110 @@ mod tests {
         );
     }
 
+    fn long_lyrics(count: usize) -> mm_core::Lyrics {
+        let mut lyrics = mm_core::Lyrics::default();
+        for index in 0..count {
+            lyrics.lines.push(mm_core::LyricLine {
+                start_ms: index as u64 * 4_000,
+                end_ms: index as u64 * 4_000 + 3_800,
+                text: format!("第{index:02}行"),
+                words: Vec::new(),
+                translation: None,
+            });
+        }
+        lyrics
+    }
+
     #[test]
-    fn lyric_lines_select_and_seek_on_double_click() {
+    fn lyric_single_click_seeks_and_leaves_follow() {
         let mut state = AppState::demo();
         state.screen = Screen::Lyrics;
-        state.lyrics_selection = 0;
+        state.set_lyrics(long_lyrics(40));
+        state.now.position_ms = 40_000; // following line 10
+        state.lyrics_selection = 10;
         draw(&mut state, 120, 30);
+        assert!(state.lyrics_follow);
 
         let target = Target::ListRow {
             pane: Pane::Lyrics,
-            index: 1,
+            index: 12,
         };
         let rect = rect_of(&state, target);
-        let event = down(rect.x + 2, rect.y);
-        handle_mouse(&mut state, event);
-        assert_eq!(state.lyrics_selection, 1);
+        let actions = handle_mouse(&mut state, down(rect.x + 2, rect.y));
 
-        let actions = handle_mouse(&mut state, event);
+        assert_eq!(state.lyrics_selection, 12);
+        assert!(!state.lyrics_follow, "clicking a line enters manual mode");
         assert!(
             actions
                 .iter()
                 .any(|action| matches!(action, Action::Player(PlayerCommand::Seek(_)))),
-            "double click should seek to the line: {actions:?}"
+            "a single click should seek to the line: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn lyric_hit_rows_stop_above_the_footer() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Lyrics;
+        state.set_lyrics(long_lyrics(60));
+        state.now.position_ms = 40_000;
+        draw(&mut state, 120, 30);
+
+        let width = state.viewport.width.min(76);
+        let x = state.viewport.x + (state.viewport.width - width) / 2;
+        let inner = widgets::inner(Rect::new(
+            x,
+            state.viewport.y,
+            width,
+            state.viewport.height - 2,
+        ));
+        let footer_y = inner.bottom().saturating_sub(1);
+        let map = build_hit_map(state.viewport, &state);
+        for (rect, target) in &map {
+            if matches!(
+                target,
+                Target::ListRow {
+                    pane: Pane::Lyrics,
+                    ..
+                }
+            ) {
+                assert!(
+                    rect.bottom() <= footer_y,
+                    "a lyric hit row covers the footer row {footer_y}: {rect:?}"
+                );
+            }
+        }
+        assert!(
+            hit_at(&map, inner.x + 2, footer_y).is_none(),
+            "the footer row must not select a hidden lyric"
+        );
+    }
+
+    #[test]
+    fn lyric_wheel_leaves_follow_from_the_visible_line() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Lyrics;
+        state.set_lyrics(long_lyrics(60));
+        state.now.position_ms = 40_000; // line 10
+        draw(&mut state, 120, 30);
+
+        let row = rect_of(
+            &state,
+            Target::ListRow {
+                pane: Pane::Lyrics,
+                index: 5,
+            },
+        );
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::ScrollDown, row.x + 2, row.y),
+        );
+
+        assert!(!state.lyrics_follow, "the wheel leaves follow mode");
+        assert!(
+            state.lyrics_selection > 10,
+            "scrolling should continue from the visible line, not the stale cursor: {}",
+            state.lyrics_selection
         );
     }
 
@@ -1462,5 +1819,274 @@ mod tests {
         assert_eq!(state.settings.section, wanted);
         assert_eq!(state.settings.row, 0);
         assert!(matches!(actions.as_slice(), [Action::None]));
+    }
+
+    // ---- modals: dialogs and help own every click and wheel event ----
+
+    #[test]
+    fn dialog_swallows_clicks_and_wheel_outside_its_buttons() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Library;
+        state.show_sidebar = true;
+        state.library.selection = 0;
+        draw(&mut state, 160, 48);
+        state.open_dialog(DialogState::quit());
+        draw(&mut state, 160, 48);
+
+        // A sidebar row stays painted below the dialog but receives nothing.
+        let sidebar = rect_of(&state, Target::Sidebar(Screen::Search));
+        let actions = handle_mouse(&mut state, down(sidebar.x + 2, sidebar.y));
+        assert_eq!(state.screen, Screen::Library, "click leaked to the sidebar");
+        assert!(matches!(actions.as_slice(), [Action::None]));
+
+        // Nor does the status bar.
+        let transport = rect_of(&state, Target::Transport);
+        let actions = handle_mouse(&mut state, down(transport.x + 1, transport.y));
+        assert!(matches!(actions.as_slice(), [Action::None]));
+
+        // Nor does the wheel over the list underneath.
+        let row = rect_of(
+            &state,
+            Target::ListRow {
+                pane: Pane::Library,
+                index: 0,
+            },
+        );
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::ScrollDown, row.x + 2, row.y),
+        );
+        assert_eq!(state.library.selection, 0, "wheel leaked to the list");
+
+        // The dialog's own buttons still work.
+        let cancel = click(&mut state, Target::DialogButton(0));
+        assert!(matches!(cancel.as_slice(), [Action::Back]));
+    }
+
+    #[test]
+    fn help_overlay_is_modal_and_a_click_outside_closes_it() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Library;
+        state.show_sidebar = true;
+        draw(&mut state, 160, 48);
+        state.help_visible = true;
+        draw(&mut state, 160, 48);
+
+        let panel = help::overlay_rect(state.viewport);
+        let actions = handle_mouse(&mut state, down(panel.x + 2, panel.y + 2));
+        assert!(state.help_visible, "a click on the panel keeps help open");
+        assert!(matches!(actions.as_slice(), [Action::None]));
+
+        // A click outside the panel closes help and does not reach the screen.
+        let sidebar = rect_of(&state, Target::Sidebar(Screen::Search));
+        let actions = handle_mouse(&mut state, down(sidebar.x + 2, sidebar.y));
+        assert!(!state.help_visible, "a click outside should close help");
+        assert_eq!(state.screen, Screen::Library, "click leaked behind help");
+        assert!(matches!(actions.as_slice(), [Action::None]));
+
+        // A wheel outside changes nothing; the page is scrolled from the panel.
+        state.help_visible = true;
+        state.help_offset = 5;
+        draw(&mut state, 160, 48);
+        let outside = rect_of(&state, Target::Sidebar(Screen::Search));
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::ScrollDown, outside.x + 2, outside.y),
+        );
+        assert_eq!(state.help_offset, 5, "wheel outside must not scroll");
+        let panel = help::overlay_rect(state.viewport);
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::ScrollDown, panel.x + 2, panel.y + 2),
+        );
+        assert_eq!(state.help_offset, 8, "wheel on the panel scrolls it");
+    }
+
+    #[test]
+    fn clicking_the_help_screen_returns_to_the_previous_screen() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Library;
+        draw(&mut state, 80, 24);
+        state.navigate(Screen::Help);
+        draw(&mut state, 80, 24);
+        assert!(
+            build_hit_map(state.viewport, &state)
+                .iter()
+                .any(|(_, target)| *target == Target::HelpPanel)
+        );
+
+        let actions = handle_mouse(&mut state, down(40, 6));
+        assert_eq!(state.screen, Screen::Library);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert_eq!(state.help_offset, 0);
+    }
+
+    // ---- progress bar without a known duration ----
+
+    #[test]
+    fn progress_click_without_duration_does_not_seek() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Player;
+        state.now.duration_ms = 0;
+        state.now.position_ms = 7_000;
+        draw(&mut state, 160, 48);
+
+        let rect = rect_of(&state, Target::Progress);
+        let x = rect.x + rect.width / 2;
+        let actions = handle_mouse(&mut state, down(x, rect.y));
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Player(PlayerCommand::Seek(_)))),
+            "a stream without a duration must not seek: {actions:?}"
+        );
+        let actions = handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Up(MouseButton::Left), x, rect.y),
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Player(PlayerCommand::Seek(_)))),
+            "releasing must not seek either: {actions:?}"
+        );
+        assert_eq!(state.now.position_ms, 7_000, "the position must not jump");
+    }
+
+    #[test]
+    fn progress_bar_hit_rect_is_stable_while_position_grows() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Player;
+        state.now.duration_ms = 3_600_000;
+        state.now.position_ms = 3_000;
+        draw(&mut state, 160, 48);
+        let early = rect_of(&state, Target::Progress);
+
+        state.now.position_ms = 603_000;
+        draw(&mut state, 160, 48);
+        let late = rect_of(&state, Target::Progress);
+        assert_eq!(
+            early, late,
+            "the hit rect must not shift when 0:03 becomes 10:03"
+        );
+    }
+
+    // ---- equalizer effects and advanced tabs ----
+
+    #[test]
+    fn eq_effect_slider_clicks_and_drags_by_column() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Eq;
+        state.eq.tab = EqTab::Effects;
+        state.eq.effects_index = 0;
+        draw(&mut state, 120, 30);
+
+        let target = Target::EqEffect { index: 3 };
+        let row = rect_of(&state, target);
+        let bar = effect_bar_rect(row);
+        assert!(bar.width >= 6, "effect bar should be hittable: {bar:?}");
+
+        // Click near the right end of the bar: a high value.
+        let x = bar.x + bar.width.saturating_sub(1);
+        let actions = handle_mouse(&mut state, down(x, bar.y));
+        assert_eq!(state.eq.effects_index, 3);
+        let key = EFFECT_DEFS[3].key;
+        let high = state.eq.effect_value(key);
+        assert!(high > 70.0, "right end should be near max: {high}");
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::Player(PlayerCommand::ApplyEq(_)))),
+            "changing an effect should push the EQ: {actions:?}"
+        );
+
+        // Drag to the left end: the value follows.
+        let left = bar.x;
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Drag(MouseButton::Left), left, bar.y),
+        );
+        let low = state.eq.effect_value(key);
+        assert!(
+            low < high,
+            "dragging left should lower the value: {high} -> {low}"
+        );
+        assert!(low < 20.0, "left end should be near zero: {low}");
+
+        // Releasing the drag does not push another action.
+        let actions = handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Up(MouseButton::Left), left, bar.y),
+        );
+        assert!(matches!(actions.as_slice(), [Action::None]));
+    }
+
+    #[test]
+    fn eq_effect_rows_are_only_hit_targets_on_the_effects_tab() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Eq;
+        state.eq.tab = EqTab::Bands;
+        draw(&mut state, 120, 30);
+        assert!(
+            !build_hit_map(state.viewport, &state)
+                .iter()
+                .any(|(_, target)| matches!(target, Target::EqEffect { .. }))
+        );
+        state.eq.tab = EqTab::Effects;
+        draw(&mut state, 120, 30);
+        assert!(
+            build_hit_map(state.viewport, &state)
+                .iter()
+                .any(|(_, target)| matches!(target, Target::EqEffect { .. }))
+        );
+    }
+
+    #[test]
+    fn eq_advanced_rows_select_and_double_click_activates() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Eq;
+        state.eq.tab = EqTab::Advanced;
+        state.eq.advanced_index = 0;
+        draw(&mut state, 120, 30);
+
+        let target = Target::AdvancedRow(AdvancedKey::DynamicEq);
+        let row = rect_of(&state, target);
+        let event = down(row.x + 2, row.y);
+        handle_mouse(&mut state, event);
+        assert_eq!(state.eq.advanced_index, 3, "a click moves the cursor");
+        assert!(
+            state.eq.settings.dynamic_eq.is_none(),
+            "a single click must not toggle a setting"
+        );
+
+        // A second click inside the double-click window activates the row.
+        handle_mouse(&mut state, event);
+        let dynamic = state
+            .eq
+            .settings
+            .dynamic_eq
+            .as_ref()
+            .expect("activating DynamicEq materialises its settings");
+        assert!(dynamic.enabled, "double click should toggle dynamic EQ on");
+    }
+
+    #[test]
+    fn eq_advanced_rows_are_only_hit_targets_on_the_advanced_tab() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Eq;
+        state.eq.tab = EqTab::Effects;
+        draw(&mut state, 120, 30);
+        assert!(
+            !build_hit_map(state.viewport, &state)
+                .iter()
+                .any(|(_, target)| matches!(target, Target::AdvancedRow(_)))
+        );
+        state.eq.tab = EqTab::Advanced;
+        draw(&mut state, 120, 30);
+        assert!(
+            build_hit_map(state.viewport, &state)
+                .iter()
+                .any(|(_, target)| matches!(target, Target::AdvancedRow(_)))
+        );
     }
 }

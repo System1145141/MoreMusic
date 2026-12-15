@@ -12,8 +12,90 @@ use crate::widgets::text;
 
 use super::pane;
 
-/// Footer shown under a loaded document.
-const FOOTER: &str = "j/k 选择  Enter 跳转  t 翻译  r 重新获取  Esc 返回";
+/// The lyric text area: the pane minus the reserved footer row.
+pub fn body_rect(inner: Rect) -> Rect {
+    Rect {
+        height: inner.height.saturating_sub(1),
+        ..inner
+    }
+}
+
+/// The reserved hint row under the lyrics.
+pub fn footer_rect(inner: Rect) -> Rect {
+    Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1)
+}
+
+/// The line the window is centred on: the playing line while following, else
+/// the cursor the user moved to.
+pub fn anchor(state: &AppState) -> usize {
+    let total = state.lyrics.lines.len();
+    if total == 0 {
+        return 0;
+    }
+    if state.lyrics_follow {
+        state
+            .lyrics
+            .active_index(state.now.position_ms)
+            .unwrap_or(0)
+            .min(total - 1)
+    } else {
+        clamp_index(state.lyrics_selection, total)
+    }
+}
+
+/// First visible line and how many lines fit in `inner` (footer excluded).
+///
+/// The renderer and the mouse hit map both use this, so follow mode scrolls the
+/// view and the clickable rows together.
+pub fn window(state: &AppState, inner: Rect) -> (usize, usize) {
+    let total = state.lyrics.lines.len();
+    if total == 0 {
+        return (0, 0);
+    }
+    let per_line = if state.show_translation { 2 } else { 1 };
+    let visible = usize::from(body_rect(inner).height) / per_line;
+    if visible == 0 {
+        return (0, 0);
+    }
+    let half = visible / 2;
+    let max_first = total.saturating_sub(visible);
+    (anchor(state).saturating_sub(half).min(max_first), visible)
+}
+
+/// The hint row: width aware, with `Esc 返回` as the last resort.
+fn footer_text(state: &AppState, width: usize) -> String {
+    let mode = if state.lyrics_follow {
+        "跟随中 · j/k 退出"
+    } else {
+        "手动 · j/k 选择"
+    };
+    // Least important hints go first so they are the ones dropped on narrow
+    // terminals; the mode and the escape hint always stay.
+    let mut parts: Vec<&str> = vec![mode, "t 翻译", "Enter 跳转", "r 重新获取", "Esc 返回"];
+    let detail = match &state.lyrics_status {
+        LyricsStatus::Loaded {
+            origin: LyricOrigin::Online,
+            detail,
+        } if !detail.is_empty() => Some(detail.as_str()),
+        _ => None,
+    };
+    let detail_cost = detail.map(|text| 3 + text::width(text)).unwrap_or(0);
+    if text::width(&[mode, "Esc 返回"].join("  ")) + detail_cost > width {
+        return text::truncate("Esc 返回", width);
+    }
+    while parts.len() > 2 && text::width(&parts.join("  ")) + detail_cost > width {
+        parts.remove(1);
+    }
+    let mut out = parts.join("  ");
+    if let Some(detail) = detail {
+        let room = width.saturating_sub(text::width(&out) + 3);
+        if room > 4 {
+            out.push_str(" · ");
+            out.push_str(&text::truncate(detail, room));
+        }
+    }
+    text::truncate(&out, width)
+}
 
 /// Draw the lyrics screen.
 pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
@@ -36,18 +118,19 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         return;
     }
     let total = state.lyrics.lines.len();
-    let cursor = clamp_index(state.lyrics_selection, total);
+    let cursor = if state.lyrics_follow {
+        anchor(state)
+    } else {
+        clamp_index(state.lyrics_selection, total)
+    };
     let position = state.now.position_ms;
     let active = state.lyrics.active_index(position);
-    let per_line = if state.show_translation { 2 } else { 1 };
-    let visible_lines = usize::from(inner.height) / per_line;
-    let half = visible_lines / 2;
-    let first = cursor.saturating_sub(half);
-    let last = (first + visible_lines).min(total);
+    let (first, visible) = window(state, inner);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for index in first..last {
+    for row in 0..visible {
+        let index = first + row;
         let Some(line) = state.lyrics.lines.get(index) else {
-            continue;
+            break;
         };
         let is_cursor = index == cursor;
         let is_active = Some(index) == active;
@@ -74,15 +157,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             };
             spans.push(Span::styled(line.text.clone(), style));
         }
-        let row = Line::from(spans).alignment(ratatui::layout::Alignment::Center);
+        let row_line = Line::from(spans).alignment(ratatui::layout::Alignment::Center);
         lines.push(if is_cursor {
-            row.style(theme.row_style(true))
+            row_line.style(theme.row_style(true))
         } else {
-            row
+            row_line
         });
         if state.show_translation {
             let translation = line.translation.clone().unwrap_or_default();
-            let _ = is_active;
             lines.push(
                 Line::from(Span::styled(
                     text::truncate(&translation, usize::from(inner.width)),
@@ -92,29 +174,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             );
         }
     }
-    frame.render_widget(Paragraph::new(lines), inner);
-    let mut spans = vec![Span::styled(FOOTER, theme.dim_style())];
-    if let LyricsStatus::Loaded {
-        origin: LyricOrigin::Online,
-        detail,
-    } = &state.lyrics_status
-        && !detail.is_empty()
-    {
-        // The origin label trails the hints, dim and truncated to the pane.
-        let used = text::width(FOOTER) + text::width(" · ");
-        let room = usize::from(inner.width).saturating_sub(used);
-        if room > 2 {
-            spans.push(Span::styled(" · ", theme.dim_style()));
-            spans.push(Span::styled(
-                text::truncate(detail, room),
-                theme.dim_style(),
-            ));
-        }
-    }
-    let y = inner.bottom().saturating_sub(1);
+    frame.render_widget(Paragraph::new(lines), body_rect(inner));
+    let footer = footer_text(state, usize::from(inner.width));
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).alignment(ratatui::layout::Alignment::Center),
-        Rect::new(inner.x, y, inner.width, 1),
+        Paragraph::new(Line::from(Span::styled(footer, theme.dim_style())))
+            .alignment(ratatui::layout::Alignment::Center),
+        footer_rect(inner),
     );
 }
 
@@ -149,7 +214,7 @@ fn empty_lines(status: &LyricsStatus, theme: &Theme, width: u16) -> Vec<Line<'st
 mod tests {
     use super::*;
     use crate::state::Screen;
-    use mm_core::Lyrics;
+    use mm_core::{LyricLine, Lyrics};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -178,6 +243,21 @@ mod tests {
         state.set_lyrics(Lyrics::default());
         state.set_lyrics_status(status);
         state
+    }
+
+    /// A document of `count` lines, four seconds apart.
+    fn long_lyrics(count: usize) -> Lyrics {
+        let mut lyrics = Lyrics::default();
+        for index in 0..count {
+            lyrics.lines.push(LyricLine {
+                start_ms: index as u64 * 4_000,
+                end_ms: index as u64 * 4_000 + 3_800,
+                text: format!("第{index:02}行"),
+                words: Vec::new(),
+                translation: None,
+            });
+        }
+        lyrics
     }
 
     #[test]
@@ -267,6 +347,70 @@ mod tests {
         assert!(
             !text.contains("同目录"),
             "only online lyrics should trail a detail: {text}"
+        );
+    }
+
+    #[test]
+    fn follow_mode_scrolls_to_the_active_line() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Lyrics);
+        state.set_lyrics(long_lyrics(40));
+        state.now.position_ms = 80_000; // line 20
+        assert!(state.lyrics_follow, "following is the default");
+        assert_eq!(anchor(&state), 20);
+
+        let text = draw(&mut state, 80, 24);
+        assert!(text.contains("第20行"), "active line missing: {text}");
+        assert!(
+            !text.contains("第00行"),
+            "following should have scrolled past the start: {text}"
+        );
+        assert!(
+            text.contains("跟随中"),
+            "footer should say it follows: {text}"
+        );
+    }
+
+    #[test]
+    fn manual_mode_stays_on_the_cursor() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Lyrics);
+        state.set_lyrics(long_lyrics(40));
+        state.now.position_ms = 4_000;
+        state.lyrics_follow = false;
+        state.lyrics_selection = 32;
+
+        let text = draw(&mut state, 80, 24);
+        assert_eq!(anchor(&state), 32);
+        assert!(text.contains("第32行"), "cursor line missing: {text}");
+        assert!(
+            text.contains("手动"),
+            "footer should say it is manual: {text}"
+        );
+        assert!(!text.contains("跟随中"));
+    }
+
+    #[test]
+    fn footer_row_is_reserved_below_the_lyrics() {
+        let inner = Rect::new(3, 4, 70, 20);
+        let body = body_rect(inner);
+        let footer = footer_rect(inner);
+        assert_eq!(body.bottom(), footer.y);
+        assert_eq!(footer.height, 1);
+        assert_eq!(window(&AppState::demo(), inner).1, 19);
+    }
+
+    #[test]
+    fn narrow_footer_keeps_the_escape_hint() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Lyrics);
+        state.set_lyrics(long_lyrics(40));
+        state.now.position_ms = 80_000;
+        let text = draw(&mut state, 24, 24);
+        assert!(text.contains("返回"), "escape hint vanished: {text}");
+        assert!(
+            !text.contains("跟随中"),
+            "the long mode label should be dropped first: {text}"
         );
     }
 }

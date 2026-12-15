@@ -4,29 +4,106 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use unicode_width::UnicodeWidthChar;
 
-use crate::state::DialogState;
+use crate::state::{DialogState, TextEdit};
 use crate::theme::Theme;
 use crate::widgets::{self, text};
 
-/// The modal rectangle occupied by this dialog.
-pub fn rect(area: Rect, dialog: &DialogState) -> Rect {
-    let width = (area.width * 3 / 4).clamp(24, 76);
-    let input_rows = if dialog.input.is_some() { 3 } else { 0 };
-    let height = (6 + input_rows).min(area.height);
-    widgets::modal(area, width, height)
+/// Message rows a dialog grows to before the rest is clipped.
+const MAX_MESSAGE_ROWS: u16 = 6;
+
+/// Row layout of one dialog.
+///
+/// The renderer and the mouse hit map both use this, so a click always lands on
+/// the button or field that is drawn there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// The modal rectangle, border included.
+    pub rect: Rect,
+    /// The area inside the border.
+    pub inner: Rect,
+    /// Where the (wrapped) message text goes.
+    pub message: Rect,
+    /// The text field, when the dialog asks for input.
+    pub input: Option<Rect>,
+    /// The key hint row above the buttons.
+    pub hint: Rect,
+    /// The button row at the bottom.
+    pub buttons: Rect,
 }
 
-fn inner_rect(area: Rect, dialog: &DialogState) -> Rect {
-    let block = ratatui::widgets::Block::bordered();
-    block.inner(rect(area, dialog))
+/// Number of rows `message` needs when wrapped at `width` cells.
+fn wrapped_rows(message: &str, width: usize) -> u16 {
+    if width == 0 {
+        return 1;
+    }
+    let rows: usize = message
+        .lines()
+        .map(|line| text::width(line).div_ceil(width).max(1))
+        .sum();
+    rows.max(1).min(usize::from(u16::MAX)) as u16
+}
+
+/// Lay out one dialog inside `area`.
+pub fn layout(area: Rect, dialog: &DialogState) -> Layout {
+    let width = (area.width * 3 / 4).clamp(24, 76).min(area.width.max(1));
+    let message_rows = wrapped_rows(&dialog.message, usize::from(width.saturating_sub(2)))
+        .clamp(1, MAX_MESSAGE_ROWS);
+    let input_rows = if dialog.input.is_some() { 2 } else { 0 };
+    let height = (message_rows + input_rows + 4).min(area.height);
+    let rect = widgets::modal(area, width, height);
+    let inner = Block::bordered().inner(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return Layout {
+            rect,
+            inner,
+            message: inner,
+            input: None,
+            hint: inner,
+            buttons: inner,
+        };
+    }
+    let buttons = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
+    let hint = Rect::new(
+        inner.x,
+        inner.bottom().saturating_sub(2).max(inner.y),
+        inner.width,
+        1,
+    );
+    let input = if dialog.input.is_some() && inner.height >= 4 {
+        let y = inner.bottom().saturating_sub(3).max(inner.y);
+        Some(Rect::new(inner.x, y, inner.width, 1))
+    } else {
+        None
+    };
+    let message_bottom = input.map(|field| field.y).unwrap_or(hint.y);
+    let message = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        message_bottom.saturating_sub(inner.y),
+    );
+    Layout {
+        rect,
+        inner,
+        message,
+        input,
+        hint,
+        buttons,
+    }
+}
+
+/// The modal rectangle occupied by this dialog.
+pub fn rect(area: Rect, dialog: &DialogState) -> Rect {
+    layout(area, dialog).rect
 }
 
 /// One-click rectangles for the dialog's buttons, in order.
 pub fn button_rects(area: Rect, dialog: &DialogState) -> Vec<(usize, Rect)> {
-    let inner = inner_rect(area, dialog);
-    if inner.height == 0 || inner.width == 0 {
+    let row = layout(area, dialog).buttons;
+    if row.height == 0 || row.width == 0 {
         return Vec::new();
     }
     let count = dialog.button_count().max(1);
@@ -44,13 +121,12 @@ pub fn button_rects(area: Rect, dialog: &DialogState) -> Vec<(usize, Rect)> {
         .map(|label| (text::width(label) as u16).saturating_add(2))
         .collect();
     let total = widths.iter().sum::<u16>() + 2 * (count.saturating_sub(1) as u16);
-    let mut x = inner.x + inner.width.saturating_sub(total) / 2;
-    let y = inner.bottom().saturating_sub(1);
+    let mut x = row.x + row.width.saturating_sub(total) / 2;
     let mut out = Vec::new();
     for (index, width) in widths.into_iter().enumerate() {
-        let visible = width.min(inner.right().saturating_sub(x));
+        let visible = width.min(row.right().saturating_sub(x));
         if visible > 0 {
-            out.push((index, Rect::new(x, y, visible, 1)));
+            out.push((index, Rect::new(x, row.y, visible, 1)));
         }
         x = x.saturating_add(width).saturating_add(2);
     }
@@ -59,62 +135,91 @@ pub fn button_rects(area: Rect, dialog: &DialogState) -> Vec<(usize, Rect)> {
 
 /// The text field row, when the dialog asks for input.
 pub fn input_rect(area: Rect, dialog: &DialogState) -> Option<Rect> {
-    dialog.input.as_ref()?;
-    let inner = inner_rect(area, dialog);
-    let lines = dialog.message.lines().take(4).count() as u16;
-    let y = inner.y.saturating_add(lines);
-    if y.saturating_add(1) < inner.bottom() {
-        Some(Rect::new(inner.x, y + 1, inner.width, 1))
-    } else {
-        None
+    layout(area, dialog).input
+}
+
+fn char_width(ch: char) -> usize {
+    UnicodeWidthChar::width(ch).unwrap_or(0)
+}
+
+/// Render the edit buffer with a reverse-video caret at `input.cursor`.
+///
+/// The terminal cursor is hidden, so the caret has to be a cell: the buffer is
+/// windowed around the cursor when it is wider than the field.
+fn field_spans(input: &TextEdit, room: usize, theme: &Theme) -> Vec<Span<'static>> {
+    let room = room.max(1);
+    let chars: Vec<char> = input.buffer.chars().collect();
+    let cursor = input.cursor.min(chars.len());
+    let caret_col: usize = chars[..cursor].iter().map(|ch| char_width(*ch)).sum();
+    let mut start = 0;
+    let mut skipped = 0;
+    while caret_col.saturating_sub(skipped) >= room && start < cursor {
+        skipped += char_width(chars[start]);
+        start += 1;
     }
+    let before: String = chars[start..cursor].iter().collect();
+    let before_width = caret_col.saturating_sub(skipped);
+    let caret = chars.get(cursor).copied().unwrap_or(' ');
+    let caret_width = char_width(caret).max(1);
+    let after_room = room.saturating_sub(before_width + caret_width);
+    let after: String = text::truncate_hard(
+        &chars[cursor + usize::from(cursor < chars.len())..]
+            .iter()
+            .collect::<String>(),
+        after_room,
+    );
+    let after_width = text::width(&after);
+    let pad = room.saturating_sub(before_width + caret_width + after_width);
+    let base = Style::default().fg(theme.fg).bg(theme.highlight_bg);
+    let caret_style = Style::default()
+        .fg(theme.highlight_bg)
+        .bg(theme.highlight_fg);
+    vec![
+        Span::styled(before, base),
+        Span::styled(caret.to_string(), caret_style),
+        Span::styled(after, base),
+        Span::styled(" ".repeat(pad), base),
+    ]
 }
 
 /// Buttons laid out right-aligned inside the dialog.
 pub fn render(frame: &mut Frame, area: Rect, dialog: &DialogState, theme: &Theme) {
-    let rect = rect(area, dialog);
-    frame.render_widget(Clear, rect);
+    let laid = layout(area, dialog);
+    frame.render_widget(Clear, laid.rect);
     let focused = dialog.is_confirm();
     let block = theme.block(dialog.title.as_str(), focused);
-    let inner = block.inner(rect);
-    frame.render_widget(Paragraph::new("").block(block).style(theme.base()), rect);
+    frame.render_widget(
+        Paragraph::new("").block(block).style(theme.base()),
+        laid.rect,
+    );
 
-    let lines: Vec<&str> = dialog.message.lines().take(4).collect();
-    let mut y = inner.y;
-    for line in lines {
-        if y >= inner.bottom() {
-            break;
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                line.to_string(),
-                Style::default().fg(theme.fg),
-            )))
-            .wrap(Wrap { trim: true }),
-            Rect::new(inner.x, y, inner.width, 1),
-        );
-        y += 1;
+    if laid.message.height > 0 && laid.message.width > 0 {
+        let body: Vec<Line<'static>> = dialog
+            .message
+            .lines()
+            .map(|line| {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(theme.fg),
+                ))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: true }), laid.message);
     }
-    if let Some(input) = &dialog.input
-        && y + 1 < inner.bottom()
-    {
-        let field = Rect::new(inner.x, y + 1, inner.width, 1);
+
+    if let (Some(input), Some(field)) = (&dialog.input, laid.input) {
         let label = if input.label.is_empty() {
             "内容"
         } else {
             input.label.as_str()
         };
-        let mut spans = vec![Span::styled(format!("{label}: "), theme.dim_style())];
-        let body = text::truncate(
-            &input.buffer,
-            usize::from(inner.width.saturating_sub(label.chars().count() as u16 + 3)),
-        );
-        spans.push(Span::styled(
-            body,
-            Style::default().fg(theme.fg).bg(theme.highlight_bg),
-        ));
+        let prefix = format!("{label}: ");
+        let room = usize::from(field.width).saturating_sub(text::width(&prefix));
+        let mut spans = vec![Span::styled(prefix, theme.dim_style())];
+        spans.extend(field_spans(input, room, theme));
         frame.render_widget(Paragraph::new(Line::from(spans)), field);
     }
+
     let buttons = dialog.button_count().max(1);
     let mut spans: Vec<Span<'static>> = Vec::new();
     for i in 0..buttons {
@@ -137,21 +242,19 @@ pub fn render(frame: &mut Frame, area: Rect, dialog: &DialogState, theme: &Theme
         }
         spans.push(Span::styled(format!(" {label} "), style));
     }
-    let row = inner.bottom().saturating_sub(1);
     frame.render_widget(
         Paragraph::new(Line::from(spans)).alignment(Alignment::Center),
-        Rect::new(inner.x, row, inner.width, 1),
+        laid.buttons,
     );
-    if dialog.input.is_none() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Tab 切换  Enter 确定  Esc 取消",
-                theme.dim_style(),
-            )))
-            .alignment(Alignment::Center),
-            Rect::new(inner.x, row.saturating_sub(1), inner.width, 1),
-        );
-    }
+    // The hint is always shown: in input mode Left/Right/Home/End work too.
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Tab 切换  Enter 确定  Esc 取消",
+            theme.dim_style(),
+        )))
+        .alignment(Alignment::Center),
+        laid.hint,
+    );
 }
 
 #[cfg(test)]
@@ -184,6 +287,14 @@ mod tests {
             .collect()
     }
 
+    fn input_dialog(text: &str, cursor: usize) -> DialogState {
+        let mut dialog = DialogState::share_code(true);
+        let mut edit = TextEdit::new(None, "分享码", text);
+        edit.cursor = cursor;
+        dialog.input = Some(edit);
+        dialog
+    }
+
     #[test]
     fn quit_dialog_renders_buttons() {
         let dialog = DialogState::quit();
@@ -206,5 +317,89 @@ mod tests {
         let dialog = DialogState::share_code(true);
         let text = draw(&dialog, 80, 24);
         assert!(text.contains("导入"));
+    }
+
+    #[test]
+    fn wrapped_message_lines_are_all_drawn() {
+        let long = "第一步：打开设置。第二步：选择音频输出。第三步：确认设备支持该采样率。第四步：重新播放以验证；如果仍然失败，请换一个文件。";
+        let dialog = DialogState::error(long);
+        let text = draw(&dialog, 60, 24);
+        for needle in ["第一步", "第四步", "换一个文件"] {
+            assert!(
+                text.contains(needle),
+                "wrapped message dropped {needle}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn dialog_grows_with_the_wrapped_message_and_then_clamps() {
+        let area = Rect::new(0, 0, 60, 40);
+        let short = layout(area, &DialogState::quit());
+        let long = layout(area, &DialogState::error("很长的说明。".repeat(40)));
+        assert!(long.message.height > short.message.height);
+        assert_eq!(long.message.height, MAX_MESSAGE_ROWS);
+        // Everything stays inside the frame.
+        assert!(long.rect.bottom() <= area.bottom());
+        assert!(long.input.is_none());
+        assert_eq!(long.hint.bottom(), long.buttons.y);
+    }
+
+    #[test]
+    fn input_field_caret_follows_the_cursor() {
+        let theme = Theme::dark();
+        let dialog = input_dialog("宽字符ab", 2);
+        let laid = layout(Rect::new(0, 0, 80, 24), &dialog);
+        let field = laid.input.expect("input row");
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &dialog, &theme))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let prefix = text::width("分享码: ") as u16;
+        let caret_x = field.x + prefix + 4; // 宽(2) + 字(2) before the caret
+        let cell = buffer.cell((caret_x, field.y)).expect("caret cell");
+        assert_eq!(
+            cell.bg, theme.highlight_fg,
+            "expected the reverse-video caret at x={caret_x}"
+        );
+
+        // Moving the caret moves the highlight.
+        let dialog = input_dialog("宽字符ab", 4);
+        terminal
+            .draw(|frame| render(frame, frame.area(), &dialog, &theme))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let moved = buffer.cell((caret_x + 3, field.y)).expect("caret cell");
+        assert_eq!(moved.bg, theme.highlight_fg);
+        assert_ne!(
+            buffer.cell((caret_x, field.y)).unwrap().bg,
+            theme.highlight_fg
+        );
+    }
+
+    #[test]
+    fn input_mode_still_shows_the_key_hint() {
+        let dialog = input_dialog("abc", 0);
+        let text = draw(&dialog, 80, 24);
+        assert!(
+            text.contains("Tab"),
+            "hint row missing in input mode: {text}"
+        );
+        assert!(text.contains("Enter"));
+    }
+
+    #[test]
+    fn input_rect_and_buttons_do_not_overlap_the_message() {
+        let area = Rect::new(0, 0, 80, 24);
+        let dialog = input_dialog("abc", 0);
+        let laid = layout(area, &dialog);
+        let input = laid.input.expect("input row");
+        assert_eq!(input.y, laid.hint.y.saturating_sub(1));
+        assert!(laid.message.bottom() <= input.y);
+        assert!(laid.buttons.y > laid.hint.y);
+        assert_eq!(button_rects(area, &dialog)[0].1.y, laid.buttons.y);
+        assert_eq!(input_rect(area, &dialog), Some(input));
     }
 }
