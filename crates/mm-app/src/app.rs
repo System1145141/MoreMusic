@@ -70,6 +70,49 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// How long a toast stays on screen, in milliseconds.
+///
+/// `mm_ui` expires a toast after a number of *ticks* (`TOAST_TICKS`), and the
+/// loop ticks once per `ui.tick_ms` at most — but `tick_ms` is configurable
+/// (so twelve ticks last 0.6 s at 50 ms/tick and 12 s at a slow rate), and a
+/// busy loop that keeps receiving keys advances a tick per iteration, not per
+/// interval. Every toast is therefore adopted by [`adopt_toast`], which swaps
+/// the tick expiry for this wall-clock budget measured from an instant.
+const TOAST_LIFETIME_MS: u64 = 3_000;
+
+/// [`u64::MAX`] marks a toast whose expiry is owned by the app's wall-clock
+/// deadline instead of `mm_ui`'s tick counter.
+const TOAST_WALL_CLOCK: u64 = u64::MAX;
+
+/// Bring a toast onto the app's wall-clock deadline: `deadline_ms` outlives a
+/// toast that `mm_ui` set with a tick expiry (`now + TOAST_LIFETIME_MS`), and
+/// clears it once that instant has passed.
+///
+/// `toast` is `AppState::toast`, shared with `mm_ui` (`set_toast`), so a toast
+/// that did not come through [`App::toast`] is recognised by its tick expiry
+/// and converted instead of being left at the mercy of `tick_ms`. Clearing the
+/// field when the toast is already gone keeps a stale deadline from expiring a
+/// newer message early.
+fn adopt_toast(toast: &mut Option<(String, u64)>, deadline_ms: &mut Option<u64>, now_ms: u64) {
+    match toast {
+        None => *deadline_ms = None,
+        Some((_, expires)) if *expires == TOAST_WALL_CLOCK => {
+            let deadline = deadline_ms.unwrap_or_else(|| now_ms.saturating_add(TOAST_LIFETIME_MS));
+            if now_ms >= deadline {
+                *toast = None;
+                *deadline_ms = None;
+            } else {
+                *deadline_ms = Some(deadline);
+            }
+        }
+        Some((_, expires)) => {
+            // Set by `mm_ui` or `AppState` with the tick budget: replace it.
+            *expires = TOAST_WALL_CLOCK;
+            *deadline_ms = Some(now_ms.saturating_add(TOAST_LIFETIME_MS));
+        }
+    }
+}
+
 impl AudioChain for DspAdapter {
     fn process(&mut self, buffer: &mut [f32], sample_rate: u32) {
         self.chain.process(buffer, sample_rate);
@@ -198,6 +241,9 @@ pub struct App {
     /// Key of the lookup currently in flight; a result for any other key is
     /// late news about a track the user already left.
     lyrics_pending: Option<String>,
+    /// Wall-clock instant ([`now_ms`]) at which the toast on screen dies, see
+    /// [`adopt_toast`]. `None` when no toast is showing.
+    toast_deadline_ms: Option<u64>,
     quit: bool,
 }
 
@@ -293,6 +339,7 @@ impl App {
             quit: false,
             lyrics_attempted: HashMap::new(),
             lyrics_pending: None,
+            toast_deadline_ms: None,
             initial_paths: cli.paths.clone(),
             scan_started: None,
             presets,
@@ -329,7 +376,7 @@ impl App {
             }
             self.pump();
             self.state.tick();
-            self.state.expire_toast();
+            self.expire_toast();
         }
         self.shutdown();
         Ok(())
@@ -375,7 +422,7 @@ impl App {
             && !self.config.library.roots.is_empty()
             && let Err(err) = self.library.start_watch(self.config.library.roots.clone())
         {
-            self.state.set_toast(format!("目录监视未启动：{err}"));
+            self.toast(format!("目录监视未启动：{err}"));
         }
         self.state.set_now_track(None);
         let cli_paths = !self.initial_paths.is_empty();
@@ -444,7 +491,7 @@ impl App {
         } else {
             format!("已恢复上次队列（{} 首，已暂停）", tracks.len())
         };
-        self.state.set_toast(note);
+        self.toast(note);
     }
 
     fn query(&self) -> TrackQuery {
@@ -486,7 +533,7 @@ impl App {
     fn set_sleep_timer(&mut self, minutes: Option<u32>) {
         self.state.set_sleep_timer(minutes);
         self.config.playback.sleep_timer_min = minutes.unwrap_or(0);
-        self.state.set_toast(match minutes {
+        self.toast(match minutes {
             Some(0) | None => "睡眠定时已取消".to_string(),
             Some(minutes) => format!("睡眠定时：{minutes} 分钟后暂停"),
         });
@@ -506,8 +553,27 @@ impl App {
         if self.state.is_playing() {
             self.player.pause();
         }
-        self.state.set_toast("睡眠定时已到，已暂停播放");
+        self.toast("睡眠定时已到，已暂停播放");
         self.save_config();
+    }
+
+    /// Show a transient message, sized in wall-clock time rather than ticks.
+    fn toast(&mut self, message: impl Into<String>) {
+        self.state.set_toast(message);
+    }
+
+    /// Retire the toast once its wall-clock deadline has passed, or adopt one
+    /// that `mm_ui` set on the tick budget ([`adopt_toast`]).
+    fn expire_toast(&mut self) {
+        adopt_toast(&mut self.state.toast, &mut self.toast_deadline_ms, now_ms());
+    }
+
+    /// Show `message`, with a subsystem note (a watcher failure) appended.
+    fn toast_with_note(&mut self, message: &str, note: Option<String>) {
+        match note {
+            Some(note) => self.toast(format!("{message}（{note}）")),
+            None => self.toast(message),
+        }
     }
 
     fn save_custom_preset(&mut self, name: &str) {
@@ -517,10 +583,9 @@ impl App {
         match self.presets.create(name, gains, qs, effects) {
             Ok(preset) => {
                 self.refresh_custom_presets();
-                self.state
-                    .set_toast(format!("已保存自定义预设：{}", preset.name));
+                self.toast(format!("已保存自定义预设：{}", preset.name));
             }
-            Err(err) => self.state.set_toast(format!("保存预设失败：{err}")),
+            Err(err) => self.toast(format!("保存预设失败：{err}")),
         }
     }
 
@@ -533,9 +598,9 @@ impl App {
                 self.state.eq.settings = settings.clone();
                 self.eq = settings;
                 self.persist_eq();
-                self.state.set_toast(format!("已套用预设：{name}"));
+                self.toast(format!("已套用预设：{name}"));
             }
-            Err(err) => self.state.set_toast(format!("套用预设失败：{err}")),
+            Err(err) => self.toast(format!("套用预设失败：{err}")),
         }
     }
 
@@ -543,23 +608,23 @@ impl App {
         match self.presets.delete(id) {
             Ok(preset) => {
                 self.refresh_custom_presets();
-                self.state.set_toast(format!("已删除预设：{}", preset.name));
+                self.toast(format!("已删除预设：{}", preset.name));
             }
-            Err(err) => self.state.set_toast(format!("删除预设失败：{err}")),
+            Err(err) => self.toast(format!("删除预设失败：{err}")),
         }
     }
 
     fn rename_custom_preset(&mut self, name: &str) {
         let Some(id) = self.state.eq.current_custom_id().map(str::to_string) else {
-            self.state.set_toast("没有选中的自定义预设");
+            self.toast("没有选中的自定义预设");
             return;
         };
         match self.presets.rename(&id, name) {
             Ok(()) => {
                 self.refresh_custom_presets();
-                self.state.set_toast(format!("预设已重命名为：{name}"));
+                self.toast(format!("预设已重命名为：{name}"));
             }
-            Err(err) => self.state.set_toast(format!("重命名失败：{err}")),
+            Err(err) => self.toast(format!("重命名失败：{err}")),
         }
     }
 
@@ -605,7 +670,7 @@ impl App {
                 && remote.duration_ms > duration_ms + 5_000
             {
                 self.trial_warned = true;
-                self.state.set_toast(format!(
+                self.toast(format!(
                     "试听片段（{} 秒）· 完整版需要会员",
                     duration_ms / 1000
                 ));
@@ -614,6 +679,9 @@ impl App {
                 position_ms,
                 duration_ms,
             });
+            // Playback position is the only clock the lyric cursor follows, so
+            // this is the one place it can be advanced from.
+            self.follow_lyrics();
             return;
         }
         if let PlayerEvent::Eof = event {
@@ -621,7 +689,7 @@ impl App {
             if self.config.playback.sleep_stop_after_current {
                 self.config.playback.sleep_stop_after_current = false;
                 self.player.pause();
-                self.state.set_toast("已在曲末停止");
+                self.toast("已在曲末停止");
                 self.save_config();
             }
             return;
@@ -656,6 +724,25 @@ impl App {
         }
         self.maybe_fetch_online_lyrics(track, false);
         self.persist_session();
+    }
+
+    /// Move the lyric cursor onto the line that is being sung.
+    ///
+    /// The lyrics screen highlights `Lyrics::active_index(position)` but scrolls
+    /// around `lyrics_selection`, so without this the pane sits at line 0 and the
+    /// song runs off the bottom. Only the state moves here — the screen keeps
+    /// drawing the cursor wherever this leaves it — and only while the user has
+    /// following on: a manual `j`/`k` turns `lyrics_follow` off (`keymap`), and
+    /// that must not be undone by the next playback tick.
+    fn follow_lyrics(&mut self) {
+        if !self.state.lyrics_follow || self.state.screen != mm_ui::Screen::Lyrics {
+            return;
+        }
+        let active = self.state.lyrics.active_index(self.state.now.position_ms);
+        if let Some(active) = active {
+            let last = self.state.lyrics.lines.len().saturating_sub(1);
+            self.state.lyrics_selection = active.min(last);
+        }
     }
 
     /// Ask the provider for the lyrics of `track` unless that is pointless.
@@ -782,7 +869,7 @@ impl App {
                 });
             }
             LibEvent::ScanDone(report) => {
-                self.state.set_toast(format!(
+                self.toast(format!(
                     "扫描完成：索引 {} 首，跳过 {}，错误 {}",
                     report.indexed,
                     report.skipped,
@@ -803,13 +890,13 @@ impl App {
                 if !report.is_clean() {
                     self.state.last_error =
                         Some(format!("{} watched path(s) failed", report.errors.len()));
-                    self.state.set_toast(format!(
+                    self.toast(format!(
                         "监听入库：{} 首，{} 个错误",
                         report.indexed,
                         report.errors.len()
                     ));
                 } else if report.indexed > 0 || report.removed > 0 {
-                    self.state.set_toast(format!(
+                    self.toast(format!(
                         "监听入库：更新 {} 首，移除 {} 首",
                         report.indexed, report.removed
                     ));
@@ -818,7 +905,7 @@ impl App {
             }
             LibEvent::Error(message) => {
                 self.state.last_error = Some(message.clone());
-                self.state.set_toast(message);
+                self.toast(message);
             }
         }
     }
@@ -882,25 +969,24 @@ impl App {
                 self.audition_secs = Some(secs);
                 let message = format!("试听片段（{secs} 秒）· 完整版需要会员");
                 self.state.online.message = Some(message.clone());
-                self.state.set_toast(message);
+                self.toast(message);
             }
             ProviderEvent::AuthRefreshed(auth) => {
                 // The thread already saved the token and installed it on the
                 // provider; only the UI snapshot is left.
                 self.state.set_auth_material(*auth);
                 self.state.account.busy = false;
-                self.state.set_toast("登录凭证已自动续期");
+                self.toast("登录凭证已自动续期");
             }
             ProviderEvent::AuthRefreshFailed(message) => {
                 tracing::warn!("token refresh failed; keeping the stored session: {message}");
-                self.state
-                    .set_toast(format!("登录凭证续期失败，仍使用旧凭证：{message}"));
+                self.toast(format!("登录凭证续期失败，仍使用旧凭证：{message}"));
             }
             ProviderEvent::Error(message) => {
                 self.state.online.loading = false;
                 self.state.search.loading = false;
                 self.state.online.message = Some(message.clone());
-                self.state.set_toast(message);
+                self.toast(message);
             }
         }
     }
@@ -928,7 +1014,7 @@ impl App {
                     format!("缓冲中 {:.1} MB", received as f64 / 1_048_576.0)
                 };
                 self.state.online.message = Some(text.clone());
-                self.state.set_toast(text);
+                self.toast(text);
             }
             FetchEvent::Ready {
                 key,
@@ -964,7 +1050,7 @@ impl App {
         self.player.load_stream(track.clone(), progress);
         self.player.play();
         self.state.set_now_track(Some(track));
-        self.state.set_toast("正在缓冲播放");
+        self.toast("正在缓冲播放");
     }
 
     /// The cache file is complete and renamed.
@@ -991,7 +1077,7 @@ impl App {
                 self.state.now.track = Some(track);
             }
             self.state.online.message = None;
-            self.state.set_toast("已缓存整曲");
+            self.toast("已缓存整曲");
             return;
         }
         let pending = self.pending_remote.take();
@@ -1009,7 +1095,7 @@ impl App {
         self.player.load(track.clone());
         self.player.play();
         self.state.set_now_track(Some(track));
-        self.state.set_toast("正在播放在线曲目");
+        self.toast("正在播放在线曲目");
     }
 
     /// The download died: unblock the decoder, forget the pending play and say why.
@@ -1028,7 +1114,7 @@ impl App {
             self.pending_remote = None;
         }
         self.state.online.message = None;
-        self.state.set_toast(message);
+        self.toast(message);
     }
 
     /// True while the current track is still downloading into its cache file.
@@ -1069,7 +1155,7 @@ impl App {
             }
             Action::Rescan => {
                 self.library.scan(self.config.library.roots.clone());
-                self.state.set_toast("开始扫描音乐库");
+                self.toast("开始扫描音乐库");
             }
             Action::Refresh => {
                 // The search box's `Enter` on the local tab emits this action
@@ -1096,7 +1182,7 @@ impl App {
                     self.player.set_repeat(RepeatMode::Off);
                     self.state.repeat = RepeatMode::Off;
                 }
-                self.state.set_toast(if enabled {
+                self.toast(if enabled {
                     "队列结束即停：开（循环已关闭）"
                 } else {
                     "队列结束即停：关"
@@ -1154,7 +1240,7 @@ impl App {
         self.state.eq.settings.reference_profile = None;
         self.eq.reference_profile = None;
         self.persist_eq();
-        self.state.set_toast("参考曲线已清除");
+        self.toast("参考曲线已清除");
     }
 
     fn on_navigate(&mut self, screen: mm_ui::Screen) {
@@ -1192,7 +1278,7 @@ impl App {
             }
             PlayerCommand::SwitchSource(path) => {
                 self.library.scan(vec![path]);
-                self.state.set_toast("正在切换曲库目录");
+                self.toast("正在切换曲库目录");
             }
             PlayerCommand::Load(track) => {
                 self.remote_now = None;
@@ -1205,14 +1291,14 @@ impl App {
             // do nothing (or seek past the buffered bytes): say so instead.
             PlayerCommand::Seek(position) => {
                 if self.buffering() {
-                    self.state.set_toast("缓冲中，暂不能跳转");
+                    self.toast("缓冲中，暂不能跳转");
                 } else {
                     self.player.seek(position);
                 }
             }
             PlayerCommand::SeekBy(delta) => {
                 if self.buffering() {
-                    self.state.set_toast("缓冲中，暂不能跳转");
+                    self.toast("缓冲中，暂不能跳转");
                 } else {
                     self.player.seek_by(delta);
                 }
@@ -1228,6 +1314,18 @@ impl App {
             PlayerCommand::InsertAt { index, tracks } => {
                 self.player.insert_at(index, without_partial(tracks));
             }
+            // The player only promises `next` when shuffle is off: with shuffle
+            // on, `queue.insert_next` appends to the shuffle tail, so the toast
+            // must not claim it plays next.
+            PlayerCommand::InsertNext(tracks) => {
+                self.toast(if self.state.shuffle {
+                    "已加入播放队列（随机播放中，不保证下一首）"
+                } else {
+                    "已插入下一首"
+                });
+                self.player
+                    .send(PlayerCommand::InsertNext(without_partial(tracks)));
+            }
             other => {
                 self.player.send(other);
             }
@@ -1239,65 +1337,63 @@ impl App {
             LibraryAction::LoadPlaylists => self.reload_playlists(),
             LibraryAction::CreatePlaylist(name) => match self.library.create_playlist(&name) {
                 Ok(_) => {
-                    self.state.set_toast(format!("已创建歌单：{name}"));
+                    self.toast(format!("已创建歌单：{name}"));
                     self.reload_playlists();
                 }
-                Err(err) => self.state.set_toast(format!("创建歌单失败：{err}")),
+                Err(err) => self.toast(format!("创建歌单失败：{err}")),
             },
             LibraryAction::AddToPlaylist { track, playlist } => {
                 match self.library.add_to_playlist(playlist, track) {
-                    Ok(()) => self.state.set_toast("已加入歌单"),
-                    Err(err) => self.state.set_toast(format!("加入歌单失败：{err}")),
+                    Ok(()) => self.toast("已加入歌单"),
+                    Err(err) => self.toast(format!("加入歌单失败：{err}")),
                 }
             }
             LibraryAction::RemoveFromPlaylist { track, playlist } => {
                 match self.library.remove_from_playlist(playlist, track) {
                     Ok(()) => {
-                        self.state.set_toast("已从歌单移除");
+                        self.toast("已从歌单移除");
                         self.reload_playlists();
                     }
-                    Err(err) => self.state.set_toast(format!("移除失败：{err}")),
+                    Err(err) => self.toast(format!("移除失败：{err}")),
                 }
             }
             LibraryAction::ToggleFavorite(track) => match self.library.toggle_favorite(track) {
                 Ok(state) => {
-                    self.state.set_toast(if state {
+                    self.toast(if state {
                         "已收藏"
                     } else {
                         "已取消收藏"
                     });
                     self.reload_library();
                 }
-                Err(err) => self.state.set_toast(format!("收藏失败：{err}")),
+                Err(err) => self.toast(format!("收藏失败：{err}")),
             },
             LibraryAction::DeletePlaylist(id) => match self.library.delete_playlist(id) {
                 Ok(()) => {
-                    self.state.set_toast("歌单已删除");
+                    self.toast("歌单已删除");
                     self.reload_playlists();
                 }
-                Err(err) => self.state.set_toast(format!("删除歌单失败：{err}")),
+                Err(err) => self.toast(format!("删除歌单失败：{err}")),
             },
             LibraryAction::SetRating { track, stars } => {
                 if let Err(err) = self.library.set_rating(track, stars) {
-                    self.state.set_toast(format!("评分失败：{err}"));
+                    self.toast(format!("评分失败：{err}"));
                 }
             }
             LibraryAction::ExportBackup => match self.library.export_backup() {
-                Ok(path) => self
-                    .state
-                    .set_toast(format!("备份已写入 {}", path.display())),
-                Err(err) => self.state.set_toast(format!("备份失败：{err}")),
+                Ok(path) => self.toast(format!("备份已写入 {}", path.display())),
+                Err(err) => self.toast(format!("备份失败：{err}")),
             },
             LibraryAction::ImportBackup(path) => match self.library.import_backup(path) {
                 Ok(report) => {
-                    self.state.set_toast(format!(
+                    self.toast(format!(
                         "恢复完成：{} 个歌单，{} 首关联，{} 首未找到",
                         report.playlists, report.tracks_linked, report.missing
                     ));
                     // Playlists, favourites, ratings and history all moved.
                     self.refresh();
                 }
-                Err(err) => self.state.set_toast(format!("恢复失败：{err}")),
+                Err(err) => self.toast(format!("恢复失败：{err}")),
             },
         }
     }
@@ -1322,33 +1418,53 @@ impl App {
     fn on_settings_edit(&mut self, edit: SettingsEdit) {
         match edit {
             SettingsEdit::Set(key, value) => self.apply_setting(key, &value),
+            // A reset rewrites `self.config`; nothing reads the config file on
+            // its own, so every live owner has to be handed the new values —
+            // including the parts a section reset leaves untouched (they simply
+            // did not move).
             SettingsEdit::Reset => {
                 self.config = Config::default();
-                self.state.apply_config(&self.config);
-                self.player.set_volume(self.config.audio.volume);
-                self.player.set_speed(self.config.playback.speed);
-                self.player.set_repeat(self.config.playback.repeat);
-                self.player.set_shuffle(self.config.playback.shuffle);
+                let watch = self.reapply_config();
                 self.save_config();
-                self.state.set_toast("设置已重置");
+                self.toast_with_note("设置已重置", watch);
             }
             SettingsEdit::ResetSection(section) => {
                 AppState::reset_section(&mut self.config, section);
-                self.keymap = Keymap::from_config(&self.config.keys);
-                self.state.apply_config(&self.config);
-                self.player.set_volume(self.config.audio.volume);
-                self.player.set_speed(self.config.playback.speed);
-                self.player.set_repeat(self.config.playback.repeat);
-                self.player.set_shuffle(self.config.playback.shuffle);
+                let watch = self.reapply_config();
                 self.save_config();
-                self.state.set_toast(format!("{} 已重置", section.title()));
+                self.toast_with_note(&format!("{} 已重置", section.title()), watch);
             }
             SettingsEdit::Save => {
                 self.save_config();
                 self.persist_eq();
-                self.state.set_toast("设置已保存");
+                self.toast("设置已保存");
             }
         }
+    }
+
+    /// Push `self.config` into every live subsystem, which is what makes a
+    /// reset (or a section reset) take effect instead of only being written out.
+    ///
+    /// The keymap is rebuilt from `config.keys` — the `Keys` section reset is
+    /// nothing but dropped overrides, so a stale `Keymap` would keep the old
+    /// chords. `apply_config` carries the theme (`theme_name` + `Theme::load`),
+    /// the toggles and the settings rows, and the player holds its own copy of
+    /// volume/speed/repeat/shuffle/normalization. `restart_watch` re-points the
+    /// directory watcher: `library.watch`/`library.roots` may just have changed,
+    /// and a watcher left on the old roots keeps indexing the old folders.
+    ///
+    /// Returns the watcher's failure note, so a caller that has a message of its
+    /// own can keep both on screen.
+    fn reapply_config(&mut self) -> Option<String> {
+        self.keymap = Keymap::from_config(&self.config.keys);
+        self.state.apply_config(&self.config);
+        self.player.set_volume(self.config.audio.volume);
+        self.player.set_speed(self.config.playback.speed);
+        self.player.set_repeat(self.config.playback.repeat);
+        self.player.set_shuffle(self.config.playback.shuffle);
+        self.player
+            .set_normalization(self.config.audio.normalization_gain);
+        self.restart_watch()
     }
 
     fn apply_setting(&mut self, key: SettingsKey, value: &str) {
@@ -1528,19 +1644,34 @@ impl App {
     /// reports `LibEvent::Indexed`; the app only redraws. `mm-library` has no
     /// “stop” command, so disabling restarts the watch with no roots, which
     /// tears the previous one down (`Cmd::Watch` stops the old relay first).
-    fn sync_watch(&mut self) {
-        if !self.config.library.watch || self.config.library.roots.is_empty() {
-            if self.config.library.watch {
-                return;
-            }
+    ///
+    /// Reports *why* a start failed instead of announcing it, so a caller with a
+    /// message of its own (a settings reset) can keep both on screen.
+    fn restart_watch(&mut self) -> Option<String> {
+        if !self.config.library.watch {
             if let Err(err) = self.library.start_watch(Vec::new()) {
                 tracing::warn!("cannot stop the directory watcher: {err}");
             }
-            return;
+            return None;
+        }
+        if self.config.library.roots.is_empty() {
+            return None;
         }
         match self.library.start_watch(self.config.library.roots.clone()) {
-            Ok(()) => self.state.set_toast("目录监视已开启"),
-            Err(err) => self.state.set_toast(format!("目录监视未启动：{err}")),
+            Ok(()) => None,
+            Err(err) => Some(format!("目录监视未启动：{err}")),
+        }
+    }
+
+    /// [`restart_watch`] for the settings rows, which have no message of their
+    /// own: the watcher reports through the toast.
+    fn sync_watch(&mut self) {
+        match self.restart_watch() {
+            Some(note) => self.toast(note),
+            None if self.config.library.watch && !self.config.library.roots.is_empty() => {
+                self.toast("目录监视已开启");
+            }
+            None => {}
         }
     }
 
@@ -1559,7 +1690,7 @@ impl App {
             .map(|def| def.key.to_string());
         self.config.eq_preset = preset;
         if let Err(err) = session::save_eq(&self.paths.eq_file(), &self.eq) {
-            self.state.set_toast(format!("均衡器保存失败：{err}"));
+            self.toast(format!("均衡器保存失败：{err}"));
         }
     }
 
@@ -1600,7 +1731,7 @@ impl App {
     /// again, whatever the earlier lookup said.
     fn refresh_lyrics(&mut self) {
         let Some(track) = self.state.now.track.clone() else {
-            self.state.set_toast("没有正在播放的曲目");
+            self.toast("没有正在播放的曲目");
             return;
         };
         if track.source == mm_core::SourceKind::Local
@@ -1621,7 +1752,7 @@ impl App {
             // previous lookup left behind: forget it, or that answer would
             // still be accepted.
             self.lyrics_pending = None;
-            self.state.set_toast("在线获取歌词已关闭");
+            self.toast("在线获取歌词已关闭");
         }
     }
 
@@ -1638,13 +1769,12 @@ impl App {
                 let hits = tracks.len();
                 self.state.set_search_results(tracks);
                 if query.trim().is_empty() {
-                    self.state.set_toast(format!("本地曲库：{hits} 首"));
+                    self.toast(format!("本地曲库：{hits} 首"));
                 } else {
-                    self.state
-                        .set_toast(format!("本地命中 {hits} 首：{}", query.trim()));
+                    self.toast(format!("本地命中 {hits} 首：{}", query.trim()));
                 }
             }
-            Err(err) => self.state.set_toast(format!("搜索失败：{err}")),
+            Err(err) => self.toast(format!("搜索失败：{err}")),
         }
     }
 
@@ -1656,7 +1786,7 @@ impl App {
         }
         match self.library.tracks(query) {
             Ok(tracks) => self.state.set_tracks(tracks),
-            Err(err) => self.state.set_toast(format!("读取音乐库失败：{err}")),
+            Err(err) => self.toast(format!("读取音乐库失败：{err}")),
         }
         self.refresh_collections();
     }
@@ -1690,18 +1820,18 @@ impl App {
     fn reload_playlists(&mut self) {
         match self.library.playlists() {
             Ok(playlists) => self.state.library.playlists = playlists,
-            Err(err) => self.state.set_toast(format!("读取歌单失败：{err}")),
+            Err(err) => self.toast(format!("读取歌单失败：{err}")),
         }
     }
 
     fn provider_search(&mut self, query: String, page: u32, append: bool) {
         let Some(provider) = self.provider.clone() else {
-            self.state.set_toast("在线音乐未启用");
+            self.toast("在线音乐未启用");
             return;
         };
         let query = query.trim().to_string();
         if query.is_empty() {
-            self.state.set_toast("请输入搜索关键词");
+            self.toast("请输入搜索关键词");
             return;
         }
         self.search_query = query.clone();
@@ -1734,7 +1864,7 @@ impl App {
 
     fn play_remote(&mut self, remote: mm_core::RemoteTrack) {
         let Some(provider) = self.provider.clone() else {
-            self.state.set_toast("在线音乐未启用");
+            self.toast("在线音乐未启用");
             return;
         };
         let quality = parse_quality(&self.config.provider.quality);
@@ -1746,7 +1876,7 @@ impl App {
         self.stream_progress = None;
         self.audition_secs = None;
         self.remote_now = None;
-        self.state.set_toast(format!("正在解析：{}", remote.title));
+        self.toast(format!("正在解析：{}", remote.title));
         self.state.online.message = Some("解析播放地址…".to_string());
         let tx = self.provider_tx.clone();
         let fetch_tx = self.fetch_tx.clone();
@@ -1786,7 +1916,7 @@ impl App {
 
     fn load_album(&mut self, id: String) {
         let Some(provider) = self.provider.clone() else {
-            self.state.set_toast("在线音乐未启用");
+            self.toast("在线音乐未启用");
             return;
         };
         let tx = self.provider_tx.clone();
@@ -1803,7 +1933,7 @@ impl App {
 
     fn load_playlist(&mut self, id: String) {
         let Some(provider) = self.provider.clone() else {
-            self.state.set_toast("在线音乐未启用");
+            self.toast("在线音乐未启用");
             return;
         };
         let tx = self.provider_tx.clone();
@@ -1851,8 +1981,7 @@ impl App {
                     tracks.push(track);
                 }
                 Err(err) => {
-                    self.state
-                        .set_toast(format!("读取失败：{} ({err})", path.display()));
+                    self.toast(format!("读取失败：{} ({err})", path.display()));
                 }
             }
         }
@@ -1879,7 +2008,7 @@ impl App {
         let code = mm_dsp::encode(&self.state.eq.settings, &mm_dsp::ALL_SHARE_GROUPS);
         self.state.eq.share_buffer = Some(code);
         self.state.eq.share_import = false;
-        self.state.set_toast("分享码已生成");
+        self.toast("分享码已生成");
     }
 
     fn import_share_code(&mut self, code: &str) {
@@ -1890,11 +2019,11 @@ impl App {
                 self.eq = settings.clone();
                 self.player.apply_eq(settings);
                 self.persist_eq();
-                self.state.set_toast("分享码已导入");
+                self.toast("分享码已导入");
             }
             Err(err) => {
                 self.state.eq.message = Some(format!("导入失败：{err}"));
-                self.state.set_toast(format!("导入失败：{err}"));
+                self.toast(format!("导入失败：{err}"));
             }
         }
     }
@@ -1935,28 +2064,28 @@ impl App {
             }
             LoginAction::Logout => {
                 if let Err(err) = AccountFile::clear(&self.paths) {
-                    self.state.set_toast(format!("退出登录失败：{err}"));
+                    self.toast(format!("退出登录失败：{err}"));
                 }
                 if let Some(provider) = self.provider.as_ref() {
                     provider.set_auth(None);
                 }
                 self.state.clear_auth_material();
                 self.state.set_account(ProviderAccount::anonymous());
-                self.state.set_toast("已退出登录");
+                self.toast("已退出登录");
             }
             LoginAction::RefreshToken => match self.state.account.account.clone() {
                 Some(auth) => {
                     self.state.account.busy = true;
                     self.login.refresh(auth);
                 }
-                None => self.state.set_toast("未登录"),
+                None => self.toast("未登录"),
             },
             LoginAction::LoadProfile => match self.state.account.account.clone() {
                 Some(auth) => {
                     self.state.account.busy = true;
                     self.login.profile(auth);
                 }
-                None => self.state.set_toast("未登录"),
+                None => self.toast("未登录"),
             },
         }
     }
@@ -1986,19 +2115,19 @@ impl App {
             LoginEvent::CodeSent => {
                 self.state.account.busy = false;
                 self.state.account.message = None;
-                self.state.set_toast("验证码已发送");
+                self.toast("验证码已发送");
             }
             LoginEvent::LoggedIn(auth) => self.adopt_auth(*auth),
             LoginEvent::Refreshed(auth) => {
                 if let Err(err) = AccountFile::save(&self.paths, &auth) {
-                    self.state.set_toast(format!("保存登录凭证失败：{err}"));
+                    self.toast(format!("保存登录凭证失败：{err}"));
                 }
                 if let Some(provider) = self.provider.as_ref() {
                     provider.set_auth(Some((*auth).clone()));
                 }
                 self.state.set_auth_material(*auth);
                 self.state.account.busy = false;
-                self.state.set_toast("登录状态已刷新");
+                self.toast("登录状态已刷新");
             }
             LoginEvent::Profile(profile) => {
                 if let Some(mut auth) = self.state.account.account.clone() {
@@ -2006,7 +2135,7 @@ impl App {
                     auth.avatar = profile.avatar.clone();
                     auth.vip_type = profile.vip_type;
                     if let Err(err) = AccountFile::save(&self.paths, &auth) {
-                        self.state.set_toast(format!("保存登录凭证失败：{err}"));
+                        self.toast(format!("保存登录凭证失败：{err}"));
                     }
                     self.state.set_auth_material(auth);
                 }
@@ -2016,7 +2145,7 @@ impl App {
             LoginEvent::Failed(message) => {
                 self.state.account.busy = false;
                 self.state.account.message = Some(message.clone());
-                self.state.set_toast(message);
+                self.toast(message);
             }
         }
     }
@@ -2025,7 +2154,7 @@ impl App {
     /// switch the account screen to the profile tab.
     fn adopt_auth(&mut self, auth: AuthMaterial) {
         if let Err(err) = AccountFile::save(&self.paths, &auth) {
-            self.state.set_toast(format!("保存登录凭证失败：{err}"));
+            self.toast(format!("保存登录凭证失败：{err}"));
         }
         if let Some(provider) = self.provider.as_ref() {
             provider.set_auth(Some(auth.clone()));
@@ -2039,7 +2168,7 @@ impl App {
             .nickname
             .clone()
             .unwrap_or_else(|| format!("酷狗用户 {}", auth.userid));
-        self.state.set_toast(format!("已登录：{name}"));
+        self.toast(format!("已登录：{name}"));
         self.login.profile(auth);
     }
 
@@ -2927,5 +3056,70 @@ mod tests {
         let all = local_search(&library, "   ", 50, mm_core::SortKey::Title).expect("list");
         assert_eq!(all.len(), 1);
         library.shutdown();
+    }
+
+    #[test]
+    fn a_toast_lasts_three_seconds_of_wall_clock_at_any_tick_rate() {
+        for tick_ms in [16_u64, 50, 250, 1_000] {
+            let mut state = AppState::default();
+            state.config.ui.tick_ms = tick_ms;
+            state.set_toast("已保存");
+            let mut deadline = None;
+            // The frame after the toast was raised adopts it: the tick expiry is
+            // parked and the deadline is three seconds from *now*.
+            adopt_toast(&mut state.toast, &mut deadline, 10_000);
+            assert_eq!(deadline, Some(10_000 + TOAST_LIFETIME_MS));
+            assert_eq!(
+                state.toast.as_ref().map(|(_, expires)| *expires),
+                Some(TOAST_WALL_CLOCK),
+                "tick_ms={tick_ms}: the tick expiry must not fire on its own"
+            );
+            // Advancing a whole tick budget no longer ends the toast...
+            for _ in 0..mm_ui::state::TOAST_TICKS {
+                state.tick();
+            }
+            assert!(
+                state.toast.is_some(),
+                "tick_ms={tick_ms}: ticks alone must not expire a wall-clock toast"
+            );
+            adopt_toast(
+                &mut state.toast,
+                &mut deadline,
+                10_000 + TOAST_LIFETIME_MS - 1,
+            );
+            assert!(state.toast.is_some(), "tick_ms={tick_ms}: one ms early");
+            // ...the instant itself does.
+            adopt_toast(&mut state.toast, &mut deadline, 10_000 + TOAST_LIFETIME_MS);
+            assert!(state.toast.is_none(), "tick_ms={tick_ms}: deadline passed");
+            assert!(deadline.is_none());
+        }
+    }
+
+    #[test]
+    fn a_toast_gone_before_its_deadline_does_not_take_the_next_one_with_it() {
+        let mut deadline = None;
+        let mut toast = Some(("第一条".to_string(), mm_ui::state::TOAST_TICKS));
+        adopt_toast(&mut toast, &mut deadline, 1_000);
+        assert_eq!(deadline, Some(1_000 + TOAST_LIFETIME_MS));
+        // The message is replaced before the old deadline passes.
+        toast = Some(("第二条".to_string(), mm_ui::state::TOAST_TICKS));
+        adopt_toast(&mut toast, &mut deadline, 1_500);
+        assert_eq!(
+            deadline,
+            Some(1_500 + TOAST_LIFETIME_MS),
+            "the new toast gets its own full budget, not the stale deadline"
+        );
+        adopt_toast(&mut toast, &mut deadline, 1_000 + TOAST_LIFETIME_MS);
+        assert!(toast.is_some(), "the old deadline must not expire it early");
+    }
+
+    #[test]
+    fn clearing_the_toast_clears_the_deadline() {
+        let mut deadline = None;
+        let mut toast = Some(("临时".to_string(), mm_ui::state::TOAST_TICKS));
+        adopt_toast(&mut toast, &mut deadline, 0);
+        toast = None;
+        adopt_toast(&mut toast, &mut deadline, 100);
+        assert!(deadline.is_none());
     }
 }
