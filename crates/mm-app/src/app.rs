@@ -1222,7 +1222,7 @@ impl App {
     /// which calls the same method in `mm-ui`) and this one cannot both run the
     /// same quit / queue-clear / playlist-delete / backup-import.
     fn confirm_dialog(&mut self) {
-        let actions = self.state.confirm_dialog();
+        let actions = mm_ui::keymap::confirm_dialog(&mut self.state);
         for action in actions {
             if !action.is_none() {
                 self.dispatch(action);

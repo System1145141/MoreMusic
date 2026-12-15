@@ -694,28 +694,39 @@ fn dialog_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 state.close_dialog();
                 return vec![Action::Back];
             }
-            // Settings reset dialogs are `DialogKind::Info` (state.rs is not
-            // ours to extend), so the keymap recognises its own confirmation by
-            // title and emits the edit only once the dialog actually closed.
-            let pending_reset = state.dialog.as_ref().and_then(|dialog| {
-                match (&dialog.kind, dialog.title.as_str()) {
-                    (DialogKind::Info, RESET_SECTION_DIALOG_TITLE) => {
-                        Some(SettingsEdit::ResetSection(state.settings.section))
-                    }
-                    (DialogKind::Info, RESET_ALL_DIALOG_TITLE) => Some(SettingsEdit::Reset),
-                    _ => None,
-                }
-            });
-            let actions = state.confirm_dialog();
-            if let Some(edit) = pending_reset
-                && !state.has_dialog()
-            {
-                return vec![Action::Settings(edit)];
-            }
-            actions
+            confirm_dialog(state)
         }
         _ => vec![Action::None],
     }
+}
+
+/// Accept the open dialog through the single state machine and add the
+/// Settings reset edit that `DialogKind::Info` cannot carry itself.
+///
+/// Both the keyboard `Enter` path and `mm-app`'s mouse `Action::Confirm` path
+/// go through here, so clicking 「确定」 resets settings exactly like Enter.
+pub fn confirm_dialog(state: &mut AppState) -> Vec<Action> {
+    // Settings reset dialogs are `DialogKind::Info` (state.rs is not ours to
+    // extend), so the keymap recognises its own confirmation by title and
+    // emits the edit only once the dialog actually closed.
+    let pending_reset =
+        state
+            .dialog
+            .as_ref()
+            .and_then(|dialog| match (&dialog.kind, dialog.title.as_str()) {
+                (DialogKind::Info, RESET_SECTION_DIALOG_TITLE) => {
+                    Some(SettingsEdit::ResetSection(state.settings.section))
+                }
+                (DialogKind::Info, RESET_ALL_DIALOG_TITLE) => Some(SettingsEdit::Reset),
+                _ => None,
+            });
+    let actions = state.confirm_dialog();
+    if let Some(edit) = pending_reset
+        && !state.has_dialog()
+    {
+        return vec![Action::Settings(edit)];
+    }
+    actions
 }
 
 /// Keys while the EQ share-code overlay is open (export or import).
@@ -1289,14 +1300,25 @@ fn player_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     }
 }
 
+/// A manual lyric key leaves follow mode, anchored on the line the view was
+/// following so the first step starts from what is on screen.
+fn leave_lyrics_follow(state: &mut AppState) {
+    if state.lyrics_follow {
+        state.lyrics_selection = crate::screens::lyrics::anchor(state);
+        state.lyrics_follow = false;
+    }
+}
+
 fn lyrics_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     let len = state.lyrics.lines.len();
     match key.code {
         KeyCode::Char('j') | KeyCode::Down => {
+            leave_lyrics_follow(state);
             state.lyrics_selection = clamp_index(state.lyrics_selection + 1, len);
             vec![Action::None]
         }
         KeyCode::Char('k') | KeyCode::Up => {
+            leave_lyrics_follow(state);
             state.lyrics_selection = state.lyrics_selection.saturating_sub(1);
             vec![Action::None]
         }
@@ -3029,6 +3051,84 @@ mod tests {
             [Action::Settings(SettingsEdit::Reset)]
         ));
         assert!(!state.has_dialog());
+    }
+
+    #[test]
+    fn mouse_confirm_on_settings_reset_emits_the_edit() {
+        let mut state = AppState::with_config(None, &mm_core::Config::default());
+        state.navigate(Screen::Settings);
+        state.settings.section = SettingsSection::Ui;
+        // Mouse 「确定」 focuses the last button and emits `Action::Confirm`,
+        // which mm-app resolves through `confirm_dialog`.
+        state.open_dialog(crate::state::DialogState::confirm(
+            RESET_SECTION_DIALOG_TITLE,
+            "重置",
+        ));
+        if let Some(dialog) = state.dialog.as_mut() {
+            dialog.focus = dialog.button_count().saturating_sub(1);
+        }
+        let actions = confirm_dialog(&mut state);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Settings(SettingsEdit::ResetSection(
+                SettingsSection::Ui
+            ))]
+        ));
+        assert!(!state.has_dialog());
+
+        state.open_dialog(crate::state::DialogState::confirm(
+            RESET_ALL_DIALOG_TITLE,
+            "重置",
+        ));
+        if let Some(dialog) = state.dialog.as_mut() {
+            dialog.focus = dialog.button_count().saturating_sub(1);
+        }
+        let actions = confirm_dialog(&mut state);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Settings(SettingsEdit::Reset)]
+        ));
+        assert!(!state.has_dialog());
+
+        // Enter with 取消 focused cancels without producing an edit.
+        state.open_dialog(crate::state::DialogState::confirm(
+            RESET_SECTION_DIALOG_TITLE,
+            "重置",
+        ));
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &Keymap::default());
+        assert!(matches!(actions.as_slice(), [Action::Back]));
+        assert!(!state.has_dialog());
+    }
+
+    #[test]
+    fn lyrics_j_and_k_leave_follow_anchored_on_the_active_line() {
+        let keymap = Keymap::default();
+        let mut state = AppState::with_config(None, &mm_core::Config::default());
+        state.navigate(Screen::Lyrics);
+        let mut lyrics = mm_core::Lyrics::default();
+        for index in 0..6 {
+            lyrics.lines.push(mm_core::LyricLine {
+                start_ms: index * 4_000,
+                end_ms: index * 4_000 + 3_800,
+                text: format!("line {index}"),
+                words: Vec::new(),
+                translation: None,
+            });
+        }
+        state.set_lyrics(lyrics);
+        state.now.position_ms = 12_000; // line 3
+        assert!(state.lyrics_follow);
+        state.lyrics_selection = 0; // stale while following
+        let actions = handle_key(&mut state, key(KeyCode::Char('j')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert!(!state.lyrics_follow, "j must leave follow mode");
+        assert_eq!(
+            state.lyrics_selection, 4,
+            "j must start from the followed line"
+        );
+        let actions = handle_key(&mut state, key(KeyCode::Char('k')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert_eq!(state.lyrics_selection, 3);
     }
 
     #[test]
