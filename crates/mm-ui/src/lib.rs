@@ -83,10 +83,8 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     if let Some((message, _)) = state.toast.clone() {
         render_toast(frame, body_area, &message, &theme);
     }
-    if state.help_visible {
-        let groups = screens::help::groups(&screens::help::bindings(state));
-        widgets::help::overlay(frame, body_area, &groups, &theme, VERSION);
-    }
+    // Help is a normal screen (`?` navigates to it), never an in-place overlay:
+    // the old `help_visible` overlay path had no producer and is gone.
     if let Some(dialog) = state.dialog.as_ref() {
         widgets::dialog::render(frame, area, dialog, &theme);
     }
@@ -203,9 +201,9 @@ mod tests {
     #[test]
     fn overlays_render_above_the_screen() {
         let mut state = AppState::demo();
-        state.help_visible = true;
-        assert_renders(&mut state, 80, 24, "help overlay");
-        state.help_visible = false;
+        state.navigate(Screen::Help);
+        assert_renders(&mut state, 80, 24, "help screen");
+        state.navigate(Screen::Player);
         state.open_dialog(DialogState::quit());
         assert_renders(&mut state, 80, 24, "quit dialog");
         state.close_dialog();
