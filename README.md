@@ -82,6 +82,8 @@ with `U` (or the sidebar), then choose:
 - **扫码登录** - a QR code is drawn in the terminal; scan it with the Kugou concept app. The status
   line walks 等待扫码 -> 已扫码，请在手机上确认登录 -> logged in, and the code refreshes with `r`.
 - **手机号登录** - type the phone number, request an SMS code (60 s countdown), then the code.
+- **退出登录** - press `l` on any of the three account tabs; a confirmation dialog asks first
+  (取消 / 退出登录), so one stray keypress cannot sign you out.
 
 Credentials (token, userid, t1, vip fields) are encrypted with Windows DPAPI under the current user
 in `%APPDATA%\MoreMusic\account.json`; the previous file is kept as `account.json.bak`, and a
@@ -101,27 +103,30 @@ to (this path is not verified against a real member account). The player reports
 
 | Key | Action |
 | --- | --- |
-| space | play / pause |
-| enter | play selection (lists), jump to the line (lyrics) |
-| j / k, up / down | move |
-| g / G | first / last |
-| ctrl-d / ctrl-u | page down / up (library) |
+| space | play / pause (every screen, including EQ; EQ bypass is `b`) |
+| enter | play selection (lists; keeps the queue and jumps to the track, appending it when it is not queued yet), jump to the line (lyrics) |
+| j / k, up / down | move (on Help: scroll one line) |
+| g / G | first / last (on Help: top / bottom) |
+| ctrl-d / ctrl-u, PgDn / PgUp | page down / up (library; Help scrolls a page) |
 | [ / ] | previous / next track (`n` / `p` are the rebindable aliases) |
 | left / right | seek -/+ 5 s (player screen; with shift 30 s) |
-| h / l | seek -5 s / open lyrics (player); previous / next tab (library) |
+| h / l | seek -5 s / open lyrics (player); previous / next tab (library); on Account `l` asks to confirm logout |
 | + / - | volume |
-| m | mute, s shuffle, r repeat, t theme, f favourite, R rescan |
-| a / A | enqueue / play next |
-| d / J / K / o | remove, move queue entry down / up, cycle sort |
+| m | mute, s shuffle, r repeat (outside Settings), t theme, f favourite |
+| R | rescan library (with confirm); on Settings screen `Shift-R` resets **all** settings (with confirm) |
+| a / A | enqueue / insert right after the currently playing entry (with shuffle on it is queued at the shuffle tail, not guaranteed next — the toast says so) |
+| d / J / K / o | remove the selected track from its playlist (with confirm); on the Playlists tab `d` deletes the selected playlist instead (with confirm); `J` / `K` move the queue entry down / up; `o` cycles sort |
 | / | search (`s` also opens search on the online screen) |
 | 1-9 | screens: home, library, search, queue, player, lyrics, eq, online, settings |
-| 0 / ? | help screen (either key opens it; on it, `0` / `?` / `q` / esc return) |
-| e / l | equalizer / lyrics |
+| 0 / ? | help screen (either key opens it; on it, `0` / `?` / `q` / esc return; `j`/`k`, `PgUp`/`PgDn`, `g`/`G`, Home/End scroll) |
+| e / l | equalizer / lyrics (from the player screen) |
 | U | account (login / profile) |
-| tab / shift-tab, esc | next / previous screen (tabs on EQ and account, sections on settings), back |
+| tab / shift-tab, esc | next / previous screen (tabs on EQ and account, sections on settings), back (queue and player screens also honour `esc`) |
 | q | quit (with confirm) |
-| EQ keys | `1 2 3` tab, `h l` band, `H L` +-5 bands, `u d` gain +-0.5 dB, `y t` Q, `p P` preset, `x X` reset band / all, `b` or space bypass, `o` / `s` export share code, `i` import share code, `c` capture reference, `v` / `M` match reference, `m` channel mode, `C` edit channel, `F2`-`F5` custom presets |
-| account keys | `tab` / `shift-tab` tabs, `r` new QR code or send the SMS code, `i` / `enter` fetch the QR code, `l` logout |
+| EQ keys | `1 2 3` tab, `h l` band, `H L` +-5 bands, `u d` gain +-0.5 dB, `y t` Q, `p P` preset, `x X` reset band / all, `b` EQ bypass (on Effects: effects bypass), `o` / `s` export share code, `i` import share code, `c` capture reference, `v` / `M` match reference, `m` channel mode, `C` edit channel, `F2`-`F5` custom presets |
+| account keys | `tab` / `shift-tab` tabs, `r` new QR code or send the SMS code, `i` / `enter` fetch the QR code, `l` logout (opens a confirmation dialog) |
+| settings keys | `j`/`k` move row, `h`/`l` or left/right cycle value, `enter` edit / toggle / run action, `s` save, `r` reset the current section (with confirm), `shift-R` reset all settings (with confirm), `tab`/`shift-tab` switch section |
+| queue / player keys | `j`/`k` move, `enter` jump to the queue entry, `d` remove the queue entry, `J`/`K` reorder, `c` clear queue (queue) or open queue (player), `esc` back |
 | lyrics keys | `enter` jump to the line, `t` translation, `r` re-fetch (local read + online lookup), `esc` back |
 | mouse | click sidebar / tabs / rows, double-click to play, drag EQ sliders and the progress bar, wheel to scroll (see [docs/mouse.md](docs/mouse.md)) |
 
