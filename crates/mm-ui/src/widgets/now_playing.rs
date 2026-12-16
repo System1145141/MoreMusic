@@ -5,6 +5,7 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use ratatui_image::FontSize;
 
 use crate::state::AppState;
 use crate::theme::Theme;
@@ -45,11 +46,22 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     } else {
         0
     };
-    let cover_h = inner.height.saturating_sub(meta_rows + 1 + spectrum_h + 1);
+    let cover_room = inner.height.saturating_sub(meta_rows + 1 + spectrum_h + 1);
+    let font = state
+        .picker
+        .as_ref()
+        .map(|picker| picker.font_size())
+        .unwrap_or(FontSize::new(10, 20));
+    // A tall pane must not turn a 1:1 cover into a rectangle: reserve the
+    // largest pixel-square that fits and put the metadata directly under it.
+    let cover_area = cover::square_box(
+        Rect::new(inner.x, inner.y, inner.width, cover_room),
+        font,
+        40,
+    );
 
     let mut y = inner.y;
-    if cover_h >= 3 {
-        let cover_area = Rect::new(inner.x, y, inner.width, cover_h);
+    if cover_area.height >= 3 {
         let picker = state.picker.as_ref();
         cover::render(
             frame,
@@ -59,7 +71,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             &state.theme,
             &title,
         );
-        y += cover_h;
+        y = cover_area.bottom();
     }
     let title_area = Rect::new(inner.x, y, inner.width, 1);
     frame.render_widget(

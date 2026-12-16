@@ -10,15 +10,15 @@ the terminal keeps its native text selection. Keys keep working in both modes.
 
 1. `build_hit_map(area, &AppState)` computes the rectangles that are clickable on the current
    screen from the same geometry helpers the widgets render with (`tab_rects`, `row_rects`,
-   `slider_rects`, `bar_rect`, `button_rects`, `layout`, `list_rows`, `overlay_rect`,
-   `status_bar::hits`, `lyrics::window`), so a click never drifts from what is drawn.
+   `slider_rects`, `bar_rect`, `button_rects`, `sidebar::layout`, `player_bar::hits`,
+   `now_playing::layout`, `lyrics::window`), so a click never drifts from what is drawn.
 2. The hit map returns `(Rect, Target)` pairs, where `Target` is one of:
    `Sidebar(Screen)`, `TabStrip { kind, index }` (`TabKind::Library | Eq | Online | Search | Account`),
    `ListRow { pane, index }` (`Pane::Library | Favorites | History | LibraryGrouped | Queue | Online |
    OnlineDetail | Search | SearchOnline | Home | Lyrics | Settings | SettingsSection`),
    `EqSlider { band }`, `EqEffect { index }`, `AdvancedRow(AdvancedKey)`, `Progress`,
-   `DialogButton(index)`, `DialogInput`, `Dialog`, `HelpPanel`, `Status`, `Transport`, `Volume`,
-   `Blocked`.
+   `NowPlaying`, `SidebarPlaylist(index)`, `DialogButton(index)`, `DialogInput`, `Dialog`,
+   `HelpPanel`, `Status`, `Transport`, `Volume`, `Blocked`.
 3. `handle_mouse` applies the target's behaviour and returns the same `Action` values the keyboard
    would produce; `mm-app` dispatches them through the normal action handler.
 
@@ -36,18 +36,20 @@ the blocker and is ignored — it can never reach the screen underneath.
 
 | Gesture | Effect |
 | --- | --- |
-| click sidebar row | open that screen (`Action::Navigate`) |
-| click screen tab strip | switch tab in place |
+| click a sidebar section or tool | open that destination (`Action::Navigate`) |
+| click a local playlist in the sidebar | open 自建歌单 with that playlist selected |
+| click a content tab strip | switch the section's inner tab in place |
+| click the player-bar cover or title | open the merged now-playing page |
 | click list row | select it |
 | double-click list row (within 400 ms) | activate it exactly like Enter: play the queue entry, jump to a queue row, open a playlist/album, play an online/search result |
 | click a lyric line | select it, seek to its timestamp and leave follow mode (manual browsing) |
 | click / drag EQ band slider | set that band's gain from the vertical position (=6..-6 dB, 0.5 dB steps); dragging keeps updating |
 | click / drag EQ effect bar | set that effect slider (0-100) from the horizontal position of its bar; dragging keeps updating |
 | click an advanced row / double-click (within 400 ms) | select the row / activate it like Enter (toggle, open, reset) |
-| click / drag progress bar | seek; updates are throttled to ~30 ms so a drag does not flood the player. A stream with no known duration (`duration_ms == 0`) ignores the click instead of jumping to 0:00 |
-| click the transport section of the status bar | play / pause (`PlayerCommand::Toggle`); only this part of the bar toggles playback |
-| click / drag the volume readout on the status bar | set the volume from the horizontal position; dragging keeps updating |
-| wheel over the status bar | volume ±5% (`PlayerCommand::SetVolume`) — over any part of the two rows |
+| click / drag the progress bar in the player bar | seek; updates are throttled to ~30 ms so a drag does not flood the player. A stream with no known duration (`duration_ms == 0`) ignores the click instead of jumping to 0:00 |
+| click the transport glyphs in the player bar | play / pause (`PlayerCommand::Toggle`) |
+| click / drag the volume readout in the player bar | set the volume from the horizontal position; dragging keeps updating |
+| wheel over the player bar | volume ±5% (`PlayerCommand::SetVolume`) — over any part of the bar |
 | wheel over a list | move the selection by 3 rows (and scroll the window) |
 | wheel over the lyrics | leave follow mode and move the selection by 3 lines |
 | wheel over the EQ bands / effects | nudge the focused band by one gain step / the effect row under the wheel by 5 points |
@@ -72,9 +74,9 @@ the blocker and is ignored — it can never reach the screen underneath.
 ## Tests
 
 `crates/mm-ui/src/mouse.rs` builds a real `TestBackend` frame and asserts the geometry and emitted
-actions for: sidebar navigation, tab switching, row select + double-click play, EQ band click and
-drag, EQ effect bar click and drag, EQ advanced row select and activate, progress seek (and the
-no-duration guard plus a stable bar rect while the position label grows), dialog buttons, modal
-dialog and help swallowing outside clicks and wheel events, the status bar split into
-status / transport / volume targets with volume click, drag and wheel, lyric click-to-seek with
-follow/unfollow and footer-row exclusion.
+actions for: sidebar section/playlist/tool navigation, content tab switching, row select +
+double-click play, EQ band click and drag, EQ effect bar click and drag, EQ advanced row select
+and activate, player-bar progress seek (and the no-duration guard plus a stable bar rect while
+the position label grows), the bar split into cover / transport / progress / volume targets with
+volume click, drag and wheel, dialog buttons, modal dialog and help swallowing outside clicks and
+wheel events, now-playing lyric click-to-seek with follow/unfollow and footer-row exclusion.

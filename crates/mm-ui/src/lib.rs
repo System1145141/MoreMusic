@@ -65,21 +65,25 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         );
         return;
     }
-    let (body_area, bar_area) = split_bottom(area, 2.min(area.height));
+    let bar_rows = widgets::player_bar::bar_height(area.height);
+    let (body_area, bar_area) = split_bottom(area, bar_rows.min(area.height));
     let mut body = body_area;
     let theme = state.theme;
-    if state.show_sidebar && body.width >= 88 {
-        let (side, rest) = split_left(body, widgets::sidebar::WIDTH.min(body.width / 4));
+    if state.show_sidebar && body.width >= 80 {
+        let width = if body.width >= 100 {
+            widgets::sidebar::WIDTH
+        } else {
+            widgets::sidebar::COMPACT_WIDTH
+        };
+        let (side, rest) = split_left(body, width.min(body.width));
         widgets::sidebar::render(frame, side, state);
         body = rest;
+    } else if state.show_sidebar && body.width < 80 {
+        let (strip, rest) = split_top(body, 1.min(body.height));
+        widgets::sidebar::render_section_bar(frame, strip, state);
+        body = rest;
     }
-    if state.show_spectrum && body.width >= 120 {
-        let (main, aside) = split_right(body, 38.min(body.width / 3));
-        screens::render(frame, main, state);
-        widgets::now_playing::render(frame, aside, state);
-    } else {
-        screens::render(frame, body, state);
-    }
+    screens::render(frame, body, state);
     if let Some((message, _)) = state.toast.clone() {
         render_toast(frame, body_area, &message, &theme);
     }
@@ -88,7 +92,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     if let Some(dialog) = state.dialog.as_ref() {
         widgets::dialog::render(frame, area, dialog, &theme);
     }
-    widgets::status_bar::render(frame, bar_area, state);
+    widgets::player_bar::render(frame, bar_area, state);
 }
 
 fn render_toast(frame: &mut Frame, area: Rect, message: &str, theme: &Theme) {
@@ -127,20 +131,19 @@ fn split_bottom(area: Rect, bottom: u16) -> (Rect, Rect) {
     )
 }
 
+fn split_top(area: Rect, top: u16) -> (Rect, Rect) {
+    let top = top.min(area.height);
+    (
+        Rect::new(area.x, area.y, area.width, top),
+        Rect::new(area.x, area.y + top, area.width, area.height - top),
+    )
+}
+
 fn split_left(area: Rect, left: u16) -> (Rect, Rect) {
     let left = left.min(area.width);
     (
         Rect::new(area.x, area.y, left, area.height),
         Rect::new(area.x + left, area.y, area.width - left, area.height),
-    )
-}
-
-fn split_right(area: Rect, right: u16) -> (Rect, Rect) {
-    let right = right.min(area.width);
-    let left = area.width - right;
-    (
-        Rect::new(area.x, area.y, left, area.height),
-        Rect::new(area.x + left, area.y, right, area.height),
     )
 }
 
@@ -184,6 +187,25 @@ mod tests {
                 assert_renders(&mut state, width, height, screen.title());
             }
         }
+    }
+
+    #[test]
+    fn now_playing_renders_with_the_sidebar_and_player_bar() {
+        for (width, height) in [(80u16, 24u16), (160, 48)] {
+            let mut state = AppState::demo();
+            state.show_sidebar = true;
+            state.show_spectrum = true;
+            state.navigate(Screen::NowPlaying);
+            assert_renders(&mut state, width, height, "now playing");
+        }
+    }
+
+    #[test]
+    fn narrow_shell_uses_a_section_strip() {
+        let mut state = AppState::demo();
+        state.show_sidebar = true;
+        state.navigate(Screen::Home);
+        assert_renders(&mut state, 70, 24, "narrow shell");
     }
 
     #[test]

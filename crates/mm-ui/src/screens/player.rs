@@ -5,6 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use ratatui_image::FontSize;
 
 use crate::state::AppState;
 use crate::widgets::{self, cover, progress, spectrum, text};
@@ -18,10 +19,30 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     }
     let theme = state.theme;
     let (main, foot) = vsplit_bottom(area, 1.min(area.height));
-    let (cover_area, info_area) = if main.width >= 96 {
+    let (cover_col, info_area) = if main.width >= 96 {
         hsplit_pct(main, 42)
     } else {
         (Rect::new(main.x, main.y, 0, 0), main)
+    };
+    let cover_area = if cover_col.width > 2 && cover_col.height > 2 {
+        let font = state
+            .picker
+            .as_ref()
+            .map(|picker| picker.font_size())
+            .unwrap_or(FontSize::new(10, 20));
+        let inner = Rect::new(
+            cover_col.x + 1,
+            cover_col.y + 1,
+            cover_col.width.saturating_sub(2),
+            cover_col.height.saturating_sub(2),
+        );
+        let mut square = cover::square_box(inner, font, 40);
+        // Centre the square in its column so the page reads as a cover first,
+        // not a tall empty strip above the metadata.
+        square.y = inner.y + inner.height.saturating_sub(square.height) / 2;
+        square
+    } else {
+        Rect::new(cover_col.x, cover_col.y, 0, 0)
     };
     if cover_area.width > 0 && cover_area.height > 0 {
         let picker = state.picker.as_ref();

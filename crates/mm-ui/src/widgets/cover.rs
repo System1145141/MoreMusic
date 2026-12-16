@@ -13,7 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::Protocol;
-use ratatui_image::{Image, Resize};
+use ratatui_image::{FontSize, Image, Resize};
 
 use crate::theme::Theme;
 use crate::widgets::text;
@@ -22,10 +22,10 @@ use crate::widgets::text;
 pub struct CoverState {
     /// Decoded image, owned by the UI thread.
     pub image: DynamicImage,
-    /// Cached rendered protocol.
-    protocol: Option<Protocol>,
-    /// Terminal size the protocol was built for.
-    sized_for: Option<Size>,
+    /// Cached protocols, keyed by the terminal size they were built for.
+    /// Two entries cover the big cover and the player-bar thumbnail without
+    /// re-encoding either one every frame.
+    protocols: Vec<(Size, Protocol)>,
     /// Bumped whenever the image changes, so caches can be dropped.
     pub generation: u64,
     /// Human description for accessibility and the placeholder.
@@ -47,8 +47,7 @@ impl CoverState {
     pub fn new(image: DynamicImage) -> Self {
         Self {
             image,
-            protocol: None,
-            sized_for: None,
+            protocols: Vec::new(),
             generation: 0,
             alt: String::new(),
         }
@@ -56,8 +55,7 @@ impl CoverState {
 
     /// Drop the cached protocol (call when the image or the picker changes).
     pub fn invalidate(&mut self) {
-        self.protocol = None;
-        self.sized_for = None;
+        self.protocols.clear();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -76,21 +74,48 @@ impl CoverState {
             width: area.width,
             height: area.height,
         };
-        if self.protocol.is_none() || self.sized_for != Some(size) {
-            let image = self.image.clone();
-            match picker.new_protocol(image, size, Resize::Fit(None)) {
-                Ok(protocol) => {
-                    self.protocol = Some(protocol);
-                    self.sized_for = Some(size);
-                }
-                Err(_) => {
-                    self.protocol = None;
-                    self.sized_for = None;
-                }
-            }
+        if let Some(index) = self
+            .protocols
+            .iter()
+            .position(|(cached, _)| *cached == size)
+        {
+            return Some(&self.protocols[index].1);
         }
-        self.protocol.as_ref()
+        let image = self.image.clone();
+        let protocol = picker.new_protocol(image, size, Resize::Fit(None)).ok()?;
+        if self.protocols.len() >= 2 {
+            self.protocols.remove(0);
+        }
+        self.protocols.push((size, protocol));
+        self.protocols.last().map(|(_, protocol)| protocol)
     }
+}
+
+/// The largest square the image can occupy inside `area`, in terminal cells.
+///
+/// A terminal cell is usually twice as tall as it is wide (`FontSize(10, 20)`),
+/// so a pixel-square image is two cells wide for every cell of height. The
+/// returned rectangle has equal pixel width and height, which is what
+/// [`Resize::Fit`] needs to draw a 1:1 cover without letterboxing. Returns an
+/// empty rectangle when the area cannot hold a single pixel-square cell pair.
+pub fn square_box(area: Rect, font: FontSize, max_width_cells: u16) -> Rect {
+    if area.width == 0 || area.height == 0 || font.width == 0 || font.height == 0 {
+        return Rect::new(area.x, area.y, 0, 0);
+    }
+    let max_width = area.width.min(max_width_cells.max(1));
+    let width_px = u32::from(max_width) * u32::from(font.width);
+    let height_px = u32::from(area.height) * u32::from(font.height);
+    let side_px = width_px.min(height_px);
+    let mut rows = (side_px / u32::from(font.height)) as u16;
+    let mut cols = ((u32::from(rows) * u32::from(font.height)) / u32::from(font.width)) as u16;
+    if cols > max_width {
+        cols = max_width;
+        rows = ((u32::from(cols) * u32::from(font.width)) / u32::from(font.height)) as u16;
+    }
+    if cols == 0 || rows == 0 {
+        return Rect::new(area.x, area.y, 0, 0);
+    }
+    Rect::new(area.x + (area.width - cols) / 2, area.y, cols, rows)
 }
 
 /// Draw the cover art, or a placeholder when there is none.
@@ -114,6 +139,37 @@ pub fn render(
         return;
     }
     placeholder(frame, area, theme, title, cover.is_some());
+}
+
+/// Draw a compact square thumbnail for the player bar.
+///
+/// Unlike [`render`], this never draws a titled block: four cells by two rows
+/// is too small for borders. Without an image it paints a single glyph.
+pub fn render_small(
+    frame: &mut Frame,
+    area: Rect,
+    cover: &mut Option<CoverState>,
+    picker: Option<&Picker>,
+    theme: &Theme,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if let Some(state) = cover.as_mut()
+        && let Some(picker) = picker
+        && let Some(protocol) = state.ensure(picker, area)
+    {
+        let image = Image::new(protocol).allow_clipping(true);
+        frame.render_widget(image, area);
+        return;
+    }
+    let glyph = if cover.is_some() { "🖼" } else { "♪" };
+    frame.render_widget(
+        Paragraph::new(glyph)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(theme.accent)),
+        area,
+    );
 }
 
 fn placeholder(frame: &mut Frame, area: Rect, theme: &Theme, title: &str, had_image: bool) {
@@ -170,7 +226,7 @@ mod tests {
         assert!((cover.aspect() - 1.0).abs() < f32::EPSILON);
         cover.invalidate();
         assert_eq!(cover.generation, 1);
-        assert!(cover.protocol.is_none());
+        assert!(cover.protocols.is_empty());
     }
 
     #[test]
@@ -199,5 +255,50 @@ mod tests {
             })
             .collect();
         assert!(text.contains("暂无封面"));
+    }
+
+    #[test]
+    fn square_box_keeps_pixels_square() {
+        let font = FontSize::new(10, 20);
+        let rect = square_box(Rect::new(0, 0, 38, 40), font, 40);
+        assert_eq!((rect.width, rect.height), (38, 19));
+        assert_eq!(
+            u64::from(rect.width) * u64::from(font.width),
+            u64::from(rect.height) * u64::from(font.height)
+        );
+
+        let rect = square_box(Rect::new(5, 5, 80, 20), font, 40);
+        assert_eq!((rect.width, rect.height), (40, 20));
+        assert_eq!(rect.x, 5 + (80 - 40) / 2);
+    }
+
+    #[test]
+    fn square_box_handles_other_cell_aspects() {
+        for font in [
+            FontSize::new(8, 16),
+            FontSize::new(8, 8),
+            FontSize::new(12, 18),
+        ] {
+            let rect = square_box(Rect::new(0, 0, 50, 30), font, 40);
+            assert!(rect.width > 0 && rect.height > 0);
+            assert_eq!(
+                u64::from(rect.width) * u64::from(font.width),
+                u64::from(rect.height) * u64::from(font.height)
+            );
+        }
+    }
+
+    #[test]
+    fn square_box_is_empty_without_room() {
+        let font = FontSize::new(10, 20);
+        assert_eq!(
+            square_box(Rect::new(0, 0, 0, 10), font, 40),
+            Rect::new(0, 0, 0, 0)
+        );
+        assert_eq!(
+            square_box(Rect::new(0, 0, 1, 1), font, 40),
+            Rect::new(0, 0, 0, 0)
+        );
+        assert_eq!(square_box(Rect::new(0, 0, 4, 1), font, 40).height, 1);
     }
 }

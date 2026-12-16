@@ -7,6 +7,7 @@ pub mod help;
 pub mod home;
 pub mod library;
 pub mod lyrics;
+pub mod now_playing;
 pub mod online;
 pub mod player;
 pub mod queue;
@@ -79,11 +80,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     }
     match state.screen {
         Screen::Home => home::render(frame, area, state),
-        Screen::Library => library::render(frame, area, state),
+        Screen::Library | Screen::Favorites | Screen::History | Screen::Playlists => {
+            library::render(frame, area, state)
+        }
         Screen::Search => search::render(frame, area, state),
         Screen::Queue => queue::render(frame, area, state),
-        Screen::Player => player::render(frame, area, state),
-        Screen::Lyrics => lyrics::render(frame, area, state),
+        Screen::Player | Screen::Lyrics | Screen::NowPlaying => {
+            now_playing::render(frame, area, state)
+        }
         Screen::Eq => eq::render(frame, area, state),
         Screen::Online => online::render(frame, area, state),
         Screen::Account => account::render(frame, area, state),

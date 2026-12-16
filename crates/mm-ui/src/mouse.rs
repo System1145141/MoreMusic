@@ -15,12 +15,13 @@ use mm_core::presets::EFFECT_DEFS;
 
 use crate::action::{Action, ProviderAction};
 use crate::screens::lyrics as lyrics_screen;
+use crate::screens::now_playing as now_playing_screen;
 use crate::state::{
     AccountTab, AdvancedKey, AppState, EqTab, LibraryTab, OnlineTab, Screen, SearchTab,
     clamp_index, now_ms, scroll_window,
 };
 use crate::widgets;
-use crate::widgets::{dialog, eq_panel, help, progress, sidebar, status_bar, tabs, track_list};
+use crate::widgets::{dialog, eq_panel, help, player_bar, sidebar, tabs, track_list};
 
 /// The tab strips that accept mouse input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +74,8 @@ pub enum Pane {
 pub enum Target {
     /// A sidebar screen entry.
     Sidebar(Screen),
+    /// A local playlist row in the sidebar.
+    SidebarPlaylist(usize),
     /// A tab in one of the tab strips.
     TabStrip {
         /// Which strip.
@@ -101,6 +104,8 @@ pub enum Target {
     AdvancedRow(AdvancedKey),
     /// The playback progress bar.
     Progress,
+    /// The player-bar cover/title block: opens the now-playing page.
+    NowPlaying,
     /// A dialog button.
     DialogButton(usize),
     /// The dialog's text input.
@@ -166,39 +171,70 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
         return map;
     }
 
-    let (body, bar) = split_bottom(area, 2.min(area.height));
-    let bar_hits = status_bar::hits(bar, &state.now);
-    map.push((bar_hits.status, Target::Status));
+    let bar_rows = player_bar::bar_height(area.height);
+    let (body, bar) = split_bottom(area, bar_rows.min(area.height));
+    let bar_hits = player_bar::hits(bar, state);
+    map.push((bar_hits.cover, Target::NowPlaying));
     map.push((bar_hits.transport, Target::Transport));
+    map.push((bar_hits.progress, Target::Progress));
     map.push((bar_hits.volume, Target::Volume));
+    map.push((bar_hits.status, Target::Status));
 
     let mut shell = body;
-    if state.show_sidebar && body.width >= 88 {
-        let width = sidebar::WIDTH.min(body.width / 4);
+    if state.show_sidebar && body.width >= 80 {
+        let width = if body.width >= 100 {
+            sidebar::WIDTH
+        } else {
+            sidebar::COMPACT_WIDTH
+        };
         let (side, rest) = split_left(body, width);
-        for (screen, rect) in sidebar::list_rows(side) {
+        if width >= 8 {
+            for row in sidebar::layout(side, state) {
+                match row.kind {
+                    sidebar::RowKind::Section(screen) | sidebar::RowKind::Tool(screen) => {
+                        map.push((row.rect, Target::Sidebar(screen)));
+                    }
+                    sidebar::RowKind::Playlist(index) => {
+                        map.push((row.rect, Target::SidebarPlaylist(index)));
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            for row in sidebar::compact_rows(side) {
+                match row.kind {
+                    sidebar::RowKind::Section(screen) | sidebar::RowKind::Tool(screen) => {
+                        map.push((row.rect, Target::Sidebar(screen)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        shell = rest;
+    }
+    if state.show_sidebar && body.width < 80 {
+        let (strip, rest) = split_top(body, 1.min(body.height));
+        for (screen, rect) in sidebar::section_bar(strip) {
             map.push((rect, Target::Sidebar(screen)));
         }
         shell = rest;
     }
 
-    let main = if state.show_spectrum && shell.width >= 120 {
-        let width = 38.min(shell.width / 3);
-        split_right(shell, width).0
-    } else {
-        shell
-    };
+    let main = shell;
 
     match state.screen {
-        Screen::Library => push_library(&mut map, state, main),
+        Screen::Library | Screen::Favorites | Screen::History | Screen::Playlists => {
+            push_library(&mut map, state, main)
+        }
         Screen::Search => push_search(&mut map, state, main),
         Screen::Queue => push_queue(&mut map, state, main),
-        Screen::Player => push_player(&mut map, state, main),
+        Screen::Player | Screen::Lyrics | Screen::NowPlaying => {
+            push_now_playing(&mut map, state, main)
+        }
         Screen::Eq => push_eq(&mut map, state, main),
         Screen::Online => push_online(&mut map, state, main),
         Screen::Account => push_account(&mut map, state, main),
         Screen::Home => push_home(&mut map, state, main),
-        Screen::Lyrics => push_lyrics(&mut map, state, main),
         Screen::Settings => push_settings(&mut map, state, main),
         Screen::Help => map.push((main, Target::HelpPanel)),
         Screen::Scan => {}
@@ -253,6 +289,12 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             state.navigate(screen);
             vec![Action::Navigate(screen)]
         }
+        Target::SidebarPlaylist(index) => {
+            state.library.selection = index;
+            state.navigate(Screen::Playlists);
+            vec![Action::None]
+        }
+        Target::NowPlaying => vec![Action::Navigate(Screen::NowPlaying)],
         Target::TabStrip { kind, index } => {
             switch_tab(state, kind, index);
             vec![Action::None]
@@ -461,7 +503,8 @@ fn scroll(
 fn switch_tab(state: &mut AppState, kind: TabKind, index: usize) {
     match kind {
         TabKind::Library => {
-            if let Some(tab) = LibraryTab::ALL.get(index) {
+            if let Some(tab) = LibraryTab::LOCAL.get(index) {
+                state.library.local_tab = *tab;
                 state.library.tab = *tab;
                 state.library.selection = 0;
                 state.library.offset = 0;
@@ -798,22 +841,25 @@ fn step(current: usize, len: usize, down: bool) -> usize {
 }
 
 fn push_library(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
-    let titles: Vec<&str> = LibraryTab::ALL.iter().map(|tab| tab.title()).collect();
-    let strip = Rect { height: 1, ..main };
-    for (index, rect) in tabs::tab_rects(strip, &titles).into_iter().enumerate() {
-        map.push((
-            rect,
-            Target::TabStrip {
-                kind: TabKind::Library,
-                index,
-            },
-        ));
-    }
-
-    let body = Rect {
-        y: main.y + 1,
-        height: main.height.saturating_sub(1),
-        ..main
+    let body = if state.screen == Screen::Library {
+        let titles: Vec<&str> = LibraryTab::LOCAL.iter().map(|tab| tab.title()).collect();
+        let strip = Rect { height: 1, ..main };
+        for (index, rect) in tabs::tab_rects(strip, &titles).into_iter().enumerate() {
+            map.push((
+                rect,
+                Target::TabStrip {
+                    kind: TabKind::Library,
+                    index,
+                },
+            ));
+        }
+        Rect {
+            y: main.y + 1,
+            height: main.height.saturating_sub(1),
+            ..main
+        }
+    } else {
+        main
     };
     if body.height == 0 {
         return;
@@ -867,20 +913,36 @@ fn push_queue(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
     );
 }
 
-fn push_player(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
-    let player = split_bottom(main, 1).0;
-    let info = if player.width >= 96 {
-        split_pct(player, 42).1
-    } else {
-        player
-    };
-    if info.height > 6 {
-        let row = Rect {
-            y: info.y + 6,
-            height: 1,
-            ..info
-        };
-        map.push((progress::bar_rect(row, &state.now), Target::Progress));
+fn push_now_playing(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
+    let page = now_playing_screen::layout(main, state);
+    let inner = widgets::inner(page.lyrics);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let total = state.lyrics.lines.len();
+    let per_line = if state.show_translation { 2 } else { 1 };
+    let (first, visible) = lyrics_screen::window(state, inner);
+    let body = lyrics_screen::body_rect(inner);
+    for row in 0..visible {
+        let index = first + row;
+        if index >= total {
+            break;
+        }
+        let y = body.y + (row * per_line) as u16;
+        if y.saturating_add(1) > body.bottom() {
+            break;
+        }
+        map.push((
+            Rect {
+                y,
+                height: 1,
+                ..body
+            },
+            Target::ListRow {
+                pane: Pane::Lyrics,
+                index,
+            },
+        ));
     }
 }
 
@@ -1134,43 +1196,6 @@ fn push_home(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
 }
 
 /// Lyrics screen: the centred 76-column pane.
-fn push_lyrics(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
-    let width = main.width.min(76);
-    let x = main.x + (main.width - width) / 2;
-    let column = Rect::new(x, main.y, width, main.height);
-    let inner = widgets::inner(column);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-    let total = state.lyrics.lines.len();
-    let per_line = if state.show_translation { 2 } else { 1 };
-    // The renderer reserves the footer row and follows the active line; the hit
-    // rows use the same window so a click never lands on a hidden lyric.
-    let (first, visible) = lyrics_screen::window(state, inner);
-    let body = lyrics_screen::body_rect(inner);
-    for row in 0..visible {
-        let index = first + row;
-        if index >= total {
-            break;
-        }
-        let y = body.y + (row * per_line) as u16;
-        if y.saturating_add(1) > body.bottom() {
-            break;
-        }
-        map.push((
-            Rect {
-                y,
-                height: 1,
-                ..body
-            },
-            Target::ListRow {
-                pane: Pane::Lyrics,
-                index,
-            },
-        ));
-    }
-}
-
 /// Settings screen: the section list on the left and the row list on the right.
 fn push_settings(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
     let (side, rest) = split_left(main, 22.min(main.width));
@@ -1345,21 +1370,6 @@ fn split_left(area: Rect, width: u16) -> (Rect, Rect) {
         Rect {
             x: area.x + width,
             width: area.width - width,
-            ..area
-        },
-    )
-}
-
-fn split_right(area: Rect, width: u16) -> (Rect, Rect) {
-    let width = width.min(area.width);
-    (
-        Rect {
-            width: area.width - width,
-            ..area
-        },
-        Rect {
-            x: area.right() - width,
-            width,
             ..area
         },
     )

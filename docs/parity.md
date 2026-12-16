@@ -73,7 +73,7 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Favorites, play history (cap 1000), ratings | done — `favorites`, `history`, `set_rating`, tabs 收藏/历史 |
 | Album/artist grouping | done — library tabs and online detail views |
 | Cover art cache, embedded lyrics | done — JPEG q85 cache keyed by album+artist, `index_embedded_lyrics` |
-| Scan with progress, incremental rescan, folder watch | done — `--scan`, rescan dialog, progress in the status bar, `notify` watcher (the `Scan` screen variant is unused) |
+| Scan with progress, incremental rescan, folder watch | done — `--scan`, rescan dialog, progress in the player bar, `notify` watcher (the `Scan` screen variant is unused) |
 | Backup/restore settings + database | done — `--export-eq`/`--import-eq`, `LibraryAction::{ExportBackup,ImportBackup}` |
 | Tag editing | out of scope — `write_tags` is stored but no editor UI |
 
@@ -100,18 +100,16 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | AMLL word-by-word mode | done — karaoke highlight on the lyrics screen |
 | Global shortcuts | done — configurable keymap (`keys` table, settings section) |
 | SMTC / media keys | out of scope for the TUI milestone |
-| Mouse | done — click sidebar/tabs/rows (double-click plays), drag EQ sliders and the progress bar, wheel scrolls; see [docs/mouse.md](mouse.md) |
+| Mouse | done — click sidebar sections/playlists/tools, content tabs and rows (double-click plays), click the player-bar cover/title for the now-playing page, drag EQ sliders/progress/volume, wheel scrolls; see [docs/mouse.md](mouse.md) |
 | Plugin market / plugin runtime | out of scope — no Electron plugin host |
 | Spectrum visualiser | done — 64 bars from the DSP post-EQ tap |
 
 ## 3. Verification gates
 
 `scripts/check.sh` runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
-and `cargo test --workspace`: 667 passed, 0 failed, 2 ignored at `master` (2026-12-16, after the
-P0 interaction fixes, `ba724e3`; `cargo test --workspace`). Per target: mm-app 47, mm-audio 53,
-mm-core 29, plugin_parity 5, mm-dsp 102, mm-library 41, features_it 13, library_it 10 (+1 ignored),
-mm-lyrics 49, mm-provider 107 (+1 ignored), mm-secret 3, mm-ui 202 (23 of them mouse hit-testing),
-doctests 6. `cargo clippy --workspace --all-targets -- -D warnings` and
+and `cargo test --workspace`: all crates green, 0 failing, 2 ignored (live-network and the 5 000-track
+perf gate) after the EchoMusic shell refactor (2026-12-17). mm-ui alone has 207 unit tests, 23 of them
+mouse hit-testing; `cargo clippy --workspace --all-targets -- -D warnings` and
 `cargo fmt --all -- --check` both exit 0.
 
 ## Online playback: quality tiers and trial clip
@@ -195,5 +193,5 @@ server decision, and it is **not verified** here — no member account was used.
 Login (see [docs/login.md](login.md)) uses the same profile: `--login-qr` draws the Kugou
 concept-app QR code in the terminal, `--login-status` prints the stored profile and `--logout`
 forgets it. Tokens are protected with DPAPI; the TUI exposes the same flow under the account screen
-(`U`, sidebar row 账号), including QR refresh, a 60 s SMS countdown and the profile/VIP panel. The
+(`U` or the sidebar tool row 账号), including QR refresh, a 60 s SMS countdown and the profile/VIP panel. The
 screen is also reachable by mouse.

@@ -4,7 +4,7 @@ A terminal (TUI) music player in Rust, built to cover most of **EchoMusic**'s fe
 reproduce the **MoeKoe 31-band equalizer plugin** exactly - all 31 bands, all 23 effects, all 35
 presets, the share-code format and the plugin's quirks.
 
-![status](https://img.shields.io/badge/status-M0--M5%20complete-brightgreen) ![tests](https://img.shields.io/badge/tests-667%20passing-brightgreen)
+![status](https://img.shields.io/badge/status-M0--M5%20complete-brightgreen) ![tests](https://img.shields.io/badge/tests-passing-brightgreen)
 
 ## What it does
 
@@ -17,20 +17,20 @@ presets, the share-code format and the plugin's quirks.
 | Lyrics | LRC and KRC (word-level karaoke), sidecar or embedded, translation, offset, Simplified/Traditional conversion; **online loading** — a track with no timed lyrics is looked up on Kugou by rendition hash (online tracks) or artist + title + duration (local tracks), KRC preferred over LRC, and written next to the file when `lyrics.saveOnline` is on (existing files are never overwritten). `r` on the lyrics screen re-fetches |
 | Online | Kugou search, albums, playlists, ranks, stream URL resolution with quality selection; **account playlists (云歌单)** - the online screen's 歌单 tab becomes 我的歌单 once signed in (`/v7/get_all_list`; request shape from the reference client, response shape not yet verified against a live account) |
 | Account | Kugou **concept version** (概念版) login: QR code or phone + SMS, DPAPI-protected credentials, profile/VIP display, token refresh when the token expires (whether the server accepts a refreshed token is not verified - needs a real account) |
-| TUI | 11 screens (9 on number keys, plus account and help), keyboard **and mouse**, cover art (sixel/kitty/iTerm2/halfblocks), 64-bar spectrum, EQ curve, themes, configurable keys |
+| TUI | EchoMusic-style left sidebar (sections, local playlists, tool row) + main content + a 3-row player bar (square thumbnail, transport, progress, volume); 9 destinations on number keys; a merged now-playing page with square cover, lyrics and spectrum; keyboard **and mouse**, cover art (sixel/kitty/iTerm2/halfblocks), EQ curve, themes, configurable keys |
 
 ## Verified state
 
 | Check | Result |
 | --- | --- |
-| `cargo test --workspace` | 667 passing, 0 failing, 2 ignored (live-network, 5 000-track perf gate) — measured at `ba724e3` |
+| `cargo test --workspace` | all crates green, 0 failing (2 ignored: live-network and the 5 000-track perf gate); mm-ui alone has 207 unit tests — measured after the EchoMusic shell refactor |
 | `cargo clippy --workspace --all-targets -D warnings` | clean |
 | `scripts/smoke.sh` | indexes 2 files, EQ JSON round-trip, captures a 64-bin reference, lists devices |
 | 31-band plugin parity | 5 golden tests against the plugin's own constants (frequencies, 35 presets, 23 effects, advanced defaults, JSON keys) |
 | Local playback | 44.1 kHz WAV + 48 kHz FLAC via Bluetooth WASAPI, 0 underruns |
 | Online playback | `--play-online 晴天 --seconds 5` -> signed with the concept-version profile (appid 3116, pid 411), 0 underruns |
 | Login | `--login-qr` fetches a real Kugou concept QR ticket and renders it; `--login-status` reports `未登录` without a stored account |
-| Mouse | 23 hit-testing tests through a `TestBackend` (sidebar, tabs, library/home/lyrics/settings rows, EQ slider + drag, EQ effect/advanced targets, progress, status bar, dialog, wheel, modal/help) |
+| Mouse | 23 hit-testing tests through a `TestBackend` (sidebar sections/playlists/tools, content tabs, library/home/now-playing lyrics/settings rows, EQ slider + drag, EQ effect/advanced targets, player-bar cover/transport/progress/volume, dialog, wheel, modal/help) |
 
 ## Install
 
@@ -108,32 +108,32 @@ to (this path is not verified against a real member account). The player reports
 
 | Key | Action |
 | --- | --- |
-| space | play / pause (every screen, including EQ; EQ bypass is `b`) |
-| enter | play selection (lists; keeps the queue and jumps to the track, appending it when it is not queued yet), jump to the line (lyrics) |
-| j / k, up / down | move (on Help: scroll one line) |
-| g / G | first / last (on Help: top / bottom) |
-| ctrl-d / ctrl-u, PgDn / PgUp | page down / up (library; Help scrolls a page) |
-| [ / ] | previous / next track (`n` / `p` are the rebindable aliases) |
-| left / right | seek -/+ 5 s (player screen; with shift 30 s) |
-| h / l | seek -5 s / open lyrics (player); previous / next tab (library); on Account `l` asks to confirm logout |
+| space | play / pause |
+| enter | play the selected track (keeps the queue; appends and jumps when it is not queued), jump to the line (now playing) |
+| j / k, up / down | move (Help scrolls one line) |
+| g / G | first / last (Help top / bottom) |
+| ctrl-d / ctrl-u | page (library / queue; Help scrolls a page) |
+| [ / ] | previous / next track (`n` / `p` are the rebindable next/prev defaults; screen-local `n`/`p` actions still take precedence) |
+| left / right | seek -/+ 5 s (now playing; with shift 30 s) |
 | + / - | volume |
-| m | mute, s shuffle, r repeat (outside Settings), t theme, f favourite |
-| R | rescan library (with confirm); on Settings screen `Shift-R` resets **all** settings (with confirm) |
-| a / A | enqueue / insert right after the currently playing entry (with shuffle on it is queued at the shuffle tail, not guaranteed next — the toast says so) |
-| d / J / K / o | remove the selected track from its playlist (with confirm); on the Playlists tab `d` deletes the selected playlist instead (with confirm); `J` / `K` move the queue entry down / up; `o` cycles sort |
-| / | search (`s` also opens search on the online screen) |
-| 1-9 | screens: home, library, search, queue, player, lyrics, eq, online, settings |
-| 0 / ? | help screen (either key opens it; on it, `0` / `?` / `q` / esc return; `j`/`k`, `PgUp`/`PgDn`, `g`/`G`, Home/End scroll) |
-| e / l | equalizer / lyrics (from the player screen) |
+| m / s / r / t / f | mute / shuffle / repeat / theme / favourite |
+| R | rescan (confirm); Settings `Shift-R` resets **all** settings (confirm) |
+| a / A | enqueue / insert right after the currently playing entry (shuffle puts it at the shuffle tail; the toast says so) |
+| d / J / K / o | remove (confirm) / reorder the queue / cycle sort |
+| / | search |
+| 1-9 | 推荐 / 探索发现 / 我最喜爱 / 本地音乐 / 播放历史 / 自建歌单 / 播放队列 / 均衡器 / 设置 |
+| 0 / ? | help (either key opens it; on it, `0` / `?` / `q` / esc return; `j`/`k`, `PgUp`/`PgDn`, `g`/`G`, Home/End scroll) |
+| e / l | equalizer / merged now-playing page |
 | U | account (login / profile) |
-| tab / shift-tab, esc | next / previous screen (tabs on EQ and account, sections on settings), back (queue and player screens also honour `esc`) |
-| q | quit (with confirm) |
-| EQ keys | `1 2 3` tab, `h l` band, `H L` +-5 bands, `u d` gain +-0.5 dB, `y t` Q, `p P` preset, `x X` reset band / all, `b` EQ bypass (on Effects: effects bypass), `o` / `s` export share code, `i` import share code, `c` capture reference, `v` / `M` match reference, `m` channel mode, `C` edit channel, `F2`-`F5` custom presets |
-| account keys | `tab` / `shift-tab` tabs, `r` new QR code or send the SMS code, `i` / `enter` fetch the QR code, `l` logout (opens a confirmation dialog) |
-| settings keys | `j`/`k` move row, `h`/`l` or left/right cycle value, `enter` edit / toggle / run action, `s` save, `r` reset the current section (with confirm), `shift-R` reset all settings (with confirm), `tab`/`shift-tab` switch section |
-| queue / player keys | `j`/`k` move, `enter` jump to the queue entry, `d` remove the queue entry, `J`/`K` reorder, `c` clear queue (queue) or open queue (player), `esc` back |
-| lyrics keys | `enter` jump to the line, `t` translation, `r` re-fetch (local read + online lookup), `esc` back |
-| mouse | click sidebar / tabs / rows, double-click to play, drag EQ sliders and the progress bar, wheel to scroll (see [docs/mouse.md](docs/mouse.md)) |
+| tab / shift-tab | inner tabs of the active section: 本地音乐 (曲目/专辑/艺术家/文件夹), 探索发现 (排行榜/我的歌单/专辑), 搜索 (本地/在线), EQ (频段/效果/高级), Settings sections, Account tabs |
+| esc | back |
+| q | quit (confirm) |
+| sidebar | click a section or a local playlist; the tool row opens search / queue / EQ / settings / account / help |
+| EQ keys | `tab` tabs; `h l` band, `H L` +-5 bands, `u d` gain +-0.5 dB, `y t` Q, `p P` preset, `x X` reset band / all, `b` bypass (Effects: effects bypass), `o` / `s` export share code, `i` import, `c` capture reference, `v` / `M` match, `m` channel mode, `C` edit channel, `F2`-`F5` custom presets |
+| account keys | `tab` / `shift-tab` tabs; `r` new QR or send SMS; `i` / `enter` fetch QR; `l` logout (confirm); digits type on the phone tab |
+| settings keys | `j`/`k` row, `h`/`l` or arrows cycle value, `enter` edit / toggle / run, `s` save, `r` reset section (confirm), `shift-R` reset all (confirm), `tab`/`shift-tab` section |
+| queue / now playing keys | `j`/`k` move, `enter` jump to the queue entry / seek to a lyric line, `d` remove the queue entry, `J`/`K` reorder, `c` clear queue (queue), `t` translation, `r` re-fetch lyrics, `esc` back |
+| mouse | click sidebar sections / playlists / tools, content tabs and rows; double-click to play; the player-bar cover/title opens the now-playing page; drag progress / volume / EQ sliders; wheel scrolls (see [docs/mouse.md](docs/mouse.md)) |
 
 ## Equalizer parity
 

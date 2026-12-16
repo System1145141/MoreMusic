@@ -50,51 +50,63 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
 
 ## Screens
 
-| key | screen | contents |
+| key | destination | contents |
 |---|---|---|
-| `1` | Home | recently played, favourites, quick actions, library stats |
-| `2` | Library | tabs: Tracks / Favourites / History / Albums / Artists / Playlists / Folders |
-| `3` | Search | local search (FTS) + online provider tab |
-| `4` | Queue | current queue, reorder, remove, jump |
-| `5` | Player | big cover, progress, spectrum, transport |
-| `6` | Lyrics | synced LRC/KRC, karaoke highlight, translation toggle, load state (loading / no lyrics / failed + `r` re-fetch), origin label (local embedded / sidecar / online) in the footer |
-| `7` | EQ | tabs: 31-band / effects / advanced (mirrors the plugin panel) |
-| `8` | Online | provider browse: ranks, playlists, albums, account |
-| `9` | Settings | all config sections, keymap editor, backup/restore |
-| `U` | Account | concept-version QR / phone login, profile and VIP panel |
-| `?` / `0` | Help | keymap cheatsheet, about, licences |
+| `1` | 推荐 (Home) | greeting, quick actions, recent tracks |
+| `2` | 探索发现 (Online) | tabs: 排行榜 / 我的歌单 / 专辑 |
+| `3` | 我最喜爱 (Favorites) | favourite tracks |
+| `4` | 本地音乐 (Library) | tabs: 曲目 / 专辑 / 艺术家 / 文件夹 |
+| `5` | 播放历史 (History) | recently played |
+| `6` | 自建歌单 (Playlists) | local playlists and their tracks |
+| `7` | 播放队列 (Queue) | current queue, reorder, remove, jump |
+| `8` | 均衡器 (EQ) | tabs: 31-band / effects / advanced (mirrors the plugin panel) |
+| `9` | 设置 (Settings) | all config sections, keymap editor, backup/restore |
+| `l` / bar | 正在播放 (NowPlaying) | square cover, lyrics, full-width spectrum |
+| `U` | 账号 (Account) | concept-version QR / phone login, profile and VIP panel |
+| `?` / `0` | 帮助 (Help) | keymap cheatsheet, about, licences |
 
-Eleven screens are reachable: the nine above on `1`-`9`, the account screen on
-`U`/the sidebar, and help on `?` or `0` (both open the Help screen). `Screen::Scan` is an
-unused variant - nothing navigates to it.
+The shell is EchoMusic-style: a left sidebar (24 columns at ≥100 columns, a 4-column
+icon rail at 80-99, and a one-row section strip below 80), a full-width content area,
+and a bottom player bar (3 rows at ≥26 terminal rows, 2 rows below that, with the
+square thumbnail dropped in the 2-row form). The old right "now playing"
+pane is gone. The sidebar shows the six sections, the local playlist list and a
+two-row tool grid (search / queue / EQ / settings / account / help). Section tabs are
+the only tab strips inside the content area: 本地音乐 has four, 探索发现 has three.
 
-Every screen renders into a shared frame: left sidebar (screens), main pane,
-right now-playing pane (cover + spectrum), bottom status/transport bar. The same
-frame geometry feeds `mm_ui::mouse`, so clicks hit exactly what is drawn
-(sidebar, tabs, rows, EQ sliders, progress bar, dialog buttons; wheel scrolls).
+The merged now-playing page is the only surface with the big cover: a pixel-square
+cover (computed from the picker's cell size) on the left, the lyrics pane on the right
+and a full-width spectrum strip above the player bar. `Screen::Player` and
+`Screen::Lyrics` stay as legacy render aliases of this page and are no longer
+navigation targets; `Screen::Scan` is still unused.
+
+Every screen renders into the shared frame: sidebar, content, player bar. The same
+geometry feeds `mm_ui::mouse`, so clicks hit exactly what is drawn (sidebar sections
+and playlists, content tabs and rows, the bar's cover/transport/progress/volume,
+dialog buttons; wheel scrolls).
 
 ## Keymap (defaults)
 
-Global (where the active screen does not claim the key): `space` play/pause,
-`[`/`]` prev/next (`n`/`p` are the rebindable aliases), `+`/`-` volume,
-`m` mute, `s` shuffle, `r` repeat, `t` theme, `f` favourite, `l` lyrics,
-`e` EQ, `U` account, `/` search, `1`-`9` screens, `0`/`?` help screen,
-`R` rescan, `Tab`/`Shift-Tab` cycle screens, `Esc` back, `q` quit (with confirm).
+Global (outside a text field or dialog): `space` play/pause, `[`/`]` prev/next
+(`n`/`p` are the rebindable defaults; screen-local actions still take precedence),
+`+`/`-` volume, `m` mute, `s` shuffle, `r` repeat, `t` theme, `f` favourite,
+`l` now-playing page, `e` EQ, `U` account, `/` search, `1`-`9` the nine
+destinations above, `0`/`?` Help, `R` rescan, `Esc` back, `q` quit (confirm).
+`Tab`/`Shift-Tab` switch the active section's inner tabs; they no longer cycle
+screens. Screen-local actions that still own a global letter keep precedence
+(pending consolidation).
 
-Player screen: `←`/`→` seek ±5 s (`Shift` ±30 s), `h` seek −5 s, `l` lyrics,
-`↑`/`↓` volume, `c` queue. Seek is screen-local: `←`/`→` do not seek on the
-other screens.
-
-Lyrics screen: `j`/`k` or `↑`/`↓` browse, `Enter` jump to the line, `t`
-translation, `r` re-fetch (re-read the local document, then ask the provider
-again even if the earlier lookup failed), `Esc` back.
+Now playing (`l` or the player-bar cover/title): `j`/`k` or `↑`/`↓` browse the
+lyrics, `Enter` seek to the line, `t` translation, `r` re-fetch (re-read the local
+document, then ask the provider again even if the earlier lookup failed), `Esc`
+back. The player bar owns transport; legacy `Screen::Player` still accepts
+`←`/`→` seek and `c` queue when set directly.
 
 Lists: `j/k` or `↑/↓` move, `g/G` top/bottom, `Ctrl-d/u` page (library),
 `Enter` play, `a` enqueue, `A` play next, `d` remove, `J/K` move queue entry,
 `o` sort menu, `n` new playlist, `p` add to the first playlist, `z` rating,
 `r` reload playlists, `y` backup.
 
-EQ screen: `1/2/3` tab, `h/l` band, `H/L` band ±5, `u/d` gain ±0.5 dB,
+EQ screen: `Tab` tabs, `h/l` band, `H/L` band ±5, `u/d` gain ±0.5 dB,
 `y/t` Q ∓0.1, `p/P` preset, `x` reset band, `X` reset all, `b`/space bypass,
 `o`/`s` export share code, `i` import share code, `c` capture reference,
 `v`/`M` match reference, `m` channel mode, `C` editing channel, `F2`-`F5`

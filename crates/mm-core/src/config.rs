@@ -242,6 +242,8 @@ pub struct UiSettings {
     pub start_screen: String,
     /// Capture mouse events (click, drag, wheel). Keyboard always works.
     pub mouse: bool,
+    /// Show the left navigation sidebar (EchoMusic-style sections).
+    pub sidebar: bool,
 }
 
 impl Default for UiSettings {
@@ -258,6 +260,7 @@ impl Default for UiSettings {
             eq_curve: true,
             start_screen: "home".into(),
             mouse: true,
+            sidebar: true,
         }
     }
 }

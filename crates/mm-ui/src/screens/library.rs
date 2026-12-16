@@ -7,7 +7,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::state::{AppState, LibraryTab, clamp_index, scroll_window};
+use crate::state::{AppState, LibraryTab, Screen, clamp_index, scroll_window};
 use crate::widgets::{self, text, track_list};
 
 use super::{hsplit_pct, pane};
@@ -18,12 +18,16 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         return;
     }
     let theme = state.theme;
-    let titles: Vec<&str> = LibraryTab::ALL.iter().map(|tab| tab.title()).collect();
-    let active = LibraryTab::ALL
-        .iter()
-        .position(|tab| *tab == state.library.tab)
-        .unwrap_or(0);
-    let body = widgets::tabs::render(frame, area, &titles, active, &theme);
+    let body = if state.screen == Screen::Library {
+        let titles: Vec<&str> = LibraryTab::LOCAL.iter().map(|tab| tab.title()).collect();
+        let active = LibraryTab::LOCAL
+            .iter()
+            .position(|tab| *tab == state.library.local_tab)
+            .unwrap_or(0);
+        widgets::tabs::render(frame, area, &titles, active, &theme)
+    } else {
+        area
+    };
     if body.width == 0 || body.height == 0 {
         return;
     }

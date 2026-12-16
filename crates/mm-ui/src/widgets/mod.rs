@@ -5,6 +5,7 @@ pub mod dialog;
 pub mod eq_panel;
 pub mod help;
 pub mod now_playing;
+pub mod player_bar;
 pub mod progress;
 pub mod qr;
 pub mod scan;

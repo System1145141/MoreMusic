@@ -38,7 +38,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             Span::styled(format!("   {now}"), theme.dim_style()),
         ]),
         Line::from(Span::styled(
-            "空格 播放/暂停   / 搜索   e 均衡器   1-9 切换页面   ? 帮助",
+            "空格 播放/暂停   / 搜索   e 均衡器   1-9 切换页面   Tab 标签   ? 帮助",
             theme.dim_style(),
         )),
     ];

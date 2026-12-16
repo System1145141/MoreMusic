@@ -97,19 +97,35 @@ fn footer_text(state: &AppState, width: usize) -> String {
     text::truncate(&out, width)
 }
 
-/// Draw the lyrics screen.
+/// Draw the lyrics screen: a centred 76-column reading column.
 pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let theme = state.theme;
     let width = area.width.min(76);
     let x = area.x + (area.width - width) / 2;
     let column = Rect::new(x, area.y, width, area.height);
-    let inner = pane(frame, column, "歌词", true, &theme);
+    render_pane(frame, column, state);
+}
+
+/// Draw the lyrics inside an already-placed pane, without re-centring.
+///
+/// The merged now-playing page passes its right-hand column; the legacy
+/// lyrics screen wraps this in the centred 76-column column above.
+pub fn render_pane(frame: &mut Frame, area: Rect, state: &mut AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let theme = state.theme;
+    let inner = pane(frame, area, "歌词", true, &theme);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    render_inner(frame, inner, state);
+}
+
+fn render_inner(frame: &mut Frame, inner: Rect, state: &mut AppState) {
+    let theme = state.theme;
     if state.lyrics.is_empty() {
         frame.render_widget(
             Paragraph::new(empty_lines(&state.lyrics_status, &theme, inner.width)),

@@ -34,6 +34,12 @@ pub enum Screen {
     Home,
     /// The music library (tabs + detail pane).
     Library,
+    /// Favourite tracks.
+    Favorites,
+    /// Recently played tracks.
+    History,
+    /// Saved playlists.
+    Playlists,
     /// Local + online search.
     Search,
     /// The play queue.
@@ -46,6 +52,8 @@ pub enum Screen {
     Eq,
     /// Online music: ranks, playlists, albums, account.
     Online,
+    /// Merged now-playing page: square cover, lyrics and spectrum.
+    NowPlaying,
     /// Concept-version account: QR login, phone login and profile.
     Account,
     /// Settings sections.
@@ -57,16 +65,16 @@ pub enum Screen {
 }
 
 impl Screen {
-    /// The nine navigable screens, in sidebar/digit order.
+    /// The nine digit destinations, in sidebar/digit order.
     pub const ALL: [Screen; 9] = [
         Screen::Home,
-        Screen::Library,
-        Screen::Search,
-        Screen::Queue,
-        Screen::Player,
-        Screen::Lyrics,
-        Screen::Eq,
         Screen::Online,
+        Screen::Favorites,
+        Screen::Library,
+        Screen::History,
+        Screen::Playlists,
+        Screen::Queue,
+        Screen::Eq,
         Screen::Settings,
     ];
 
@@ -75,10 +83,12 @@ impl Screen {
         match self {
             Screen::Home => "home",
             Screen::Library => "library",
+            Screen::Favorites => "favorites",
+            Screen::History => "history",
+            Screen::Playlists => "playlists",
             Screen::Search => "search",
             Screen::Queue => "queue",
-            Screen::Player => "player",
-            Screen::Lyrics => "lyrics",
+            Screen::Player | Screen::Lyrics | Screen::NowPlaying => "nowplaying",
             Screen::Eq => "eq",
             Screen::Online => "online",
             Screen::Account => "account",
@@ -91,14 +101,16 @@ impl Screen {
     /// Chinese title shown in the sidebar and panel borders.
     pub const fn title(self) -> &'static str {
         match self {
-            Screen::Home => "主页",
-            Screen::Library => "音乐库",
+            Screen::Home => "推荐",
+            Screen::Library => "本地音乐",
+            Screen::Favorites => "我最喜爱",
+            Screen::History => "播放历史",
+            Screen::Playlists => "自建歌单",
             Screen::Search => "搜索",
             Screen::Queue => "播放队列",
-            Screen::Player => "正在播放",
-            Screen::Lyrics => "歌词",
+            Screen::Player | Screen::Lyrics | Screen::NowPlaying => "正在播放",
             Screen::Eq => "均衡器",
-            Screen::Online => "在线音乐",
+            Screen::Online => "探索发现",
             Screen::Account => "账号",
             Screen::Settings => "设置",
             Screen::Help => "帮助",
@@ -111,10 +123,12 @@ impl Screen {
         match self {
             Screen::Home => "⌂",
             Screen::Library => "▤",
+            Screen::Favorites => "♥",
+            Screen::History => "◷",
+            Screen::Playlists => "▦",
             Screen::Search => "⌕",
             Screen::Queue => "≡",
-            Screen::Player => "▶",
-            Screen::Lyrics => "❝",
+            Screen::Player | Screen::Lyrics | Screen::NowPlaying => "▶",
             Screen::Eq => "≋",
             Screen::Online => "☁",
             Screen::Account => "☺",
@@ -148,8 +162,10 @@ impl Screen {
             "library" => Some(Screen::Library),
             "search" => Some(Screen::Search),
             "queue" => Some(Screen::Queue),
-            "player" => Some(Screen::Player),
-            "lyrics" => Some(Screen::Lyrics),
+            "favorites" => Some(Screen::Favorites),
+            "history" => Some(Screen::History),
+            "playlists" => Some(Screen::Playlists),
+            "player" | "lyrics" | "nowplaying" | "now_playing" => Some(Screen::NowPlaying),
             "eq" => Some(Screen::Eq),
             "online" => Some(Screen::Online),
             "account" => Some(Screen::Account),
@@ -251,6 +267,14 @@ impl LibraryTab {
         LibraryTab::History,
     ];
 
+    /// Tabs shown inside the local-music section.
+    pub const LOCAL: [LibraryTab; 4] = [
+        LibraryTab::Tracks,
+        LibraryTab::Albums,
+        LibraryTab::Artists,
+        LibraryTab::Folders,
+    ];
+
     /// Tab title.
     pub const fn title(self) -> &'static str {
         match self {
@@ -331,6 +355,8 @@ pub struct LibraryView {
     pub filtering: bool,
     /// Active tab.
     pub tab: LibraryTab,
+    /// Last tab selected inside 本地音乐 (Tracks/Albums/Artists/Folders).
+    pub local_tab: LibraryTab,
     /// Playlists (loaded by mm-app).
     pub playlists: Vec<Playlist>,
     /// Favourite tracks for the 收藏 tab (loaded by mm-app).
@@ -705,12 +731,7 @@ pub enum OnlineTab {
 
 impl OnlineTab {
     /// All tabs in order.
-    pub const ALL: [OnlineTab; 4] = [
-        OnlineTab::Ranks,
-        OnlineTab::Playlists,
-        OnlineTab::Albums,
-        OnlineTab::Account,
-    ];
+    pub const ALL: [OnlineTab; 3] = [OnlineTab::Ranks, OnlineTab::Playlists, OnlineTab::Albums];
 
     /// Tab title.
     pub const fn title(self) -> &'static str {
@@ -2475,7 +2496,14 @@ pub fn build_section(
                 "显示快捷键",
                 SettingKind::Toggle,
                 on_off(config.ui.show_hints),
-                "底部操作提示",
+                "底栏提示行",
+            );
+            push(
+                SettingsKey::Sidebar,
+                "显示侧栏",
+                SettingKind::Toggle,
+                on_off(config.ui.sidebar),
+                "EchoMusic 式左侧导航（80 列以上）",
             );
             push(
                 SettingsKey::ScrollLines,
@@ -3395,6 +3423,7 @@ impl AppState {
         self.theme = Theme::load(&self.theme_name);
         self.show_spectrum = config.ui.spectrum;
         self.show_hints = config.ui.show_hints;
+        self.show_sidebar = config.ui.sidebar;
         self.eq_curve = config.ui.eq_curve;
         let cover_mode = config.ui.cover_mode.clone();
         self.cover_mode = cover_mode.clone();
@@ -3463,6 +3492,7 @@ impl AppState {
                 config.ui.spectrum = defaults.ui.spectrum;
                 config.ui.cover_mode = defaults.ui.cover_mode;
                 config.ui.show_hints = defaults.ui.show_hints;
+                config.ui.sidebar = defaults.ui.sidebar;
                 config.ui.scroll_lines = defaults.ui.scroll_lines;
                 config.ui.restore_screen = defaults.ui.restore_screen;
                 config.ui.eq_curve = defaults.ui.eq_curve;
@@ -3559,8 +3589,24 @@ impl AppState {
             if screen != Screen::Account {
                 self.account.editing = AccountField::None;
             }
-            if screen == Screen::Library {
-                self.library.clamp();
+            match screen {
+                Screen::Library => {
+                    self.library.tab = self.library.local_tab;
+                    self.library.clamp();
+                }
+                Screen::Favorites => {
+                    self.library.tab = LibraryTab::Favorites;
+                    self.library.clamp();
+                }
+                Screen::History => {
+                    self.library.tab = LibraryTab::History;
+                    self.library.clamp();
+                }
+                Screen::Playlists => {
+                    self.library.tab = LibraryTab::Playlists;
+                    self.library.clamp();
+                }
+                _ => {}
             }
         }
     }

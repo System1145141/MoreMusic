@@ -737,7 +737,7 @@ impl App {
     /// following on: a manual `j`/`k` turns `lyrics_follow` off (`keymap`), and
     /// that must not be undone by the next playback tick.
     fn follow_lyrics(&mut self) {
-        if !self.state.lyrics_follow || self.state.screen != mm_ui::Screen::Lyrics {
+        if !self.state.lyrics_follow || self.state.screen != mm_ui::Screen::NowPlaying {
             return;
         }
         let active = self.state.lyrics.active_index(self.state.now.position_ms);
@@ -1181,7 +1181,7 @@ impl App {
                 if self.state.screen == mm_ui::Screen::Search {
                     let query = self.state.search.query.clone();
                     self.search_local(&query);
-                } else if self.state.screen == mm_ui::Screen::Lyrics {
+                } else if self.state.screen == mm_ui::Screen::NowPlaying {
                     self.refresh_lyrics();
                 } else {
                     self.refresh();
@@ -1262,7 +1262,11 @@ impl App {
 
     fn on_navigate(&mut self, screen: mm_ui::Screen) {
         match screen {
-            mm_ui::Screen::Library | mm_ui::Screen::Home => self.reload_library(),
+            mm_ui::Screen::Library
+            | mm_ui::Screen::Home
+            | mm_ui::Screen::Favorites
+            | mm_ui::Screen::History
+            | mm_ui::Screen::Playlists => self.reload_library(),
             mm_ui::Screen::Online => {
                 if self.state.online.ranks.is_empty() {
                     self.load_ranks();
@@ -1584,6 +1588,10 @@ impl App {
                 self.state.apply_cover_mode(value);
             }
             SettingsKey::ShowHints => self.config.ui.show_hints = truthy(value),
+            SettingsKey::Sidebar => {
+                self.config.ui.sidebar = truthy(value);
+                self.state.show_sidebar = self.config.ui.sidebar;
+            }
             SettingsKey::ScrollLines => {
                 self.config.ui.scroll_lines =
                     num_u64(value, self.config.ui.scroll_lines as u64).max(1) as usize

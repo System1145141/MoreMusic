@@ -16,8 +16,7 @@ use crate::action::{
 };
 use crate::state::{
     AccountField, AccountTab, AccountView, AppState, DialogKind, EqTab, LibraryTab, LibraryView,
-    OnlineTab, Screen, SearchTab, SettingsSection, TextEdit, clamp_index, now_ms, script_from_str,
-    scroll_window,
+    OnlineTab, Screen, SearchTab, TextEdit, clamp_index, now_ms, script_from_str, scroll_window,
 };
 
 /// Action ids that may be rebound, with their default keys.
@@ -307,10 +306,6 @@ fn next_theme_key(current: &str) -> String {
 }
 
 /// True when the key is one of the digits 1..=max (screen switches).
-fn digit_in(key: &KeyEvent, max: char) -> bool {
-    matches!(key.code, KeyCode::Char(c) if c.is_ascii_digit() && c != '0' && c <= max)
-}
-
 /// True when the active screen claims this key, so global bindings must not
 /// steal it (for example r is repeat globally but reload in the library).
 fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
@@ -321,7 +316,6 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
         KeyCode::Char(c) if !shifted => Some(c.to_ascii_lowercase()),
         _ => None,
     };
-    let digit = matches!(key.code, KeyCode::Char('1'..='9'));
     let enter = matches!(key.code, KeyCode::Enter);
     let esc = matches!(key.code, KeyCode::Esc);
     let arrows = matches!(
@@ -330,26 +324,23 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
     );
     let tab = matches!(key.code, KeyCode::Tab | KeyCode::BackTab);
     let fn_key = matches!(key.code, KeyCode::F(2..=5));
+    // The account phone tab is a live text field: digits type there instead
+    // of navigating away. Other account tabs still keep the old behaviour.
+    let digit = matches!(key.code, KeyCode::Char('1'..='9'));
     match screen {
-        Screen::Library => {
-            // 1..=7 select library tabs; 8, 9 keep their screen-switch meaning.
-            digit_in(key, '7')
-                || enter
+        Screen::Library | Screen::Favorites | Screen::History | Screen::Playlists => {
+            enter
                 || arrows
                 || esc
-                || tab
+                || (screen == Screen::Library && tab)
                 || matches!(
                     ch,
-                    Some(
-                        'j' | 'k' | 'g' | 'a' | 'o' | 'z' | 'n' | 'p' | 'y' | 'r' | 'h' | 'l' | 'd'
-                    )
+                    Some('j' | 'k' | 'g' | 'a' | 'o' | 'z' | 'n' | 'p' | 'y' | 'r' | 'd')
                 )
         }
         Screen::Queue => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 'g' | 'd' | 'c')),
         Screen::Eq => {
-            // 1..=3 select the EQ tabs; 4..=9 switch screens.
             fn_key
-                || digit_in(key, '3')
                 || tab
                 || esc
                 || enter
@@ -379,9 +370,7 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
                 )
         }
         Screen::Settings => {
-            // 1..=8 select settings sections; 9 falls through to screen switching.
-            digit_in(key, '8')
-                || tab
+            tab
                 || esc
                 || enter
                 || arrows
@@ -392,12 +381,7 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
                 || matches!(ch, Some('j' | 'k' | 'h' | 'l' | 's' | 'r'))
         }
         Screen::Online => {
-            digit_in(key, '4')
-                || tab
-                || esc
-                || enter
-                || arrows
-                || matches!(ch, Some('j' | 'k' | 's' | 'n' | 'r'))
+            tab || esc || enter || arrows || matches!(ch, Some('j' | 'k' | 's' | 'n' | 'r'))
         }
         Screen::Account => {
             digit
@@ -413,7 +397,8 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
         }
         Screen::Lyrics => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 't' | 'r')),
         Screen::Player => arrows || matches!(ch, Some('c')),
-        Screen::Home => enter || arrows || esc || tab || digit,
+        Screen::Home => enter || arrows || esc,
+        Screen::NowPlaying => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 't' | 'r')),
         Screen::Help => {
             esc || enter
                 || matches!(
@@ -483,11 +468,13 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
     }
     let actions = match state.screen {
         Screen::Home => home_key(state, key),
-        Screen::Library => library_key(state, key),
+        Screen::Library | Screen::Favorites | Screen::History | Screen::Playlists => {
+            library_key(state, key)
+        }
         Screen::Search => search_key(state, key),
         Screen::Queue => queue_key(state, key),
         Screen::Player => player_key(state, key),
-        Screen::Lyrics => lyrics_key(state, key),
+        Screen::Lyrics | Screen::NowPlaying => lyrics_key(state, key),
         Screen::Eq => eq_key(state, key),
         Screen::Online => online_key(state, key),
         Screen::Account => account_key(state, key),
@@ -597,7 +584,7 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
             vec![Action::None]
         }
         "lyrics" => {
-            state.navigate(Screen::Lyrics);
+            state.navigate(Screen::NowPlaying);
             vec![Action::None]
         }
         "eq" => {
@@ -945,7 +932,6 @@ fn settings_text_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
 fn home_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     let rows = state.home.recent.len();
     match key.code {
-        KeyCode::Char(digit @ '1'..='9') => screen_switch_key(state, digit as u8 - b'0'),
         KeyCode::Char('j') | KeyCode::Down => {
             state.home.selection = clamp_index(state.home.selection + 1, rows);
             vec![Action::None]
@@ -960,10 +946,6 @@ fn home_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 Some(track) => vec![Action::Player(PlayerCommand::Load(track))],
                 None => vec![Action::None],
             }
-        }
-        KeyCode::Tab => {
-            state.navigate(Screen::Home.next());
-            vec![Action::None]
         }
         KeyCode::Esc => {
             state.back();
@@ -1116,29 +1098,27 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         },
         KeyCode::Char('y') => vec![Action::Library(LibraryAction::ExportBackup)],
         KeyCode::Char('r') => vec![Action::Library(LibraryAction::LoadPlaylists)],
-        KeyCode::Char('1'..='7') => {
-            if let KeyCode::Char(digit) = key.code
-                && let Some(index) = digit.to_digit(10)
-            {
-                let index = index as usize - 1;
-                if let Some(tab) = LibraryTab::ALL.get(index) {
-                    state.library.tab = *tab;
-                    state.library.selection = 0;
-                    state.library.offset = 0;
-                }
-            }
+        KeyCode::Char('h') if state.screen == Screen::Library => {
+            let index = LibraryTab::LOCAL
+                .iter()
+                .position(|tab| *tab == state.library.local_tab)
+                .unwrap_or(0);
+            let next =
+                LibraryTab::LOCAL[(index + LibraryTab::LOCAL.len() - 1) % LibraryTab::LOCAL.len()];
+            state.library.local_tab = next;
+            state.library.tab = next;
             vec![Action::None]
         }
-        KeyCode::Char('h') => {
-            state.library.tab = state.library.tab.prev();
-            vec![Action::None]
-        }
-        KeyCode::Char('l') => {
-            state.library.tab = state.library.tab.next();
-            vec![Action::None]
-        }
-        KeyCode::Tab => {
-            state.navigate(Screen::Library.next());
+        KeyCode::Tab if state.screen == Screen::Library => {
+            let index = LibraryTab::LOCAL
+                .iter()
+                .position(|tab| *tab == state.library.local_tab)
+                .unwrap_or(0);
+            let next = LibraryTab::LOCAL[(index + 1) % LibraryTab::LOCAL.len()];
+            state.library.local_tab = next;
+            state.library.tab = next;
+            state.library.selection = 0;
+            state.library.offset = 0;
             vec![Action::None]
         }
         KeyCode::Left | KeyCode::Esc => {
@@ -1355,14 +1335,6 @@ fn lyrics_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
 
 fn eq_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     match key.code {
-        KeyCode::Char('1'..='3') => {
-            if let KeyCode::Char(digit) = key.code
-                && let Some(tab) = digit.to_digit(10).and_then(|d| EqTab::from_digit(d as u8))
-            {
-                state.eq.tab = tab;
-            }
-            vec![Action::None]
-        }
         KeyCode::Tab => {
             state.eq.tab = match state.eq.tab {
                 EqTab::Bands => EqTab::Effects,
@@ -1856,17 +1828,6 @@ fn online_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             state.online.selection = state.online.selection.saturating_sub(1);
             vec![Action::None]
         }
-        KeyCode::Char('1'..='4') => {
-            if let KeyCode::Char(digit) = key.code
-                && let Some(index) = digit.to_digit(10)
-                && let Some(tab) = OnlineTab::ALL.get(index as usize - 1)
-            {
-                state.online.tab = *tab;
-                state.online.selection = 0;
-                state.online.offset = 0;
-            }
-            vec![Action::None]
-        }
         KeyCode::Tab => {
             state.online.tab = state.online.tab.next();
             state.online.selection = 0;
@@ -1993,17 +1954,6 @@ fn settings_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             state.settings.rebuild(&state.config, &state.config.keys);
             vec![Action::None]
         }
-        KeyCode::Char('1'..='8') => {
-            if let KeyCode::Char(digit) = key.code
-                && let Some(index) = digit.to_digit(10)
-                && let Some(section) = SettingsSection::ALL.get(index as usize - 1)
-            {
-                state.settings.section = *section;
-                state.settings.row = 0;
-                state.settings.rebuild(&state.config, &state.config.keys);
-            }
-            vec![Action::None]
-        }
         KeyCode::Char('s') => vec![Action::Settings(SettingsEdit::Save)],
         KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::SHIFT) => {
             state.open_dialog(crate::state::DialogState::confirm(
@@ -2062,14 +2012,7 @@ pub fn handle_global_navigation(state: &mut AppState, key: KeyEvent) -> Vec<Acti
             }
             vec![Action::None]
         }
-        KeyCode::Tab => {
-            state.navigate(state.screen.next());
-            vec![Action::None]
-        }
-        KeyCode::BackTab => {
-            state.navigate(state.screen.prev());
-            vec![Action::None]
-        }
+
         _ => vec![Action::None],
     }
 }
@@ -2087,6 +2030,7 @@ pub fn clamp_library(library: &mut LibraryView) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::SettingsSection;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -2115,10 +2059,10 @@ mod tests {
     }
 
     #[test]
-    fn seven_opens_eq_screen_digit_shortcut() {
+    fn digit_eight_opens_eq_screen() {
         let keymap = Keymap::default();
         let mut state = state();
-        let actions = handle_key(&mut state, key(KeyCode::Char('7')), &keymap);
+        let actions = handle_key(&mut state, key(KeyCode::Char('8')), &keymap);
         assert!(matches!(actions.as_slice(), [Action::None]));
         assert_eq!(state.screen, Screen::Eq);
     }
@@ -2442,12 +2386,17 @@ mod tests {
     }
 
     #[test]
-    fn library_tab_switching_by_digit() {
+    fn library_tab_switching_by_tab() {
         let keymap = Keymap::default();
         let mut state = state();
         state.navigate(Screen::Library);
-        handle_key(&mut state, key(KeyCode::Char('3')), &keymap);
-        assert_eq!(state.library.tab, LibraryTab::Artists);
+        assert_eq!(state.library.tab, LibraryTab::Tracks);
+        for expected in [LibraryTab::Albums, LibraryTab::Artists, LibraryTab::Folders] {
+            handle_key(&mut state, key(KeyCode::Tab), &keymap);
+            assert_eq!(state.library.tab, expected);
+        }
+        handle_key(&mut state, key(KeyCode::Tab), &keymap);
+        assert_eq!(state.library.tab, LibraryTab::Tracks, "Tab wraps");
     }
 
     #[test]
@@ -2545,13 +2494,16 @@ mod tests {
     }
 
     #[test]
-    fn library_favorites_and_history_digits_select_the_tabs() {
+    fn library_digits_open_favorites_and_history() {
         let keymap = Keymap::default();
         let mut state = state();
         state.navigate(Screen::Library);
-        handle_key(&mut state, key(KeyCode::Char('6')), &keymap);
+        handle_key(&mut state, key(KeyCode::Char('3')), &keymap);
+        assert_eq!(state.screen, Screen::Favorites);
         assert_eq!(state.library.tab, LibraryTab::Favorites);
-        handle_key(&mut state, key(KeyCode::Char('7')), &keymap);
+        state.navigate(Screen::Library);
+        handle_key(&mut state, key(KeyCode::Char('5')), &keymap);
+        assert_eq!(state.screen, Screen::History);
         assert_eq!(state.library.tab, LibraryTab::History);
     }
 
@@ -2633,7 +2585,7 @@ mod tests {
         let mut state = state();
         for (digit, screen) in [
             ('1', Screen::Home),
-            ('5', Screen::Player),
+            ('5', Screen::History),
             ('9', Screen::Settings),
         ] {
             state.navigate(Screen::Player);
@@ -2689,7 +2641,7 @@ mod tests {
         let mut state = state();
         state.navigate(Screen::Library);
         handle_key(&mut state, key(KeyCode::Char('8')), &keymap);
-        assert_eq!(state.screen, Screen::Online);
+        assert_eq!(state.screen, Screen::Eq);
         state.navigate(Screen::Library);
         handle_key(&mut state, key(KeyCode::Char('9')), &keymap);
         assert_eq!(state.screen, Screen::Settings);
@@ -2719,8 +2671,8 @@ mod tests {
         let keymap = Keymap::default();
         let mut state = state();
         for (digit, screen) in [
-            ('4', Screen::Queue),
-            ('5', Screen::Player),
+            ('4', Screen::Library),
+            ('5', Screen::History),
             ('9', Screen::Settings),
         ] {
             state.navigate(Screen::Eq);
