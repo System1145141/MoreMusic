@@ -103,6 +103,9 @@ fn run() -> anyhow::Result<ExitCode> {
     if cli.logout {
         return logout_only(&paths);
     }
+    if cli.user_playlists {
+        return user_playlists_only(&paths, &config);
+    }
     if cli.login_status {
         return login_status(&paths, &config);
     }
@@ -118,6 +121,47 @@ fn logout_only(paths: &AppPaths) -> anyhow::Result<ExitCode> {
     mm_core::AccountFile::clear(paths)?;
     println!("已退出登录");
     Ok(ExitCode::SUCCESS)
+}
+
+/// Print the signed-in account's playlists (云歌单) and exit.
+///
+/// This is the headless counterpart of the online screen's 我的歌单 tab: it
+/// reads the stored login, asks the provider, and prints one line per playlist.
+/// Whether the concept-version server accepts a refreshed token is still
+/// unverified (see docs/login.md).
+fn user_playlists_only(paths: &AppPaths, config: &Config) -> anyhow::Result<ExitCode> {
+    use mm_core::MusicProvider as _;
+
+    let Some(auth) = mm_core::AccountFile::load(paths)? else {
+        println!("未登录");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let provider = mm_provider::kugou(&config.provider);
+    provider.set_auth(Some(auth));
+    match provider.user_playlists() {
+        Ok(playlists) => {
+            println!("账号歌单 {} 个", playlists.len());
+            for (index, list) in playlists.iter().enumerate() {
+                let creator = if list.creator.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", list.creator)
+                };
+                println!(
+                    "{:>2}. {} · {} 曲{}",
+                    index + 1,
+                    list.name,
+                    list.count,
+                    creator
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            eprintln!("获取账号歌单失败：{err}");
+            Ok(ExitCode::FAILURE)
+        }
+    }
 }
 
 fn login_status(paths: &AppPaths, config: &Config) -> anyhow::Result<ExitCode> {

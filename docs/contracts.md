@@ -77,7 +77,7 @@ floating-point dependence on wall-clock time except explicit smoothing.
 ### Provider contract
 
 `mm_provider::kugou::KugouProvider` implements `mm_core::provider::MusicProvider`
-(search / stream / lyric / album / playlist / ranks / account). All request
+(search / stream / lyric / album / playlist / user_playlists / ranks / account). All
 signing lives in `mm_provider::kugou::signing` with unit tests against captured
 fixtures in `fixtures/kugou/`.
 

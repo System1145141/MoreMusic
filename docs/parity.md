@@ -82,6 +82,7 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | EchoMusic | MoreMusic |
 | --- | --- |
 | Song search with paging | done — `/v2/search/song` |
+| Account playlists (我的歌单) | done — `MusicProvider::user_playlists`, `POST /v7/get_all_list` (router `cloudlist.service.kugou.com`, `total_ver` 979, `type` 2, token + userid in query and body), shown in the online 我的歌单 tab and by `--user-playlists`; the response shape is decoded tolerantly and is **not verified against a live account** |
 | Playback URL resolution, quality tiers | done — `/v5/url` candidate walk, 128/320/flac/hires |
 | Progressive (start-before-complete) playback | done for mp3/flac/ogg/wav — the decoder reads the growing `.part` file (see [Progressive online playback](#progressive-online-playback)); m4a/mp4/aac stay whole-file |
 | Album / playlist / rank browsing | done — online screen with detail views |

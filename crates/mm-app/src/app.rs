@@ -176,6 +176,8 @@ enum ProviderEvent {
     Album(Box<AlbumDetail>),
     Playlist(Box<PlaylistDetail>),
     Ranks(Vec<RankList>),
+    /// The signed-in account's playlists (云歌单).
+    UserPlaylists(Vec<PlaylistDetail>),
     Account(Box<ProviderAccount>),
     /// An online lyric lookup finished (see [`LyricsResult`]).
     Lyrics(Box<LyricsResult>),
@@ -955,7 +957,22 @@ impl App {
                 self.state.online.message = None;
                 self.state.set_ranks(ranks);
             }
-            ProviderEvent::Account(account) => self.state.set_account(*account),
+            ProviderEvent::UserPlaylists(playlists) => {
+                self.state.online.message = None;
+                self.state.set_user_playlists(playlists);
+            }
+            ProviderEvent::Account(account) => {
+                let was_signed_in = self.state.online.account.logged_in;
+                self.state.set_account(*account);
+                // A stored login that just became visible is enough to fill the
+                // account tab; the flag keeps the rank refresh from re-fetching.
+                if !was_signed_in
+                    && self.state.online.account.logged_in
+                    && self.state.online.playlists.is_empty()
+                {
+                    self.load_user_playlists();
+                }
+            }
             ProviderEvent::Lyrics(result) => apply_lyric_result(
                 &mut self.state,
                 &mut self.lyrics_pending,
@@ -1250,6 +1267,9 @@ impl App {
                 if self.state.online.ranks.is_empty() {
                     self.load_ranks();
                 }
+                if self.state.online.account.logged_in && self.state.online.playlists.is_empty() {
+                    self.load_user_playlists();
+                }
             }
             mm_ui::Screen::Search => {
                 let query = self.state.search.query.clone();
@@ -1405,6 +1425,7 @@ impl App {
             ProviderAction::LoadAlbum(id) => self.load_album(id),
             ProviderAction::LoadPlaylist(id) => self.load_playlist(id),
             ProviderAction::LoadRanks => self.load_ranks(),
+            ProviderAction::LoadUserPlaylists => self.load_user_playlists(),
             ProviderAction::NextPage => {
                 if !self.search_query.is_empty() {
                     let page = self.search_page + 1;
@@ -1964,6 +1985,32 @@ impl App {
         });
     }
 
+    /// Fetch the signed-in account's playlists (云歌单).
+    ///
+    /// The tab keeps whatever it already shows when the request fails, so a
+    /// flaky network does not empty the list; the toast carries the reason.
+    fn load_user_playlists(&mut self) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        if !self.state.account.is_logged_in() && !self.state.online.account.logged_in {
+            self.toast("请先登录酷狗账号");
+            return;
+        };
+        let tx = self.provider_tx.clone();
+        self.state.online.loading = true;
+        self.state.online.message = Some("正在获取账号歌单…".to_string());
+        std::thread::spawn(move || match provider.user_playlists() {
+            Ok(playlists) => {
+                let _ = tx.send(ProviderEvent::UserPlaylists(playlists));
+            }
+            Err(err) => {
+                let _ = tx.send(ProviderEvent::Error(format!("账号歌单加载失败：{err}")));
+            }
+        });
+    }
+
     fn enqueue_paths(&mut self, paths: Vec<PathBuf>, play: bool) {
         let covers = self.paths.covers_dir();
         let mut tracks = Vec::new();
@@ -2169,6 +2216,8 @@ impl App {
             .clone()
             .unwrap_or_else(|| format!("酷狗用户 {}", auth.userid));
         self.toast(format!("已登录：{name}"));
+        // Logging in is exactly the moment the account tab can be filled.
+        self.load_user_playlists();
         self.login.profile(auth);
     }
 

@@ -809,7 +809,69 @@ impl PlaylistItem {
             creator: self.list_create_username.to_string(),
             cover_url: self.pic.option(),
             description: self.intro.to_string(),
+            count: tracks.len() as u64,
             tracks,
+        }
+    }
+}
+
+/// Payload of `/v7/get_all_list`: the signed-in account's playlists.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct UserPlaylistsData {
+    /// Playlists on this page.
+    pub info: Vec<UserPlaylistItem>,
+    /// Total playlists across every page; 0 when the server omits it.
+    pub total: Num,
+}
+
+/// One playlist owned by the signed-in account.
+///
+/// The concept-version endpoint answers with the cloud-list shape; the keys are
+/// accepted under the spellings both cloud-list and public-playlist responses use
+/// (see `fixtures/kugou/user-playlists.json`, a fixture built from the reference
+/// client's request/response contract rather than a live capture).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct UserPlaylistItem {
+    /// Collection id `/v3/get_list_info` understands.
+    #[serde(alias = "global_collection_id")]
+    pub collection_id: Text,
+    /// Fallback id when no collection id was sent.
+    #[serde(alias = "listid", alias = "list_id", alias = "id")]
+    pub specialid: Text,
+    /// Playlist title.
+    #[serde(alias = "listname", alias = "list_name")]
+    pub name: Text,
+    /// Creator display name.
+    #[serde(alias = "nickname", alias = "username")]
+    pub list_create_username: Text,
+    /// Cover image.
+    #[serde(alias = "cover")]
+    pub pic: Text,
+    /// Description.
+    #[serde(alias = "description")]
+    pub intro: Text,
+    /// Track count.
+    #[serde(alias = "songcount", alias = "song_count")]
+    pub count: Num,
+}
+
+impl UserPlaylistItem {
+    /// Convert into a provider-neutral playlist summary with no tracks loaded.
+    pub fn to_detail(&self) -> PlaylistDetail {
+        PlaylistDetail {
+            id: if self.collection_id.is_empty() {
+                self.specialid.to_string()
+            } else {
+                self.collection_id.to_string()
+            },
+            name: self.name.to_string(),
+            creator: self.list_create_username.to_string(),
+            cover_url: self.pic.option(),
+            description: self.intro.to_string(),
+            count: self.count.get(),
+            tracks: Vec::new(),
         }
     }
 }
@@ -1135,4 +1197,38 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod user_playlist_tests {
+    use super::*;
+
+    fn fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../fixtures/kugou/user-playlists.json"))
+            .expect("user playlist fixture")
+    }
+
+    #[test]
+    fn account_playlists_decode_with_the_server_track_count() {
+        let env: Envelope<UserPlaylistsData> = serde_json::from_value(fixture()).expect("envelope");
+        let data = env.data.expect("data");
+        assert_eq!(data.total.get(), 2);
+        let lists: Vec<PlaylistDetail> =
+            data.info.iter().map(UserPlaylistItem::to_detail).collect();
+        assert_eq!(lists.len(), 2);
+        assert_eq!(lists[0].id, "collection_5001");
+        assert_eq!(lists[0].name, "我的收藏");
+        assert_eq!(lists[0].creator, "乐迷");
+        assert_eq!(lists[0].count, 12);
+        assert!(lists[0].tracks.is_empty(), "a list response has no tracks");
+        assert_eq!(
+            lists[0].cover_url.as_deref(),
+            Some("https://imge.kugou.com/stdmusic/20260101/cover.jpg")
+        );
+        // A missing collection id, creator and cover stay empty; count defaults.
+        assert_eq!(lists[1].id, "5002");
+        assert_eq!(lists[1].creator, "");
+        assert_eq!(lists[1].count, 5);
+        assert_eq!(lists[1].cover_url, None);
+    }
 }

@@ -134,6 +134,8 @@ pub enum ProviderAction {
     LoadPlaylist(String),
     /// Load the rank (排行榜) list.
     LoadRanks,
+    /// Load the signed-in account's playlists (云歌单).
+    LoadUserPlaylists,
     /// Request the next result page of the current query.
     NextPage,
 }

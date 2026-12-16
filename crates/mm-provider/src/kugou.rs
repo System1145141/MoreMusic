@@ -21,7 +21,7 @@ use crate::lyric_match::pick_candidate as pick_lyric_candidate;
 use crate::models::{
     AlbumItem, AlbumSong, AlbumSongsData, Envelope, LyricCandidate, LyricDownload, LyricSearch,
     PlaylistItem, PlaylistSong, PlaylistSongsData, QualityCandidate, RankAudioData, RankListData,
-    SearchData, TrackId, UrlItem, quality_rank,
+    SearchData, TrackId, UrlItem, UserPlaylistsData, quality_rank,
 };
 use crate::signing;
 
@@ -33,6 +33,15 @@ const ROUTER_TRACKER: &str = "trackercdn.kugou.com";
 const ROUTER_OPENAPI: &str = "openapi.kugou.com";
 /// Router header for the playlist (pubsongs) endpoints.
 const ROUTER_PUBSONGS: &str = "pubsongs.kugou.com";
+/// Router header for the concept-version cloud playlist endpoint.
+const ROUTER_CLOUDLIST: &str = "cloudlist.service.kugou.com";
+/// `total_ver` the concept build sends with `/v7/get_all_list`.
+const USER_PLAYLIST_TOTAL_VER: u64 = 979;
+/// Page size used when walking the account's playlists.
+const USER_PLAYLIST_PAGE_SIZE: u32 = 30;
+/// Hard cap on that walk (10 x 30 = 300 playlists): a server that keeps
+/// claiming another page must not hang the provider worker.
+const USER_PLAYLIST_MAX_PAGES: u32 = 10;
 /// KG-TID required by the OpenAPI album endpoints.
 const KG_TID_ALBUM: &str = "255";
 /// KG-TID required by the OpenAPI chart endpoint.
@@ -46,6 +55,21 @@ const ALBUM_FIELDS: &str = "album_id,album_name,publish_date,sizable_cover,intro
 
 /// Default search platform filter understood by the search endpoint.
 pub const PLATFORM_ANDROID: &str = "AndroidFilter";
+
+/// Body of one `/v7/get_all_list` page.
+///
+/// Field for field what the concept build sends; the token also travels in the
+/// query, which the reference client does as well.
+fn user_playlist_body(userid: u64, token: &str, page: u32) -> Value {
+    json!({
+        "userid": userid,
+        "token": token,
+        "total_ver": USER_PLAYLIST_TOTAL_VER,
+        "type": 2,
+        "page": page,
+        "pagesize": USER_PLAYLIST_PAGE_SIZE,
+    })
+}
 
 /// A resolved URL kept until its cache window elapses.
 #[derive(Debug, Clone)]
@@ -708,6 +732,47 @@ impl MusicProvider for KugouProvider {
             .ok_or(ProviderError::NotFound)?;
         let tracks = self.playlist_tracks(id).unwrap_or_default();
         Ok(item.to_detail(tracks))
+    }
+
+    fn user_playlists(&self) -> Result<Vec<PlaylistDetail>, ProviderError> {
+        let Some(auth) = self.client.auth() else {
+            return Err(ProviderError::Auth("尚未登录酷狗账号".to_string()));
+        };
+        let userid = auth.userid;
+        let token = auth.token.clone();
+        let userid_text = userid.to_string();
+        let extra = [
+            ("plat", "1"),
+            ("userid", userid_text.as_str()),
+            ("token", token.as_str()),
+        ];
+        let mut playlists: Vec<PlaylistDetail> = Vec::new();
+        for page in 1..=USER_PLAYLIST_MAX_PAGES {
+            let body = user_playlist_body(userid, &token, page);
+            let value = self.post_signed(
+                HOST_GATEWAY,
+                "/v7/get_all_list",
+                Some(ROUTER_CLOUDLIST),
+                &extra,
+                &[],
+                &body,
+            )?;
+            let env: Envelope<UserPlaylistsData> =
+                serde_json::from_value(value).map_err(decode_error)?;
+            let data = env.data.unwrap_or_default();
+            let total = data.total.get();
+            let page_len = data.info.len();
+            playlists.extend(data.info.into_iter().map(|item| item.to_detail()));
+            // A short page is the last one; `total` only stops the walk when the
+            // server actually reported it (absent becomes 0).
+            if page_len < USER_PLAYLIST_PAGE_SIZE as usize {
+                break;
+            }
+            if total > 0 && playlists.len() as u64 >= total {
+                break;
+            }
+        }
+        Ok(playlists)
     }
 
     fn ranks(&self) -> Result<Vec<RankList>, ProviderError> {
@@ -1769,6 +1834,20 @@ mod login_tests {
             assert!(!signed.contains("clientver=11430"), "{signed}");
             assert!(!signed.contains("version=11430"), "{signed}");
         }
+    }
+
+    #[test]
+    fn user_playlist_request_carries_the_reference_fields() {
+        let body = user_playlist_body(42, "tok", 3);
+        assert_eq!(body["userid"], serde_json::json!(42));
+        assert_eq!(body["token"], serde_json::json!("tok"));
+        assert_eq!(
+            body["total_ver"],
+            serde_json::json!(USER_PLAYLIST_TOTAL_VER)
+        );
+        assert_eq!(body["type"], serde_json::json!(2));
+        assert_eq!(body["page"], serde_json::json!(3));
+        assert_eq!(body["pagesize"], serde_json::json!(USER_PLAYLIST_PAGE_SIZE));
     }
 
     #[test]

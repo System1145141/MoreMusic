@@ -116,9 +116,16 @@ fn render_tab(frame: &mut Frame, area: Rect, state: &AppState) {
             .playlists
             .iter()
             .map(|list| {
+                // A list response carries no tracks; fall back to the loaded
+                // count only when the server did not report one.
+                let count = if list.count > 0 {
+                    list.count
+                } else {
+                    list.tracks.len() as u64
+                };
                 (
                     list.name.clone(),
-                    format!("{} · {} 曲", list.creator, list.tracks.len()),
+                    format!("{} · {} 曲", list.creator, count),
                 )
             })
             .collect(),
@@ -136,11 +143,15 @@ fn render_tab(frame: &mut Frame, area: Rect, state: &AppState) {
         OnlineTab::Account => Vec::new(),
     };
     if rows.is_empty() {
+        let hint = match state.online.tab {
+            OnlineTab::Playlists if !state.online.account.logged_in => {
+                "登录后可获取账号歌单 · U 打开账号页"
+            }
+            OnlineTab::Playlists => "账号还没有歌单 · 按 r 重新获取",
+            _ => "暂无数据 · 按 r 刷新或 s 搜索",
+        };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "暂无数据 · 按 r 刷新或 s 搜索",
-                theme.dim_style(),
-            ))),
+            Paragraph::new(Line::from(Span::styled(hint, theme.dim_style()))),
             inner,
         );
         return;

@@ -1880,7 +1880,7 @@ fn online_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         KeyCode::Enter => online_open(state),
         KeyCode::Char('r') => vec![Action::Provider(match state.online.tab {
             OnlineTab::Ranks => ProviderAction::LoadRanks,
-            OnlineTab::Playlists => ProviderAction::LoadRanks,
+            OnlineTab::Playlists => ProviderAction::LoadUserPlaylists,
             OnlineTab::Albums => ProviderAction::LoadRanks,
             OnlineTab::Account => ProviderAction::LoadRanks,
         })],
@@ -2693,6 +2693,25 @@ mod tests {
         state.navigate(Screen::Library);
         handle_key(&mut state, key(KeyCode::Char('9')), &keymap);
         assert_eq!(state.screen, Screen::Settings);
+    }
+
+    #[test]
+    fn online_refresh_follows_the_selected_tab() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Online);
+        state.online.tab = OnlineTab::Playlists;
+        let actions = handle_key(&mut state, key(KeyCode::Char('r')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadUserPlaylists)]
+        ));
+        state.online.tab = OnlineTab::Ranks;
+        let actions = handle_key(&mut state, key(KeyCode::Char('r')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadRanks)]
+        ));
     }
 
     #[test]

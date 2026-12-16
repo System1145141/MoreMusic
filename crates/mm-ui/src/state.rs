@@ -716,7 +716,7 @@ impl OnlineTab {
     pub const fn title(self) -> &'static str {
         match self {
             OnlineTab::Ranks => "排行榜",
-            OnlineTab::Playlists => "歌单",
+            OnlineTab::Playlists => "我的歌单",
             OnlineTab::Albums => "专辑",
             OnlineTab::Account => "账号",
         }
@@ -3863,6 +3863,13 @@ impl AppState {
         self.online.clamp();
     }
 
+    /// Replace the account's online playlists (云歌单), in server order.
+    pub fn set_user_playlists(&mut self, playlists: Vec<PlaylistDetail>) {
+        self.online.playlists = playlists;
+        self.online.loading = false;
+        self.online.clamp();
+    }
+
     /// Replace the provider account.
     pub fn set_account(&mut self, account: ProviderAccount) {
         self.online.account = account;
@@ -3887,6 +3894,8 @@ impl AppState {
         self.account.message = None;
         self.account.stop_edit();
         self.online.account = ProviderAccount::anonymous();
+        // The playlists belong to the account that just left.
+        self.online.playlists.clear();
     }
 
     /// Replace the local search results.

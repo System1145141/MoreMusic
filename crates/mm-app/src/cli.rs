@@ -41,6 +41,8 @@ pub struct Cli {
     pub login_status: bool,
     /// Forget the stored account, then exit.
     pub logout: bool,
+    /// Print the signed-in account's playlists (云歌单), then exit.
+    pub user_playlists: bool,
     /// Seconds to keep the headless online probe running (default 8).
     pub seconds: Option<u32>,
     /// Log level (error|warn|info|debug|trace).
@@ -120,6 +122,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
             "--login-qr" => cli.login_qr = true,
             "--login-status" | "--whoami" => cli.login_status = true,
             "--logout" => cli.logout = true,
+            "--user-playlists" => cli.user_playlists = true,
             "--play-online" => {
                 cli.play_online = Some(value(&mut it, "--play-online")?);
             }
@@ -195,6 +198,7 @@ OPTIONS:
         --login-status      print the stored account profile, then exit
         --whoami            same as --login-status (alias)
         --logout            forget the stored account, then exit
+        --user-playlists    print the account's playlists (云歌单), then exit
         --no-mouse          do not capture the mouse (text selection still works)
         --log-level LEVEL   error|warn|info|debug|trace (default: warn)
 

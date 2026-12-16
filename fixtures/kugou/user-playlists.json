@@ -1,0 +1,25 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "data": {
+    "total": 2,
+    "userid": 42,
+    "info": [
+      {
+        "global_collection_id": "collection_5001",
+        "list_create_userid": "42",
+        "list_create_username": "乐迷",
+        "name": "我的收藏",
+        "pic": "https://imge.kugou.com/stdmusic/20260101/cover.jpg",
+        "intro": "私藏",
+        "count": 12,
+        "specialid": "5001"
+      },
+      {
+        "specialid": "5002",
+        "name": "通勤歌单",
+        "count": 5
+      }
+    ]
+  }
+}

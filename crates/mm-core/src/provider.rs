@@ -220,6 +220,12 @@ pub struct PlaylistDetail {
     pub creator: String,
     pub cover_url: Option<String>,
     pub description: String,
+    /// Server-reported track count.
+    ///
+    /// A list response carries no `tracks`, so a row can still show "N 曲"
+    /// without opening the playlist; a detail response sets it to the number of
+    /// tracks it delivered.
+    pub count: u64,
     pub tracks: Vec<RemoteTrack>,
 }
 
@@ -295,6 +301,15 @@ pub trait MusicProvider: Send + Sync {
     /// Playlist detail.
     fn playlist(&self, _id: &str) -> Result<PlaylistDetail, ProviderError> {
         Err(ProviderError::Unsupported("playlist".to_string()))
+    }
+
+    /// Playlists of the signed-in account (云歌单).
+    ///
+    /// Providers without an account concept answer with an empty list; Kugou
+    /// reports [`ProviderError::Auth`] when nobody is logged in, so a caller can
+    /// tell "not signed in" from "no playlists".
+    fn user_playlists(&self) -> Result<Vec<PlaylistDetail>, ProviderError> {
+        Ok(Vec::new())
     }
 
     /// Available ranking boards.
