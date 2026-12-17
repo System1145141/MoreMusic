@@ -42,7 +42,10 @@ pub fn protect(plain: &[u8]) -> Result<Vec<u8>, SecretError> {
 
 /// Seal `plain` so only the current OS user can open it.
 #[cfg(not(windows))]
-pub fn protect(_plain: &[u8]) -> Result<Vec<u8>, SecretError> {
+pub fn protect(plain: &[u8]) -> Result<Vec<u8>, SecretError> {
+    if plain.is_empty() {
+        return Err(SecretError::Empty);
+    }
     Err(SecretError::Unsupported)
 }
 
@@ -54,7 +57,10 @@ pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, SecretError> {
 
 /// Open a blob produced by [`protect`].
 #[cfg(not(windows))]
-pub fn unprotect(_cipher: &[u8]) -> Result<Vec<u8>, SecretError> {
+pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, SecretError> {
+    if cipher.is_empty() {
+        return Err(SecretError::Empty);
+    }
     Err(SecretError::Unsupported)
 }
 
