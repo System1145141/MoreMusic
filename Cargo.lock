@@ -81,15 +81,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arc-swap"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "audio-codec-algorithms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1554,7 +1545,6 @@ dependencies = [
 name = "mm-audio"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "cpal",
  "crossbeam-channel",
  "lofty",
@@ -1665,7 +1655,6 @@ dependencies = [
  "qrcode",
  "ratatui",
  "ratatui-image",
- "rustfft",
  "tracing",
  "unicode-width",
 ]

@@ -364,19 +364,20 @@ pub fn has_supported_extension(path: &Path, extensions: &[String]) -> bool {
 /// True when the entry is hidden (dot-prefixed, or the Windows hidden attribute).
 pub fn is_hidden(entry: &walkdir::DirEntry) -> bool {
     let name = entry.file_name().to_string_lossy();
-    if name.starts_with('.') {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-        if let Ok(meta) = entry.metadata()
-            && meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
-        {
-            return true;
-        }
-    }
+    name.starts_with('.') || has_windows_hidden_attribute(entry)
+}
+
+#[cfg(windows)]
+fn has_windows_hidden_attribute(entry: &walkdir::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    entry
+        .metadata()
+        .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
+}
+
+#[cfg(not(windows))]
+fn has_windows_hidden_attribute(_entry: &walkdir::DirEntry) -> bool {
     false
 }
 

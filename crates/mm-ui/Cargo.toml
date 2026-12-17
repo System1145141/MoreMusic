@@ -13,6 +13,5 @@ ratatui-image = { workspace = true }
 crossterm = { workspace = true }
 image = { workspace = true }
 unicode-width = { workspace = true }
-rustfft = { workspace = true }
 qrcode = { version = "0.15", default-features = false }
 tracing = { workspace = true }

@@ -13,7 +13,6 @@ symphonia = { workspace = true }
 rubato = { workspace = true }
 lofty = { workspace = true }
 rtrb = { workspace = true }
-arc-swap = { workspace = true }
 crossbeam-channel = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
