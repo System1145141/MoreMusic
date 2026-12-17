@@ -798,9 +798,9 @@ impl EffectsBus {
             mix_l += self.ambiance[0].read(self.ambiance_samples) * self.ambiance_gain;
             mix_r += self.ambiance[1].read(self.ambiance_samples) * self.ambiance_gain;
         }
-        for branch in 0..2 {
-            self.surround_delay[branch][0].push(dry.0);
-            self.surround_delay[branch][1].push(dry.1);
+        for delay in &mut self.surround_delay {
+            delay[0].push(dry.0);
+            delay[1].push(dry.1);
         }
         if self.surround_gain > 0.0 {
             for branch in 0..2 {
