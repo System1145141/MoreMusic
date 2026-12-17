@@ -943,15 +943,29 @@ impl App {
                 self.state.online.detail = Some(view);
             }
             ProviderEvent::Playlist(detail) => {
-                self.state.online.message = None;
-                let mut view = OnlineDetail::new(
-                    DetailKind::Playlist,
-                    detail.name.clone(),
-                    detail.creator.clone(),
-                );
+                self.state.online.loading = false;
+                let empty = detail.tracks.is_empty();
+                self.state.online.message = if empty {
+                    Some("歌单暂无可用歌曲".to_string())
+                } else {
+                    None
+                };
+                // The row shows the server's declared count; the detail shows
+                // what was actually loaded, so unavailable entries cannot look
+                // like a silent truncation.
+                let subtitle = if detail.creator.is_empty() {
+                    format!("{} 首", detail.tracks.len())
+                } else {
+                    format!("{} · {} 首", detail.creator, detail.tracks.len())
+                };
+                let mut view =
+                    OnlineDetail::new(DetailKind::Playlist, detail.name.clone(), subtitle);
                 view.description = detail.description.clone();
                 view.tracks = detail.tracks.clone();
                 self.state.online.detail = Some(view);
+                if empty {
+                    self.toast("歌单暂无可用歌曲");
+                }
             }
             ProviderEvent::Ranks(ranks) => {
                 self.state.online.message = None;
@@ -1967,6 +1981,7 @@ impl App {
         };
         let tx = self.provider_tx.clone();
         self.state.online.loading = true;
+        self.state.online.message = Some("正在获取歌单歌曲…".to_string());
         std::thread::spawn(move || match provider.playlist(&id) {
             Ok(detail) => {
                 let _ = tx.send(ProviderEvent::Playlist(Box::new(detail)));

@@ -303,7 +303,8 @@ pub struct AlbumItem {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Author {
-    /// Display name.
+    /// Display name (`name` on the playlist and cloud endpoints).
+    #[serde(alias = "name")]
     pub author_name: Text,
 }
 
@@ -349,7 +350,8 @@ pub struct SongBase {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct AlbumInfo {
-    /// Album title.
+    /// Album title (`name` on the playlist and cloud endpoints).
+    #[serde(alias = "name")]
     pub album_name: Text,
     /// Cover image.
     pub cover: Text,
@@ -733,7 +735,7 @@ impl PlaylistSong {
         }
         RemoteTrack {
             id: id.encode(),
-            title: self.name.to_string(),
+            title: cloud_title(self.name.as_str(), &artist),
             artist,
             album: self
                 .albuminfo
@@ -754,6 +756,196 @@ impl PlaylistSong {
             qualities,
         }
     }
+}
+
+/// Payload of `POST /v4/get_list_all_file_v3` (an account's cloud playlist).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CloudSongsData {
+    /// Every track on this page; null when the cloud copy is empty.
+    pub info: Option<Vec<CloudSong>>,
+    /// Total tracks in the cloud copy.
+    pub count: Num,
+    /// Page number the server answered for.
+    pub page: Num,
+    /// Page size the server applied.
+    pub pagesize: Num,
+    /// Account-scoped playlist id.
+    pub listid: Num,
+}
+
+/// One track of an account cloud playlist.
+///
+/// Unlike the public `/pubsongs` shape this endpoint names the artist as
+/// `singerinfo[].name`, the album as `albuminfo.name`, and carries the 320 kbps
+/// rendition in `trans_param.ogg_320_hash` (the 128 kbps mp3 hash is the
+/// top-level `hash`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CloudSong {
+    /// File name, usually `Artist - Title.mp3`.
+    pub name: Text,
+    /// 128 kbps hash.
+    pub hash: Text,
+    /// 320 kbps hash, when the endpoint sends one.
+    pub hash_320: Text,
+    /// FLAC hash, when the endpoint sends one.
+    pub hash_flac: Text,
+    /// Hi-Res hash, when the endpoint sends one.
+    pub hash_super: Text,
+    /// Album id.
+    pub album_id: Text,
+    /// Mix-song id used as `album_audio_id` by `/v5/url`.
+    pub mixsongid: Text,
+    /// Length in milliseconds.
+    pub timelen: Num,
+    /// Cover image template.
+    pub cover: Text,
+    /// Album block.
+    pub albuminfo: Option<CloudAlbum>,
+    /// Performing artists.
+    pub singerinfo: Vec<CloudSinger>,
+    /// Extra hashes and the shared cover.
+    pub trans_param: Option<CloudTransParam>,
+}
+
+/// Album block of a cloud track.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CloudAlbum {
+    /// Album title.
+    pub name: Text,
+    /// Album cover, when present.
+    pub cover: Text,
+}
+
+/// One performing artist of a cloud track.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CloudSinger {
+    /// Display name.
+    pub name: Text,
+}
+
+/// Hash block of a cloud track.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CloudTransParam {
+    /// OGG 128 kbps hash.
+    pub ogg_128_hash: Text,
+    /// OGG 320 kbps hash.
+    pub ogg_320_hash: Text,
+    /// 320 kbps mp3 hash.
+    pub hash_320: Text,
+    /// FLAC hash.
+    pub hash_flac: Text,
+    /// Hi-Res hash.
+    pub hash_super: Text,
+    /// Cover shared by every rendition.
+    pub union_cover: Text,
+}
+
+impl CloudSong {
+    /// Convert into a provider-neutral track.
+    pub fn to_remote(&self) -> RemoteTrack {
+        let artist = self
+            .singerinfo
+            .iter()
+            .map(|singer| singer.name.to_string())
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>()
+            .join("、");
+        let param = self.trans_param.as_ref();
+        let empty = "";
+        let h128 = first_hash([
+            self.hash.as_str(),
+            param.map(|p| p.ogg_128_hash.as_str()).unwrap_or(empty),
+        ]);
+        let h320 = first_hash([
+            self.hash_320.as_str(),
+            param.map(|p| p.hash_320.as_str()).unwrap_or(empty),
+            param.map(|p| p.ogg_320_hash.as_str()).unwrap_or(empty),
+        ]);
+        let hflac = first_hash([
+            self.hash_flac.as_str(),
+            param.map(|p| p.hash_flac.as_str()).unwrap_or(empty),
+        ]);
+        let hsuper = first_hash([
+            self.hash_super.as_str(),
+            param.map(|p| p.hash_super.as_str()).unwrap_or(empty),
+        ]);
+        let album_audio_id = self.mixsongid.as_str();
+        let mut id = TrackId::new(album_audio_id, self.album_id.as_str());
+        let mut qualities = Vec::new();
+        for (quality, hash) in [
+            (AudioQuality::Standard, h128),
+            (AudioQuality::High, h320),
+            (AudioQuality::Lossless, hflac),
+            (AudioQuality::HiRes, hsuper),
+        ] {
+            if hash.is_empty() {
+                continue;
+            }
+            qualities.push(quality);
+            id = id.with(quality, hash);
+        }
+        RemoteTrack {
+            id: id.encode(),
+            title: cloud_title(self.name.as_str(), &artist),
+            artist,
+            album: self
+                .albuminfo
+                .as_ref()
+                .map(|album| album.name.to_string())
+                .unwrap_or_default(),
+            album_id: self.album_id.option(),
+            duration_ms: self.timelen.get(),
+            cover_url: self
+                .cover
+                .option()
+                .or_else(|| self.albuminfo.as_ref().and_then(|a| a.cover.option()))
+                .or_else(|| param.and_then(|p| p.union_cover.option())),
+            qualities,
+        }
+    }
+}
+
+/// First non-empty hash, so one tier can be spelled in several places.
+fn first_hash<'a>(candidates: impl IntoIterator<Item = &'a str>) -> &'a str {
+    candidates
+        .into_iter()
+        .find(|hash| !hash.is_empty())
+        .unwrap_or("")
+}
+
+/// `Artist - Title.mp3` becomes `Title`: strip the known container suffix and
+/// the artist prefix, keeping any `(...)` suffix that belongs to the title.
+fn cloud_title(file_name: &str, artist: &str) -> String {
+    let mut title = file_name.trim();
+    for ext in [
+        ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".ape",
+    ] {
+        if title.len() >= ext.len()
+            && title.as_bytes()[title.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+        {
+            title = &title[..title.len() - ext.len()];
+            break;
+        }
+    }
+    // A cloud file name is `Artist - Title.ext`; the artist block does not
+    // always list every name written in the file name, so match any artist.
+    if let Some((left, right)) = title.split_once(" - ") {
+        let left = left.trim();
+        let lenient = !artist.is_empty()
+            && artist
+                .split('、')
+                .filter(|name| !name.is_empty())
+                .any(|name| left.contains(name) || name.contains(left));
+        if lenient && !right.trim().is_empty() {
+            title = right.trim_start();
+        }
+    }
+    title.to_string()
 }
 
 impl RankSong {
@@ -825,12 +1017,83 @@ pub struct UserPlaylistsData {
     pub total: Num,
 }
 
+/// Prefix marking a `PlaylistDetail::id` that points at an account cloud list.
+///
+/// The online screen treats the id as an opaque handle, so the account-scoped
+/// fields the cloud track endpoint needs travel inside it instead of widening
+/// `PlaylistDetail`. Everything after the prefix is ASCII and separated by `|`.
+pub const CLOUD_PLAYLIST_PREFIX: &str = "cloud:";
+
+/// What `/v4/get_list_all_file_v3` needs to fetch one account playlist's songs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloudPlaylistRef {
+    /// Account-scoped position of the playlist (`listid`).
+    pub listid: u64,
+    /// Collection id `/v3/get_list_info` understands.
+    pub gcid: String,
+    /// Original public playlist when this row is a collected copy; empty for
+    /// the account's own lists.
+    pub create_gid: String,
+    /// Position of the playlist on its creator's account.
+    pub create_listid: u64,
+    /// Creator user id.
+    pub create_userid: u64,
+    /// Public music-library id, when the row points at a platform playlist.
+    pub musiclib_id: u64,
+}
+
+impl CloudPlaylistRef {
+    /// Encode as a `PlaylistDetail::id`.
+    pub fn encode(&self) -> String {
+        format!(
+            "{CLOUD_PLAYLIST_PREFIX}{}|{}|{}|{}|{}|{}",
+            self.listid,
+            self.gcid.chars().filter(|c| *c != '|').collect::<String>(),
+            self.create_gid
+                .chars()
+                .filter(|c| *c != '|')
+                .collect::<String>(),
+            self.create_listid,
+            self.create_userid,
+            self.musiclib_id
+        )
+    }
+
+    /// Parse an id produced by [`Self::encode`]. A plain collection id is not
+    /// a cloud reference and returns `None`.
+    pub fn decode(raw: &str) -> Option<Self> {
+        let rest = raw.trim().strip_prefix(CLOUD_PLAYLIST_PREFIX)?;
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() != 6 {
+            return None;
+        }
+        let listid = parts[0].parse::<u64>().ok()?;
+        let gcid = parts[1].trim();
+        if listid == 0 || gcid.is_empty() {
+            return None;
+        }
+        Some(Self {
+            listid,
+            gcid: gcid.to_string(),
+            create_gid: parts[2].to_string(),
+            create_listid: parts[3].parse().unwrap_or(0),
+            create_userid: parts[4].parse().unwrap_or(0),
+            musiclib_id: parts[5].parse().unwrap_or(0),
+        })
+    }
+
+    /// True when the account row copies a playlist somebody else created.
+    pub fn has_original(&self) -> bool {
+        !self.create_gid.is_empty() && self.create_gid != self.gcid
+    }
+}
+
 /// One playlist owned by the signed-in account.
 ///
-/// The concept-version endpoint answers with the cloud-list shape; the keys are
-/// accepted under the spellings both cloud-list and public-playlist responses use
-/// (see `fixtures/kugou/user-playlists.json`, a fixture built from the reference
-/// client's request/response contract rather than a live capture).
+/// The concept-version endpoint answers with the shape captured live from
+/// `/v7/get_all_list` (see `fixtures/kugou/user-playlists.json`). Every row
+/// carries the account-scoped `listid` the cloud track endpoint needs; a copy of
+/// somebody else's playlist points at the original through `list_create_gid`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct UserPlaylistItem {
@@ -838,8 +1101,18 @@ pub struct UserPlaylistItem {
     #[serde(alias = "global_collection_id")]
     pub collection_id: Text,
     /// Fallback id when no collection id was sent.
-    #[serde(alias = "listid", alias = "list_id", alias = "id")]
+    #[serde(alias = "list_id", alias = "id")]
     pub specialid: Text,
+    /// Account-scoped position (`listid`).
+    pub listid: Num,
+    /// Original public playlist when this row is a collected copy.
+    pub list_create_gid: Text,
+    /// Position of the playlist on its creator's account.
+    pub list_create_listid: Num,
+    /// Creator user id.
+    pub list_create_userid: Num,
+    /// Public music-library id, when the row points at a platform playlist.
+    pub musiclib_id: Num,
     /// Playlist title.
     #[serde(alias = "listname", alias = "list_name")]
     pub name: Text,
@@ -859,13 +1132,31 @@ pub struct UserPlaylistItem {
 
 impl UserPlaylistItem {
     /// Convert into a provider-neutral playlist summary with no tracks loaded.
+    ///
+    /// A cloud row with both a `listid` and a collection id becomes an opaque
+    /// cloud reference, so `playlist(id)` can tell it apart from a public
+    /// playlist without a second lookup here.
     pub fn to_detail(&self) -> PlaylistDetail {
+        let fallback_id = if self.collection_id.is_empty() {
+            self.specialid.to_string()
+        } else {
+            self.collection_id.to_string()
+        };
+        let id = if self.listid.get() == 0 || self.collection_id.is_empty() {
+            fallback_id
+        } else {
+            CloudPlaylistRef {
+                listid: self.listid.get(),
+                gcid: self.collection_id.to_string(),
+                create_gid: self.list_create_gid.to_string(),
+                create_listid: self.list_create_listid.get(),
+                create_userid: self.list_create_userid.get(),
+                musiclib_id: self.musiclib_id.get(),
+            }
+            .encode()
+        };
         PlaylistDetail {
-            id: if self.collection_id.is_empty() {
-                self.specialid.to_string()
-            } else {
-                self.collection_id.to_string()
-            },
+            id,
             name: self.name.to_string(),
             creator: self.list_create_username.to_string(),
             cover_url: self.pic.option(),
@@ -1212,11 +1503,16 @@ mod user_playlist_tests {
     fn account_playlists_decode_with_the_server_track_count() {
         let env: Envelope<UserPlaylistsData> = serde_json::from_value(fixture()).expect("envelope");
         let data = env.data.expect("data");
-        assert_eq!(data.total.get(), 2);
+        assert_eq!(data.total.get(), 3);
         let lists: Vec<PlaylistDetail> =
             data.info.iter().map(UserPlaylistItem::to_detail).collect();
-        assert_eq!(lists.len(), 2);
-        assert_eq!(lists[0].id, "collection_5001");
+        assert_eq!(lists.len(), 3);
+
+        let owned = CloudPlaylistRef::decode(&lists[0].id).expect("owned cloud ref");
+        assert_eq!(owned.listid, 1);
+        assert_eq!(owned.gcid, "collection_3_42_1_0");
+        assert_eq!(owned.create_gid, "collection_3_42_1_0");
+        assert!(!owned.has_original(), "an own list is not a copy");
         assert_eq!(lists[0].name, "我的收藏");
         assert_eq!(lists[0].creator, "乐迷");
         assert_eq!(lists[0].count, 12);
@@ -1225,10 +1521,100 @@ mod user_playlist_tests {
             lists[0].cover_url.as_deref(),
             Some("https://imge.kugou.com/stdmusic/20260101/cover.jpg")
         );
-        // A missing collection id, creator and cover stay empty; count defaults.
-        assert_eq!(lists[1].id, "5002");
+
+        let copied = CloudPlaylistRef::decode(&lists[1].id).expect("collected cloud ref");
+        assert_eq!(copied.listid, 2);
+        assert!(copied.create_gid.is_empty());
+        assert_eq!(copied.musiclib_id, 130950396);
         assert_eq!(lists[1].creator, "");
         assert_eq!(lists[1].count, 5);
         assert_eq!(lists[1].cover_url, None);
+
+        // A row without a collection id keeps its special id.
+        assert_eq!(lists[2].id, "5003");
+    }
+
+    #[test]
+    fn cloud_ref_round_trips_and_rejects_a_plain_collection_id() {
+        let reference = CloudPlaylistRef {
+            listid: 8,
+            gcid: "collection_3_42_8_0".to_string(),
+            create_gid: "collection_3_9_3_0".to_string(),
+            create_listid: 3,
+            create_userid: 9,
+            musiclib_id: 0,
+        };
+        let encoded = reference.encode();
+        assert_eq!(CloudPlaylistRef::decode(&encoded), Some(reference));
+        assert!(CloudPlaylistRef::decode("collection_3_42_8_0").is_none());
+        assert!(CloudPlaylistRef::decode("cloud:0|||").is_none());
+    }
+
+    #[test]
+    fn cloud_songs_decode_and_become_playable_tracks() {
+        let env: Envelope<CloudSongsData> = serde_json::from_str(include_str!(
+            "../../../fixtures/kugou/cloud-playlist-songs.json",
+        ))
+        .expect("cloud fixture");
+        let data = env.data.expect("data");
+        assert_eq!(data.count.get(), 2);
+        let songs = data.info.expect("songs");
+        assert_eq!(songs.len(), 2);
+
+        let first = songs[0].to_remote();
+        assert_eq!(first.title, "若我不曾见过太阳 (低频听障公益版)");
+        assert_eq!(first.artist, "知更鸟");
+        assert_eq!(first.album, "崩坏星穹铁道-空气蛹 INSIDE（低频听障公益版）");
+        assert_eq!(first.duration_ms, 145162);
+        assert_eq!(
+            first.qualities,
+            vec![AudioQuality::Standard, AudioQuality::High]
+        );
+        let id = TrackId::decode(&first.id).expect("track id");
+        assert_eq!(id.album_audio_id, "701363683");
+        assert_eq!(id.h128, "8C3D1654FA1E801C40DE7CB9A18417C3");
+        assert_eq!(id.h320, "01A70F9BB1CE158CED2C8F255BE441C1");
+
+        let second = songs[1].to_remote();
+        assert_eq!(second.title, "群青");
+        assert_eq!(second.artist, "YOASOBI");
+        assert_eq!(second.album, "群青");
+        assert_eq!(second.duration_ms, 248476);
+        assert_eq!(
+            second.qualities,
+            vec![AudioQuality::Standard, AudioQuality::High]
+        );
+    }
+
+    #[test]
+    fn an_empty_cloud_page_decodes_without_tracks() {
+        let value = serde_json::json!({
+            "status": 1,
+            "data": {"count": 0, "page": 1, "pagesize": 300, "listid": 19, "info": null}
+        });
+        let env: Envelope<CloudSongsData> = serde_json::from_value(value).expect("envelope");
+        let data = env.data.expect("data");
+        assert_eq!(data.count.get(), 0);
+        assert!(data.info.unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn public_playlist_song_reads_live_artist_and_album_names() {
+        let value = serde_json::json!({
+            "hash": "CD4412AC1E3142225540AD60B964B28D",
+            "name": "Andreas Waldetoft - HOI4 main the meallies.mp3",
+            "album_id": "14579208",
+            "mixsongid": 90398993,
+            "timelen": 352705,
+            "singerinfo": [{"id": 182467, "name": "Andreas Waldetoft"}],
+            "albuminfo": {"id": 14579208, "name": "Hearts of Iron IV Soundtrack"},
+            "relate_goods": [{"bitrate": 128, "hash": "CD4412AC1E3142225540AD60B964B28D", "level": 2}]
+        });
+        let song: PlaylistSong = serde_json::from_value(value).expect("playlist song");
+        let track = song.to_remote();
+        assert_eq!(track.artist, "Andreas Waldetoft");
+        assert_eq!(track.album, "Hearts of Iron IV Soundtrack");
+        assert_eq!(track.title, "HOI4 main the meallies");
+        assert_eq!(track.duration_ms, 352705);
     }
 }

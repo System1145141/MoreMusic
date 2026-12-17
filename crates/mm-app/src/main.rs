@@ -106,6 +106,9 @@ fn run() -> anyhow::Result<ExitCode> {
     if cli.user_playlists {
         return user_playlists_only(&paths, &config);
     }
+    if let Some(selector) = cli.playlist_songs.clone() {
+        return playlist_songs_only(&paths, &config, &selector);
+    }
     if cli.login_status {
         return login_status(&paths, &config);
     }
@@ -159,6 +162,71 @@ fn user_playlists_only(paths: &AppPaths, config: &Config) -> anyhow::Result<Exit
         }
         Err(err) => {
             eprintln!("获取账号歌单失败：{err}");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// Print the songs of one account playlist and exit.
+///
+/// `selector` is either the 1-based position printed by `--user-playlists` or a
+/// provider playlist id. This is the headless counterpart of opening a row in
+/// the online screen's 我的歌单 tab.
+fn playlist_songs_only(
+    paths: &AppPaths,
+    config: &Config,
+    selector: &str,
+) -> anyhow::Result<ExitCode> {
+    use mm_core::MusicProvider as _;
+
+    let Some(auth) = mm_core::AccountFile::load(paths)? else {
+        println!("未登录");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let provider = mm_provider::kugou(&config.provider);
+    provider.set_auth(Some(auth));
+    let selector = selector.trim();
+    let id = match selector.parse::<usize>() {
+        Ok(index) => match provider.user_playlists() {
+            Ok(lists) if (1..=lists.len()).contains(&index) => lists[index - 1].id.clone(),
+            Ok(lists) => {
+                eprintln!(
+                    "歌单序号 {index} 超出范围（共 {} 个）· 先运行 --user-playlists",
+                    lists.len()
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            Err(err) => {
+                eprintln!("获取账号歌单失败：{err}");
+                return Ok(ExitCode::FAILURE);
+            }
+        },
+        Err(_) => selector.to_string(),
+    };
+    match provider.playlist(&id) {
+        Ok(detail) => {
+            let creator = if detail.creator.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", detail.creator)
+            };
+            println!("{}{} · {} 首", detail.name, creator, detail.tracks.len());
+            for (index, track) in detail.tracks.iter().enumerate() {
+                let mut meta = String::new();
+                if !track.artist.is_empty() {
+                    meta.push_str(" · ");
+                    meta.push_str(&track.artist);
+                }
+                if track.duration_ms > 0 {
+                    let secs = track.duration_ms / 1000;
+                    meta.push_str(&format!(" · {:02}:{:02}", secs / 60, secs % 60));
+                }
+                println!("{:>2}. {}{meta}", index + 1, track.title);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            eprintln!("歌单歌曲加载失败：{err}");
             Ok(ExitCode::FAILURE)
         }
     }

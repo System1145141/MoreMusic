@@ -2,23 +2,43 @@
   "status": 1,
   "error_code": 0,
   "data": {
-    "total": 2,
+    "total": 3,
     "userid": 42,
     "info": [
       {
-        "global_collection_id": "collection_5001",
-        "list_create_userid": "42",
-        "list_create_username": "乐迷",
+        "global_collection_id": "collection_3_42_1_0",
+        "listid": 1,
         "name": "我的收藏",
+        "list_create_username": "乐迷",
+        "list_create_userid": 42,
+        "list_create_gid": "collection_3_42_1_0",
+        "list_create_listid": 1,
         "pic": "https://imge.kugou.com/stdmusic/20260101/cover.jpg",
         "intro": "私藏",
         "count": 12,
-        "specialid": "5001"
+        "specialid": "5001",
+        "source": 1,
+        "type": 0,
+        "is_def": 1
       },
       {
-        "specialid": "5002",
+        "global_collection_id": "collection_3_42_2_0",
+        "listid": 2,
         "name": "通勤歌单",
-        "count": 5
+        "list_create_username": "",
+        "list_create_userid": 12949331,
+        "list_create_gid": "",
+        "list_create_listid": 130950396,
+        "musiclib_id": 130950396,
+        "count": "5",
+        "source": 2,
+        "type": 1
+      },
+      {
+        "specialid": "5003",
+        "listid": 0,
+        "name": "空歌单",
+        "count": 0
       }
     ]
   }

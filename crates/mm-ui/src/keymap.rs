@@ -2667,6 +2667,28 @@ mod tests {
     }
 
     #[test]
+    fn online_enter_on_a_cloud_playlist_passes_the_encoded_ref() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Online);
+        state.online.tab = OnlineTab::Playlists;
+        state.online.detail = None;
+        let id = "cloud:1|collection_3_42_1_0|collection_3_42_1_0|1|42|0".to_string();
+        state.online.playlists = vec![mm_core::PlaylistDetail {
+            id: id.clone(),
+            name: "我的收藏".to_string(),
+            ..Default::default()
+        }];
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        match actions.as_slice() {
+            [Action::Provider(ProviderAction::LoadPlaylist(requested))] => {
+                assert_eq!(requested, &id);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
     fn eq_digits_four_to_nine_still_switch_screens() {
         let keymap = Keymap::default();
         let mut state = state();

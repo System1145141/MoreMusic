@@ -15,7 +15,7 @@ presets, the share-code format and the plugin's quirks.
 | Master chain | DC high-pass -> 31-band EQ -> dynamic EQ -> effects bus -> loudness maximizer (with make-up) -> master limiter -> 4x true-peak limiter -> ceiling -> pan -> TPDF dither. The effects bus itself is 7 serial biquads -> dynamic enhancer -> crossfeed -> stereo widener -> loudness compensation -> de-esser -> output gain |
 | Library | Recursive scan with tag reading and cover extraction, incremental rescan, folder watch, FTS5 search, albums/artists/playlists, favourites, ratings, history (1000 plays), backup/restore |
 | Lyrics | LRC and KRC (word-level karaoke), sidecar or embedded, translation, offset, Simplified/Traditional conversion; **online loading** — a track with no timed lyrics is looked up on Kugou by rendition hash (online tracks) or artist + title + duration (local tracks), KRC preferred over LRC, and written next to the file when `lyrics.saveOnline` is on (existing files are never overwritten). `r` on the lyrics screen re-fetches |
-| Online | Kugou search, albums, playlists, ranks, stream URL resolution with quality selection; **account playlists (云歌单)** - the online screen's 歌单 tab becomes 我的歌单 once signed in (`/v7/get_all_list`; request shape from the reference client, response shape not yet verified against a live account) |
+| Online | Kugou search, albums, playlists, ranks, stream URL resolution with quality selection; **account playlists (云歌单)** - the online screen's 歌单 tab lists the signed-in account's lists and Enter loads the selected one's playable songs (`/v7/get_all_list` for the rows, `POST /v4/get_list_all_file_v3` for the tracks, public-original fallback for collected copies) |
 | Account | Kugou **concept version** (概念版) login: QR code or phone + SMS, DPAPI-protected credentials, profile/VIP display, token refresh when the token expires (whether the server accepts a refreshed token is not verified - needs a real account) |
 | TUI | EchoMusic-style left sidebar (sections, local playlists, tool row) + main content + a 3-row player bar (square thumbnail, transport, progress, volume); 9 destinations on number keys; a merged now-playing page with square cover, lyrics and spectrum; keyboard **and mouse**, cover art (sixel/kitty/iTerm2/halfblocks), EQ curve, themes, configurable keys |
 
@@ -66,6 +66,7 @@ Requires Rust 1.90+. Windows 10/11 is the primary target; Linux/macOS build from
 | `--login-status` / `--whoami` | print the stored account profile, then exit |
 | `--logout` | forget the stored account, then exit |
 | `--user-playlists` | print the signed-in account's playlists (云歌单), then exit |
+| `--playlist-songs N\|ID` | print the songs of account playlist `N` (1-based, as printed by `--user-playlists`) or a playlist id, then exit |
 | `--no-mouse` | do not capture the mouse (terminal text selection keeps working) |
 | `--list-devices` | list output devices (`*` marks the default) |
 | `--selftest` | print version, config dir, preset/band/effect counts |
@@ -85,10 +86,13 @@ with `U` (or the sidebar), then choose:
 - **手机号登录** - type the phone number, request an SMS code (60 s countdown), then the code.
 - **退出登录** - press `l` on any of the three account tabs; a confirmation dialog asks first
   (取消 / 退出登录), so one stray keypress cannot sign you out.
-- **我的歌单** - after login the online screen's 歌单 tab lists the account's playlists (Enter opens
-  one, `r` re-fetches), and `--user-playlists` prints them headlessly. The request is the concept
-  build's `POST /v7/get_all_list` (`x-router: cloudlist.service.kugou.com`); the response keys are
-  decoded tolerantly because this repository has no live capture of that endpoint yet.
+- **我的歌单** - after login the online screen's 歌单 tab lists the account's playlists; Enter loads
+  the selected playlist's songs onto the detail pane and `r` re-fetches the list. `--user-playlists`
+  and `--playlist-songs N` print the list and one playlist's songs headlessly. Rows come from the
+  concept build's `POST /v7/get_all_list` (`x-router: cloudlist.service.kugou.com`); songs come from
+  `POST /v4/get_list_all_file_v3` with the account-scoped `listid`, 300 at a time. A collected
+  playlist whose account copy is an empty shell falls back to the original public playlist named by
+  `list_create_gid`, and the detail merges the two so a copy-only song is not lost.
 
 Credentials (token, userid, t1, vip fields) are encrypted with Windows DPAPI under the current user
 in `%APPDATA%\MoreMusic\account.json`; the previous file is kept as `account.json.bak`, and a

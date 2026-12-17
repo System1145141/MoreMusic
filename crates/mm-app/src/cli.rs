@@ -43,6 +43,8 @@ pub struct Cli {
     pub logout: bool,
     /// Print the signed-in account's playlists (云歌单), then exit.
     pub user_playlists: bool,
+    /// Print the songs of one account playlist (1-based index or id), then exit.
+    pub playlist_songs: Option<String>,
     /// Seconds to keep the headless online probe running (default 8).
     pub seconds: Option<u32>,
     /// Log level (error|warn|info|debug|trace).
@@ -123,6 +125,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
             "--login-status" | "--whoami" => cli.login_status = true,
             "--logout" => cli.logout = true,
             "--user-playlists" => cli.user_playlists = true,
+            "--playlist-songs" => {
+                cli.playlist_songs = Some(value(&mut it, "--playlist-songs")?);
+            }
             "--play-online" => {
                 cli.play_online = Some(value(&mut it, "--play-online")?);
             }
@@ -199,6 +204,7 @@ OPTIONS:
         --whoami            same as --login-status (alias)
         --logout            forget the stored account, then exit
         --user-playlists    print the account's playlists (云歌单), then exit
+        --playlist-songs N  print the songs of account playlist N (1-based) or ID, then exit
         --no-mouse          do not capture the mouse (text selection still works)
         --log-level LEVEL   error|warn|info|debug|trace (default: warn)
 
@@ -297,6 +303,17 @@ mod tests {
         );
         // The help table documents it.
         assert!(HELP.contains("--fetch-lyric"));
+    }
+
+    #[test]
+    fn playlist_songs_takes_a_selector() {
+        let c = p(&["--playlist-songs", "18"]).unwrap();
+        assert_eq!(c.playlist_songs.as_deref(), Some("18"));
+        assert_eq!(
+            p(&["--playlist-songs"]).unwrap_err(),
+            CliError::MissingValue("--playlist-songs".into())
+        );
+        assert!(HELP.contains("--playlist-songs"));
     }
 
     #[test]

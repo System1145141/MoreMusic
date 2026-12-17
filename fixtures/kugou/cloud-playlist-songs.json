@@ -1,0 +1,50 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "data": {
+    "count": 2,
+    "page": 1,
+    "pagesize": 300,
+    "listid": 2,
+    "info": [
+      {
+        "name": "知更鸟、HOYO-MiX - 若我不曾见过太阳 (低频听障公益版).mp3",
+        "hash": "8C3D1654FA1E801C40DE7CB9A18417C3",
+        "album_id": "130950396",
+        "mixsongid": 701363683,
+        "audio_id": 361340302,
+        "timelen": 145162,
+        "cover": "http://imge.kugou.com/stdmusic/{size}/20260603/20260603130912828054.jpg",
+        "albuminfo": {
+          "id": 130950396,
+          "name": "崩坏星穹铁道-空气蛹 INSIDE（低频听障公益版）",
+          "publish": 1
+        },
+        "singerinfo": [
+          {"id": 12949331, "name": "知更鸟", "publish": 1, "type": 0}
+        ],
+        "trans_param": {
+          "ogg_128_hash": "769138F4BA0AD014A3680E28E9545CCC",
+          "ogg_320_hash": "01A70F9BB1CE158CED2C8F255BE441C1",
+          "union_cover": "http://imge.kugou.com/stdmusic/{size}/20260603/20260603130912828054.jpg"
+        }
+      },
+      {
+        "name": "YOASOBI - 群青.mp3",
+        "hash": "03167B2744BD3D0333AF5C2DC10AC005",
+        "album_id": "38936024",
+        "mixsongid": 271252515,
+        "audio_id": 80245709,
+        "timelen": 248476,
+        "cover": "http://imge.kugou.com/stdmusic/{size}/20200820/20200820111903485412.jpg",
+        "albuminfo": {"id": 38936024, "name": "群青", "publish": 1},
+        "singerinfo": [
+          {"id": 1033960, "name": "YOASOBI", "publish": 1, "type": 2}
+        ],
+        "trans_param": {
+          "ogg_320_hash": "62FC5991B6D34C89F916393E352D97AB"
+        }
+      }
+    ]
+  }
+}

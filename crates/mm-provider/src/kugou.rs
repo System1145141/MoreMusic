@@ -19,9 +19,10 @@ use crate::client::{
 use crate::lyric_codec;
 use crate::lyric_match::pick_candidate as pick_lyric_candidate;
 use crate::models::{
-    AlbumItem, AlbumSong, AlbumSongsData, Envelope, LyricCandidate, LyricDownload, LyricSearch,
-    PlaylistItem, PlaylistSong, PlaylistSongsData, QualityCandidate, RankAudioData, RankListData,
-    SearchData, TrackId, UrlItem, UserPlaylistsData, quality_rank,
+    AlbumItem, AlbumSong, AlbumSongsData, CloudPlaylistRef, CloudSong, CloudSongsData, Envelope,
+    LyricCandidate, LyricDownload, LyricSearch, PlaylistItem, PlaylistSong, PlaylistSongsData,
+    QualityCandidate, RankAudioData, RankListData, SearchData, TrackId, UrlItem, UserPlaylistsData,
+    quality_rank,
 };
 use crate::signing;
 
@@ -42,6 +43,10 @@ const USER_PLAYLIST_PAGE_SIZE: u32 = 30;
 /// Hard cap on that walk (10 x 30 = 300 playlists): a server that keeps
 /// claiming another page must not hang the provider worker.
 const USER_PLAYLIST_MAX_PAGES: u32 = 10;
+/// Page size of the playlist track walks; the cloud endpoint caps at 300.
+const PLAYLIST_TRACK_PAGE_SIZE: u32 = 300;
+/// Hard cap on a track walk (20 x 300 = 6000 songs).
+const PLAYLIST_TRACK_MAX_PAGES: u32 = 20;
 /// KG-TID required by the OpenAPI album endpoints.
 const KG_TID_ALBUM: &str = "255";
 /// KG-TID required by the OpenAPI chart endpoint.
@@ -541,35 +546,169 @@ impl KugouProvider {
             .collect())
     }
 
+    /// Public playlist tracks (any playlist `/v3/get_list_info` can describe).
+    ///
+    /// `pubsongs` answers a 404 when the `x-router` header is present and serves
+    /// the request without one, so no router is passed here; every page is
+    /// walked because a 900-song list would otherwise stop at the first page.
     fn playlist_tracks(&self, collection_id: &str) -> Result<Vec<RemoteTrack>, ProviderError> {
-        let pagesize = self.page_size.to_string();
-        let extra = [
-            ("area_code", "1"),
-            ("begin_idx", "0"),
-            ("plat", "1"),
-            ("type", "1"),
-            ("mode", "1"),
-            ("personal_switch", "1"),
-            ("extend_fields", "abtags,hot_cmt,popularization"),
-            ("pagesize", pagesize.as_str()),
-            ("global_collection_id", collection_id),
-        ];
-        let value = self.get_signed(
+        let mut tracks = Vec::new();
+        let mut fetched = 0usize;
+        for page in 0..PLAYLIST_TRACK_MAX_PAGES {
+            let begin_idx = (page * PLAYLIST_TRACK_PAGE_SIZE).to_string();
+            let pagesize = PLAYLIST_TRACK_PAGE_SIZE.to_string();
+            let extra = [
+                ("area_code", "1"),
+                ("begin_idx", begin_idx.as_str()),
+                ("plat", "1"),
+                ("type", "1"),
+                ("mode", "1"),
+                ("personal_switch", "1"),
+                ("extend_fields", "abtags,hot_cmt,popularization"),
+                ("pagesize", pagesize.as_str()),
+                ("global_collection_id", collection_id),
+            ];
+            let value = self.get_signed(
+                HOST_GATEWAY,
+                "/pubsongs/v2/get_other_list_file_nofilt",
+                None,
+                &extra,
+                &[],
+            )?;
+            let env: Envelope<PlaylistSongsData> =
+                serde_json::from_value(value).map_err(decode_error)?;
+            let data = env.data.unwrap_or_default();
+            let count = data.count.get();
+            let len = data.songs.len();
+            fetched += len;
+            tracks.extend(
+                data.songs
+                    .iter()
+                    .map(PlaylistSong::to_remote)
+                    .filter(|track| !track.qualities.is_empty()),
+            );
+            if len == 0
+                || len < PLAYLIST_TRACK_PAGE_SIZE as usize
+                || (count > 0 && fetched >= count as usize)
+            {
+                break;
+            }
+        }
+        Ok(tracks)
+    }
+
+    /// Account cloud playlist tracks.
+    ///
+    /// The public list file endpoint answers with an empty list for these ids;
+    /// the App fetches them from the cloud list service by the account-scoped
+    /// `listid` instead.
+    fn cloud_playlist_tracks(
+        &self,
+        reference: &CloudPlaylistRef,
+    ) -> Result<Vec<RemoteTrack>, ProviderError> {
+        let Some(auth) = self.client.auth() else {
+            return Err(ProviderError::Auth("尚未登录酷狗账号".to_string()));
+        };
+        let mut tracks = Vec::new();
+        let mut fetched = 0usize;
+        for page in 1..=PLAYLIST_TRACK_MAX_PAGES {
+            let body = json!({
+                "listid": reference.listid,
+                "userid": auth.userid,
+                "type": 0,
+                "page": page,
+                "pagesize": PLAYLIST_TRACK_PAGE_SIZE,
+                "area_code": 1,
+                "allplatform": 1,
+                "show_cover": 1,
+                "token": auth.token,
+            });
+            let value = self.post_signed(
+                HOST_GATEWAY,
+                "/v4/get_list_all_file_v3",
+                Some(ROUTER_CLOUDLIST),
+                &[],
+                &[],
+                &body,
+            )?;
+            let env: Envelope<CloudSongsData> =
+                serde_json::from_value(value).map_err(decode_error)?;
+            let data = env.data.unwrap_or_default();
+            let count = data.count.get();
+            let songs = data.info.unwrap_or_default();
+            let len = songs.len();
+            fetched += len;
+            tracks.extend(
+                songs
+                    .iter()
+                    .map(CloudSong::to_remote)
+                    .filter(|track| !track.qualities.is_empty()),
+            );
+            if len == 0
+                || len < PLAYLIST_TRACK_PAGE_SIZE as usize
+                || (count > 0 && fetched >= count as usize)
+            {
+                break;
+            }
+        }
+        Ok(tracks)
+    }
+
+    /// Metadata of one public playlist.
+    fn playlist_info(&self, collection_id: &str) -> Result<PlaylistDetail, ProviderError> {
+        let body = json!({
+            "data": [{ "global_collection_id": collection_id }],
+            "userid": 0,
+            "token": "",
+        });
+        let value = self.post_signed(
             HOST_GATEWAY,
-            "/pubsongs/v2/get_other_list_file_nofilt",
+            "/v3/get_list_info",
             Some(ROUTER_PUBSONGS),
-            &extra,
             &[],
+            &[],
+            &body,
         )?;
-        let env: Envelope<PlaylistSongsData> =
+        let env: Envelope<Vec<PlaylistItem>> =
             serde_json::from_value(value).map_err(decode_error)?;
-        Ok(env
-            .data
+        env.data
             .unwrap_or_default()
-            .songs
-            .iter()
-            .map(PlaylistSong::to_remote)
-            .collect())
+            .into_iter()
+            .next()
+            .map(|item| item.to_detail(Vec::new()))
+            .ok_or(ProviderError::NotFound)
+    }
+
+    /// Detail plus songs of one account cloud playlist.
+    ///
+    /// A collected row can point at the original public playlist, which carries
+    /// songs the account's copy may not (the copy is sometimes an empty shell);
+    /// when that original is absent or unreadable the account copy is used.
+    fn cloud_playlist(
+        &self,
+        reference: &CloudPlaylistRef,
+    ) -> Result<PlaylistDetail, ProviderError> {
+        let mut detail = self.playlist_info(&reference.gcid)?;
+        // The account copy and the original public list can disagree: a copy is
+        // sometimes an empty shell, and an original can list tracks the copy no
+        // longer carries. Keep the original's order and append copy-only songs.
+        let cloud = self.cloud_playlist_tracks(reference);
+        let original = if reference.has_original() {
+            Some(self.playlist_tracks(&reference.create_gid))
+        } else {
+            None
+        };
+        let tracks = match (original, cloud) {
+            (Some(Ok(original)), Ok(cloud)) => merge_tracks(original, cloud),
+            (Some(Ok(original)), Err(_)) => original,
+            (Some(Err(_)), Ok(cloud)) => cloud,
+            (None, Ok(cloud)) => cloud,
+            (Some(Err(_)), Err(err)) | (None, Err(err)) => return Err(err),
+        };
+        detail.id = reference.encode();
+        detail.count = tracks.len() as u64;
+        detail.tracks = tracks;
+        Ok(detail)
     }
 }
 impl MusicProvider for KugouProvider {
@@ -709,29 +848,14 @@ impl MusicProvider for KugouProvider {
     }
 
     fn playlist(&self, id: &str) -> Result<PlaylistDetail, ProviderError> {
-        let body = json!({
-            "data": [{ "global_collection_id": id }],
-            "userid": 0,
-            "token": "",
-        });
-        let value = self.post_signed(
-            HOST_GATEWAY,
-            "/v3/get_list_info",
-            Some(ROUTER_PUBSONGS),
-            &[],
-            &[],
-            &body,
-        )?;
-        let env: Envelope<Vec<PlaylistItem>> =
-            serde_json::from_value(value).map_err(decode_error)?;
-        let item = env
-            .data
-            .unwrap_or_default()
-            .into_iter()
-            .next()
-            .ok_or(ProviderError::NotFound)?;
-        let tracks = self.playlist_tracks(id).unwrap_or_default();
-        Ok(item.to_detail(tracks))
+        if let Some(reference) = CloudPlaylistRef::decode(id) {
+            return self.cloud_playlist(&reference);
+        }
+        let mut detail = self.playlist_info(id)?;
+        let tracks = self.playlist_tracks(id)?;
+        detail.count = tracks.len() as u64;
+        detail.tracks = tracks;
+        Ok(detail)
     }
 
     fn user_playlists(&self) -> Result<Vec<PlaylistDetail>, ProviderError> {
@@ -1179,6 +1303,37 @@ fn actual_quality(format: &str, bitrate_kbps: u32, requested: AudioQuality) -> A
     }
 }
 
+/// Keep the primary order and append tracks only the extra source has.
+///
+/// The original public playlist is the authority for order; a cloud copy can
+/// still hold a song the public list dropped, so those are appended instead of
+/// discarded, keyed by the mix-song id both sources share.
+fn merge_tracks(mut primary: Vec<RemoteTrack>, extra: Vec<RemoteTrack>) -> Vec<RemoteTrack> {
+    let mut seen: std::collections::HashSet<String> = primary.iter().map(track_identity).collect();
+    for track in extra {
+        if seen.insert(track_identity(&track)) {
+            primary.push(track);
+        }
+    }
+    primary
+}
+
+/// Identity shared by the public and cloud spellings of one song.
+///
+/// Both sources encode the same mix-song id in the first field of the track id,
+/// but their rendition hash sets differ, so the full id is not stable across
+/// sources.
+fn track_identity(track: &RemoteTrack) -> String {
+    let mix = track.id.split('|').next().unwrap_or("").trim();
+    if !mix.is_empty() && mix != "0" {
+        return format!("mix:{mix}");
+    }
+    format!(
+        "meta:{}|{}|{}",
+        track.title, track.artist, track.duration_ms
+    )
+}
+
 /// Split a chart id of the form rankid|rank_cid.
 fn split_rank_id(id: &str) -> (String, String) {
     match id.split_once('|') {
@@ -1321,6 +1476,26 @@ mod tests {
         assert!(!account.logged_in);
         assert!(account.nickname.is_none());
         assert!(!account.vip);
+    }
+
+    #[test]
+    fn merge_tracks_keeps_the_original_order_and_appends_only_new_songs() {
+        fn track(mix: &str, title: &str) -> RemoteTrack {
+            RemoteTrack {
+                id: format!("{mix}|aaaa|bbbb|cccc|dddd|123"),
+                title: title.to_string(),
+                ..RemoteTrack::default()
+            }
+        }
+        let primary = vec![track("101", "第一"), track("102", "第二")];
+        let extra = vec![track("102", "第二（云端）"), track("103", "第三")];
+        let merged = merge_tracks(primary, extra);
+        assert_eq!(
+            merged.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+            vec!["第一", "第二", "第三"],
+            "the original order wins and only new mix ids are appended"
+        );
+        assert_eq!(merged[1].id.split('|').next(), Some("102"));
     }
 
     #[test]

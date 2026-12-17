@@ -81,6 +81,11 @@ floating-point dependence on wall-clock time except explicit smoothing.
 signing lives in `mm_provider::kugou::signing` with unit tests against captured
 fixtures in `fixtures/kugou/`.
 
+An account playlist row carries an opaque id (`cloud:<listid>|...|...`) because
+the cloud track endpoint needs the account-scoped `listid` while metadata needs
+the collection id; `PlaylistDetail.id` remains the only handle the UI passes back
+to `playlist(id)`.
+
 `mm_provider::auth::LoginClient` owns the concept-version login surface:
 `qr_ticket()` / `qr_status(key)` (Waiting / Scanned / Confirmed / Expired),
 `send_code(mobile)` / `login_code(mobile, code, userid)` and `refresh(auth)` /
