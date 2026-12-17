@@ -9,6 +9,26 @@ permissions:
   contents: write
 
 jobs:
+  notes:
+    name: release notes
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      # Fails when the tag is not v<workspace version> or CHANGELOG.md has no
+      # non-empty section for that version; on success writes the section body.
+      - name: Extract release notes from CHANGELOG.md
+        run: python3 scripts/changelog.py notes "$GITHUB_REF_NAME" > release-notes.md
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -78,20 +98,30 @@ jobs:
 
   release:
     name: publish release
-    needs: build
+    needs: [notes, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - name: Download artifacts
+      - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: moremusic-*
           path: dist
           merge-multiple: true
 
-      - name: Upload release assets
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: notes
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: MoreMusic ${{ github.ref_name }}
+          body_path: notes/release-notes.md
           files: dist/*
-          generate_release_notes: true
+          fail_on_unmatched_files: true
+          generate_release_notes: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

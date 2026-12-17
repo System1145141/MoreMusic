@@ -18,7 +18,7 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.90"
 authors = ["MoreMusic contributors"]
-repository = "https://example.invalid/moremusic"
+repository = "https://github.com/System1145141/MoreMusic"
 
 [workspace.dependencies]
 mm-core = { path = "crates/mm-core" }

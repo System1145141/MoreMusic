@@ -15,6 +15,16 @@ permissions:
   contents: read
 
 jobs:
+  changelog:
+    name: changelog
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check CHANGELOG entry for the workspace version
+        run: python3 scripts/changelog.py check
+
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -34,14 +34,13 @@ presets, the share-code format and the plugin's quirks.
 
 ## Install
 
-<!-- Once this repository has a GitHub remote, replace OWNER/REPO and uncomment:
+[![CI](https://github.com/System1145141/MoreMusic/actions/workflows/ci.yml/badge.svg)](https://github.com/System1145141/MoreMusic/actions/workflows/ci.yml)
+[![Release](https://github.com/System1145141/MoreMusic/actions/workflows/release.yml/badge.svg)](https://github.com/System1145141/MoreMusic/actions/workflows/release.yml)
 
-![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)
-
--->
-
-CI runs `fmt` / `clippy` / `test` on Windows and Linux (see `.github/workflows/ci.yml`);
-pushing a `v*` tag publishes prebuilt binaries (see `.github/workflows/release.yml`).
+CI runs `fmt` / `clippy` / `test` on Windows and Linux and checks the changelog entry for the
+workspace version (see `.github/workflows/ci.yml`); pushing a `v*` tag builds Windows and Linux
+binaries and publishes a GitHub Release from the matching `CHANGELOG.md` section (see
+`.github/workflows/release.yml`).
 
 ```powershell
 cargo build --release -p mm-app
@@ -166,6 +165,24 @@ crates/mm-secret    DPAPI secret storage (the only crate allowed to call Win32)
 crates/mm-ui        ratatui screens, widgets, themes, keymap
 crates/mm-app       binary: CLI, event loop, wiring
 ```
+
+## Changelog and releases
+
+All notable changes are recorded in [CHANGELOG.md](CHANGELOG.md), following
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+1. Record user-visible changes under `## [Unreleased]` as you work, using the Keep a Changelog
+   groups (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`).
+2. To cut a release, rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`, add a fresh
+   `## [Unreleased]` section above it, update the comparison links at the bottom of the file and
+   bump `[workspace.package].version` in `Cargo.toml` (every crate inherits it).
+3. Merge, then tag and push the release commit (`git tag -a vX.Y.Z -m "MoreMusic vX.Y.Z"` and
+   `git push origin vX.Y.Z`).
+
+The `changelog` CI job fails when the workspace version has no non-empty changelog section or
+the `[Unreleased]` section is missing. The release workflow fails when the pushed tag is not
+`v<workspace version>`, and otherwise publishes the changelog section as the release notes.
 
 ## Licence
 
