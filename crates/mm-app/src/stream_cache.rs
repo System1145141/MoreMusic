@@ -58,7 +58,15 @@ pub enum FetchEvent {
         progress: Arc<StreamProgress>,
     },
     /// Download finished and the file was moved to its final name.
-    Done { key: String, path: PathBuf },
+    ///
+    /// `part` is the growing `.part` name that was announced by [`FetchEvent::Ready`],
+    /// when there was one: the player queue still holds that name and has to be
+    /// pointed at `path` before a loop/preload can reopen the track.
+    Done {
+        key: String,
+        path: PathBuf,
+        part: Option<PathBuf>,
+    },
     /// Download failed; the message is user facing.
     Failed { key: String, message: String },
 }
@@ -411,6 +419,7 @@ pub fn spawn_fetch(
             let event_key = key;
             let progress_tx = tx.clone();
             let mut last = 0u64;
+            let mut ready_part: Option<PathBuf> = None;
             let stream = (streaming && streamable(&info)).then(StreamProgress::new);
             let result = match stream.clone() {
                 Some(progress) => {
@@ -424,6 +433,7 @@ pub fn spawn_fetch(
                             report_progress(&progress_tx, &event_key, &mut last, received, total);
                         },
                         &mut |part| {
+                            ready_part = Some(part.to_path_buf());
                             let _ = ready_tx.try_send(FetchEvent::Ready {
                                 key: ready_key.clone(),
                                 path: part.to_path_buf(),
@@ -441,6 +451,7 @@ pub fn spawn_fetch(
                     let _ = tx.send(FetchEvent::Done {
                         key: event_key,
                         path,
+                        part: ready_part,
                     });
                 }
                 Err(message) => {

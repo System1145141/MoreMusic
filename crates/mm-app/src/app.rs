@@ -1052,7 +1052,7 @@ impl App {
                 path,
                 progress,
             } => self.on_stream_ready(key, path, progress),
-            FetchEvent::Done { key, path } => self.on_fetch_done(key, path),
+            FetchEvent::Done { key, path, part } => self.on_fetch_done(key, path, part),
             FetchEvent::Failed { key, message } => self.on_fetch_failed(key, message),
         }
     }
@@ -1088,7 +1088,14 @@ impl App {
     ///
     /// When the track already plays from its `.part` file it must **not** be
     /// loaded again (that would restart it); only the path is promoted.
-    fn on_fetch_done(&mut self, key: String, path: PathBuf) {
+    ///
+    /// The promotion has to reach the player queue as well: a loop (repeat one/
+    /// all) or gapless preload reopens the same entry, and after the download's
+    /// rename its old `.part` path no longer exists.
+    fn on_fetch_done(&mut self, key: String, path: PathBuf, part: Option<PathBuf>) {
+        if let Some(part) = part {
+            self.player.update_track_path(part, path.clone());
+        }
         if !done_needs_reload(self.stream_key.as_deref(), &key) {
             self.stream_key = None;
             self.stream_progress = None;

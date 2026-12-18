@@ -177,6 +177,9 @@ enum Control {
         /// Download progress of the file behind `track`.
         progress: Arc<StreamProgress>,
     },
+    /// Promote a streaming queue entry from its growing `.part` path to the
+    /// cache file's final name once the download has been renamed.
+    UpdateTrackPath { from: PathBuf, to: PathBuf },
 }
 
 /// Handle to the player thread. Cheap to clone and safe to send to the UI thread.
@@ -217,6 +220,12 @@ impl PlayerHandle {
         self.tx
             .send(Control::LoadStream { track, progress })
             .is_ok()
+    }
+
+    /// Point a streaming queue entry at the cache file's final name after the
+    /// download's `.part` file was renamed, without restarting playback.
+    pub fn update_track_path(&self, from: PathBuf, to: PathBuf) -> bool {
+        self.tx.send(Control::UpdateTrackPath { from, to }).is_ok()
     }
 
     /// Replace the queue and start at `start`.
@@ -1132,7 +1141,7 @@ impl Player {
         let Some(track) = self.queue.tracks().get(index).cloned() else {
             return Ok(());
         };
-        match Source::new(&track, self.device_rate, self.speed) {
+        match self.open_source(&track) {
             Ok(source) => {
                 self.next = Some(source);
                 self.next_index = Some(index);
@@ -1276,7 +1285,7 @@ impl Player {
 
     /// Load `track` into the decoder, flush the ring and start playing.
     fn start_track(&mut self, track: &Track) -> MResult<()> {
-        let source = Source::new(track, self.device_rate, self.speed);
+        let source = self.open_source(track);
         self.start_source(track, source)
     }
 
@@ -1333,7 +1342,7 @@ impl Player {
         let Some(track) = self.queue.current().cloned() else {
             return Ok(());
         };
-        let mut source = Source::new(&track, self.device_rate, self.speed)?;
+        let mut source = self.open_source(&track)?;
         if position_ms > 1.0 {
             source.seek(position_ms as u64)?;
         }
@@ -1623,6 +1632,10 @@ impl Player {
         let result = match control {
             Control::Command(command) => self.dispatch(command),
             Control::LoadStream { track, progress } => self.load_stream(track, progress),
+            Control::UpdateTrackPath { from, to } => {
+                self.update_track_path(from, to);
+                Ok(())
+            }
         };
         if let Err(err) = result {
             self.fail(&err);
@@ -1639,6 +1652,65 @@ impl Player {
         self.emit(PlayerEvent::Queue(self.queue.tracks().to_vec()));
         let source = Source::new_stream(&track, self.device_rate, self.speed, progress);
         self.start_source(&track, source)
+    }
+
+    /// Promote a streaming queue entry from its `.part` path to the final cache
+    /// name once the download has been renamed.
+    ///
+    /// Streaming tracks are queued under the growing `.part` path. When the
+    /// download finishes, that file is renamed, so a loop (repeat one/all) or
+    /// gapless/crossfade preload that reopens the same entry would otherwise
+    /// fail with NotFound. Playback keeps using the already-open decoder; only
+    /// the queued names and the source's diagnostics path change.
+    fn update_track_path(&mut self, from: PathBuf, to: PathBuf) {
+        if !self.queue.update_path(&from, &to) {
+            return;
+        }
+        if let Some(source) = self.src.as_mut()
+            && source.path == from
+        {
+            source.path = to.clone();
+        }
+        if let Some(source) = self.next.as_mut()
+            && source.path == from
+        {
+            source.path = to.clone();
+        }
+        // A preload attempted between the rename and this update was blocked on
+        // the dead `.part` name; let it retry against the final path.
+        if let Some(blocked) = self.next_blocked {
+            let blocked_path = self
+                .queue
+                .tracks()
+                .get(blocked)
+                .and_then(|track| track.path.as_deref());
+            if blocked_path == Some(to.as_path()) {
+                self.next_blocked = None;
+            }
+        }
+        self.emit(PlayerEvent::Queue(self.queue.tracks().to_vec()));
+    }
+
+    /// Open `track`, reusing the active stream progress when it is the growing
+    /// file that is already playing.
+    ///
+    /// A streaming queue entry can still carry its `.part` path (or a just
+    /// promoted final path) when gapless/crossfade or a loop preloads it again.
+    /// Opening through [`StreamProgress`] keeps `GrowableFile`'s fallback to
+    /// the announced final path working, so a rename between the preload and
+    /// the `Done` event cannot fail with NotFound.
+    fn open_source(&self, track: &Track) -> MResult<Source> {
+        let streaming = self.src.as_ref().and_then(|source| {
+            let progress = source.stream.as_ref()?;
+            let path = track.path.as_deref()?;
+            let same_track =
+                source.path() == path || progress.final_path().as_deref() == Some(path);
+            same_track.then(|| Arc::clone(progress))
+        });
+        match streaming {
+            Some(progress) => Source::new_stream(track, self.device_rate, self.speed, progress),
+            None => Source::new(track, self.device_rate, self.speed),
+        }
     }
 
     /// Dispatch one command.
@@ -2540,5 +2612,113 @@ mod tests {
         let plain = dir.path().join("plain.wav");
         write_wav(&plain, 0.1, 44_100, 440.0);
         assert_eq!(track_replay_gain(&plain), None);
+    }
+
+    fn player_for_test(dir: &Path) -> (Player, Receiver<PlayerEvent>) {
+        let paths = AppPaths::at(dir);
+        let (_cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let player = Player::new(
+            paths,
+            AudioSettings::default(),
+            EqSettings::default(),
+            Box::new(PassthroughChain::new(SPECTRUM_BINS)),
+            cmd_rx,
+            event_tx,
+            Arc::new(SharedOutput::new()),
+        );
+        (player, event_rx)
+    }
+
+    /// Complete audio bytes living at `song.wav.part`, with a finished
+    /// `StreamProgress` that already announced `song.wav` as the final name.
+    fn streaming_fixture(dir: &Path) -> (PathBuf, PathBuf, Arc<StreamProgress>) {
+        let final_path = dir.join("song.wav");
+        let part_path = dir.join("song.wav.part");
+        write_wav(&part_path, 1.0, 44_100, 440.0);
+        let len = std::fs::metadata(&part_path).expect("metadata").len();
+        let progress = StreamProgress::new();
+        progress.set_final_path(final_path.clone());
+        progress.set_len(len);
+        progress.finish();
+        (final_path, part_path, progress)
+    }
+
+    #[test]
+    fn loop_preload_survives_the_part_file_rename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (final_path, part_path, progress) = streaming_fixture(dir.path());
+        let (mut player, events) = player_for_test(dir.path());
+        player.queue.set_repeat(RepeatMode::One);
+        let track = Track::local(part_path.clone());
+        player
+            .load_stream(track, Arc::clone(&progress))
+            .expect("stream source");
+        assert_eq!(
+            player.queue.tracks()[0].path.as_deref(),
+            Some(part_path.as_path()),
+            "a streaming entry is queued under its growing .part path"
+        );
+
+        // The download finished and renamed the growing file to its cache name.
+        std::fs::rename(&part_path, &final_path).expect("rename");
+        assert!(!part_path.exists());
+
+        // Even before `UpdateTrackPath` reaches the player, the loop preload
+        // must open the stream through its announced final path.
+        player.prepare_next().expect("prepare next");
+        assert!(player.next.is_some(), "loop preload must not be blocked");
+        let warnings: Vec<PlayerEvent> = events
+            .try_iter()
+            .filter(|event| matches!(event, PlayerEvent::Warning(_)))
+            .collect();
+        assert!(
+            warnings.is_empty(),
+            "unexpected preload warning: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn promoting_the_stream_path_updates_the_queue_for_the_next_loop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (final_path, part_path, progress) = streaming_fixture(dir.path());
+        let (mut player, events) = player_for_test(dir.path());
+        player.queue.set_repeat(RepeatMode::One);
+        let track = Track::local(part_path.clone());
+        player
+            .load_stream(track, Arc::clone(&progress))
+            .expect("stream source");
+        let _ = events.try_iter().count();
+
+        std::fs::rename(&part_path, &final_path).expect("rename");
+        player.update_track_path(part_path.clone(), final_path.clone());
+
+        assert_eq!(
+            player.queue.tracks()[0].path.as_deref(),
+            Some(final_path.as_path()),
+            "the queued entry must point at the renamed cache file"
+        );
+        assert_eq!(
+            player.src.as_ref().map(|source| source.path()),
+            Some(final_path.as_path()),
+            "the playing source must report the final path too"
+        );
+        let queued = events
+            .try_iter()
+            .find_map(|event| match event {
+                PlayerEvent::Queue(tracks) => Some(tracks),
+                _ => None,
+            })
+            .expect("queue update event");
+        assert_eq!(queued[0].path.as_deref(), Some(final_path.as_path()));
+
+        player.prepare_next().expect("prepare next");
+        assert!(player.next.is_some());
+        assert!(
+            events
+                .try_iter()
+                .all(|event| !matches!(event, PlayerEvent::Warning(_))),
+            "the promoted loop preload must not warn"
+        );
     }
 }

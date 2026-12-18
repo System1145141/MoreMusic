@@ -9,6 +9,8 @@
 //! is stored in the queue (and echoed in the session file by the application), which makes the
 //! order reproducible across restarts.
 
+use std::path::Path;
+
 use mm_core::{RepeatMode, Track};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -77,6 +79,23 @@ impl Queue {
     /// The tracks in queue order.
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
+    }
+
+    /// Point every entry whose path is `from` at `to`.
+    ///
+    /// Used when a streaming download's growing `.part` file is renamed to its
+    /// final cache name, so later preloads (loop, gapless, crossfade, device
+    /// reopen) open the file that actually exists. Returns whether any entry
+    /// changed.
+    pub fn update_path(&mut self, from: &Path, to: &Path) -> bool {
+        let mut changed = false;
+        for track in &mut self.tracks {
+            if track.path.as_deref() == Some(from) {
+                track.path = Some(to.to_path_buf());
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Index of the current entry.
@@ -698,5 +717,31 @@ mod tests {
         queue.set_repeat(RepeatMode::One);
         queue.jump(2);
         assert_eq!(queue.next_index(), Some(2));
+    }
+
+    #[test]
+    fn update_path_rewrites_only_the_matching_entry() {
+        let mut queue = queue_of(2);
+        let mut streaming = track(99);
+        streaming.path = Some("/cache/streams/song.flac.part".into());
+        queue.push(streaming);
+
+        assert!(queue.update_path(
+            Path::new("/cache/streams/song.flac.part"),
+            Path::new("/cache/streams/song.flac")
+        ));
+        assert_eq!(
+            queue.tracks()[2].path.as_deref(),
+            Some(Path::new("/cache/streams/song.flac"))
+        );
+        assert_eq!(
+            queue.tracks()[0].path.as_deref(),
+            Some(Path::new("/music/0.flac")),
+            "other queue entries must not change"
+        );
+        assert!(
+            !queue.update_path(Path::new("/cache/missing.part"), Path::new("/cache/x")),
+            "a missing old path is a no-op"
+        );
     }
 }
