@@ -40,6 +40,7 @@ the blocker and is ignored — it can never reach the screen underneath.
 | click a local playlist in the sidebar | open 自建歌单 with that playlist selected |
 | click a content tab strip | switch the section's inner tab in place |
 | click the player-bar cover or title | open the merged now-playing page |
+| click the player-bar loop glyph | cycle 顺序 → 列表循环 → 单曲循环 → 随机 (`r` walks the same cycle) |
 | click list row | select it |
 | double-click list row (within 400 ms) | activate it exactly like Enter: play the queue entry, jump to a queue row, open a playlist/album, play an online/search result |
 | click a lyric line | select it, seek to its timestamp and leave follow mode (manual browsing) |
@@ -48,6 +49,7 @@ the blocker and is ignored — it can never reach the screen underneath.
 | click an advanced row / double-click (within 400 ms) | select the row / activate it like Enter (toggle, open, reset) |
 | click / drag the progress bar in the player bar | seek; updates are throttled to ~30 ms so a drag does not flood the player. A stream with no known duration (`duration_ms == 0`) ignores the click instead of jumping to 0:00 |
 | click the transport glyphs in the player bar | play / pause (`PlayerCommand::Toggle`) |
+| click the loop button in the player bar | cycle the repeat mode exactly like `r` (顺序 → 列表循环 → 单曲循环 → 随机), show the new mode as a toast and persist it to `playback.repeat`; the button is painted with the current glyph (dim when looping is off) and keeps the same rect for every mode |
 | click / drag the volume readout in the player bar | set the volume from the horizontal position; dragging keeps updating |
 | wheel over the player bar | volume ±5% (`PlayerCommand::SetVolume`) — over any part of the bar |
 | wheel over a list | move the selection by 3 rows (and scroll the window) |
@@ -77,6 +79,6 @@ the blocker and is ignored — it can never reach the screen underneath.
 actions for: sidebar section/playlist/tool navigation, content tab switching, row select +
 double-click play, EQ band click and drag, EQ effect bar click and drag, EQ advanced row select
 and activate, player-bar progress seek (and the no-duration guard plus a stable bar rect while
-the position label grows), the bar split into cover / transport / progress / volume targets with
-volume click, drag and wheel, dialog buttons, modal dialog and help swallowing outside clicks and
+the position label grows), the bar split into cover / transport / loop / progress / volume targets
+with volume click, drag and wheel, the loop button cycling every repeat mode with a fixed rect, dialog buttons, modal dialog and help swallowing outside clicks and
 wheel events, now-playing lyric click-to-seek with follow/unfollow and footer-row exclusion.

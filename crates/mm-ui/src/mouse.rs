@@ -118,6 +118,8 @@ pub enum Target {
     Status,
     /// The status bar's transport section: glyph, title, state label.
     Transport,
+    /// The player bar's loop button: cycles the repeat mode.
+    Repeat,
     /// The status bar's volume readout (click / drag to set it).
     Volume,
     /// A body-wide blocker under a modal: swallows everything the modal does
@@ -176,6 +178,7 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
     let bar_hits = player_bar::hits(bar, state);
     map.push((bar_hits.cover, Target::NowPlaying));
     map.push((bar_hits.transport, Target::Transport));
+    map.push((bar_hits.repeat, Target::Repeat));
     map.push((bar_hits.progress, Target::Progress));
     map.push((bar_hits.volume, Target::Volume));
     map.push((bar_hits.status, Target::Status));
@@ -384,6 +387,14 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
         }
         Target::DialogButton(index) => dialog_button(state, index),
         Target::Transport => vec![Action::Player(PlayerCommand::Toggle)],
+        Target::Repeat => {
+            // Same cycle the `r` key walks, so the button and the keyboard cannot
+            // disagree; the app persists the chosen mode.
+            let mode = state.repeat.next();
+            state.repeat = mode;
+            state.set_toast(format!("循环模式：{}", crate::state::repeat_label(mode)));
+            vec![Action::Player(PlayerCommand::SetRepeat(mode))]
+        }
         Target::Volume => {
             state.mouse.drag = Some(Drag::Volume { rect });
             set_volume(state, rect, event.column)
@@ -478,7 +489,7 @@ fn scroll(
                 vec![Action::None]
             }
         }
-        Target::Status | Target::Transport | Target::Volume => {
+        Target::Status | Target::Transport | Target::Repeat | Target::Volume => {
             let volume = if down {
                 (state.now.volume + 0.05).min(1.0)
             } else {
@@ -1384,7 +1395,7 @@ mod tests {
     use super::*;
     use crate::action::Action;
     use crate::state::{AppState, DialogState, LibraryTab, Screen};
-    use mm_core::{PlayerCommand, Track, TrackId};
+    use mm_core::{PlayerCommand, RepeatMode, Track, TrackId};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyModifiers;
@@ -1664,6 +1675,50 @@ mod tests {
         assert!(state.now.volume > raised, "wheel should raise the volume");
         handle_mouse(&mut state, mouse(MouseEventKind::ScrollUp, mid, volume.y));
         assert!((state.now.volume - raised).abs() < 1e-5);
+    }
+
+    #[test]
+    fn loop_button_cycles_the_repeat_mode() {
+        let mut state = AppState::demo();
+        draw(&mut state, 120, 30);
+        state.repeat = RepeatMode::Off;
+
+        let button = rect_of(&state, Target::Repeat);
+        assert!(
+            button.width > 0,
+            "the loop button must be clickable: {button:?}"
+        );
+
+        let actions = click(&mut state, Target::Repeat);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Player(PlayerCommand::SetRepeat(RepeatMode::All))]
+            ),
+            "first click must select list loop: {actions:?}"
+        );
+        assert_eq!(state.repeat, RepeatMode::All);
+
+        // The glyph changes but the rect does not, so the second click lands on
+        // the same button instead of the progress bar next to it.
+        assert_eq!(rect_of(&state, Target::Repeat), button);
+        let actions = click(&mut state, Target::Repeat);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Player(PlayerCommand::SetRepeat(RepeatMode::One))]
+            ),
+            "second click must select single-track loop: {actions:?}"
+        );
+        assert_eq!(state.repeat, RepeatMode::One);
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("单曲循环")),
+            "the click must name the mode: {:?}",
+            state.toast
+        );
     }
 
     #[test]

@@ -1364,6 +1364,31 @@ impl App {
                 self.player
                     .send(PlayerCommand::InsertNext(without_partial(tracks)));
             }
+            // The `r` key and the player-bar loop button both arrive here, so the
+            // chosen mode has to reach config.toml or it would silently reset on
+            // the next start.
+            PlayerCommand::SetRepeat(mode) => {
+                self.config.playback.repeat = mode;
+                // The settings screen and the status bar read this snapshot.
+                self.state.config.playback.repeat = mode;
+                self.state.repeat = mode;
+                // "队列结束即停" and a loop cannot both hold; the loop the user just
+                // asked for wins, and the status bar stops claiming the queue stops.
+                if mode != RepeatMode::Off && self.config.playback.stop_after_queue {
+                    self.config.playback.stop_after_queue = false;
+                    self.state.set_stop_after_queue(false);
+                }
+                self.player.send(PlayerCommand::SetRepeat(mode));
+                self.toast(format!("循环模式：{}", mm_ui::state::repeat_label(mode)));
+                self.save_config();
+            }
+            PlayerCommand::SetShuffle(shuffle) => {
+                self.config.playback.shuffle = shuffle;
+                self.state.config.playback.shuffle = shuffle;
+                self.state.shuffle = shuffle;
+                self.player.send(PlayerCommand::SetShuffle(shuffle));
+                self.save_config();
+            }
             other => {
                 self.player.send(other);
             }
