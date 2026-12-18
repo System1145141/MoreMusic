@@ -262,6 +262,8 @@ for (i = 0; i < length; i++) {
 }
 ```
 `REVERB_SEED_VALUES` 是 32 个硬编码常数（0.327 … 0.012），因此混响无随机性、可复现。
+该 IR 交给默认 `normalize=true` 的 `ConvolverNode`：浏览器会先按等功率归一化缩放卷积核
+（Chromium：`10^(-58/20) * 44100/sampleRate / RMS`），插件从未对混响节点关闭归一化。
 **真峰值软削波曲线（`createTruePeakCurve(threshold, ceiling)`, L252）**：
 ```js
 size = 65536; thr = 10**(threshold/20); ceil = 10**(ceiling/20); range = 1 - thr;

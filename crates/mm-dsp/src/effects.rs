@@ -10,6 +10,11 @@
 //!    relay segment (crossfeed, widener, loudness compensation, de-esser,
 //!    output gain). [EffectsBus::active] reports that condition; the caller
 //!    additionally gates it with effects_enabled.
+//! 3. The reverb branch reproduces the browser default `ConvolverNode.normalize
+//!    = true`: the synthetic 2 s impulse is scaled by the equal-power factor
+//!    computed from its RMS before convolution. The raw impulse would make the
+//!    wet path tens of times louder than the dry mix and the master limiter
+//!    would turn that into a piercing squeal.
 //!
 //! Everything downstream of outputGainNode (loudness maximizer, limiter,
 //! true peak, panner) lives in the master section of [crate::chain].
@@ -354,6 +359,49 @@ pub fn reverb_impulse(sample_rate: f32) -> Vec<f32> {
     out
 }
 
+/// Chromium's ConvolverNode gain calibration, in dB (reverb.cc
+/// `kGainCalibration = -58`).
+const REVERB_GAIN_CALIBRATION_DB: f32 = -58.0;
+/// Sample rate the gain calibration was measured at.
+const REVERB_GAIN_CALIBRATION_SR: f32 = 44_100.0;
+/// Power floor for silent or near-silent impulse responses (`kMinPower`).
+const REVERB_MIN_POWER: f32 = 0.000_125;
+
+/// Equal-power scale Web Audio applies to a ConvolverNode impulse response.
+///
+/// The plugin leaves `normalize` at its default (true) on the reverb node, so
+/// the browser scales the 2 s synthetic IR by
+/// `10^(-58/20) * (44100 / sample_rate) / rms`. The raw kernel has an RMS of
+/// about 0.2 at 48 kHz; without this factor its convolution output is roughly
+/// 31x the dry level in broadband power (and far more on the IR's 1.5 kHz
+/// comb peaks), which the master limiter turns into a piercing squeal.
+///
+/// The plugin's buffer is 2 channels with identical data, so the per-channel
+/// RMS equals the mono RMS used here.
+pub fn reverb_normalization_scale(impulse: &[f32], sample_rate: f32) -> f32 {
+    let sr = if sample_rate.is_finite() && sample_rate > 0.0 {
+        sample_rate
+    } else {
+        48_000.0
+    };
+    let mut sum_sq = 0.0_f64;
+    for v in impulse {
+        if v.is_finite() {
+            let s = f64::from(*v);
+            sum_sq += s * s;
+        }
+    }
+    let length = impulse.len().max(1);
+    let rms = (sum_sq / length as f64).sqrt() as f32;
+    let power = if rms.is_finite() && rms >= REVERB_MIN_POWER {
+        rms
+    } else {
+        REVERB_MIN_POWER
+    };
+    let calibration = 10.0_f32.powf(REVERB_GAIN_CALIBRATION_DB * 0.05);
+    (1.0 / power) * calibration * (REVERB_GAIN_CALIBRATION_SR / sr)
+}
+
 /// A fractional delay line with linear interpolation (WebAudio DelayNode).
 #[derive(Debug, Clone)]
 pub struct DelayLine {
@@ -488,7 +536,15 @@ impl EffectsBus {
         } else {
             48_000.0
         };
-        let impulse = reverb_impulse(sr);
+        // The plugin leaves ConvolverNode.normalize at its default (true), so
+        // the browser pre-scales the impulse by its equal-power factor before
+        // convolution. Without it the wet branch runs at the raw IR energy
+        // (~+30 dB broadband, far higher at the IR's comb peaks).
+        let mut impulse = reverb_impulse(sr);
+        let reverb_scale = reverb_normalization_scale(&impulse, sr);
+        for v in impulse.iter_mut() {
+            *v *= reverb_scale;
+        }
         let mut bus = Self {
             sample_rate: sr,
             params: EffectsParams::default(),
@@ -1178,6 +1234,72 @@ mod tests {
             assert!((ir[i] - want).abs() < 1e-6, "tap {i}: {} vs {want}", ir[i]);
         }
         assert!(ir.last().unwrap().abs() < 0.1);
+    }
+
+    #[test]
+    fn reverb_normalization_matches_convolver_node() {
+        let sr = 48_000.0_f32;
+        let raw = reverb_impulse(sr);
+        let energy = raw
+            .iter()
+            .map(|v| f64::from(*v) * f64::from(*v))
+            .sum::<f64>();
+        let rms = (energy / raw.len() as f64).sqrt() as f32;
+        // Chromium: 10^(-58/20) / rms * 44100/sampleRate.
+        let want = 10.0_f32.powf(-58.0 * 0.05) / rms * (44_100.0 / 48_000.0);
+        let got = reverb_normalization_scale(&raw, sr);
+        assert!((got - want).abs() < 1e-6, "scale {got} vs {want}");
+
+        // The wet branch is convolver -> gain 0.5 * v/100. At slider 100 the
+        // normalised tail carries about -15 dB of the dry signal.
+        let wet = 0.5 * got * energy.sqrt() as f32;
+        assert!((0.15..=0.20).contains(&wet), "wet gain {wet}");
+
+        // A silent IR must clamp to kMinPower instead of dividing by zero.
+        let silent = [0.0_f32; 32];
+        let floor = reverb_normalization_scale(&silent, sr);
+        let want = 10.0_f32.powf(-58.0 * 0.05) / 0.000_125 * (44_100.0 / 48_000.0);
+        assert!((floor - want).abs() < 0.01, "floor {floor} vs {want}");
+    }
+
+    #[test]
+    fn reverb_wet_does_not_swamp_the_dry_mix() {
+        // The plugin leaves ConvolverNode.normalize at its default (true). Drop
+        // the equal-power scale and the raw 2 s IR makes the wet branch ~31x
+        // the dry level in broadband power (and far more on its 1.5 kHz comb
+        // peaks), which the master limiter renders as the reported screech.
+        let frames = 96_000; // long enough for the whole IR to enter
+        let mut src = vec![0.0_f32; frames * 2];
+        let mut state = 0x1234_5678_u32;
+        for v in src.iter_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = ((state >> 8) as f32 / 8_388_608.0 - 1.0) * 0.1;
+        }
+
+        let mut dry = EffectsBus::new(48_000.0);
+        dry.set_params(&EffectsParams::default());
+        let mut dry_buf = src.clone();
+        dry.process(&mut dry_buf);
+
+        let mut wet = bus_with("reverb", 100.0);
+        let mut wet_buf = src;
+        wet.process(&mut wet_buf);
+
+        // Only the reverb branch differs, so subtracting the dry output leaves
+        // the wet return on its own (the fixed 1024-frame delay cancels).
+        let wet_only: Vec<f32> = wet_buf
+            .iter()
+            .zip(dry_buf.iter())
+            .map(|(w, d)| w - d)
+            .collect();
+        let rms = |b: &[f32]| {
+            (b.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / b.len() as f64).sqrt()
+        };
+        let ratio = rms(&wet_only) / rms(&dry_buf);
+        assert!(
+            (0.15..=0.21).contains(&ratio),
+            "normalised reverb 100 should return about 0.18x the dry level, got {ratio}"
+        );
     }
 
     #[test]

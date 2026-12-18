@@ -147,7 +147,8 @@ zeroing and compensation threshold, the decorative dynamic-EQ attack/release, th
 block means enabled" rule, and the exact ordering of the master chain. Documented deviations: the
 Web Audio 4x `WaveShaper` true-peak clipper is implemented as a polyphase halfband oversampler with
 the same Hermite soft-clip transfer curve, and the plugin's `ConvolverNode` reverb/brickwall
-kernels are rendered with the same impulse responses using an FFT convolver.
+kernels are rendered with the same impulse responses using an FFT convolver (including the
+browser's default equal-power `normalize = true` scaling on the reverb impulse).
 
 Presets and share codes are interchangeable with the browser extension: EQ settings are stored as
 the plugin's 21-key camelCase JSON, and `--export-eq` / `--import-eq` read and write that format.

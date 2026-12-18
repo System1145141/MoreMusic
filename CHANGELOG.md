@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Equalizer reverb** — the 2 s convolution impulse is now scaled by Web Audio's
+  `ConvolverNode` equal-power normalisation (`normalize = true`, which the plugin never
+  disables). Without it the wet branch ran at the raw impulse energy (~+30 dB broadband and
+  far higher on the impulse's 1.5 kHz comb peaks), and the master limiter turned enabling the
+  reverb slider into the reported piercing squeal.
+
 ## [0.1.0] - 2026-12-18
 
 First public release: milestones M0–M5 are complete.
