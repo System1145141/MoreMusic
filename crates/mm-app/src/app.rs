@@ -5,7 +5,7 @@
 //! only ever drains those channels and redraws.
 
 use crossbeam_channel::Receiver as CbReceiver;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -167,6 +167,16 @@ pub struct LyricsResult {
     pub key: String,
 }
 
+/// The document a finished lookup actually put on screen.
+///
+/// Returned so the application can remember it for a later repeat of the same
+/// track (see [`App::lyrics_documents`]).
+struct AppliedLyrics {
+    key: String,
+    lyrics: Lyrics,
+    status: mm_ui::LyricsStatus,
+}
+
 /// Replies from the detached provider/search threads.
 enum ProviderEvent {
     Search {
@@ -243,6 +253,15 @@ pub struct App {
     /// Key of the lookup currently in flight; a result for any other key is
     /// late news about a track the user already left.
     lyrics_pending: Option<String>,
+    /// Online documents resolved for tracks, keyed by [`track_lyric_key`].
+    ///
+    /// A loop or a replay re-emits the same `Track`; [`AppState::apply_event`]
+    /// clears the pane on that event and [`App::lyrics_attempted`] stops the
+    /// lookup that produced the document from running again, so without this
+    /// the lyrics vanished for every loop. Bounded to [`LYRICS_DOCUMENT_CAP`].
+    lyrics_documents: HashMap<String, (Lyrics, mm_ui::LyricsStatus)>,
+    /// Insertion order of [`App::lyrics_documents`], for the cap above.
+    lyrics_document_order: VecDeque<String>,
     /// Wall-clock instant ([`now_ms`]) at which the toast on screen dies, see
     /// [`adopt_toast`]. `None` when no toast is showing.
     toast_deadline_ms: Option<u64>,
@@ -341,6 +360,8 @@ impl App {
             quit: false,
             lyrics_attempted: HashMap::new(),
             lyrics_pending: None,
+            lyrics_documents: HashMap::new(),
+            lyrics_document_order: VecDeque::new(),
             toast_deadline_ms: None,
             initial_paths: cli.paths.clone(),
             scan_started: None,
@@ -699,21 +720,34 @@ impl App {
         self.state.apply_event(event);
     }
 
+    /// Fill the lyrics pane for a track that just started, first or again.
+    ///
+    /// The pane is cleared by the `Track` event before this runs, so this is
+    /// also the point where a loop gets its document back: a repeat (single
+    /// track, list wrap, gapless restart) re-emits the same entry, and the
+    /// lookup that already resolved it will not run a second time.
     fn after_track_change(&mut self, track: &Track) {
+        let key = track_lyric_key(track);
         if track.source == mm_core::SourceKind::Local {
             // Local files have no delivery quality: clear the label a previous
             // online track left in the status bar.
             self.state.set_stream_quality(None);
             let local = mm_lyrics::load_lyrics(track, &self.config.lyrics);
-            let (lyrics, status) = local_lyric_state(local);
-            // Local timed lyrics win over a lookup: only a document without any
-            // timing sends the pipeline to the provider.
+            let remembered = self.lyrics_documents.get(&key).cloned();
+            let (mut lyrics, status) = lyric_state_for_track(local, remembered);
             let timed = matches!(status, mm_ui::LyricsStatus::Loaded { .. });
+            // A remembered document follows the settings in force now, exactly
+            // as a fresh local load would; re-applying to one that already did
+            // is a no-op because its `script` matches.
+            mm_lyrics::apply_settings(&mut lyrics, &self.config.lyrics);
             self.state.set_lyrics(lyrics);
             self.state.set_lyrics_status(status);
             if timed {
-                // An in-flight lookup for the previous track is stale now.
-                self.lyrics_pending = None;
+                // An in-flight lookup for some other track is stale now. A
+                // lookup for this very key (`r`) is still wanted and kept.
+                if self.lyrics_pending.as_deref() != Some(key.as_str()) {
+                    self.lyrics_pending = None;
+                }
             }
             if let Some(cover) = &track.cover
                 && let Ok(bytes) = std::fs::read(cover)
@@ -723,9 +757,33 @@ impl App {
             if track.id.is_persisted() {
                 let _ = self.library.record_play(track.id);
             }
+        } else if let Some((mut lyrics, status)) = self.lyrics_documents.get(&key).cloned() {
+            // Online track: no local file to read, so the remembered document
+            // is the only way back to the words after a loop.
+            mm_lyrics::apply_settings(&mut lyrics, &self.config.lyrics);
+            self.state.set_lyrics(lyrics);
+            self.state.set_lyrics_status(status);
+            // An in-flight answer for a different track must not replace this
+            // document when it lands; the one for this key (`r`) is kept.
+            if self.lyrics_pending.as_deref() != Some(key.as_str()) {
+                self.lyrics_pending = None;
+            }
         }
         self.maybe_fetch_online_lyrics(track, false);
         self.persist_session();
+    }
+
+    /// Keep the document a lookup just resolved so a repeat can show it again.
+    ///
+    /// Without this a loop re-emits the track, [`AppState::apply_event`] clears
+    /// the pane, and [`App::lyrics_attempted`] refuses the second lookup that
+    /// would have refilled it, so the lyrics were gone after the first loop.
+    fn remember_lyrics(&mut self, applied: AppliedLyrics) {
+        store_lyrics_document(
+            &mut self.lyrics_documents,
+            &mut self.lyrics_document_order,
+            applied,
+        );
     }
 
     /// Move the lyric cursor onto the line that is being sung.
@@ -766,12 +824,21 @@ impl App {
             return;
         };
         let key = track_lyric_key(track);
-        if !online_fetch_wanted(
-            force,
-            track.source == mm_core::SourceKind::Local,
-            mm_lyrics::has_timing(&self.state.lyrics),
-            self.lyrics_attempted.contains_key(&key),
-        ) {
+        // `Some(true)` remembers a document, `Some(false)` a failure: only the
+        // failure forbids an automatic retry, so a list wrap whose document the
+        // cache had to evict can ask again instead of staying blank.
+        let attempt = self.lyrics_attempted.get(&key).map(|(found, _)| *found);
+        // A `Loaded` pane already holds a document for this track — timed local
+        // lyrics or a remembered online one — and that is the answer itself.
+        let documented = matches!(self.state.lyrics_status, mm_ui::LyricsStatus::Loaded { .. });
+        if !online_fetch_wanted(force, documented, attempt) {
+            return;
+        }
+        if self.lyrics_pending.as_deref() == Some(key.as_str()) {
+            // A loop can re-emit the track while its first lookup is still in
+            // flight; that answer is already coming, so keep the pane reporting
+            // the load instead of starting a duplicate request.
+            self.state.set_lyrics_status(mm_ui::LyricsStatus::Loading);
             return;
         }
         self.lyrics_pending = Some(key.clone());
@@ -987,12 +1054,16 @@ impl App {
                     self.load_user_playlists();
                 }
             }
-            ProviderEvent::Lyrics(result) => apply_lyric_result(
-                &mut self.state,
-                &mut self.lyrics_pending,
-                &mut self.lyrics_attempted,
-                *result,
-            ),
+            ProviderEvent::Lyrics(result) => {
+                if let Some(applied) = apply_lyric_result(
+                    &mut self.state,
+                    &mut self.lyrics_pending,
+                    &mut self.lyrics_attempted,
+                    *result,
+                ) {
+                    self.remember_lyrics(applied);
+                }
+            }
             ProviderEvent::Quality(label) => self.state.set_stream_quality(label),
             ProviderEvent::Audition { secs } => {
                 // Known before a single byte is decoded, so the limit is not a
@@ -2470,21 +2541,38 @@ fn local_lyric_state(local: Option<Lyrics>) -> (Lyrics, mm_ui::LyricsStatus) {
 /// Whether this track is worth an online lookup right now.
 ///
 /// `force` (the lyrics screen's `r`) is the user saying the document on screen
-/// is not what they wanted: it overrides both the memory of an earlier attempt
-/// and the rule that local timed lyrics win.
-fn online_fetch_wanted(
-    force: bool,
-    local_track: bool,
-    local_timed: bool,
-    already_attempted: bool,
-) -> bool {
+/// is not what they wanted: it overrides everything below.
+///
+/// `attempt` is the remembered outcome of an earlier lookup for this very
+/// track: `Some(true)` when it produced a document, `Some(false)` when it
+/// failed. A failure is never retried automatically, or an offline network
+/// would be hit on every loop; a success is re-asked only when the pane no
+/// longer holds its document (the cache had to evict it), which keeps a long
+/// list loop from losing its lyrics for good. `pane_documented` means the
+/// pane already holds a document (`Loaded`) for this track, which is itself
+/// the answer and never triggers another automatic lookup.
+fn online_fetch_wanted(force: bool, pane_documented: bool, attempt: Option<bool>) -> bool {
     if force {
         return true;
     }
-    if already_attempted {
-        return false;
+    !pane_documented && attempt != Some(false)
+}
+
+/// What the lyrics pane should hold for a track that just (re)started.
+///
+/// A loop re-emits the same `Track` and the state clears the pane on that
+/// event, so the rule decides what comes back: local timed lyrics first,
+/// then the document an earlier lookup resolved for this very track, then
+/// plain local text (shown while a lookup may still run), then nothing.
+fn lyric_state_for_track(
+    local: Option<Lyrics>,
+    remembered: Option<(Lyrics, mm_ui::LyricsStatus)>,
+) -> (Lyrics, mm_ui::LyricsStatus) {
+    let (lyrics, status) = local_lyric_state(local);
+    if matches!(status, mm_ui::LyricsStatus::Loaded { .. }) {
+        return (lyrics, status);
     }
-    !(local_track && local_timed)
+    remembered.unwrap_or((lyrics, status))
 }
 
 /// Fold one finished lookup into the pane.
@@ -2498,26 +2586,59 @@ fn apply_lyric_result(
     pending: &mut Option<String>,
     attempted: &mut HashMap<String, (bool, String)>,
     result: LyricsResult,
-) {
+) -> Option<AppliedLyrics> {
     if !lyric_result_applies(pending.as_deref(), &result.key) {
-        return;
+        return None;
     }
     *pending = None;
     match result.lyrics {
         Some(lyrics) => {
             let detail = result.detail;
-            state.set_lyrics(lyrics);
-            state.set_lyrics_status(mm_ui::LyricsStatus::Loaded {
+            let status = mm_ui::LyricsStatus::Loaded {
                 origin: mm_ui::LyricOrigin::Online,
                 detail: detail.clone(),
-            });
-            attempted.insert(result.key, (true, detail));
+            };
+            state.set_lyrics(lyrics.clone());
+            state.set_lyrics_status(status.clone());
+            attempted.insert(result.key.clone(), (true, detail));
+            // Hand the document back so the caller can keep it for a later
+            // repeat of this track.
+            Some(AppliedLyrics {
+                key: result.key,
+                lyrics,
+                status,
+            })
         }
         None => {
             let error = result.error.unwrap_or_else(|| "未找到歌词".to_string());
             state.set_lyrics_status(mm_ui::LyricsStatus::Failed(error.clone()));
             state.set_toast(format!("未找到歌词：{error}"));
             attempted.insert(result.key, (false, error));
+            // A failure has no document to show again; the negative attempt
+            // already stops the automatic retry.
+            None
+        }
+    }
+}
+
+/// Cap on remembered lyric documents (see [`App::lyrics_documents`]).
+const LYRICS_DOCUMENT_CAP: usize = 64;
+
+/// Remember `applied`, evicting the oldest document past the cap.
+fn store_lyrics_document(
+    documents: &mut HashMap<String, (Lyrics, mm_ui::LyricsStatus)>,
+    order: &mut VecDeque<String>,
+    applied: AppliedLyrics,
+) {
+    if documents
+        .insert(applied.key.clone(), (applied.lyrics, applied.status))
+        .is_none()
+    {
+        order.push_back(applied.key);
+    }
+    while order.len() > LYRICS_DOCUMENT_CAP {
+        if let Some(oldest) = order.pop_front() {
+            documents.remove(&oldest);
         }
     }
 }
@@ -2996,7 +3117,7 @@ mod tests {
         let mut attempted = HashMap::new();
 
         // The answer for the track the user left arrives late.
-        apply_lyric_result(
+        let dropped = apply_lyric_result(
             &mut state,
             &mut pending,
             &mut attempted,
@@ -3007,13 +3128,14 @@ mod tests {
                 key: "A".to_string(),
             },
         );
+        assert!(dropped.is_none(), "a dropped result is not remembered");
         assert_eq!(state.lyrics.lines.len(), 1);
         assert_eq!(state.lyrics.lines[0].text, "当前曲目");
         assert_eq!(pending.as_deref(), Some("B"), "the awaited key survives");
         assert!(attempted.is_empty(), "a dropped result is not remembered");
 
         // The answer that is awaited is applied, with its origin and detail.
-        apply_lyric_result(
+        let applied = apply_lyric_result(
             &mut state,
             &mut pending,
             &mut attempted,
@@ -3023,7 +3145,10 @@ mod tests {
                 error: None,
                 key: "B".to_string(),
             },
-        );
+        )
+        .expect("the awaited answer is applied");
+        assert_eq!(applied.key, "B");
+        assert_eq!(applied.lyrics.lines[0].text, "这一首");
         assert_eq!(state.lyrics.lines[0].text, "这一首");
         assert_eq!(pending, None, "the lookup is finished");
         assert!(matches!(
@@ -3037,16 +3162,20 @@ mod tests {
 
         // A failure is remembered as one, so it is not retried automatically.
         let mut pending = Some("C".to_string());
-        apply_lyric_result(
-            &mut state,
-            &mut pending,
-            &mut attempted,
-            LyricsResult {
-                lyrics: None,
-                detail: String::new(),
-                error: Some("网络错误".to_string()),
-                key: "C".to_string(),
-            },
+        assert!(
+            apply_lyric_result(
+                &mut state,
+                &mut pending,
+                &mut attempted,
+                LyricsResult {
+                    lyrics: None,
+                    detail: String::new(),
+                    error: Some("网络错误".to_string()),
+                    key: "C".to_string(),
+                },
+            )
+            .is_none(),
+            "a failure has no document to remember"
         );
         assert!(matches!(
             state.lyrics_status,
@@ -3091,11 +3220,11 @@ mod tests {
 
         // The second guard, evaluated against what was just loaded.
         assert!(
-            !online_fetch_wanted(false, true, mm_lyrics::has_timing(&lyrics), false),
+            !online_fetch_wanted(false, true, None),
             "a timed local document must not start a lookup"
         );
         // `r` is the user overriding that on purpose.
-        assert!(online_fetch_wanted(true, true, true, false));
+        assert!(online_fetch_wanted(true, true, None));
     }
 
     #[test]
@@ -3118,19 +3247,106 @@ mod tests {
         );
         assert!(matches!(status, mm_ui::LyricsStatus::Empty));
         assert!(!mm_lyrics::has_timing(&shown));
-        assert!(online_fetch_wanted(false, true, false, false));
+        // `Empty` is not a document: the online pipeline may supply timing.
+        assert!(online_fetch_wanted(false, false, None));
     }
 
     #[test]
-    fn a_remembered_attempt_stops_the_fetch_until_forced() {
-        assert!(!online_fetch_wanted(false, false, false, true));
-        assert!(online_fetch_wanted(true, false, false, true));
+    fn a_remembered_failure_stops_the_fetch_until_forced() {
+        assert!(!online_fetch_wanted(false, false, Some(false)));
+        assert!(online_fetch_wanted(true, false, Some(false)));
     }
 
     #[test]
     fn remote_tracks_always_get_a_lookup() {
         // Nothing local to lose: the first track change looks it up.
-        assert!(online_fetch_wanted(false, false, false, false));
+        assert!(online_fetch_wanted(false, false, None));
+    }
+
+    #[test]
+    fn a_loop_restores_the_document_an_earlier_lookup_resolved() {
+        // Regression: a repeat re-emits `Track`, the state clears the pane, and
+        // the remembered attempt stops the lookup from running again; the
+        // document used to vanish on the first loop and never come back.
+        let remembered = (
+            mm_lyrics::parse_lrc("[00:01.00]循环也要有歌词"),
+            mm_ui::LyricsStatus::Loaded {
+                origin: mm_ui::LyricOrigin::Online,
+                detail: "在线 KRC · 晴天".to_string(),
+            },
+        );
+        let (lyrics, status) = lyric_state_for_track(None, Some(remembered.clone()));
+        assert_eq!(lyrics.lines.len(), 1, "the remembered document comes back");
+        assert!(matches!(
+            status,
+            mm_ui::LyricsStatus::Loaded {
+                origin: mm_ui::LyricOrigin::Online,
+                ..
+            }
+        ));
+        // With the document back on screen the automatic pipeline stays off...
+        assert!(!online_fetch_wanted(false, true, Some(true)));
+        // ...but a positive attempt whose document was evicted asks again
+        // instead of leaving the pane blank.
+        assert!(online_fetch_wanted(false, false, Some(true)));
+
+        // The `Track` event a loop emits is exactly what wipes the pane; the
+        // restore rule is what puts the document back into the state.
+        let mut state = AppState::default();
+        state.set_lyrics(remembered.0.clone());
+        state.set_lyrics_status(remembered.1.clone());
+        state.apply_event(PlayerEvent::Track(Some(Track::default())));
+        assert!(
+            state.lyrics.lines.is_empty(),
+            "a `Track` event clears the pane"
+        );
+        let (lyrics, status) = lyric_state_for_track(None, Some(remembered.clone()));
+        state.set_lyrics(lyrics);
+        state.set_lyrics_status(status);
+        assert_eq!(state.lyrics.lines.len(), 1, "the loop refills it");
+    }
+
+    #[test]
+    fn timed_local_lyrics_win_over_a_remembered_document() {
+        let local = mm_lyrics::parse_lrc("[00:01.00]本地");
+        let remembered = (
+            mm_lyrics::parse_lrc("[00:01.00]在线"),
+            mm_ui::LyricsStatus::Loaded {
+                origin: mm_ui::LyricOrigin::Online,
+                detail: "在线 KRC".to_string(),
+            },
+        );
+        let (lyrics, status) = lyric_state_for_track(Some(local), Some(remembered));
+        assert_eq!(lyrics.lines[0].text, "本地");
+        assert!(matches!(
+            status,
+            mm_ui::LyricsStatus::Loaded {
+                origin: mm_ui::LyricOrigin::Sidecar,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_document_cache_evicts_the_oldest_entry_past_its_cap() {
+        fn applied(key: &str) -> AppliedLyrics {
+            AppliedLyrics {
+                key: key.to_string(),
+                lyrics: mm_lyrics::parse_lrc("[00:01.00]循环"),
+                status: mm_ui::LyricsStatus::Loaded {
+                    origin: mm_ui::LyricOrigin::Online,
+                    detail: format!("在线 KRC · {key}"),
+                },
+            }
+        }
+        let mut documents = HashMap::new();
+        let mut order = VecDeque::new();
+        for i in 0..LYRICS_DOCUMENT_CAP + 2 {
+            store_lyrics_document(&mut documents, &mut order, applied(&format!("k{i}")));
+        }
+        assert_eq!(documents.len(), LYRICS_DOCUMENT_CAP, "the cap is enforced");
+        assert!(!documents.contains_key("k0"), "the oldest entry is evicted");
+        assert!(documents.contains_key(&format!("k{}", LYRICS_DOCUMENT_CAP + 1)));
     }
 
     #[test]

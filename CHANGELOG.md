@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   far higher on the impulse's 1.5 kHz comb peaks), and the master limiter turned enabling the
   reverb slider into the reported piercing squeal.
 
+- **Lyrics after a loop** — a repeat (single-track, a list wrap or a gapless restart)
+  re-emits the track, and that `Track` event cleared the lyric pane while the
+  remembered lookup stopped a second online request, so the lyrics never came back.
+  Resolved online documents are now remembered per track (bounded, oldest evicted)
+  and restored instantly on a restart; only a failed lookup stays unretried.
+
 ## [0.1.0] - 2026-12-18
 
 First public release: milestones M0–M5 are complete.
