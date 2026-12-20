@@ -16,7 +16,8 @@ use crate::action::{
 };
 use crate::state::{
     AccountField, AccountTab, AccountView, AppState, DialogKind, EqTab, LibraryTab, LibraryView,
-    OnlineTab, Screen, SearchTab, TextEdit, clamp_index, now_ms, script_from_str, scroll_window,
+    OnlineTab, Screen, SearchTab, SettingsSection, TextEdit, clamp_index, now_ms, script_from_str,
+    scroll_window,
 };
 
 /// Action ids that may be rebound, with their default keys.
@@ -333,6 +334,7 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
                 || arrows
                 || esc
                 || (screen == Screen::Library && tab)
+                || matches!(key.code, KeyCode::Char('Z'))
                 || matches!(
                     ch,
                     Some('j' | 'k' | 'g' | 'a' | 'o' | 'z' | 'n' | 'p' | 'y' | 'r' | 'd')
@@ -376,6 +378,7 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
                 || arrows
                 // Shift-R is the full reset here, not the global rescan.
                 || matches!(key.code, KeyCode::Char('R'))
+                || matches!(key.code, KeyCode::Char('1'..='8'))
                 || (matches!(key.code, KeyCode::Char('r'))
                     && key.modifiers.contains(KeyModifiers::SHIFT))
                 || matches!(ch, Some('j' | 'k' | 'h' | 'l' | 's' | 'r'))
@@ -392,9 +395,7 @@ fn screen_owns(screen: Screen, key: &KeyEvent) -> bool {
                 || matches!(key.code, KeyCode::Backspace)
                 || matches!(ch, Some('j' | 'k' | 'i' | 'r' | 'l' | 'a'))
         }
-        Screen::Search => {
-            tab || esc || enter || arrows || matches!(ch, Some('j' | 'k' | 'n' | 'i'))
-        }
+        Screen::Search => tab || esc || enter || arrows || matches!(ch, Some('j' | 'k' | 'i')),
         Screen::Lyrics => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 't' | 'r')),
         Screen::Player => arrows || matches!(ch, Some('c')),
         Screen::Home => enter || arrows || esc,
@@ -438,7 +439,6 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
         return share_key(state, key);
     }
     let editing = state.search.editing
-        || state.online.editing
         || state.settings.is_editing()
         || (state.screen == Screen::Account && state.account.editing != AccountField::None);
     if !editing && matches!(key.code, KeyCode::Char('[' | ']')) {
@@ -447,8 +447,14 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
             _ => PlayerCommand::Next,
         })];
     }
+    // n/p page the online results, but on the local tab they stay the global
+    // next/prev-track bindings (so rebinding them keeps working).
+    let owns_key = screen_owns(state.screen, &key)
+        || (state.screen == Screen::Search
+            && state.search.tab == SearchTab::Online
+            && matches!(key.code, KeyCode::Char('n' | 'p')));
     if !editing
-        && !screen_owns(state.screen, &key)
+        && !owns_key
         && let Some(action) = keymap.action_for(&key)
         && let Some(result) = global_action(state, action)
     {
@@ -456,9 +462,6 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
     }
     if state.search.editing {
         return search_text_key(state, key);
-    }
-    if state.online.editing {
-        return online_text_key(state, key);
     }
     if state.settings.is_editing() {
         return settings_text_key(state, key);
@@ -491,7 +494,7 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
         }
     };
     if matches!(actions.as_slice(), [Action::None])
-        && !screen_owns(state.screen, &key)
+        && !owns_key
         && matches!(
             key.code,
             KeyCode::Char('1'..='9') | KeyCode::Char('0') | KeyCode::Tab | KeyCode::BackTab
@@ -602,7 +605,14 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
             vec![Action::None]
         }
         "rescan" => {
-            state.open_dialog(crate::state::DialogState::rescan());
+            // An empty library asks for a folder first; rescanning zero roots
+            // would only end in an unhelpful "indexed 0" toast.
+            let dialog = if state.config.library.roots.is_empty() {
+                crate::state::DialogState::add_library_root("")
+            } else {
+                crate::state::DialogState::rescan()
+            };
+            state.open_dialog(dialog);
             vec![Action::None]
         }
         _ => return None,
@@ -617,6 +627,29 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
 /// in [`AppState::take_dialog_confirm`] / [`AppState::close_dialog`], the same
 /// one the mouse path and `mm-app` use for [`Action::Confirm`] / [`Action::Back`].
 fn dialog_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    // A chooser dialog (no text field) owns Up/Down and j/k for its options.
+    let has_options = state
+        .dialog
+        .as_ref()
+        .is_some_and(|dialog| !dialog.options.is_empty() && dialog.input.is_none());
+    if has_options {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(dialog) = state.dialog.as_mut() {
+                    dialog.option = dialog.option.saturating_sub(1);
+                }
+                return vec![Action::None];
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(dialog) = state.dialog.as_mut() {
+                    let last = dialog.options.len().saturating_sub(1);
+                    dialog.option = (dialog.option + 1).min(last);
+                }
+                return vec![Action::None];
+            }
+            _ => {}
+        }
+    }
     if let Some(input) = state
         .dialog
         .as_mut()
@@ -784,33 +817,6 @@ fn search_text_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         }
         KeyCode::Tab => {
             state.search.tab = state.search.tab.toggle();
-            vec![Action::None]
-        }
-        _ => vec![Action::None],
-    }
-}
-
-fn online_text_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
-    match key.code {
-        KeyCode::Esc => {
-            state.online.editing = false;
-            vec![Action::None]
-        }
-        KeyCode::Enter => {
-            state.online.editing = false;
-            let query = state.online.query.trim().to_string();
-            if query.is_empty() {
-                return vec![Action::None];
-            }
-            state.online.loading = true;
-            vec![Action::Provider(ProviderAction::Search(query))]
-        }
-        KeyCode::Backspace => {
-            state.online.query.pop();
-            vec![Action::None]
-        }
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            state.online.query.push(c);
             vec![Action::None]
         }
         _ => vec![Action::None],
@@ -1072,6 +1078,20 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             }
             None => vec![Action::None],
         },
+        KeyCode::Char('Z') => match state.selected_track() {
+            Some(track) => {
+                let stars = if track.rating == 0 {
+                    5
+                } else {
+                    track.rating - 1
+                };
+                vec![Action::Library(LibraryAction::SetRating {
+                    track: track.id,
+                    stars,
+                })]
+            }
+            None => vec![Action::None],
+        },
         KeyCode::Char('n') => {
             let mut dialog = crate::state::DialogState::new(
                 DialogKind::CreatePlaylist,
@@ -1083,19 +1103,23 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             state.open_dialog(dialog);
             vec![Action::None]
         }
-        KeyCode::Char('p') => match (state.selected_track(), state.library.playlists.first()) {
-            (Some(track), Some(playlist)) => {
-                let id = playlist.id;
-                vec![Action::Library(LibraryAction::AddToPlaylist {
-                    track: track.id,
-                    playlist: id,
-                })]
+        KeyCode::Char('p') => {
+            let track = state.selected_track().map(|track| track.id.0);
+            if let Some(track) = track {
+                if state.library.playlists.is_empty() {
+                    state.set_toast("还没有播放列表 · 按 n 新建");
+                } else {
+                    let options: Vec<(i64, String)> = state
+                        .library
+                        .playlists
+                        .iter()
+                        .map(|playlist| (playlist.id, playlist.name.clone()))
+                        .collect();
+                    state.open_dialog(crate::state::DialogState::pick_playlist(track, &options));
+                }
             }
-            _ => {
-                state.set_toast("还没有播放列表 · 按 n 新建");
-                vec![Action::None]
-            }
-        },
+            vec![Action::None]
+        }
         KeyCode::Char('y') => vec![Action::Library(LibraryAction::ExportBackup)],
         KeyCode::Char('r') => vec![Action::Library(LibraryAction::LoadPlaylists)],
         KeyCode::Char('h') if state.screen == Screen::Library => {
@@ -1186,7 +1210,12 @@ fn search_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 }
             }
         },
-        KeyCode::Char('n') => vec![Action::Provider(ProviderAction::NextPage)],
+        KeyCode::Char('n') if state.search.tab == SearchTab::Online => {
+            vec![Action::Provider(ProviderAction::NextPage)]
+        }
+        KeyCode::Char('p') if state.search.tab == SearchTab::Online => {
+            vec![Action::Provider(ProviderAction::PrevPage)]
+        }
         KeyCode::Esc => {
             state.search.editing = false;
             state.back();
@@ -1221,9 +1250,19 @@ fn queue_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             move_selection(&mut state.queue_selection, &mut state.queue_offset, 3, len);
             vec![Action::None]
         }
-        KeyCode::Char('d') => vec![Action::Player(PlayerCommand::RemoveAt(
-            state.queue_selection,
-        ))],
+        KeyCode::Char('d') => {
+            if let Some(track) = state.queue.get(state.queue_selection) {
+                let title = if track.title.is_empty() {
+                    "未命名曲目".to_string()
+                } else {
+                    track.title.clone()
+                };
+                let dialog =
+                    crate::state::DialogState::remove_queue_entry(state.queue_selection, &title);
+                state.open_dialog(dialog);
+            }
+            vec![Action::None]
+        }
         KeyCode::Char('J') => {
             let from = state.queue_selection;
             let to = (from + 1).min(len.saturating_sub(1));
@@ -1834,7 +1873,13 @@ fn online_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             vec![Action::None]
         }
         KeyCode::Char('s') | KeyCode::Char('/') => {
-            state.online.editing = true;
+            // Online search is the Search screen's online tab; the Online
+            // screen itself has no input field, so a hidden editor would be a
+            // dead end. Prefill the online tab and focus the query box.
+            state.navigate(Screen::Search);
+            state.search.tab = SearchTab::Online;
+            state.search.editing = true;
+            state.search.selection = 0;
             vec![Action::None]
         }
         KeyCode::Char('n') => vec![Action::Provider(ProviderAction::NextPage)],
@@ -1925,6 +1970,15 @@ fn online_detail_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
 
 fn settings_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     match key.code {
+        KeyCode::Char(c @ '1'..='8') => {
+            if let Some(section) = SettingsSection::ALL.get(usize::from(c as u8 - b'1')) {
+                state.settings.section = *section;
+                state.settings.row = 0;
+                let config = state.config.clone();
+                state.settings.rebuild(&config, &config.keys);
+            }
+            vec![Action::None]
+        }
         KeyCode::Char('j') | KeyCode::Down => {
             state.settings.move_row(1);
             vec![Action::None]
@@ -2321,10 +2375,19 @@ mod tests {
             [Action::Player(PlayerCommand::JumpTo(1))]
         ));
         let actions = handle_key(&mut state, key(KeyCode::Char('d')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        let dialog = state.dialog().expect("queue remove dialog");
+        assert!(matches!(
+            dialog.kind,
+            crate::state::DialogKind::RemoveQueueEntry(1)
+        ));
+        handle_key(&mut state, key(KeyCode::Tab), &keymap);
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
         assert!(matches!(
             actions.as_slice(),
             [Action::Player(PlayerCommand::RemoveAt(1))]
         ));
+        assert!(!state.has_dialog());
     }
 
     #[test]
@@ -2945,6 +3008,7 @@ mod tests {
         assert_eq!(keymap.action_for(&key(KeyCode::Char('R'))), Some("rescan"));
 
         let mut state = state();
+        state.config.library.roots = vec![std::path::PathBuf::from("/music")];
         let before = state.repeat;
         let actions = handle_key(&mut state, shift_r, &keymap);
         assert!(matches!(actions.as_slice(), [Action::None]));
@@ -2953,6 +3017,188 @@ mod tests {
             state.dialog().map(|dialog| dialog.kind.clone()),
             Some(DialogKind::Rescan)
         ));
+    }
+
+    #[test]
+    fn rescan_without_roots_opens_add_folder_dialog() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.config.library.roots.clear();
+        let actions = handle_key(&mut state, key(KeyCode::Char('R')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        let dialog = state.dialog().expect("folder dialog");
+        assert_eq!(dialog.kind, DialogKind::AddLibraryRoot);
+        assert!(dialog.input.is_some(), "the dialog must ask for a folder");
+    }
+
+    #[test]
+    fn folder_dialog_confirm_emits_the_typed_root() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.open_dialog(crate::state::DialogState::add_library_root(""));
+        for ch in "/music".chars() {
+            handle_key(&mut state, key(KeyCode::Char(ch)), &keymap);
+        }
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::AddLibraryRoot(value)] if value == "/music"
+            ),
+            "expected the typed root: {actions:?}"
+        );
+        assert!(!state.has_dialog());
+    }
+
+    #[test]
+    fn library_p_opens_a_playlist_picker_and_adds_to_the_chosen_list() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Library);
+        state.library.selection = 0;
+        let selected = state
+            .selected_track()
+            .map(|track| track.id.0)
+            .expect("track");
+        state.library.playlists = vec![
+            mm_core::Playlist {
+                id: 3,
+                name: "喜欢".to_string(),
+                ..Default::default()
+            },
+            mm_core::Playlist {
+                id: 7,
+                name: "夜跑".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let actions = handle_key(&mut state, key(KeyCode::Char('p')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        let dialog = state.dialog().expect("playlist picker");
+        assert!(matches!(
+            &dialog.kind,
+            DialogKind::PickPlaylist { track, .. } if *track == selected
+        ));
+        assert_eq!(dialog.options, ["喜欢", "夜跑"]);
+
+        handle_key(&mut state, key(KeyCode::Char('j')), &keymap);
+        assert_eq!(state.dialog().expect("dialog").option, 1);
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Library(LibraryAction::AddToPlaylist { track, playlist: 7 })]
+                    if track.0 == selected
+            ),
+            "expected the second playlist: {actions:?}"
+        );
+        assert!(!state.has_dialog());
+    }
+
+    #[test]
+    fn library_z_and_shift_z_step_the_rating_down_and_up() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Library);
+        let (index, id, rating) = state
+            .library
+            .filtered()
+            .enumerate()
+            .find(|(_, track)| track.rating == 4)
+            .map(|(index, track)| (index, track.id.0, track.rating))
+            .expect("a four-star demo track");
+        state.library.selection = index;
+
+        let actions = handle_key(&mut state, key(KeyCode::Char('Z')), &keymap);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Library(LibraryAction::SetRating { track, stars: 3 })] if track.0 == id
+            ),
+            "Z must lower the rating: {actions:?}"
+        );
+        let actions = handle_key(&mut state, key(KeyCode::Char('z')), &keymap);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Library(LibraryAction::SetRating { track, stars: 5 })] if track.0 == id
+            ),
+            "z must raise the rating from {rating}: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn online_s_opens_the_search_screen_in_online_mode() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Online);
+        state.search.query.clear();
+        let actions = handle_key(&mut state, key(KeyCode::Char('s')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert_eq!(state.screen, Screen::Search);
+        assert_eq!(state.search.tab, SearchTab::Online);
+        assert!(state.search.editing, "the query box must own the keyboard");
+        for ch in "lemon".chars() {
+            handle_key(&mut state, key(KeyCode::Char(ch)), &keymap);
+        }
+        assert_eq!(state.search.query, "lemon");
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::Search(query))] if query == "lemon"
+        ));
+    }
+
+    #[test]
+    fn settings_digits_jump_between_sections() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Settings);
+        for (digit, section) in [
+            ('3', SettingsSection::Library),
+            ('6', SettingsSection::Provider),
+        ] {
+            let actions = handle_key(&mut state, key(KeyCode::Char(digit)), &keymap);
+            assert!(matches!(actions.as_slice(), [Action::None]));
+            assert_eq!(
+                state.screen,
+                Screen::Settings,
+                "digit {digit} left Settings"
+            );
+            assert_eq!(state.settings.section, section);
+            assert_eq!(state.settings.row, 0);
+        }
+    }
+
+    #[test]
+    fn search_n_and_p_page_only_in_the_online_tab() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Search);
+        state.search.tab = SearchTab::Online;
+        let actions = handle_key(&mut state, key(KeyCode::Char('n')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::NextPage)]
+        ));
+        let actions = handle_key(&mut state, key(KeyCode::Char('p')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::PrevPage)]
+        ));
+
+        state.search.tab = SearchTab::Local;
+        let actions = handle_key(&mut state, key(KeyCode::Char('n')), &keymap);
+        assert!(
+            matches!(actions.as_slice(), [Action::Player(PlayerCommand::Next)]),
+            "local tab n must stay next track: {actions:?}"
+        );
+        let actions = handle_key(&mut state, key(KeyCode::Char('p')), &keymap);
+        assert!(
+            matches!(actions.as_slice(), [Action::Player(PlayerCommand::Prev)]),
+            "local tab p must stay previous track: {actions:?}"
+        );
     }
 
     #[test]

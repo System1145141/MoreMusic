@@ -7,8 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **First-run folder setup** — with no library folders configured, `R` (or the Home
+  扫描快捷操作) opens an 添加音乐目录 dialog and reopens it with the typed text on a
+  missing path; confirming saves, watches and scans the folders immediately. Empty
+  Home and Library states point at this flow instead of reporting a zero-file scan.
+- **Playlist picker** — `p` on a track opens a chooser listing every local playlist
+  (↑↓ / j/k, Enter, mouse-clickable options + 添加) instead of always adding to the
+  first playlist; the toast names the destination playlist.
+- **Search paging controls** — online search gains `p` for the previous page (the
+  online tab claims `n`/`p`; on the local tab they remain next/prev track), and a
+  truncated local search (200-row cap) now says so in the header and toast.
+
+### Changed
+
+- **Home shelves** — 最近播放 now reads the play history, de-duplicates repeated plays
+  and updates live when a local track starts; 我的收藏 mirrors the favourites table
+  instead of `rating >= 4`. 快捷操作 rows show the real (rebindable) key labels and
+  can be clicked.
+- **Online screen** — `s` / `/` opens the Search screen's 在线 tab with the query box
+  focused (the old hidden `online.editing` input never rendered); the empty 专辑 tab
+  is hidden; footer hints say `Tab 切换`; online pagination ignores `has_more = false`
+  and in-flight requests, and the search header shows 加载中.
+- **Settings & queue** — `1`-`8` jump between settings sections; rebinding a key
+  updates the Help overlay and Home quick-action labels immediately; `d` in the queue
+  now asks for confirmation like playlist removal; `Shift-Z` steps a rating down.
+- **Narrow terminals** — 80×24 keeps the player-bar thumbnail and a 24-cell cover on
+  the now-playing page (previously no cover appeared below 80 content columns / 26 rows).
+
 ### Fixed
 
+- **Home data sources** — 最近播放 was the tail of the sorted library and 我的收藏 was
+  rating-filtered, so both disagreed with the library views.
 - **Equalizer reverb** — the 2 s convolution impulse is now scaled by Web Audio's
   `ConvolverNode` equal-power normalisation (`normalize = true`, which the plugin never
   disables). Without it the wet branch ran at the raw impulse energy (~+30 dB broadband and

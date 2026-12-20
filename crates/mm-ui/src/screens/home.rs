@@ -57,18 +57,23 @@ fn render_main(frame: &mut Frame, area: Rect, state: &AppState) {
     let (actions, recent) = vsplit(area, 6.min(area.height));
     let inner = pane(frame, actions, "快捷操作", false, &theme);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for (index, (key, label)) in QUICK_ACTIONS.iter().enumerate() {
+    for (index, (action, label)) in QUICK_ACTIONS.iter().enumerate() {
         if index >= usize::from(inner.height) {
             break;
         }
+        let label = if *action == "rescan" && state.config.library.roots.is_empty() {
+            "添加音乐目录"
+        } else {
+            *label
+        };
         lines.push(Line::from(vec![
             Span::styled(
-                format!(" {:<8}", key),
+                format!(" {:<8}", state.key_label_for(action)),
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(*label, Style::default().fg(theme.fg)),
+            Span::styled(label, Style::default().fg(theme.fg)),
         ]));
     }
     frame.render_widget(Paragraph::new(lines), inner);
@@ -82,9 +87,15 @@ fn render_recent(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
     if state.home.recent.is_empty() {
+        let key = state.key_label_for("rescan");
+        let message = if state.config.library.roots.is_empty() {
+            format!("还没有音乐 · 按 {key} 添加音乐目录并扫描")
+        } else {
+            "还没有播放记录 · 播放过的歌曲会出现在这里".to_string()
+        };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "还没有播放记录 · 按 R 扫描音乐库",
+                text::truncate(&message, usize::from(inner.width)),
                 theme.dim_style(),
             ))),
             inner,

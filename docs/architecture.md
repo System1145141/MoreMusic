@@ -53,7 +53,7 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
 | key | destination | contents |
 |---|---|---|
 | `1` | 推荐 (Home) | greeting, quick actions, recent tracks |
-| `2` | 探索发现 (Online) | tabs: 排行榜 / 我的歌单 / 专辑 |
+| `2` | 探索发现 (Online) | tabs: 排行榜 / 我的歌单 (专辑 is hidden until an album listing source exists; `s`/`/` opens the Search screen's 在线 tab) |
 | `3` | 我最喜爱 (Favorites) | favourite tracks |
 | `4` | 本地音乐 (Library) | tabs: 曲目 / 专辑 / 艺术家 / 文件夹 |
 | `5` | 播放历史 (History) | recently played |
@@ -67,15 +67,17 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
 
 The shell is EchoMusic-style: a left sidebar (24 columns at ≥100 columns, a 4-column
 icon rail at 80-99, and a one-row section strip below 80), a full-width content area,
-and a bottom player bar (3 rows at ≥26 terminal rows, 2 rows below that, with the
-square thumbnail dropped in the 2-row form). The old right "now playing"
+and a bottom player bar (3 rows at ≥26 terminal rows, 2 rows below that; the
+square thumbnail stays in both forms at ≥70 columns). The old right "now playing"
 pane is gone. The sidebar shows the six sections, the local playlist list and a
 two-row tool grid (search / queue / EQ / settings / account / help). Section tabs are
-the only tab strips inside the content area: 本地音乐 has four, 探索发现 has three.
+the only tab strips inside the content area: 本地音乐 has four, 探索发现 has two.
 
 The merged now-playing page is the only surface with the big cover: a pixel-square
 cover (computed from the picker's cell size) on the left, the lyrics pane on the right
-and a full-width spectrum strip above the player bar. `Screen::Player` and
+and a full-width spectrum strip above the player bar. At 80 columns (76 content cells
+beside the compact sidebar) the cover shrinks to at most 24 cells so the lyrics keep
+at least half the width; a pane narrower than 76 cells omits the cover. `Screen::Player` and
 `Screen::Lyrics` stay as legacy render aliases of this page and are no longer
 navigation targets; `Screen::Scan` is still unused.
 

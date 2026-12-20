@@ -65,7 +65,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     }
     let hints = [
         widgets::Hint {
-            key: "1-4",
+            key: "Tab",
             label: "切换",
         },
         widgets::Hint {

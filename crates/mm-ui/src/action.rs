@@ -38,6 +38,8 @@ pub enum Action {
     Quit,
     /// Rescan the configured library roots.
     Rescan,
+    /// Save the typed library roots and start scanning them.
+    AddLibraryRoot(String),
     /// Reload the current view from the database / provider.
     Refresh,
     /// Encode the current EQ as a `MEQ:2.0:` share code and put it into
@@ -138,6 +140,8 @@ pub enum ProviderAction {
     LoadUserPlaylists,
     /// Request the next result page of the current query.
     NextPage,
+    /// Request the previous result page of the current query.
+    PrevPage,
 }
 
 /// Persisted setting mutations.

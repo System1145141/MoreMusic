@@ -45,17 +45,24 @@ pub fn layout(area: Rect, state: &AppState) -> Layout {
     let (main, spectrum) = vsplit_bottom(area, spectrum_height.min(area.height));
     let mut cover = None;
     let mut lyrics = main;
-    if main.width >= 96 && main.height >= 16 {
+    if main.width >= 76 && main.height >= 14 {
         let font = state
             .picker
             .as_ref()
             .map(|picker| picker.font_size())
             .unwrap_or(FontSize::new(10, 20));
-        let max_width = (main.width.saturating_mul(2) / 5).clamp(8, 40);
+        // Wide panes give the cover up to 40% of the row. At 80 columns the
+        // compact sidebar leaves 76 cells; a 24-cell cover still leaves half
+        // the width for lyrics instead of dropping the cover entirely.
+        let max_width = if main.width >= 96 {
+            (main.width.saturating_mul(2) / 5).clamp(8, 40)
+        } else {
+            (main.width / 3).clamp(8, 24)
+        };
         let square = cover::square_box(
             Rect::new(main.x, main.y, max_width, main.height.saturating_sub(3)),
             font,
-            40,
+            max_width,
         );
         if square.height >= 6 {
             let left_width = max_width + 2;
@@ -152,4 +159,34 @@ fn render_meta(frame: &mut Frame, area: Rect, state: &AppState) {
         )));
     }
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+
+    #[test]
+    fn compact_eighty_column_content_keeps_cover_and_readable_lyrics() {
+        let state = AppState::demo();
+        // 80-column terminal: 4-column compact sidebar, 2-row player bar.
+        let page = layout(Rect::new(0, 0, 76, 22), &state);
+        let cover = page.cover.expect("cover at 76 content columns");
+        assert_eq!(cover.width, 24);
+        assert!(cover.height >= 6, "cover must stay visible: {cover:?}");
+        assert!(page.lyrics.x >= cover.right());
+        assert!(
+            page.lyrics.width >= 45,
+            "lyrics need a readable column: {:?}",
+            page.lyrics
+        );
+    }
+
+    #[test]
+    fn tiny_pane_omits_the_cover() {
+        let state = AppState::demo();
+        let page = layout(Rect::new(0, 0, 60, 12), &state);
+        assert!(page.cover.is_none());
+        assert_eq!(page.lyrics.width, 60);
+    }
 }

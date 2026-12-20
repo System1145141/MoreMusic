@@ -26,6 +26,24 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     } else {
         format!("{}{caret}", state.search.query)
     };
+    let summary = if state.search.tab == SearchTab::Local {
+        if state.search.truncated {
+            format!("仅显示前 {} 条，继续输入可缩小范围", state.search.total)
+        } else {
+            format!("共 {} 项", state.search.total)
+        }
+    } else {
+        format!(
+            "共 {} 项 · 第 {} 页{}",
+            state.search.total,
+            state.search.page + 1,
+            if state.search.loading {
+                " · 加载中"
+            } else {
+                ""
+            }
+        )
+    };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
@@ -35,19 +53,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(query, Style::default().fg(theme.fg)),
-            Span::styled(
-                format!(
-                    "   共 {} 项 · 第 {} 页{}",
-                    state.search.total,
-                    state.search.page + 1,
-                    if state.search.loading {
-                        " · 加载中"
-                    } else {
-                        ""
-                    }
-                ),
-                theme.dim_style(),
-            ),
+            Span::styled(format!("   {summary}"), theme.dim_style()),
         ])),
         query_row,
     );
@@ -83,7 +89,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             render_online(frame, body, state);
         }
     }
-    let hints = [
+    let mut hints = vec![
         widgets::Hint {
             key: "/",
             label: "编辑",
@@ -96,15 +102,21 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             key: "Enter",
             label: "播放",
         },
-        widgets::Hint {
+    ];
+    if state.search.tab == SearchTab::Online {
+        hints.push(widgets::Hint {
             key: "n",
             label: "下一页",
-        },
-        widgets::Hint {
-            key: "Esc",
-            label: "返回",
-        },
-    ];
+        });
+        hints.push(widgets::Hint {
+            key: "p",
+            label: "上一页",
+        });
+    }
+    hints.push(widgets::Hint {
+        key: "Esc",
+        label: "返回",
+    });
     let mut spans = vec![Span::styled(" ", Style::default())];
     spans.extend(widgets::hint_spans(&hints, &theme));
     frame.render_widget(Paragraph::new(Line::from(spans)), foot);

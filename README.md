@@ -120,23 +120,25 @@ to (this path is not verified against a real member account). The player reports
 | left / right | seek -/+ 5 s (now playing; with shift 30 s) |
 | + / - | volume |
 | m / s / r / t / f | mute / shuffle / repeat / theme / favourite |
-| R | rescan (confirm); Settings `Shift-R` resets **all** settings (confirm) |
+| R | with no music folders configured, ask for a folder to add; otherwise rescan (confirm); Settings `Shift-R` resets **all** settings (confirm) |
 | a / A | enqueue / insert right after the currently playing entry (shuffle puts it at the shuffle tail; the toast says so) |
-| d / J / K / o | remove (confirm) / reorder the queue / cycle sort |
-| / | search |
+| p | add the selected track to a playlist chosen from a picker (↑↓ or j/k, Enter; mouse-clickable) |
+| d / J / K / o | remove (confirm; the queue asks too) / reorder the queue / cycle sort |
+| z / Z | rating +1 / −1 (both wrap around 0–5) |
+| / | search (online results: `n` / `p` page forward / back) |
 | 1-9 | 推荐 / 探索发现 / 我最喜爱 / 本地音乐 / 播放历史 / 自建歌单 / 播放队列 / 均衡器 / 设置 |
 | 0 / ? | help (either key opens it; on it, `0` / `?` / `q` / esc return; `j`/`k`, `PgUp`/`PgDn`, `g`/`G`, Home/End scroll) |
 | e / l | equalizer / merged now-playing page |
 | U | account (login / profile) |
-| tab / shift-tab | inner tabs of the active section: 本地音乐 (曲目/专辑/艺术家/文件夹), 探索发现 (排行榜/我的歌单/专辑), 搜索 (本地/在线), EQ (频段/效果/高级), Settings sections, Account tabs |
+| tab / shift-tab | inner tabs of the active section: 本地音乐 (曲目/专辑/艺术家/文件夹), 探索发现 (排行榜/我的歌单), 搜索 (本地/在线), EQ (频段/效果/高级), Settings sections, Account tabs |
 | esc | back |
 | q | quit (confirm) |
 | sidebar | click a section or a local playlist; the tool row opens search / queue / EQ / settings / account / help |
 | EQ keys | `tab` tabs; `h l` band, `H L` +-5 bands, `u d` gain +-0.5 dB, `y t` Q, `p P` preset, `x X` reset band / all, `b` bypass (Effects: effects bypass), `o` / `s` export share code, `i` import, `c` capture reference, `v` / `M` match, `m` channel mode, `C` edit channel, `F2`-`F5` custom presets |
 | account keys | `tab` / `shift-tab` tabs; `r` new QR or send SMS; `i` / `enter` fetch QR; `l` logout (confirm); digits type on the phone tab |
-| settings keys | `j`/`k` row, `h`/`l` or arrows cycle value, `enter` edit / toggle / run, `s` save, `r` reset section (confirm), `shift-R` reset all (confirm), `tab`/`shift-tab` section |
-| queue / now playing keys | `j`/`k` move, `enter` jump to the queue entry / seek to a lyric line, `d` remove the queue entry, `J`/`K` reorder, `c` clear queue (queue), `t` translation, `r` re-fetch lyrics, `esc` back |
-| mouse | click sidebar sections / playlists / tools, content tabs and rows; double-click to play; the player-bar cover/title opens the now-playing page; drag progress / volume / EQ sliders; wheel scrolls (see [docs/mouse.md](docs/mouse.md)) |
+| settings keys | `j`/`k` row, `h`/`l` or arrows cycle value, `enter` edit / toggle / run, `1`-`8` jump to a section, `s` save, `r` reset section (confirm), `shift-R` reset all (confirm), `tab`/`shift-tab` section |
+| queue / now playing keys | `j`/`k` move, `enter` jump to the queue entry / seek to a lyric line, `d` remove the queue entry (confirm), `J`/`K` reorder, `c` clear queue (queue), `t` translation, `r` re-fetch lyrics, `esc` back |
+| mouse | click sidebar sections / playlists / tools, Home quick actions, content tabs and rows, dialog buttons and chooser options; double-click to play; the player-bar cover/title opens the now-playing page; drag progress / volume / EQ sliders; wheel scrolls (see [docs/mouse.md](docs/mouse.md)) |
 
 ## Equalizer parity
 

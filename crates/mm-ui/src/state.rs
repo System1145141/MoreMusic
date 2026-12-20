@@ -617,12 +617,14 @@ pub struct LibraryStats {
     pub playtime_ms: u64,
 }
 
-/// Quick actions listed on the home screen (label, target screen key).
+/// Quick actions listed on the home screen: (configurable action id, label).
+/// The Home renderer turns the id into the current key label and the mouse
+/// handler runs the same action as that key.
 pub const QUICK_ACTIONS: &[(&str, &str)] = &[
-    ("开始扫描音乐库", "scan"),
-    ("打开均衡器", "eq"),
-    ("搜索在线音乐", "online"),
-    ("查看快捷键", "help"),
+    ("rescan", "扫描音乐库"),
+    ("eq", "打开均衡器"),
+    ("search", "搜索音乐"),
+    ("help", "查看快捷键"),
 ];
 
 /// Home screen state.
@@ -639,9 +641,9 @@ pub struct HomeView {
 }
 
 impl HomeView {
-    /// Number of navigable rows (quick actions only).
+    /// Number of navigable rows (the recently played shelf).
     pub fn rows(&self) -> usize {
-        QUICK_ACTIONS.len()
+        self.recent.len()
     }
 }
 
@@ -692,6 +694,8 @@ pub struct SearchView {
     pub offset: usize,
     /// Total online hits.
     pub total: u64,
+    /// True when the local result list was cut off at its row cap.
+    pub truncated: bool,
     /// Current online page.
     pub page: u32,
     /// More online pages available.
@@ -730,8 +734,9 @@ pub enum OnlineTab {
 }
 
 impl OnlineTab {
-    /// All tabs in order.
-    pub const ALL: [OnlineTab; 3] = [OnlineTab::Ranks, OnlineTab::Playlists, OnlineTab::Albums];
+    /// Tabs shown in the UI. `Albums` stays defined for the album detail
+    /// view but has no listing source yet, so it is not offered as an empty tab.
+    pub const ALL: [OnlineTab; 2] = [OnlineTab::Ranks, OnlineTab::Playlists];
 
     /// Tab title.
     pub const fn title(self) -> &'static str {
@@ -807,8 +812,6 @@ impl OnlineDetail {
 pub struct OnlineView {
     /// Search text.
     pub query: String,
-    /// True while the search box owns the keyboard.
-    pub editing: bool,
     /// Search results.
     pub results: Vec<RemoteTrack>,
     /// Selected plain list row.
@@ -2745,6 +2748,12 @@ pub enum DialogKind {
     ImportBackup,
     /// Create a playlist from a typed name.
     CreatePlaylist,
+    /// Ask for library folders to scan (also used on first run).
+    AddLibraryRoot,
+    /// Pick which playlist a track joins.
+    PickPlaylist { track: i64, playlists: Vec<i64> },
+    /// Remove one entry from the play queue.
+    RemoveQueueEntry(usize),
     /// Save the current EQ as a custom preset with a typed name.
     SaveCustomPreset,
     /// Rename the focused custom preset to a typed name.
@@ -2775,6 +2784,10 @@ pub struct DialogState {
     /// Playlist the dialog acts on, when it is about one playlist's contents
     /// (`remove_track`); carried into [`DialogConfirm::RemoveTrack`].
     pub playlist: Option<i64>,
+    /// Selectable rows for chooser dialogs (the playlist picker).
+    pub options: Vec<String>,
+    /// Focused option row.
+    pub option: usize,
 }
 
 impl DialogState {
@@ -2793,6 +2806,8 @@ impl DialogState {
             focus: 0,
             input: None,
             playlist: None,
+            options: Vec::new(),
+            option: 0,
         }
     }
 
@@ -2925,6 +2940,45 @@ impl DialogState {
         dialog
     }
 
+    /// Ask for library folders to scan. `initial` is prefilled when the user
+    /// reopens the dialog after a path typo.
+    pub fn add_library_root(initial: &str) -> Self {
+        let mut dialog = Self::new(
+            DialogKind::AddLibraryRoot,
+            "添加音乐目录",
+            "输入音乐文件夹路径，多个目录用 ; 分隔。保存后会立即扫描并开启目录监视。",
+            vec!["取消".to_string(), "保存并扫描".to_string()],
+        );
+        dialog.input = Some(TextEdit::new(None, "音乐目录", initial));
+        dialog
+    }
+
+    /// Choose which playlist a track joins.
+    pub fn pick_playlist(track: i64, playlists: &[(i64, String)]) -> Self {
+        let mut dialog = Self::new(
+            DialogKind::PickPlaylist {
+                track,
+                playlists: playlists.iter().map(|(id, _)| *id).collect(),
+            },
+            "加入播放列表",
+            "选择要加入的播放列表：",
+            vec!["取消".to_string(), "添加".to_string()],
+        );
+        dialog.options = playlists.iter().map(|(_, name)| name.clone()).collect();
+        dialog.focus = 1;
+        dialog
+    }
+
+    /// Confirm removing one entry from the play queue.
+    pub fn remove_queue_entry(index: usize, title: &str) -> Self {
+        Self::new(
+            DialogKind::RemoveQueueEntry(index),
+            "移出播放队列",
+            format!("将「{title}」移出播放队列？"),
+            vec!["取消".to_string(), "移出".to_string()],
+        )
+    }
+
     /// Share-code dialog: export shows the code, import asks for one.
     pub fn share_code(import: bool) -> Self {
         let mut dialog = if import {
@@ -3019,6 +3073,12 @@ pub enum DialogConfirm {
     ImportShareCode(String),
     /// Create a playlist with this name.
     CreatePlaylist(String),
+    /// Save these library roots and start scanning them.
+    AddLibraryRoot(String),
+    /// Add a track to a chosen playlist.
+    AddToPlaylist { track: i64, playlist: i64 },
+    /// Remove the queue entry at this index.
+    RemoveQueueEntry(usize),
     /// Save the current EQ as a custom preset with this name.
     SaveCustomPreset(String),
     /// Rename the focused custom preset to this name.
@@ -3050,6 +3110,16 @@ impl DialogConfirm {
             DialogConfirm::ImportShareCode(code) => vec![Action::ImportShareCode(code)],
             DialogConfirm::CreatePlaylist(name) => {
                 vec![Action::Library(LibraryAction::CreatePlaylist(name))]
+            }
+            DialogConfirm::AddLibraryRoot(value) => vec![Action::AddLibraryRoot(value)],
+            DialogConfirm::AddToPlaylist { track, playlist } => {
+                vec![Action::Library(LibraryAction::AddToPlaylist {
+                    track: TrackId(track),
+                    playlist,
+                })]
+            }
+            DialogConfirm::RemoveQueueEntry(index) => {
+                vec![Action::Player(PlayerCommand::RemoveAt(index))]
             }
             DialogConfirm::SaveCustomPreset(name) => vec![Action::SaveCustomPreset(name)],
             DialogConfirm::RenameCustomPreset(name) => vec![Action::RenameCustomPreset(name)],
@@ -3653,7 +3723,16 @@ impl AppState {
     /// is not focused, or a required text field is empty); the dialog stays open
     /// and a toast explains why.
     pub fn take_dialog_confirm(&mut self) -> Option<DialogConfirm> {
-        let (kind, input, button_count, focused_confirm, has_input, dialog_playlist) = {
+        let (
+            kind,
+            input,
+            button_count,
+            focused_confirm,
+            has_input,
+            dialog_playlist,
+            option,
+            option_count,
+        ) = {
             let dialog = self.dialog.as_ref()?;
             (
                 dialog.kind.clone(),
@@ -3666,6 +3745,8 @@ impl AppState {
                 dialog.is_confirm(),
                 dialog.input.is_some(),
                 dialog.playlist,
+                dialog.option,
+                dialog.options.len(),
             )
         };
         if button_count > 1 && !focused_confirm && !has_input {
@@ -3705,6 +3786,24 @@ impl AppState {
                 }
                 DialogConfirm::CreatePlaylist(value)
             }
+            DialogKind::AddLibraryRoot => {
+                if value.is_empty() {
+                    self.set_toast("请输入音乐目录");
+                    return None;
+                }
+                DialogConfirm::AddLibraryRoot(value)
+            }
+            DialogKind::PickPlaylist { track, playlists } => {
+                let Some(playlist) = playlists
+                    .get(option.min(option_count.saturating_sub(1)))
+                    .copied()
+                else {
+                    self.set_toast("请选择播放列表");
+                    return None;
+                };
+                DialogConfirm::AddToPlaylist { track, playlist }
+            }
+            DialogKind::RemoveQueueEntry(index) => DialogConfirm::RemoveQueueEntry(index),
             DialogKind::SaveCustomPreset => {
                 if value.is_empty() {
                     self.set_toast("预设名称不能为空");
@@ -3945,34 +4044,61 @@ impl AppState {
     }
 
     /// Replace the local search results.
-    pub fn set_search_results(&mut self, tracks: Vec<Track>) {
+    pub fn set_search_results(&mut self, tracks: Vec<Track>, truncated: bool) {
         self.search.total = tracks.len() as u64;
+        self.search.truncated = truncated;
         self.search.results = tracks;
         self.search.clamp();
     }
 
     /// Recompute the home screen shelves.
     pub fn refresh_home(&mut self) {
+        // The recently-played shelf comes from the play history (newest first),
+        // never from the library sort order. A track can be recorded several
+        // times, so the shelf keeps only the newest entry per track.
+        let mut seen = std::collections::HashSet::new();
         self.home.recent = self
             .library
-            .tracks
+            .history
             .iter()
-            .rev()
+            .filter(|track| seen.insert(track.id))
             .take(12)
             .cloned()
             .collect::<Vec<_>>();
-        self.home.favourites = self
-            .library
-            .tracks
-            .iter()
-            .filter(|track| track.rating >= 4)
-            .take(12)
-            .cloned()
-            .collect::<Vec<_>>();
+        // The favourites shelf mirrors the favourites table (the same collection
+        // the Favorites screen and the f toggle use), not a rating threshold.
+        self.home.favourites = self.library.favorites.iter().take(12).cloned().collect();
         self.home.selection = clamp_index(self.home.selection, self.home.rows());
         if self.home.greeting.is_empty() {
             self.home.greeting = greeting_for_hour(20).to_string();
         }
+    }
+
+    /// Record a local play immediately in the in-memory history so the home
+    /// shelf updates on this frame; the database write happens on the worker.
+    pub fn note_played(&mut self, track: &Track) {
+        self.library.history.insert(0, track.clone());
+        if self.library.history.len() > 500 {
+            self.library.history.truncate(500);
+        }
+        self.refresh_home();
+    }
+
+    /// Display label for one of the configurable global bindings.
+    pub fn key_label_for(&self, action: &str) -> String {
+        let override_key = self
+            .key_bindings
+            .iter()
+            .find(|(id, _)| id == action)
+            .map(|(_, key)| key.as_str());
+        let default_key = crate::keymap::DEFAULT_BINDINGS
+            .iter()
+            .find(|(id, _)| *id == action)
+            .map(|(_, key)| *key);
+        let raw = override_key.or(default_key).unwrap_or("");
+        crate::keymap::KeyChord::parse(raw)
+            .map(|chord| chord.label())
+            .unwrap_or_else(|| raw.to_string())
     }
 
     /// The action that pushes the current EQ settings into the audio engine.
@@ -4048,6 +4174,12 @@ impl AppState {
         let tracks = demo_tracks();
         state.library.tracks = tracks.clone();
         state.library.apply_sort();
+        state.library.favorites = tracks
+            .iter()
+            .filter(|track| track.rating >= 4)
+            .cloned()
+            .collect();
+        state.library.history = tracks.iter().rev().take(5).cloned().collect();
         state.set_queue(tracks.clone());
         state.now.track = tracks.first().cloned();
         state.now.state = PlaybackState::Playing;
@@ -4375,13 +4507,50 @@ mod tests {
     }
 
     #[test]
+    fn key_label_for_reads_defaults_then_overrides() {
+        let mut state = AppState::default();
+        assert_eq!(state.key_label_for("eq"), "e");
+        assert_eq!(state.key_label_for("rescan"), "R");
+        state
+            .key_bindings
+            .push(("eq".to_string(), "ctrl-e".to_string()));
+        assert_eq!(state.key_label_for("eq"), "Ctrl-e");
+    }
+
+    #[test]
+    fn note_played_updates_the_recent_shelf_immediately() {
+        let mut state = AppState::demo();
+        let track = state.library.tracks[2].clone();
+        let title = track.title.clone();
+        state.note_played(&track);
+        assert_eq!(state.home.recent[0].title, title);
+        assert_eq!(state.home.recent[0].id, track.id);
+    }
+
+    #[test]
     fn set_tracks_sorts_and_refreshes_home() {
         let mut state = AppState::default();
-        state.set_tracks(demo_tracks());
+        let tracks = demo_tracks();
+        state.library.history = tracks.iter().rev().cloned().collect();
+        state.library.favorites = tracks.iter().filter(|t| t.rating == 5).cloned().collect();
+        // A duplicate play must not occupy two shelf rows.
+        state.library.history.insert(0, tracks[9].clone());
+        state.set_tracks(tracks);
         assert_eq!(state.library.tracks.len(), 10);
-        assert!(!state.home.recent.is_empty());
-        assert!(!state.home.favourites.is_empty());
-        assert!(state.home.favourites.iter().all(|t| t.rating >= 4));
+        assert_eq!(
+            state.home.recent.len(),
+            10,
+            "duplicates collapse on the shelf"
+        );
+        assert_eq!(state.home.recent[0].title, "Idol");
+        assert_eq!(state.home.favourites.len(), 5);
+        assert!(
+            state.home.favourites.iter().all(|t| state
+                .library
+                .favorites
+                .iter()
+                .any(|f| f.id == t.id))
+        );
     }
 
     #[test]

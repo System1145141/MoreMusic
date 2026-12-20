@@ -110,7 +110,13 @@ fn render_tracks(frame: &mut Frame, area: Rect, state: &mut AppState) {
     };
     let cols = track_list::Columns::for_width(list_area.width);
     let playing = state.now.track.as_ref().map(|track| track.id.0);
-    let offset = track_list::render(
+    let rescan = state.key_label_for("rescan");
+    let empty_hint = if state.config.library.roots.is_empty() {
+        format!("还没有音乐 · 按 {rescan} 添加音乐目录并扫描")
+    } else {
+        format!("暂无曲目 · 按 {rescan} 重新扫描音乐库")
+    };
+    let offset = track_list::render_with_empty(
         frame,
         list_area,
         tracks,
@@ -123,6 +129,7 @@ fn render_tracks(frame: &mut Frame, area: Rect, state: &mut AppState) {
         playing,
         &title,
         true,
+        &empty_hint,
     );
     state.library.offset = offset;
     if let Some(detail) = detail_area {
@@ -277,9 +284,15 @@ fn render_grouped(frame: &mut Frame, area: Rect, state: &AppState) {
         inner.height.saturating_sub(header.height),
     );
     if rows.is_empty() || body.height == 0 {
+        let rescan = state.key_label_for("rescan");
+        let message = if state.config.library.roots.is_empty() {
+            format!("还没有音乐 · 按 {rescan} 添加音乐目录并扫描")
+        } else {
+            format!("暂无内容 · 按 {rescan} 重新扫描音乐库")
+        };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "暂无内容 · 按 R 扫描音乐库",
+                text::truncate(&message, usize::from(body.width)),
                 theme.dim_style(),
             ))),
             body,

@@ -61,11 +61,9 @@ struct Parts {
 
 fn parts(area: Rect) -> Parts {
     let rows = area.height;
-    let thumb_w = if area.width >= 70 && rows >= 3 {
-        THUMB_WIDTH
-    } else {
-        0
-    };
+    // The 2-row bar still has room for the 4x2 thumbnail on wide terminals;
+    // the title and controls already leave the first four columns free.
+    let thumb_w = if area.width >= 70 { THUMB_WIDTH } else { 0 };
     let text_x = area.x + if thumb_w > 0 { thumb_w + 2 } else { 1 };
     let volume_x = area.right().saturating_sub(VOLUME_WIDTH + 1);
     let title = Rect::new(text_x, area.y, volume_x.saturating_sub(text_x), 1);
@@ -342,10 +340,19 @@ mod tests {
         assert_eq!(bar_height(24), 2);
         assert_eq!(bar_height(26), 3);
         let two = parts(Rect::new(0, 0, 80, 2));
-        assert_eq!(two.thumb.width, 0, "a 24-row terminal has no thumbnail");
-        assert_eq!(two.title.x, 1);
+        assert_eq!(
+            (two.thumb.width, two.thumb.height),
+            (4, 2),
+            "an 80x24 terminal keeps the thumbnail in the 2-row bar"
+        );
+        assert_eq!(two.title.x, 6, "title starts after the thumbnail and gap");
         assert!(two.artist.is_none());
         assert!(two.status.is_none());
+        assert!(two.title.width > 0);
+        assert!(two.repeat.right() <= two.progress.right());
+        let narrow = parts(Rect::new(0, 0, 60, 2));
+        assert_eq!(narrow.thumb.width, 0);
+        assert_eq!(narrow.title.x, 1);
         let three = parts(Rect::new(0, 0, 120, 3));
         assert_eq!((three.thumb.width, three.thumb.height), (4, 2));
         assert!(three.status.is_some());

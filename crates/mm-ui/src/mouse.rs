@@ -17,8 +17,8 @@ use crate::action::{Action, ProviderAction};
 use crate::screens::lyrics as lyrics_screen;
 use crate::screens::now_playing as now_playing_screen;
 use crate::state::{
-    AccountTab, AdvancedKey, AppState, EqTab, LibraryTab, OnlineTab, Screen, SearchTab,
-    clamp_index, now_ms, scroll_window,
+    AccountTab, AdvancedKey, AppState, EqTab, LibraryTab, OnlineTab, QUICK_ACTIONS, Screen,
+    SearchTab, clamp_index, now_ms, scroll_window,
 };
 use crate::widgets;
 use crate::widgets::{dialog, eq_panel, help, player_bar, sidebar, tabs, track_list};
@@ -76,6 +76,8 @@ pub enum Target {
     Sidebar(Screen),
     /// A local playlist row in the sidebar.
     SidebarPlaylist(usize),
+    /// One quick action row on the Home screen.
+    QuickAction(usize),
     /// A tab in one of the tab strips.
     TabStrip {
         /// Which strip.
@@ -108,6 +110,8 @@ pub enum Target {
     NowPlaying,
     /// A dialog button.
     DialogButton(usize),
+    /// One option row of a chooser dialog.
+    DialogOption(usize),
     /// The dialog's text input.
     DialogInput,
     /// The dialog background (blocks clicks through it).
@@ -253,6 +257,9 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
     }
     if let Some(dialog) = &state.dialog {
         map.push((dialog::rect(area, dialog), Target::Dialog));
+        for (index, rect) in dialog::option_rects(area, dialog) {
+            map.push((rect, Target::DialogOption(index)));
+        }
         for (index, rect) in dialog::button_rects(area, dialog) {
             map.push((rect, Target::DialogButton(index)));
         }
@@ -297,6 +304,7 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             state.navigate(Screen::Playlists);
             vec![Action::None]
         }
+        Target::QuickAction(index) => quick_action(state, index),
         Target::NowPlaying => vec![Action::Navigate(Screen::NowPlaying)],
         Target::TabStrip { kind, index } => {
             switch_tab(state, kind, index);
@@ -386,6 +394,14 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             vec![Action::None]
         }
         Target::DialogButton(index) => dialog_button(state, index),
+        Target::DialogOption(index) => {
+            if let Some(dialog) = state.dialog.as_mut()
+                && index < dialog.options.len()
+            {
+                dialog.option = index;
+            }
+            vec![Action::None]
+        }
         Target::Transport => vec![Action::Player(PlayerCommand::Toggle)],
         Target::Repeat => {
             // Same cycle the `r` key walks, so the button and the keyboard cannot
@@ -661,6 +677,36 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
         }
     }
     vec![Action::None]
+}
+
+/// Activate one of the Home quick actions (the same actions their displayed
+/// keys trigger).
+fn quick_action(state: &mut AppState, index: usize) -> Vec<Action> {
+    match QUICK_ACTIONS.get(index).map(|(id, _)| *id) {
+        Some("rescan") => {
+            let dialog = if state.config.library.roots.is_empty() {
+                crate::state::DialogState::add_library_root("")
+            } else {
+                crate::state::DialogState::rescan()
+            };
+            state.open_dialog(dialog);
+            vec![Action::None]
+        }
+        Some("eq") => {
+            state.navigate(Screen::Eq);
+            vec![Action::Navigate(Screen::Eq)]
+        }
+        Some("search") => {
+            state.navigate(Screen::Search);
+            state.search.editing = true;
+            vec![Action::Navigate(Screen::Search)]
+        }
+        Some("help") => {
+            state.navigate(Screen::Help);
+            vec![Action::None]
+        }
+        _ => vec![Action::None],
+    }
 }
 
 fn play_track(track: mm_core::Track) -> Vec<Action> {
@@ -1192,7 +1238,7 @@ fn plain_body(area: Rect) -> Rect {
     widgets::inner(area)
 }
 
-/// Home screen: the recent-track list inside its titled pane.
+/// Home screen: the quick-action buttons and the recent-track list.
 fn push_home(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
     let (_head, body) = split_top(main, 2.min(main.height));
     let left = if body.width >= 100 {
@@ -1200,7 +1246,20 @@ fn push_home(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
     } else {
         body
     };
-    let (_, recent) = split_top(left, 6.min(left.height));
+    let (actions, recent) = split_top(left, 6.min(left.height));
+    let actions_inner = widgets::inner(actions);
+    let action_count = QUICK_ACTIONS.len().min(usize::from(actions_inner.height));
+    for index in 0..action_count {
+        map.push((
+            Rect::new(
+                actions_inner.x,
+                actions_inner.y + index as u16,
+                actions_inner.width,
+                1,
+            ),
+            Target::QuickAction(index),
+        ));
+    }
     let inner = widgets::inner(recent);
     let len = state.home.recent.len();
     push_window_rows(map, inner, 0, state.home.selection, len, Pane::Home, 1);
@@ -1744,6 +1803,63 @@ mod tests {
                 .any(|action| matches!(action, Action::Player(PlayerCommand::Play))),
             "double click should start playback: {actions:?}"
         );
+    }
+
+    #[test]
+    fn home_quick_actions_are_clickable() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Home;
+        draw(&mut state, 120, 40);
+        let actions = click(&mut state, Target::QuickAction(0));
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert_eq!(
+            state.dialog().expect("folder dialog").kind,
+            crate::state::DialogKind::AddLibraryRoot,
+            "an empty library asks for a folder, like the R key"
+        );
+        state.close_dialog();
+
+        draw(&mut state, 120, 40);
+        let actions = click(&mut state, Target::QuickAction(1));
+        assert_eq!(state.screen, Screen::Eq);
+        assert!(matches!(actions.as_slice(), [Action::Navigate(Screen::Eq)]));
+
+        state.screen = Screen::Home;
+        draw(&mut state, 120, 40);
+        let actions = click(&mut state, Target::QuickAction(2));
+        assert_eq!(state.screen, Screen::Search);
+        assert!(state.search.editing);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Navigate(Screen::Search)]
+        ));
+    }
+
+    #[test]
+    fn chooser_option_click_selects_and_confirm_uses_the_selection() {
+        let mut state = AppState::demo();
+        let options = vec![(3, "喜欢".to_string()), (7, "夜跑".to_string())];
+        state.open_dialog(DialogState::pick_playlist(99, &options));
+        draw(&mut state, 80, 24);
+
+        let actions = click(&mut state, Target::DialogOption(1));
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert_eq!(state.dialog().expect("dialog").option, 1);
+
+        let confirm = click(&mut state, Target::DialogButton(1));
+        assert!(matches!(confirm.as_slice(), [Action::Confirm]));
+        let actions = state.confirm_dialog();
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Library(crate::action::LibraryAction::AddToPlaylist {
+                    track,
+                    playlist: 7
+                })] if track.0 == 99
+            ),
+            "confirm must add to the selected playlist: {actions:?}"
+        );
+        assert!(!state.has_dialog());
     }
 
     fn long_lyrics(count: usize) -> mm_core::Lyrics {

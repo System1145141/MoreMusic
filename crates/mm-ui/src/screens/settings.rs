@@ -134,6 +134,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             label: "下一节",
         },
         widgets::Hint {
+            key: "1-8",
+            label: "分区",
+        },
+        widgets::Hint {
             key: "s",
             label: "保存",
         },

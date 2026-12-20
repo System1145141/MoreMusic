@@ -13,6 +13,8 @@ use crate::widgets::{self, text};
 
 /// Message rows a dialog grows to before the rest is clipped.
 const MAX_MESSAGE_ROWS: u16 = 6;
+/// Option rows a chooser dialog shows before the list scrolls.
+const MAX_OPTION_ROWS: usize = 8;
 
 /// Row layout of one dialog.
 ///
@@ -26,6 +28,8 @@ pub struct Layout {
     pub inner: Rect,
     /// Where the (wrapped) message text goes.
     pub message: Rect,
+    /// Selectable option rows, when the dialog is a chooser.
+    pub options: Rect,
     /// The text field, when the dialog asks for input.
     pub input: Option<Rect>,
     /// The key hint row above the buttons.
@@ -52,7 +56,12 @@ pub fn layout(area: Rect, dialog: &DialogState) -> Layout {
     let message_rows = wrapped_rows(&dialog.message, usize::from(width.saturating_sub(2)))
         .clamp(1, MAX_MESSAGE_ROWS);
     let input_rows = if dialog.input.is_some() { 2 } else { 0 };
-    let height = (message_rows + input_rows + 4).min(area.height);
+    let option_rows = if dialog.options.is_empty() {
+        0
+    } else {
+        dialog.options.len().min(MAX_OPTION_ROWS) as u16
+    };
+    let height = (message_rows + option_rows + input_rows + 4).min(area.height);
     let rect = widgets::modal(area, width, height);
     let inner = Block::bordered().inner(rect);
     if inner.width == 0 || inner.height == 0 {
@@ -60,6 +69,7 @@ pub fn layout(area: Rect, dialog: &DialogState) -> Layout {
             rect,
             inner,
             message: inner,
+            options: inner,
             input: None,
             hint: inner,
             buttons: inner,
@@ -78,7 +88,14 @@ pub fn layout(area: Rect, dialog: &DialogState) -> Layout {
     } else {
         None
     };
-    let message_bottom = input.map(|field| field.y).unwrap_or(hint.y);
+    let lower = input.map(|field| field.y).unwrap_or(hint.y);
+    let (options, message_bottom) = if option_rows > 0 {
+        let h = option_rows.min(lower.saturating_sub(inner.y));
+        let options = Rect::new(inner.x, lower.saturating_sub(h), inner.width, h);
+        (options, options.y)
+    } else {
+        (Rect::new(inner.x, lower, inner.width, 0), lower)
+    };
     let message = Rect::new(
         inner.x,
         inner.y,
@@ -89,10 +106,40 @@ pub fn layout(area: Rect, dialog: &DialogState) -> Layout {
         rect,
         inner,
         message,
+        options,
         input,
         hint,
         buttons,
     }
+}
+
+/// First visible option and how many rows fit in the chooser list.
+fn option_window(dialog: &DialogState) -> (usize, usize) {
+    let total = dialog.options.len();
+    let visible = total.min(MAX_OPTION_ROWS);
+    if visible == 0 {
+        return (0, 0);
+    }
+    let max_start = total.saturating_sub(visible);
+    let start = dialog.option.saturating_sub(visible / 2).min(max_start);
+    (start, visible)
+}
+
+/// One-click rectangles for the chooser's option rows, in original order.
+pub fn option_rects(area: Rect, dialog: &DialogState) -> Vec<(usize, Rect)> {
+    let row = layout(area, dialog).options;
+    if row.height == 0 || row.width == 0 {
+        return Vec::new();
+    }
+    let (start, visible) = option_window(dialog);
+    (0..visible)
+        .map(|offset| {
+            (
+                start + offset,
+                Rect::new(row.x, row.y + offset as u16, row.width, 1),
+            )
+        })
+        .collect()
 }
 
 /// The modal rectangle occupied by this dialog.
@@ -207,6 +254,35 @@ pub fn render(frame: &mut Frame, area: Rect, dialog: &DialogState, theme: &Theme
         frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: true }), laid.message);
     }
 
+    if laid.options.height > 0 && laid.options.width > 0 {
+        let (start, visible) = option_window(dialog);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for offset in 0..visible {
+            let index = start + offset;
+            let Some(name) = dialog.options.get(index) else {
+                break;
+            };
+            let selected = index == dialog.option;
+            let marker = if selected { "› " } else { "  " };
+            let style = if selected {
+                Style::default()
+                    .fg(theme.highlight_fg)
+                    .bg(theme.highlight_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{marker}{}",
+                    text::truncate(name, usize::from(laid.options.width.saturating_sub(2)))
+                ),
+                style,
+            )));
+        }
+        frame.render_widget(Paragraph::new(lines), laid.options);
+    }
+
     if let (Some(input), Some(field)) = (&dialog.input, laid.input) {
         let label = if input.label.is_empty() {
             "内容"
@@ -247,12 +323,14 @@ pub fn render(frame: &mut Frame, area: Rect, dialog: &DialogState, theme: &Theme
         laid.buttons,
     );
     // The hint is always shown: in input mode Left/Right/Home/End work too.
+    let hint = if dialog.options.is_empty() {
+        "Tab 切换  Enter 确定  Esc 取消"
+    } else {
+        "↑↓ 选择  Tab 切换  Enter 确定  Esc 取消"
+    };
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "Tab 切换  Enter 确定  Esc 取消",
-            theme.dim_style(),
-        )))
-        .alignment(Alignment::Center),
+        Paragraph::new(Line::from(Span::styled(hint, theme.dim_style())))
+            .alignment(Alignment::Center),
         laid.hint,
     );
 }
@@ -388,6 +466,39 @@ mod tests {
             "hint row missing in input mode: {text}"
         );
         assert!(text.contains("Enter"));
+    }
+
+    #[test]
+    fn chooser_renders_options_and_click_rows() {
+        let mut dialog =
+            DialogState::pick_playlist(9, &[(3, "喜欢".to_string()), (7, "夜跑".to_string())]);
+        dialog.option = 1;
+        let text = draw(&dialog, 80, 24);
+        assert!(text.contains("加入播放列表"), "{text}");
+        assert!(text.contains("喜欢") && text.contains("夜跑"), "{text}");
+        assert!(text.contains("选择"), "{text}");
+
+        let area = Rect::new(0, 0, 80, 24);
+        let laid = layout(area, &dialog);
+        let rects = option_rects(area, &dialog);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].1.y, laid.options.y);
+        assert_eq!(rects[1].1.y, laid.options.y + 1);
+        assert!(laid.options.bottom() <= laid.hint.y);
+        assert!(laid.hint.bottom() <= laid.buttons.y);
+    }
+
+    #[test]
+    fn folder_dialog_keeps_its_input_and_prefilled_text() {
+        let dialog = DialogState::add_library_root("/home/me/Music");
+        assert_eq!(dialog.kind, crate::state::DialogKind::AddLibraryRoot);
+        assert_eq!(
+            dialog.input.as_ref().map(|edit| edit.buffer.as_str()),
+            Some("/home/me/Music")
+        );
+        let text = draw(&dialog, 80, 24);
+        assert!(text.contains("音乐目录"), "{text}");
+        assert!(text.contains("保存并扫描"), "{text}");
     }
 
     #[test]

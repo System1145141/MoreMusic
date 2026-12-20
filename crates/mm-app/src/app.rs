@@ -26,7 +26,7 @@ use mm_core::{
 use mm_library::TrackQuery;
 use mm_library::actor::{LibEvent, LibraryHandle, LibraryWorker};
 use mm_provider::KugouProvider;
-use mm_ui::state::{DetailKind, OnlineDetail};
+use mm_ui::state::{DetailKind, DialogState, OnlineDetail, SearchTab};
 use mm_ui::{
     Action, AppState, Keymap, LibraryAction, LoginAction, ProviderAction, SettingsEdit, SettingsKey,
 };
@@ -438,7 +438,7 @@ impl App {
         self.player.apply_eq(self.eq.clone());
         self.player
             .set_normalization(self.config.audio.normalization_gain);
-        if self.config.library.scan_on_start {
+        if self.config.library.scan_on_start && !self.config.library.roots.is_empty() {
             self.library.scan(self.config.library.roots.clone());
         }
         if self.config.library.watch
@@ -756,6 +756,9 @@ impl App {
             }
             if track.id.is_persisted() {
                 let _ = self.library.record_play(track.id);
+                // Reflect the play on the home shelf immediately instead of
+                // waiting for the next library reload.
+                self.state.note_played(track);
             }
         } else if let Some((mut lyrics, status)) = self.lyrics_documents.get(&key).cloned() {
             // Online track: no local file to read, so the remembered document
@@ -1263,9 +1266,14 @@ impl App {
                 self.save_config();
             }
             Action::Rescan => {
-                self.library.scan(self.config.library.roots.clone());
-                self.toast("开始扫描音乐库");
+                if self.config.library.roots.is_empty() {
+                    self.state.open_dialog(DialogState::add_library_root(""));
+                } else {
+                    self.library.scan(self.config.library.roots.clone());
+                    self.toast("开始扫描音乐库");
+                }
             }
+            Action::AddLibraryRoot(value) => self.add_library_root(&value),
             Action::Refresh => {
                 // The search box's `Enter` on the local tab emits this action
                 // (`mm-ui::keymap`), so the query has to reach the FTS index
@@ -1314,6 +1322,35 @@ impl App {
             Action::ClearReference => self.clear_reference(),
             Action::ToggleHelp | Action::None => {}
             Action::Quit => self.quit = true,
+        }
+    }
+
+    /// Save the typed library folders, point the watcher at them and start a
+    /// scan. Invalid input reopens the dialog with the previous text intact.
+    fn add_library_root(&mut self, raw: &str) {
+        let roots: Vec<PathBuf> = raw
+            .split([';', ','])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if roots.is_empty() {
+            self.state.open_dialog(DialogState::add_library_root(raw));
+            self.toast("请输入音乐目录");
+            return;
+        }
+        if let Some(missing) = roots.iter().find(|path| !path.is_dir()) {
+            self.state.open_dialog(DialogState::add_library_root(raw));
+            self.toast(format!("目录不存在：{}", missing.display()));
+            return;
+        }
+        self.config.library.roots = roots;
+        let note = self.reapply_config();
+        self.save_config();
+        self.library.scan(self.config.library.roots.clone());
+        match note {
+            Some(note) => self.toast(format!("开始扫描音乐库（{note}）")),
+            None => self.toast("开始扫描音乐库"),
         }
     }
 
@@ -1368,8 +1405,10 @@ impl App {
                 }
             }
             mm_ui::Screen::Search => {
-                let query = self.state.search.query.clone();
-                self.search_local(&query);
+                if self.state.search.tab == SearchTab::Local {
+                    let query = self.state.search.query.clone();
+                    self.search_local(&query);
+                }
             }
             mm_ui::Screen::Settings => {}
             mm_ui::Screen::Account => {
@@ -1485,7 +1524,20 @@ impl App {
             },
             LibraryAction::AddToPlaylist { track, playlist } => {
                 match self.library.add_to_playlist(playlist, track) {
-                    Ok(()) => self.toast("已加入歌单"),
+                    Ok(()) => {
+                        let playlist_id = playlist;
+                        let name = self
+                            .state
+                            .library
+                            .playlists
+                            .iter()
+                            .find(|item| item.id == playlist_id)
+                            .map(|item| item.name.clone());
+                        match name {
+                            Some(name) => self.toast(format!("已加入歌单：{name}")),
+                            None => self.toast("已加入歌单"),
+                        }
+                    }
                     Err(err) => self.toast(format!("加入歌单失败：{err}")),
                 }
             }
@@ -1548,10 +1600,23 @@ impl App {
             ProviderAction::LoadRanks => self.load_ranks(),
             ProviderAction::LoadUserPlaylists => self.load_user_playlists(),
             ProviderAction::NextPage => {
-                if !self.search_query.is_empty() {
+                if !self.state.search.loading
+                    && self.state.search.has_more
+                    && !self.search_query.is_empty()
+                {
                     let page = self.search_page + 1;
                     let query = self.search_query.clone();
                     self.provider_search(query, page, true);
+                }
+            }
+            ProviderAction::PrevPage => {
+                if !self.state.search.loading
+                    && self.search_page > 1
+                    && !self.search_query.is_empty()
+                {
+                    let page = self.search_page - 1;
+                    let query = self.search_query.clone();
+                    self.provider_search(query, page, false);
                 }
             }
         }
@@ -1766,6 +1831,14 @@ impl App {
             SettingsKey::Key(action) => {
                 self.config.keys.insert(action, value.to_string());
                 self.keymap = Keymap::from_config(&self.config.keys);
+                // Keep the UI snapshot (Help overlay, Home quick-action labels)
+                // in step with the rebinding that just took effect.
+                self.state.key_bindings = self
+                    .config
+                    .keys
+                    .iter()
+                    .map(|(action, key)| (action.clone(), key.clone()))
+                    .collect();
             }
         }
         self.state.config = self.config.clone();
@@ -1910,14 +1983,23 @@ impl App {
     /// the configured order — clearing the box never clears the database.
     fn search_local(&mut self, query: &str) {
         let limit = LOCAL_SEARCH_LIMIT;
-        match local_search(&self.library, query, limit, self.config.ui.sort) {
-            Ok(tracks) => {
+        // Ask for one row beyond the cap so truncation is detectable instead of
+        // silently reporting "200 hits" for a much larger result set.
+        match local_search(&self.library, query, limit + 1, self.config.ui.sort) {
+            Ok(mut tracks) => {
+                let truncated = tracks.len() > limit;
+                tracks.truncate(limit);
                 let hits = tracks.len();
-                self.state.set_search_results(tracks);
-                if query.trim().is_empty() {
-                    self.toast(format!("本地曲库：{hits} 首"));
+                self.state.set_search_results(tracks, truncated);
+                let suffix = if truncated {
+                    format!("（仅显示前 {limit} 条，继续输入可缩小范围）")
                 } else {
-                    self.toast(format!("本地命中 {hits} 首：{}", query.trim()));
+                    String::new()
+                };
+                if query.trim().is_empty() {
+                    self.toast(format!("本地曲库：{hits} 首{suffix}"));
+                } else {
+                    self.toast(format!("本地命中 {hits} 首{suffix}：{}", query.trim()));
                 }
             }
             Err(err) => self.toast(format!("搜索失败：{err}")),
@@ -1948,6 +2030,8 @@ impl App {
             Ok(tracks) => self.state.library.history = tracks,
             Err(err) => tracing::warn!("cannot load history: {err}"),
         }
+        // Home shelves share these collections; recompute after both arrive.
+        self.state.refresh_home();
     }
 
     /// Rebuild the custom preset list the EQ panel renders.
@@ -1981,7 +2065,9 @@ impl App {
             return;
         }
         self.search_query = query.clone();
-        self.search_page = page;
+        // search_page advances only when the response arrives, so a failed
+        // page request cannot leave the next-page counter out of step.
+        self.state.search.loading = true;
         self.state.online.loading = true;
         self.state.online.message = Some("搜索中…".to_string());
         let tx = self.provider_tx.clone();

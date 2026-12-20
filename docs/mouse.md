@@ -17,8 +17,9 @@ the terminal keeps its native text selection. Keys keep working in both modes.
    `ListRow { pane, index }` (`Pane::Library | Favorites | History | LibraryGrouped | Queue | Online |
    OnlineDetail | Search | SearchOnline | Home | Lyrics | Settings | SettingsSection`),
    `EqSlider { band }`, `EqEffect { index }`, `AdvancedRow(AdvancedKey)`, `Progress`,
-   `NowPlaying`, `SidebarPlaylist(index)`, `DialogButton(index)`, `DialogInput`, `Dialog`,
-   `HelpPanel`, `Status`, `Transport`, `Volume`, `Blocked`.
+   `NowPlaying`, `SidebarPlaylist(index)`, `QuickAction(index)`, `DialogButton(index)`,
+   `DialogOption(index)`, `DialogInput`, `Dialog`, `HelpPanel`, `Status`, `Transport`,
+   `Volume`, `Blocked`.
 3. `handle_mouse` applies the target's behaviour and returns the same `Action` values the keyboard
    would produce; `mm-app` dispatches them through the normal action handler.
 
@@ -39,6 +40,8 @@ the blocker and is ignored — it can never reach the screen underneath.
 | click a sidebar section or tool | open that destination (`Action::Navigate`) |
 | click a local playlist in the sidebar | open 自建歌单 with that playlist selected |
 | click a content tab strip | switch the section's inner tab in place |
+| click a Home quick action | run the same action as its displayed key (folder/rescan prompt, EQ, search, help) |
+| click a chooser option (playlist picker) | select that playlist; click 添加 (or press Enter) to confirm |
 | click the player-bar cover or title | open the merged now-playing page |
 | click the player-bar loop glyph | cycle 顺序 → 列表循环 → 单曲循环 → 随机 (`r` walks the same cycle) |
 | click list row | select it |
@@ -80,5 +83,5 @@ actions for: sidebar section/playlist/tool navigation, content tab switching, ro
 double-click play, EQ band click and drag, EQ effect bar click and drag, EQ advanced row select
 and activate, player-bar progress seek (and the no-duration guard plus a stable bar rect while
 the position label grows), the bar split into cover / transport / loop / progress / volume targets
-with volume click, drag and wheel, the loop button cycling every repeat mode with a fixed rect, dialog buttons, modal dialog and help swallowing outside clicks and
+with volume click, drag and wheel, the loop button cycling every repeat mode with a fixed rect, Home quick-action clicks, playlist-chooser option selection + confirm, dialog buttons, modal dialog and help swallowing outside clicks and
 wheel events, now-playing lyric click-to-seek with follow/unfollow and footer-row exclusion.
