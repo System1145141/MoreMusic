@@ -193,9 +193,11 @@ fn karaoke_translation(state: &AppState) -> Line<'static> {
         .lyrics
         .lines
         .get(index)
-        .and_then(|line| line.translation.clone())
+        .and_then(|line| line.translation.as_deref())
+        .map(str::trim)
+        .filter(|translation| !translation.is_empty())
     {
-        Some(translation) => Line::from(Span::styled(translation, theme.dim_style())),
+        Some(translation) => Line::from(Span::styled(translation.to_string(), theme.dim_style())),
         None => Line::from(Span::raw("")),
     }
 }

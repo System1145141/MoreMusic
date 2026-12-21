@@ -1009,17 +1009,15 @@ fn push_now_playing(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect)
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let total = state.lyrics.lines.len();
-    let per_line = if state.show_translation { 2 } else { 1 };
     let (first, visible) = lyrics_screen::window(state, inner);
     let body = lyrics_screen::body_rect(inner);
+    let mut y = body.y;
     for row in 0..visible {
         let index = first + row;
-        if index >= total {
+        let Some(line) = state.lyrics.lines.get(index) else {
             break;
-        }
-        let y = body.y + (row * per_line) as u16;
-        if y.saturating_add(1) > body.bottom() {
+        };
+        if y >= body.bottom() {
             break;
         }
         map.push((
@@ -1033,6 +1031,7 @@ fn push_now_playing(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect)
                 index,
             },
         ));
+        y = y.saturating_add(lyrics_screen::line_height(line, state.show_translation));
     }
 }
 

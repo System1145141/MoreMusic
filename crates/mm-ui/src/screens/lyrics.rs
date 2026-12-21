@@ -1,5 +1,6 @@
 //! Lyrics screen: centred lines with karaoke highlighting and translation.
 
+use mm_core::LyricLine;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -43,23 +44,83 @@ pub fn anchor(state: &AppState) -> usize {
     }
 }
 
+/// Whether a line's translation row is drawn under it.
+///
+/// Lines without a translation keep a single row, so a translation toggle
+/// never opens blank gaps between lines and the spacing stays consistent.
+pub fn shows_translation(line: &LyricLine, show_translation: bool) -> bool {
+    show_translation
+        && line
+            .translation
+            .as_deref()
+            .is_some_and(|translation| !translation.trim().is_empty())
+}
+
+/// Rows a lyric line occupies in the body: 1, or 2 with its translation.
+pub fn line_height(line: &LyricLine, show_translation: bool) -> u16 {
+    if shows_translation(line, show_translation) {
+        2
+    } else {
+        1
+    }
+}
+
 /// First visible line and how many lines fit in `inner` (footer excluded).
 ///
 /// The renderer and the mouse hit map both use this, so follow mode scrolls the
-/// view and the clickable rows together.
+/// view and the clickable rows together. Heights are per line because lines
+/// without a translation stay one row tall.
 pub fn window(state: &AppState, inner: Rect) -> (usize, usize) {
     let total = state.lyrics.lines.len();
     if total == 0 {
         return (0, 0);
     }
-    let per_line = if state.show_translation { 2 } else { 1 };
-    let visible = usize::from(body_rect(inner).height) / per_line;
-    if visible == 0 {
+    let height = usize::from(body_rect(inner).height);
+    if height == 0 {
         return (0, 0);
     }
-    let half = visible / 2;
-    let max_first = total.saturating_sub(visible);
-    (anchor(state).saturating_sub(half).min(max_first), visible)
+    let anchor = anchor(state).min(total - 1);
+    let heights: Vec<usize> = state
+        .lyrics
+        .lines
+        .iter()
+        .map(|line| usize::from(line_height(line, state.show_translation)))
+        .collect();
+    let half = height / 2;
+    let mut first = anchor;
+    let mut above = 0usize;
+    while first > 0 && above + heights[first - 1] <= half {
+        first -= 1;
+        above += heights[first];
+    }
+    let mut rows = 0usize;
+    let mut visible = 0usize;
+    while first + visible < total {
+        let line_rows = heights[first + visible];
+        if rows + line_rows > height {
+            break;
+        }
+        rows += line_rows;
+        visible += 1;
+    }
+    // Near the end of the document, pull earlier lines in so the pane fills
+    // from the top instead of leaving blank rows under the last lyric.
+    while first > 0 {
+        let line_rows = heights[first - 1];
+        if rows + line_rows > height {
+            break;
+        }
+        first -= 1;
+        rows += line_rows;
+        visible += 1;
+    }
+    // Past the last line the pane still has rows left; report them as one-row
+    // slots so callers that treat `visible` as the window capacity keep
+    // working (the renderer and hit map stop at the document end anyway).
+    if first + visible == total {
+        visible += height - rows;
+    }
+    (first, visible)
 }
 
 /// The hint row: width aware, with `Esc 返回` as the last resort.
@@ -190,15 +251,18 @@ fn render_inner(frame: &mut Frame, inner: Rect, state: &mut AppState) {
         } else {
             row_line
         });
-        if state.show_translation {
-            let translation = line.translation.clone().unwrap_or_default();
-            lines.push(
-                Line::from(Span::styled(
-                    text::truncate(&translation, usize::from(inner.width)),
-                    theme.dim_style(),
-                ))
-                .alignment(ratatui::layout::Alignment::Center),
-            );
+        if shows_translation(line, state.show_translation) {
+            let translation = line.translation.as_deref().unwrap_or_default();
+            let translation_line = Line::from(Span::styled(
+                text::truncate(translation, usize::from(inner.width)),
+                theme.dim_style(),
+            ))
+            .alignment(ratatui::layout::Alignment::Center);
+            lines.push(if is_cursor {
+                translation_line.style(theme.row_style(true))
+            } else {
+                translation_line
+            });
         }
     }
     frame.render_widget(Paragraph::new(lines), body_rect(inner));
@@ -465,6 +529,100 @@ mod tests {
             !has_two_styles(&mut state, 80, 24),
             "karaoke off shows the active line in one style"
         );
+    }
+
+    fn rows(state: &mut AppState, width: u16, height: u16) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), state))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn mixed_translation_lyrics() -> Lyrics {
+        let mut lyrics = Lyrics::default();
+        lyrics.lines.push(LyricLine {
+            start_ms: 0,
+            end_ms: 4_000,
+            text: "Line one".to_string(),
+            translation: Some("Trans one".to_string()),
+            ..Default::default()
+        });
+        lyrics.lines.push(LyricLine {
+            start_ms: 4_000,
+            end_ms: 8_000,
+            text: "Line two".to_string(),
+            translation: None,
+            ..Default::default()
+        });
+        lyrics.lines.push(LyricLine {
+            start_ms: 8_000,
+            end_ms: 12_000,
+            text: "Line three".to_string(),
+            translation: Some("Trans three".to_string()),
+            ..Default::default()
+        });
+        lyrics
+    }
+
+    #[test]
+    fn translation_rows_only_appear_for_lines_that_have_one() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Lyrics);
+        state.set_lyrics(mixed_translation_lyrics());
+        state.show_translation = true;
+        state.now.position_ms = 0;
+
+        let rows = rows(&mut state, 80, 24);
+        let find = |needle: &str| {
+            rows.iter()
+                .position(|row| row.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}: {rows:?}"))
+        };
+        let first = find("Line one");
+        assert_eq!(find("Trans one"), first + 1);
+        // The untranslated second line follows immediately, with no blank row.
+        let second = find("Line two");
+        assert_eq!(second, first + 2);
+        assert_eq!(find("Line three"), second + 1);
+        assert_eq!(find("Trans three"), second + 2);
+    }
+
+    #[test]
+    fn translation_toggle_without_translations_keeps_the_layout() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Lyrics);
+        state.set_lyrics(long_lyrics(40));
+        state.now.position_ms = 80_000;
+        let before = rows(&mut state, 80, 24);
+        state.show_translation = true;
+        let after = rows(&mut state, 80, 24);
+        assert_eq!(before, after, "no translations means no layout change");
+    }
+
+    #[test]
+    fn window_counts_mixed_row_heights() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Lyrics);
+        state.set_lyrics(mixed_translation_lyrics());
+        state.lyrics_follow = false;
+        state.lyrics_selection = 0;
+        let inner = Rect::new(0, 0, 70, 4); // 3 body rows
+        state.show_translation = false;
+        assert_eq!(window(&state, inner), (0, 3));
+
+        state.show_translation = true;
+        // Heights are 2, 1, 2: the first two lines fill all 3 rows and the
+        // third no longer fits.
+        assert_eq!(window(&state, inner), (0, 2));
     }
 
     /// True when some cell of the rendered lyrics body uses the accent colour
