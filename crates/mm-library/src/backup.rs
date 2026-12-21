@@ -265,9 +265,7 @@ pub fn backup(lib: &Library, dir: &Path) -> Result<PathBuf> {
         "{BACKUP_PREFIX}{}.json",
         time::compact_timestamp(time::now_ms())
     ));
-    let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, json.as_bytes())?;
-    std::fs::rename(&tmp, &file)?;
+    mm_core::config::write_atomic(&file, json.as_bytes())?;
     Ok(file)
 }
 
@@ -311,30 +309,35 @@ pub fn restore_document(lib: &mut Library, backup: &Backup) -> Result<RestoreRep
 
         for rating in &backup.ratings {
             let Some(id) = track_id_by_path(&tx, &rating.path)? else {
+                report.missing += 1;
                 continue;
             };
-            tx.execute(
-                "UPDATE tracks SET rating = ?2 WHERE id = ?1",
-                params![id.0, rating.rating.min(5) as i64],
-            )
-            .map_err(schema::db)?;
-            report.ratings += 1;
+            let changed = tx
+                .execute(
+                    "UPDATE tracks SET rating = ?2 WHERE id = ?1 AND rating <> ?2",
+                    params![id.0, rating.rating.min(5) as i64],
+                )
+                .map_err(schema::db)?;
+            report.ratings += changed;
         }
 
         for favorite in &backup.favorites {
             let Some(id) = track_id_by_path(&tx, &favorite.path)? else {
+                report.missing += 1;
                 continue;
             };
-            tx.execute(
-                "INSERT OR IGNORE INTO favorites (track_id, added_at) VALUES (?1, ?2)",
-                params![id.0, favorite.added_at],
-            )
-            .map_err(schema::db)?;
-            report.favorites += 1;
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO favorites (track_id, added_at) VALUES (?1, ?2)",
+                    params![id.0, favorite.added_at],
+                )
+                .map_err(schema::db)?;
+            report.favorites += inserted;
         }
 
         for entry in &backup.history {
             let Some(id) = track_id_by_path(&tx, &entry.path)? else {
+                report.missing += 1;
                 continue;
             };
             let inserted = tx

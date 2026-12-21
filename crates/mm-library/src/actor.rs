@@ -64,6 +64,13 @@ type Job = Box<dyn FnOnce(&mut Library) + Send>;
 enum Cmd {
     Job(Job),
     Scan(Vec<PathBuf>),
+    /// A scan finished on its own thread; run a queued request if any.
+    ScanFinished,
+    #[cfg(test)]
+    TestScan {
+        roots: Vec<PathBuf>,
+        delay: Duration,
+    },
     Watch {
         roots: Vec<PathBuf>,
         reply: Sender<Result<()>>,
@@ -341,6 +348,21 @@ impl LibraryHandle {
         self.request(move |lib| lib.apply_changes(&changes))
     }
 
+    /// Replace the worker's settings snapshot so changes made in the Settings
+    /// screen (hidden files, symlinks, minimum length, prune, embedded lyrics)
+    /// apply to the next scan or watched-path ingest without a restart.
+    ///
+    /// Synchronous: the job runs on the worker before the next scan or watch
+    /// batch, so a caller that changes settings and then triggers a scan sees
+    /// the new snapshot.
+    pub fn set_settings(&self, settings: LibrarySettings) -> Result<()> {
+        let settings = Box::new(settings);
+        self.request(move |lib| {
+            lib.set_settings(*settings);
+            Ok(())
+        })
+    }
+
     /// Start a scan; progress arrives as [LibEvent::Scan] / [LibEvent::ScanDone].
     pub fn scan(&self, roots: Vec<PathBuf>) {
         let _ = self.fire(Cmd::Scan(roots));
@@ -393,6 +415,8 @@ fn run(
 ) {
     let mut watch_stop: Option<Arc<AtomicBool>> = None;
     let mut watch_thread: Option<JoinHandle<()>> = None;
+    let scan_running = Arc::new(AtomicBool::new(false));
+    let mut pending_scan: Option<Vec<PathBuf>> = None;
     while let Ok(cmd) = cmds.recv() {
         match cmd {
             Cmd::Shutdown => break,
@@ -401,16 +425,23 @@ fn run(
                 let _ = reply.send(());
             }
             Cmd::Scan(roots) => {
-                let report = lib.scan(&roots, &|progress| {
-                    let _ = events.try_send(LibEvent::Scan(progress));
-                });
-                match report {
-                    Ok(report) => {
-                        let _ = events.try_send(LibEvent::ScanDone(report));
-                    }
-                    Err(err) => {
-                        let _ = events.try_send(LibEvent::Error(err.to_string()));
-                    }
+                if scan_running.load(Ordering::SeqCst) {
+                    pending_scan = Some(roots);
+                } else {
+                    start_scan(&lib, roots, &events, &cmd_tx, &scan_running, Duration::ZERO);
+                }
+            }
+            Cmd::ScanFinished => {
+                if let Some(roots) = pending_scan.take() {
+                    start_scan(&lib, roots, &events, &cmd_tx, &scan_running, Duration::ZERO);
+                }
+            }
+            #[cfg(test)]
+            Cmd::TestScan { roots, delay } => {
+                if scan_running.load(Ordering::SeqCst) {
+                    pending_scan = Some(roots);
+                } else {
+                    start_scan(&lib, roots, &events, &cmd_tx, &scan_running, delay);
                 }
             }
             Cmd::WatchBatch(changes) => match lib.apply_changes(&changes) {
@@ -424,8 +455,11 @@ fn run(
             Cmd::Watch { roots, reply } => {
                 // Tear the previous watch down before starting a new one.
                 stop_watch(&mut watch_stop, &mut watch_thread);
-                let extensions =
-                    Some(lib.settings().extensions.clone()).filter(|list| !list.is_empty());
+                // The watcher's extension filter is case-insensitive on the file
+                // extension, so it must receive normalised entries (lowercase, no
+                // leading dot) exactly like the scanner does.
+                let extensions = Some(crate::scanner::normalised_extensions(lib.settings()))
+                    .filter(|list: &Vec<String>| !list.is_empty());
                 match Watcher::watch_with(&roots, extensions, crate::watcher::DEFAULT_DEBOUNCE) {
                     Ok(mut new_watcher) => {
                         let stop = Arc::new(AtomicBool::new(false));
@@ -475,6 +509,57 @@ fn run(
     }
     stop_watch(&mut watch_stop, &mut watch_thread);
     alive.store(false, Ordering::SeqCst);
+}
+
+/// Run a scan on its own thread and SQLite connection so UI queries and
+/// watch batches do not queue behind a large folder tree.
+///
+/// WAL mode plus the busy timeout lets the worker keep reading while the scan
+/// writes; progress and completion still arrive as [LibEvent] events. A scan
+/// requested while one is running is remembered (latest roots win) and starts
+/// as soon as the current one finishes.
+fn start_scan(
+    lib: &Library,
+    roots: Vec<PathBuf>,
+    events: &Sender<LibEvent>,
+    cmd_tx: &Sender<Cmd>,
+    running: &Arc<AtomicBool>,
+    delay: Duration,
+) {
+    let paths = lib.paths().clone();
+    let settings = lib.settings().clone();
+    let events = events.clone();
+    let fail_events = events.clone();
+    let cmds = cmd_tx.clone();
+    let flag = Arc::clone(running);
+    flag.store(true, Ordering::SeqCst);
+    let spawned = std::thread::Builder::new()
+        .name("mm-library-scan".to_string())
+        .spawn(move || {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let result = Library::open(&paths).and_then(|mut scan_lib| {
+                scan_lib.set_settings(settings);
+                scan_lib.scan(&roots, &|progress| {
+                    let _ = events.try_send(LibEvent::Scan(progress));
+                })
+            });
+            match result {
+                Ok(report) => {
+                    let _ = events.try_send(LibEvent::ScanDone(report));
+                }
+                Err(err) => {
+                    let _ = events.try_send(LibEvent::Error(err.to_string()));
+                }
+            }
+            flag.store(false, Ordering::SeqCst);
+            let _ = cmds.send(Cmd::ScanFinished);
+        });
+    if let Err(err) = spawned {
+        running.store(false, Ordering::SeqCst);
+        let _ = fail_events.try_send(LibEvent::Error(format!("无法启动扫描线程：{err}")));
+    }
 }
 
 /// Ask the watch relay thread to finish and wait for it.
@@ -633,6 +718,43 @@ mod tests {
         assert!(progress >= 1, "at least one progress event");
         assert_eq!(report.indexed, 1);
         assert_eq!(lib.count(TrackQuery::new()).expect("count"), 1);
+        lib.shutdown();
+    }
+
+    #[test]
+    fn a_long_scan_does_not_block_other_requests() {
+        let (dir, paths) = temp_paths();
+        let music = dir.path().join("music");
+        std::fs::create_dir_all(&music).expect("mkdir");
+        let (lib, events) =
+            LibraryWorker::spawn(&paths, LibrarySettings::default()).expect("spawn");
+        let started = std::time::Instant::now();
+        lib.inner
+            .cmds
+            .send(Cmd::TestScan {
+                roots: vec![music],
+                delay: Duration::from_millis(800),
+            })
+            .expect("send scan");
+        let stats = lib.stats().expect("a query must not wait for the scan");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "stats waited {elapsed:?} behind the scan"
+        );
+        assert_eq!(stats.tracks, 0);
+        let mut done = false;
+        for _ in 0..8 {
+            match events.recv_timeout(Duration::from_secs(5)) {
+                Ok(LibEvent::ScanDone(_)) => {
+                    done = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) => panic!("no scan completion: {err}"),
+            }
+        }
+        assert!(done, "the scan still finishes after serving the query");
         lib.shutdown();
     }
 

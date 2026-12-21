@@ -69,7 +69,7 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | EchoMusic | MoreMusic |
 | --- | --- |
 | Online-only library | local library **plus** online (superset) |
-| Playlists CRUD | done — SQLite, reorder, move |
+| Playlists CRUD | done — SQLite create/rename/delete and add/remove; the TUI's 自建歌单 screen creates (`n`), adds through the picker (`p`), renames (`F2`), deletes (`d`) and opens a playlist's tracks (`Enter` / double-click) to play, enqueue, remove or reorder them (`J` / `K` move the selected row down / up through `move_playlist_item`) |
 | Favorites, play history (cap 1000), ratings | done — `favorites`, `history`, `set_rating`, tabs 收藏/历史 |
 | Album/artist grouping | done — library tabs and online detail views |
 | Cover art cache, embedded lyrics | done — JPEG q85 cache keyed by album+artist, `index_embedded_lyrics` |
@@ -108,7 +108,7 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 
 `scripts/check.sh` runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo test --workspace`: all crates green, 0 failing, 2 ignored (live-network and the 5 000-track
-perf gate) after the EchoMusic shell refactor (2026-12-17). mm-ui alone has 207 unit tests, 23 of them
+perf gate) after the 2026-12-21 audit fixes: 819 passed. mm-ui alone has 260 unit tests, 31 of them
 mouse hit-testing; `cargo clippy --workspace --all-targets -- -D warnings` and
 `cargo fmt --all -- --check` both exit 0.
 

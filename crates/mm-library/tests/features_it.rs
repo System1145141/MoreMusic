@@ -191,6 +191,218 @@ fn watcher_batch_indexes_and_removes_files() {
 }
 
 #[test]
+fn watched_hidden_files_are_ignored_like_a_scan_and_removed_dirs_drop_their_rows() {
+    let (dir, mut lib) = temp_library();
+    let music = dir.path().join("music");
+    let nested = music.join("album");
+    std::fs::create_dir_all(&nested).expect("mkdir");
+    lib.set_settings(settings_for(&music));
+
+    // A dot-file dropped into a watched root is not indexed while
+    // ignore_hidden is on (a scan skips it too).
+    let mut changes = mm_library::ChangeSet::new();
+    let hidden = music.join(".secret.wav");
+    write_wav(&hidden, 2);
+    changes.push(mm_library::WatchEvent::Added(hidden.clone()));
+    let report = lib.apply_changes(&changes).expect("apply hidden");
+    assert_eq!(report.indexed, 0, "hidden file must be skipped");
+    assert_eq!(lib.count_tracks().expect("count"), 0);
+
+    // Turning ignore_hidden off lets it in.
+    let mut settings = settings_for(&music);
+    settings.ignore_hidden = false;
+    lib.set_settings(settings);
+    let mut changes = mm_library::ChangeSet::new();
+    changes.push(mm_library::WatchEvent::Added(hidden.clone()));
+    let report = lib.apply_changes(&changes).expect("apply visible");
+    assert_eq!(report.indexed, 1);
+    std::fs::remove_file(&hidden).expect("cleanup");
+
+    // A visible track inside a sub-folder, then the whole folder disappears
+    // (rename/move/delete): the watcher reports only the directory path.
+    let nested_file = nested.join("song.wav");
+    write_wav(&nested_file, 2);
+    let mut changes = mm_library::ChangeSet::new();
+    changes.push(mm_library::WatchEvent::Added(nested_file.clone()));
+    let report = lib.apply_changes(&changes).expect("apply nested");
+    assert_eq!(report.indexed, 1);
+    assert_eq!(lib.count_tracks().expect("count"), 2);
+
+    std::fs::remove_dir_all(&nested).expect("remove folder");
+    let mut changes = mm_library::ChangeSet::new();
+    changes.push(mm_library::WatchEvent::Changed(nested.clone()));
+    let report = lib.apply_changes(&changes).expect("apply dir removal");
+    assert_eq!(report.removed, 1, "the folder's rows must go away");
+    assert_eq!(lib.count_tracks().expect("count"), 1);
+}
+
+#[test]
+fn artist_browse_counts_and_lists_album_artist_tracks() {
+    let (_dir, mut lib) = temp_library();
+    // Main artist differs from album artist (a feat. credit / compilation).
+    let mut t = track(
+        Path::new("C:/Music/feat.flac"),
+        "Feat",
+        "周杰伦 feat. 方文山",
+        "叶惠美",
+    );
+    t.album_artist = "周杰伦".to_string();
+    lib.upsert_track(&mut t).expect("insert");
+
+    let artists = lib.artists().expect("artists");
+    let jay = artists
+        .iter()
+        .find(|a| a.name == "周杰伦")
+        .expect("album artist row");
+    assert_eq!(jay.track_count, 1, "album artist must count its tracks");
+    let listed = lib.artist_tracks(jay.id).expect("artist tracks");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].title, "Feat");
+}
+
+#[test]
+fn album_browse_groups_by_album_artist_credit() {
+    let (_dir, mut lib) = temp_library();
+    let mut a = track(Path::new("C:/Music/mix1.flac"), "A", "群星", "Mix");
+    a.album_artist = "Various Artists".to_string();
+    let mut b = track(Path::new("C:/Music/mix2.flac"), "B", "Artist B", "Mix");
+    b.album_artist = "Various Artists".to_string();
+    let mut feat = track(
+        Path::new("C:/Music/feat2.flac"),
+        "Feat",
+        "周杰伦 feat. 方文山",
+        "叶惠美",
+    );
+    feat.album_artist = "周杰伦".to_string();
+    for t in [&mut a, &mut b, &mut feat] {
+        lib.upsert_track(t).expect("insert");
+    }
+
+    let albums = lib.albums().expect("albums");
+    assert_eq!(
+        albums.len(),
+        2,
+        "one row per album artist credit, not per track artist: {albums:?}"
+    );
+    let mix = albums
+        .iter()
+        .find(|album| album.name == "Mix")
+        .expect("Mix");
+    assert_eq!(mix.artist, "Various Artists");
+    assert_eq!(
+        mix.track_count, 2,
+        "both compilation tracks count for the album"
+    );
+    assert_eq!(lib.album_tracks(mix.id).expect("mix tracks").len(), 2);
+    let jay = albums
+        .iter()
+        .find(|album| album.name == "叶惠美")
+        .expect("叶惠美");
+    assert_eq!(jay.artist, "周杰伦");
+    assert_eq!(jay.track_count, 1);
+}
+
+#[test]
+fn rescanning_replaces_and_clears_cover_art() {
+    let (_dir, mut lib) = temp_library();
+    let mut t = track(
+        Path::new("C:/Music/album/song.flac"),
+        "Song",
+        "Artist",
+        "Album",
+    );
+    t.cover = Some(PathBuf::from("covers/old.jpg"));
+    lib.upsert_track(&mut t).expect("insert");
+    assert_eq!(
+        lib.track_by_path(Path::new("C:/Music/album/song.flac"))
+            .expect("track")
+            .and_then(|t| t.cover),
+        Some(PathBuf::from("covers/old.jpg"))
+    );
+    assert_eq!(
+        lib.albums().expect("albums")[0].cover,
+        Some(PathBuf::from("covers/old.jpg"))
+    );
+
+    t.cover = Some(PathBuf::from("covers/new.jpg"));
+    lib.upsert_track(&mut t).expect("update");
+    assert_eq!(
+        lib.albums().expect("albums")[0].cover,
+        Some(PathBuf::from("covers/new.jpg")),
+        "new art replaces the album cover"
+    );
+
+    t.cover = None;
+    lib.upsert_track(&mut t).expect("clear");
+    let stored = lib
+        .track_by_path(Path::new("C:/Music/album/song.flac"))
+        .expect("track")
+        .expect("row");
+    assert!(
+        stored.cover.is_none(),
+        "removed art must not linger on the track"
+    );
+    assert!(
+        lib.albums().expect("albums")[0].cover.is_none(),
+        "removed art must not linger on the album"
+    );
+}
+
+#[test]
+fn reordering_a_partial_list_keeps_the_unlisted_tracks_after_it() {
+    let (_dir, mut lib) = temp_library();
+    let playlist = lib.create_playlist("列表").expect("playlist");
+    let mut ids = Vec::new();
+    for name in ["A", "B", "C", "D"] {
+        let mut t = track(
+            Path::new(&format!("C:/Music/{name}.flac")),
+            name,
+            "Artist",
+            "Album",
+        );
+        let id = lib.upsert_track(&mut t).expect("insert");
+        lib.add_to_playlist(playlist.id, &[id]).expect("add");
+        ids.push(id);
+    }
+    // Reorder only C and D (listed first), A and B must follow in order.
+    lib.reorder_playlist(playlist.id, &[ids[3], ids[2]])
+        .expect("reorder");
+    let titles: Vec<String> = lib
+        .playlist_tracks(playlist.id)
+        .expect("tracks")
+        .into_iter()
+        .map(|t| t.title)
+        .collect();
+    assert_eq!(titles, ["D", "C", "A", "B"]);
+}
+
+#[test]
+fn removing_a_watched_folder_counts_every_track_it_held() {
+    let (dir, mut lib) = temp_library();
+    let music = dir.path().join("music");
+    let folder = music.join("album");
+    std::fs::create_dir_all(&folder).expect("mkdir");
+    lib.set_settings(settings_for(&music));
+    let mut changes = mm_library::ChangeSet::new();
+    for name in ["one.wav", "two.wav"] {
+        let path = folder.join(name);
+        write_wav(&path, 2);
+        changes.push(mm_library::WatchEvent::Added(path));
+    }
+    let report = lib.apply_changes(&changes).expect("apply adds");
+    assert_eq!(report.indexed, 2);
+    std::fs::remove_dir_all(&folder).expect("remove folder");
+    let mut changes = mm_library::ChangeSet::new();
+    changes.push(mm_library::WatchEvent::Changed(folder));
+    let report = lib.apply_changes(&changes).expect("apply folder removal");
+    assert_eq!(
+        report.removed, 2,
+        "every row of the folder must be reported removed"
+    );
+    assert_eq!(lib.count_tracks().expect("count"), 0);
+}
+
+#[test]
 fn change_set_apply_is_idempotent_for_unknown_paths() {
     let (_dir, mut lib) = temp_library();
     let changes = mm_library::ChangeSet::from_events([
@@ -201,6 +413,90 @@ fn change_set_apply_is_idempotent_for_unknown_paths() {
     assert_eq!(report.removed, 0);
     assert_eq!(report.indexed, 0);
     assert_eq!(report.skipped, 2);
+}
+
+#[test]
+fn renaming_a_watched_folder_reindexes_it_under_the_new_name() {
+    let (dir, mut lib) = temp_library();
+    let music = dir.path().join("music");
+    let old = music.join("album");
+    std::fs::create_dir_all(&old).expect("mkdir");
+    write_wav(&old.join("song.wav"), 2);
+    lib.set_settings(settings_for(&music));
+    lib.scan(std::slice::from_ref(&music), &|_| {})
+        .expect("scan");
+    assert_eq!(lib.count_tracks().expect("count"), 1);
+
+    let mut watcher = Watcher::watch_with(
+        std::slice::from_ref(&music),
+        None,
+        Duration::from_millis(120),
+    )
+    .expect("watch");
+    let renamed = music.join("album 2");
+    std::fs::rename(&old, &renamed).expect("rename");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut tracks = Vec::new();
+    while std::time::Instant::now() < deadline {
+        if let Some(changes) = watcher.recv_changes(Duration::from_millis(300)) {
+            lib.apply_changes(&changes).expect("apply rename events");
+        }
+        tracks = lib.tracks(&mm_library::TrackQuery::new()).expect("tracks");
+        if tracks.len() == 1
+            && tracks[0]
+                .path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .is_some_and(|p| p.ends_with("album 2"))
+        {
+            break;
+        }
+    }
+    watcher.stop();
+    assert_eq!(
+        tracks.len(),
+        1,
+        "the old row is replaced, not duplicated: {tracks:?}"
+    );
+    let path = tracks[0].path.as_ref().expect("path");
+    assert!(
+        path.parent().is_some_and(|p| p.ends_with("album 2")),
+        "the renamed file is indexed under the new folder: {}",
+        path.display()
+    );
+}
+
+#[test]
+fn delete_and_recreate_in_one_batch_keeps_the_track_indexed() {
+    let (dir, mut lib) = temp_library();
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).expect("mkdir");
+    lib.set_settings(settings_for(&music));
+    let file = music.join("song.wav");
+    write_wav(&file, 2);
+    let mut changes = mm_library::ChangeSet::new();
+    changes.push(mm_library::WatchEvent::Added(file.clone()));
+    lib.apply_changes(&changes).expect("index");
+    assert_eq!(lib.count_tracks().expect("count"), 1);
+
+    // An editor replacing the file emits Remove then Create in one window.
+    let mut changes = mm_library::ChangeSet::new();
+    changes.push(mm_library::WatchEvent::Removed(file.clone()));
+    changes.push(mm_library::WatchEvent::Added(file.clone()));
+    assert_eq!(changes.removed().count(), 0, "the later create wins");
+    let report = lib.apply_changes(&changes).expect("apply replace");
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.indexed, 1);
+    assert_eq!(lib.count_tracks().expect("count"), 1);
+
+    // Even a batch that only says Removed must not drop a file that exists.
+    let mut changes = mm_library::ChangeSet::new();
+    changes.push(mm_library::WatchEvent::Removed(file));
+    let report = lib.apply_changes(&changes).expect("apply stale removal");
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.indexed, 1);
+    assert_eq!(lib.count_tracks().expect("count"), 1);
 }
 
 // ------------------------------------------------------------ L3 CJK search
@@ -244,6 +540,56 @@ fn cjk_bigram_search_finds_a_substring_of_a_name() {
     // A single CJK character cannot be a bigram: the ranked LIKE path covers it.
     assert_eq!(lib.search("伦", 10).expect("single char").len(), 4);
     assert!(lib.search("不存在的歌", 10).expect("no hit").is_empty());
+}
+
+#[test]
+fn single_cjk_prefixes_do_not_hide_other_matches() {
+    let (_dir, mut lib) = temp_library();
+    for (file, title, artist, album) in [
+        ("a.flac", "伦巴舞曲", "群星", "合辑"),
+        ("b.flac", "晴天", "周杰伦", "叶惠美"),
+    ] {
+        let mut t = track(
+            &PathBuf::from(format!("C:/Music/{file}")),
+            title,
+            artist,
+            album,
+        );
+        lib.upsert_track(&mut t).expect("insert");
+    }
+    let hits = lib.search("伦", 10).expect("single char");
+    let titles: Vec<&str> = hits.iter().map(|t| t.title.as_str()).collect();
+    assert!(titles.contains(&"伦巴舞曲"), "{titles:?}");
+    assert!(
+        titles.contains(&"晴天"),
+        "single-char search must not stop at FTS prefix hits: {titles:?}"
+    );
+}
+
+#[test]
+fn mixed_cjk_and_latin_terms_are_all_required_substrings() {
+    let (_dir, mut lib) = temp_library();
+    for (file, title, artist, album) in [
+        ("1.flac", "晴天", "Jay 周杰伦", "Day"),
+        ("2.flac", "Lemon", "米津玄師", "STRAY SHEEP"),
+    ] {
+        let mut t = track(
+            &PathBuf::from(format!("C:/Music/{file}")),
+            title,
+            artist,
+            album,
+        );
+        lib.upsert_track(&mut t).expect("insert");
+    }
+    // A single CJK character plus an ASCII term must both match the track.
+    let hits = lib.search("jay 天", 10).expect("mixed single");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].title, "晴天");
+    // Several ASCII terms are independent required substrings, not one phrase.
+    let hits = lib.search("jay day 晴天", 10).expect("multi term");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].title, "晴天");
+    assert!(lib.search("jay 不存在", 10).expect("none").is_empty());
 }
 
 #[test]

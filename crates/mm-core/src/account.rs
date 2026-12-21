@@ -80,11 +80,27 @@ impl DeviceIdentity {
     pub fn load_or_create(paths: &AppPaths) -> Result<Self> {
         let file = paths.device_file();
         if file.exists() {
-            let text = std::fs::read_to_string(&file).map_err(MError::Io)?;
-            let device: Self = serde_json::from_str(&text)
-                .map_err(|err| MError::Config(format!("device.json 无法解析: {err}")))?;
-            if !device.guid.is_empty() && !device.mid.is_empty() {
-                return Ok(device);
+            let text = std::fs::read_to_string(&file)?;
+            match serde_json::from_str::<Self>(&text) {
+                Ok(device) if !device.guid.is_empty() && !device.mid.is_empty() => {
+                    return Ok(device);
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        "device.json is incomplete; regenerating a fresh device identity"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "device.json is unreadable: {err}; regenerating a fresh device identity"
+                    );
+                }
+            }
+            // Preserve the broken file like the other config backups; the next
+            // save would otherwise overwrite the only copy without a backup.
+            let backup = file.with_extension("json.bak");
+            if let Err(err) = std::fs::copy(&file, &backup) {
+                tracing::warn!("cannot back up device.json: {err}");
             }
         }
         let device = Self::generate();
@@ -353,11 +369,16 @@ impl AccountFile {
         Ok(())
     }
 
-    /// Remove `account.json` (logout); the `.bak` copy stays for recovery.
+    /// Remove `account.json` and its `.bak` copy (logout).
+    ///
+    /// The backup keeps the previous envelope, which on platforms without DPAPI
+    /// is plaintext credentials; forgetting the account has to drop it too.
     pub fn clear(paths: &AppPaths) -> Result<()> {
         let file = paths.account_file();
-        if file.exists() {
-            std::fs::remove_file(&file).map_err(MError::Io)?;
+        for target in [file.clone(), file.with_extension("json.bak")] {
+            if target.exists() {
+                std::fs::remove_file(&target).map_err(MError::Io)?;
+            }
         }
         Ok(())
     }
@@ -536,6 +557,24 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_device_file_is_backed_up_and_regenerated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::at(dir.path());
+        paths.ensure().expect("paths");
+        let file = paths.device_file();
+        let original = "{not a device";
+        std::fs::write(&file, original).expect("write");
+        let first = DeviceIdentity::load_or_create(&paths).expect("regenerated device");
+        assert!(!first.guid.is_empty() && !first.mid.is_empty());
+        let backup = file.with_extension("json.bak");
+        assert_eq!(std::fs::read_to_string(&backup).expect("backup"), original);
+        // The regenerated identity is now stable across launches.
+        let second = DeviceIdentity::load_or_create(&paths).expect("reload");
+        assert_eq!(second.guid, first.guid);
+        assert_eq!(second.mid, first.mid);
+    }
+
+    #[test]
     fn auth_material_roundtrips_through_dpapi() {
         let (_dir, paths) = temp_paths();
         let device = DeviceIdentity::generate();
@@ -664,5 +703,23 @@ mod tests {
             material.effective_expires_at_ms(),
             Some((1_700_000_000 + TOKEN_TTL_SECS) * 1000)
         );
+    }
+
+    #[test]
+    fn clearing_the_account_removes_the_previous_backup_too() {
+        let (_dir, paths) = temp_paths();
+        let first = material_for(Some(1), 1);
+        AccountFile::save(&paths, &first).unwrap();
+        let second = material_for(Some(2), 2);
+        AccountFile::save(&paths, &second).unwrap();
+        let backup = paths.account_file().with_extension("json.bak");
+        assert!(backup.exists(), "the second save keeps the first as .bak");
+        AccountFile::clear(&paths).unwrap();
+        assert!(!paths.account_file().exists());
+        assert!(
+            !backup.exists(),
+            "logout must not leave stored credentials behind"
+        );
+        assert!(AccountFile::load(&paths).unwrap().is_none());
     }
 }

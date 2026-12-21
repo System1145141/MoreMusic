@@ -7,9 +7,13 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crossbeam_channel::Sender;
+use md5::{Digest, Md5};
 use mm_audio::StreamProgress;
+use mm_core::config::ProviderSettings;
 use mm_core::{AppPaths, StreamInfo};
 
 /// Bytes that must be on disk before playback starts from the growing file.
@@ -38,12 +42,21 @@ pub fn streaming_enabled() -> bool {
     }
 }
 
+/// Numbers each download inside this process, so two fetches for one cache
+/// key get separate growing files and cannot corrupt each other.
+static NEXT_PART: AtomicU64 = AtomicU64::new(1);
+
 /// Progress of one background fetch.
+///
+/// Every event carries the caller's `attempt` alongside `key`: when the user
+/// leaves a track mid-download and clicks it again, the old fetch's late
+/// `Ready`/`Done`/`Failed` must not be mistaken for the new one.
 #[derive(Debug, Clone)]
 pub enum FetchEvent {
     /// Bytes written so far (total is 0 when the server sent no length).
     Progress {
         key: String,
+        attempt: u64,
         received: u64,
         total: u64,
     },
@@ -54,6 +67,7 @@ pub enum FetchEvent {
     /// decoder side needs the very same slot the download thread publishes into.
     Ready {
         key: String,
+        attempt: u64,
         path: PathBuf,
         progress: Arc<StreamProgress>,
     },
@@ -64,17 +78,24 @@ pub enum FetchEvent {
     /// pointed at `path` before a loop/preload can reopen the track.
     Done {
         key: String,
+        attempt: u64,
         path: PathBuf,
         part: Option<PathBuf>,
     },
     /// Download failed; the message is user facing.
-    Failed { key: String, message: String },
+    Failed {
+        key: String,
+        attempt: u64,
+        message: String,
+    },
 }
 
 /// Directory holding downloaded provider streams.
 #[derive(Debug, Clone)]
 pub struct StreamCache {
     dir: PathBuf,
+    /// HTTP agent carrying the provider's timeout and proxy settings.
+    agent: ureq::Agent,
 }
 
 /// Label describing what a resolved stream will deliver.
@@ -91,11 +112,43 @@ pub fn stream_label(info: &StreamInfo) -> String {
 }
 
 impl StreamCache {
-    /// Create (or reuse) the cache under the app cache directory.
+    /// Create (or reuse) the cache under the app cache directory with default
+    /// HTTP settings (tests use this).
+    #[cfg(test)]
     pub fn new(paths: &AppPaths) -> Self {
+        Self::with_provider(paths, &ProviderSettings::default())
+    }
+
+    /// Create the cache configured like the provider client: a per-read / connect
+    /// timeout so a stalled CDN cannot wedge a download thread forever, and the
+    /// configured HTTP proxy.
+    pub fn with_provider(paths: &AppPaths, provider: &ProviderSettings) -> Self {
         let dir = paths.cache_dir().join("streams");
         let _ = std::fs::create_dir_all(&dir);
-        Self { dir }
+        let timeout = Duration::from_secs(provider.timeout_secs.max(1));
+        let mut builder = ureq::Agent::config_builder()
+            .http_status_as_error(true)
+            .user_agent(USER_AGENT)
+            .timeout_connect(Some(timeout))
+            .timeout_resolve(Some(timeout))
+            .timeout_recv_response(Some(timeout))
+            // Restarts for every transport read, so a slow but steady download
+            // may take minutes while a silent stall fails after `timeout`.
+            .timeout_per_read(Some(timeout));
+        if let Some(proxy) = provider
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|proxy| !proxy.is_empty())
+        {
+            match ureq::Proxy::new(proxy) {
+                Ok(parsed) => builder = builder.proxy(Some(parsed)),
+                // Do not log the proxy URL itself: it may embed user:password.
+                Err(err) => tracing::warn!(%err, "ignoring invalid stream proxy"),
+            }
+        }
+        let agent: ureq::Agent = builder.build().into();
+        Self { dir, agent }
     }
 
     /// Cache directory.
@@ -172,7 +225,10 @@ impl StreamCache {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let ext = extension_for(info);
         let final_path = self.dir.join(format!("{}.{ext}", sanitise(key)));
-        let part_path = final_path.with_extension(format!("{ext}.part"));
+        // Unique per download: a second fetch for the same cache key (leaving
+        // a track mid-download and clicking it again) would otherwise truncate
+        // and rename the first fetch's growing file while a decoder reads it.
+        let part_path = unique_part_path(&final_path, ext);
         if let Some(stream) = streaming.as_ref() {
             // Announce the name the file gets after the rename *before* writing anything, so a
             // reader that finds `.part` already gone can open the finished file instead of
@@ -180,7 +236,7 @@ impl StreamCache {
             stream.set_final_path(final_path.clone());
         }
 
-        let mut request = ureq::get(&info.url).header("User-Agent", USER_AGENT);
+        let mut request = self.agent.get(&info.url);
         for (name, value) in &info.headers {
             request = request.header(name, value);
         }
@@ -266,22 +322,31 @@ fn describe(err: ureq::Error) -> String {
     format!("下载失败：{err}")
 }
 
+/// Stable, filesystem-safe cache name for a full key.
+///
+/// Key strings are long (a `TrackId` wire form is already >100 characters) and
+/// carry meaningful suffixes (`-{quality}`, `-trial`, `-probe`). Truncating a
+/// sanitised prefix silently dropped those suffixes and made different
+/// renditions share one file, so the whole key is hashed instead.
 fn sanitise(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    for ch in key.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.len() > 80 {
-        out.truncate(80);
-    }
-    if out.is_empty() {
-        return "stream".to_string();
+    let digest = Md5::digest(key.as_bytes());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for byte in digest {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
     }
     out
+}
+
+/// Unique growing-file name for one download attempt.
+///
+/// Stays next to the final cache file (same directory, `.part` suffix) but
+/// carries the process id and a monotonic id so two concurrent downloads for
+/// the same key never write the same file.
+fn unique_part_path(final_path: &Path, ext: &str) -> PathBuf {
+    let part_id = NEXT_PART.fetch_add(1, Ordering::Relaxed) + 1;
+    final_path.with_extension(format!("{ext}.{}.{part_id}.part", std::process::id()))
 }
 
 fn extension_for(info: &StreamInfo) -> &'static str {
@@ -367,11 +432,19 @@ fn looks_truncated(path: &Path, info: &StreamInfo) -> bool {
 }
 
 /// Report download progress, throttled to one event per quarter megabyte.
-fn report_progress(tx: &Sender<FetchEvent>, key: &str, last: &mut u64, received: u64, total: u64) {
+fn report_progress(
+    tx: &Sender<FetchEvent>,
+    key: &str,
+    attempt: u64,
+    last: &mut u64,
+    received: u64,
+    total: u64,
+) {
     if received.saturating_sub(*last) >= 256 * 1024 || received == total {
         *last = received;
         let _ = tx.try_send(FetchEvent::Progress {
             key: key.to_string(),
+            attempt,
             received,
             total,
         });
@@ -405,6 +478,7 @@ pub fn cache_key(key: &str, info: &StreamInfo) -> String {
 pub fn spawn_fetch(
     cache: Arc<StreamCache>,
     key: String,
+    attempt: u64,
     info: StreamInfo,
     tx: Sender<FetchEvent>,
     streaming: bool,
@@ -430,12 +504,20 @@ pub fn spawn_fetch(
                         &info,
                         Arc::clone(&progress),
                         &mut |received, total| {
-                            report_progress(&progress_tx, &event_key, &mut last, received, total);
+                            report_progress(
+                                &progress_tx,
+                                &event_key,
+                                attempt,
+                                &mut last,
+                                received,
+                                total,
+                            );
                         },
                         &mut |part| {
                             ready_part = Some(part.to_path_buf());
                             let _ = ready_tx.try_send(FetchEvent::Ready {
                                 key: ready_key.clone(),
+                                attempt,
                                 path: part.to_path_buf(),
                                 progress: Arc::clone(&progress),
                             });
@@ -443,13 +525,21 @@ pub fn spawn_fetch(
                     )
                 }
                 None => cache.fetch_with(&store_key, &info, &mut |received, total| {
-                    report_progress(&progress_tx, &event_key, &mut last, received, total);
+                    report_progress(
+                        &progress_tx,
+                        &event_key,
+                        attempt,
+                        &mut last,
+                        received,
+                        total,
+                    );
                 }),
             };
             match result {
                 Ok(path) => {
                     let _ = tx.send(FetchEvent::Done {
                         key: event_key,
+                        attempt,
                         path,
                         part: ready_part,
                     });
@@ -463,6 +553,7 @@ pub fn spawn_fetch(
                     }
                     let _ = tx.send(FetchEvent::Failed {
                         key: event_key,
+                        attempt,
                         message,
                     });
                 }
@@ -543,6 +634,17 @@ mod tests {
                 .unwrap(),
             path
         );
+    }
+
+    #[test]
+    fn concurrent_downloads_get_distinct_part_files() {
+        let base = Path::new("/tmp/cache/abc.mp3");
+        let first = unique_part_path(base, "mp3");
+        let second = unique_part_path(base, "mp3");
+        assert_ne!(first, second, "two downloads must not share a part file");
+        assert_eq!(first.parent(), base.parent());
+        assert!(first.to_string_lossy().ends_with(".part"));
+        assert!(second.to_string_lossy().ends_with(".part"));
     }
 
     #[test]
@@ -789,9 +891,29 @@ mod tests {
     }
 
     #[test]
-    fn sanitiser_keeps_safe_characters() {
-        assert_eq!(sanitise("kugou:12/34"), "kugou_12_34");
-        assert_eq!(sanitise(""), "stream");
+    fn sanitiser_hashes_the_whole_key() {
+        let base = "a".repeat(120);
+        let full = format!("{base}-320");
+        let high = format!("{base}-flac");
+        let trial = format!("{full}-trial");
+        assert_eq!(sanitise("kugou:12/34").len(), 32);
+        assert!(
+            sanitise("kugou:12/34")
+                .chars()
+                .all(|c| c.is_ascii_hexdigit())
+        );
+        assert_eq!(sanitise("kugou:12/34"), sanitise("kugou:12/34"));
+        assert_ne!(
+            sanitise(&full),
+            sanitise(&high),
+            "a long shared prefix must not swallow the quality suffix"
+        );
+        assert_ne!(
+            sanitise(&full),
+            sanitise(&trial),
+            "the trial suffix must survive hashing"
+        );
+        assert_ne!(sanitise(""), sanitise("x"));
     }
 
     #[test]

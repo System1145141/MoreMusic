@@ -149,7 +149,9 @@ pub struct SearchItem {
     pub image: Text,
     /// Length in seconds.
     pub duration: Num,
-    /// Extra mix metadata.
+    /// Extra mix metadata. The payload key is snake_case `trans_param`, not
+    /// PascalCase like the other fields, so it needs an explicit alias.
+    #[serde(rename = "trans_param", alias = "TransParam")]
     pub trans_param: Option<TransParam>,
 }
 
@@ -373,7 +375,9 @@ pub struct AudioInfo {
     pub hash_flac: Text,
     /// Hi-Res hash.
     pub hash_super: Text,
-    /// Length in seconds.
+    /// Length in **milliseconds** on the album and chart endpoints
+    /// (`audio_info.duration` in `album-songs.json` is 226873 for a 3:47 track).
+    /// The search endpoint uses `SearchItem::duration` in seconds instead.
     pub duration: Num,
     /// File extension.
     pub extname: Text,
@@ -531,7 +535,9 @@ pub struct RankItem {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct RankAudioData {
-    /// The chart tracks.
+    /// Total tracks on the chart (TOP500 reports 500).
+    pub total: Num,
+    /// The chart tracks (one page).
     pub songlist: Vec<RankSong>,
 }
 
@@ -595,17 +601,21 @@ pub fn pick_candidate(
     candidates: &[QualityCandidate],
     want: AudioQuality,
 ) -> Vec<QualityCandidate> {
-    let mut ranked: Vec<(u8, usize, &QualityCandidate)> = Vec::new();
+    let mut ranked: Vec<(u16, usize, &QualityCandidate)> = Vec::new();
     for (idx, cand) in candidates.iter().enumerate() {
         let diff = i16::from(quality_rank(cand.quality)) - i16::from(quality_rank(want));
-        let bucket: i16 = if diff == 0 {
+        // Bucket 0 = exact; 101.. = lower tiers ordered closest first
+        // (diff -1 -> 101 sorts before diff -3 -> 103); 201.. = higher tiers
+        // likewise. The old `100 + diff` gave diff -3 bucket 97, putting the
+        // *farthest* lower tier first.
+        let bucket: u16 = if diff == 0 {
             0
         } else if diff < 0 {
-            100 + diff
+            100 + diff.unsigned_abs()
         } else {
-            200 + diff
+            200 + diff as u16
         };
-        ranked.push((bucket as u8, idx, cand));
+        ranked.push((bucket, idx, cand));
     }
     ranked.sort_by_key(|(bucket, idx, _)| (*bucket, *idx));
     let mut out: Vec<QualityCandidate> = Vec::new();
@@ -687,7 +697,8 @@ impl AlbumSong {
             artist: self.base.author_name.to_string(),
             album: self.album_info.album_name.to_string(),
             album_id: self.base.album_id.option(),
-            duration_ms: self.audio_info.duration.get().saturating_mul(1000),
+            // audio_info.duration is already milliseconds on this endpoint.
+            duration_ms: self.audio_info.duration.get(),
             cover_url: self.album_info.cover.option(),
             qualities,
         }
@@ -697,15 +708,37 @@ impl AlbumSong {
 impl PlaylistSong {
     /// Convert into a provider-neutral track.
     pub fn to_remote(&self) -> RemoteTrack {
+        // Derive the advertised tiers and the encoded hashes from the same
+        // entries: a rendition without a hash cannot be requested, and a tier
+        // must not be advertised for it. `quality` is authoritative when
+        // present; older payloads only carry `level` (or bitrate + level).
         let mut qualities: Vec<AudioQuality> = Vec::new();
+        let mut hashes: Vec<(AudioQuality, &str)> = Vec::new();
         for good in &self.relate_goods {
-            if let Some(quality) = quality_from_level(good.level.get())
-                && !qualities.contains(&quality)
-            {
+            let hash = good.hash.as_str().trim();
+            if hash.is_empty() {
+                continue;
+            }
+            let quality = match good.quality.as_str().trim() {
+                "128" => Some(AudioQuality::Standard),
+                "320" => Some(AudioQuality::High),
+                "flac" => Some(AudioQuality::Lossless),
+                "high" | "super" => Some(AudioQuality::HiRes),
+                _ => quality_from_level(good.level.get()),
+            };
+            let Some(quality) = quality else { continue };
+            if !qualities.contains(&quality) {
                 qualities.push(quality);
             }
+            if !hashes
+                .iter()
+                .any(|(known, known_hash)| *known == quality && *known_hash == hash)
+            {
+                hashes.push((quality, hash));
+            }
         }
-        if qualities.is_empty() && !self.hash.is_empty() {
+        let top_hash = self.hash.as_str().trim();
+        if qualities.is_empty() && !top_hash.is_empty() {
             qualities.push(AudioQuality::Standard);
         }
         let artist = if self.singerinfo.is_empty() {
@@ -718,20 +751,11 @@ impl PlaylistSong {
                 .join("、")
         };
         let mut id = TrackId::new(self.mixsongid.as_str(), self.album_id.as_str());
-        if !self.hash.is_empty() {
-            id = id.with(AudioQuality::Standard, self.hash.as_str());
+        if !top_hash.is_empty() {
+            id = id.with(AudioQuality::Standard, top_hash);
         }
-        for good in &self.relate_goods {
-            if good.hash.is_empty() {
-                continue;
-            }
-            match good.quality.as_str() {
-                "128" => id = id.with(AudioQuality::Standard, good.hash.as_str()),
-                "320" => id = id.with(AudioQuality::High, good.hash.as_str()),
-                "flac" => id = id.with(AudioQuality::Lossless, good.hash.as_str()),
-                "high" | "super" => id = id.with(AudioQuality::HiRes, good.hash.as_str()),
-                _ => {}
-            }
+        for (quality, hash) in hashes {
+            id = id.with(quality, hash);
         }
         RemoteTrack {
             id: id.encode(),
@@ -962,7 +986,8 @@ impl RankSong {
             artist: self.author_name.to_string(),
             album: self.album_info.album_name.to_string(),
             album_id: self.album_id.option(),
-            duration_ms: self.audio_info.duration.get().saturating_mul(1000),
+            // audio_info.duration is already milliseconds on this endpoint.
+            duration_ms: self.audio_info.duration.get(),
             cover_url: self.album_info.cover.option(),
             qualities,
         }
@@ -1596,6 +1621,35 @@ mod user_playlist_tests {
         let data = env.data.expect("data");
         assert_eq!(data.count.get(), 0);
         assert!(data.info.unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn playlist_song_derives_tiers_and_hashes_from_the_same_renditions() {
+        let value = serde_json::json!({
+            "hash": "",
+            "name": "Song",
+            "album_id": "1",
+            "mixsongid": 2,
+            "timelen": 1000,
+            "relate_goods": [
+                {"bitrate": 128, "hash": "", "level": 2, "quality": "128"},
+                {"bitrate": 320, "hash": "ABCDEF", "level": 5}
+            ]
+        });
+        let song: PlaylistSong = serde_json::from_value(value).expect("song");
+        let track = song.to_remote();
+        assert!(
+            !track.qualities.contains(&AudioQuality::Standard),
+            "a tier with no hash must not be advertised: {:?}",
+            track.qualities
+        );
+        assert!(track.qualities.contains(&AudioQuality::Lossless));
+        let id = TrackId::decode(&track.id).expect("track id");
+        assert!(id.h128.is_empty(), "an empty hash must not be encoded");
+        assert_eq!(
+            id.hflac, "ABCDEF",
+            "an entry without a quality label falls back to its level"
+        );
     }
 
     #[test]

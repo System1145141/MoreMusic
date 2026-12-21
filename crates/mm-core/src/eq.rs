@@ -163,9 +163,13 @@ impl EffectsSettings {
         })
     }
 
-    /// Write a slider by its JSON key, clamped to 0..=100.
+    /// Write a slider by its JSON key, clamped to 0..=100 (non-finite -> 0).
     pub fn set(&mut self, key: &str, value: f32) -> bool {
-        let v = value.clamp(0.0, 100.0);
+        let v = if value.is_finite() {
+            value.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
         match key {
             "bassBoost" => self.bass_boost = v,
             "dynamicBass" => self.dynamic_bass = v,
@@ -422,11 +426,22 @@ impl EqSettings {
         self.effects_enabled && self.effects.as_ref().is_some_and(|e| !e.is_default())
     }
 
-    /// Reset every band to 0 dB and select the flat preset.
+    /// Reset every band to 0 dB (and every Q to its default) and select the
+    /// flat preset.
+    ///
+    /// Every gain set is cleared: in `Independent` mode the audible gains are
+    /// `left_gains`/`right_gains`, and in mid/side mode `mid_gains`/`side_gains`;
+    /// leaving those behind made the EQ screen's "reset all bands" appear to do
+    /// nothing in those modes.
     pub fn reset_bands(&mut self) {
         self.gains = zero_gains();
         self.left_gains = zero_gains();
         self.right_gains = zero_gains();
+        self.mid_gains = zero_gains();
+        self.side_gains = zero_gains();
+        self.q_values = default_qs();
+        self.left_q_values = default_qs();
+        self.right_q_values = default_qs();
         self.preset = "flat".to_string();
     }
 
@@ -455,26 +470,35 @@ impl EqSettings {
         self.gains = p.gains;
         self.q_values = default_qs();
         self.preset = p.key.to_string();
-        if p.enables_effects() {
-            let mut e = self.effects.clone().unwrap_or_default();
-            for (k, v) in p.effects {
-                e.set(k, *v);
-            }
-            self.effects = Some(e);
-            self.effects_enabled = true;
+        // Plugin preset semantics (spec §12.1): presets never inherit the
+        // previous effects object. Every preset starts from the default effect
+        // values, merges its own overrides on top, and switches the bus on only
+        // when it carries effects — otherwise a reverb left on by hand stayed
+        // audible under a preset that has none.
+        let mut effects = EffectsSettings::default();
+        for (k, v) in p.effects {
+            effects.set(k, *v);
         }
+        self.effects = Some(effects);
+        self.effects_enabled = p.enables_effects();
         true
     }
 }
 
-/// Clamp + snap a band gain to the 0.5 dB grid.
+/// Clamp + snap a band gain to the 0.5 dB grid (non-finite -> 0 dB).
 pub fn quantise_gain(gain: f32) -> f32 {
+    if !gain.is_finite() {
+        return 0.0;
+    }
     let snapped = (gain / GAIN_STEP).round() * GAIN_STEP;
     snapped.clamp(GAIN_MIN, GAIN_MAX)
 }
 
-/// Clamp + snap a Q value to the 0.1 grid.
+/// Clamp + snap a Q value to the 0.1 grid (non-finite -> default Q).
 pub fn quantise_q(q: f32) -> f32 {
+    if !q.is_finite() {
+        return Q_DEFAULT;
+    }
     let snapped = (q / Q_STEP).round() * Q_STEP;
     snapped.clamp(Q_MIN, Q_MAX)
 }
@@ -523,6 +547,50 @@ mod tests {
     }
 
     #[test]
+    fn presets_reset_effects_to_defaults_and_disable_the_bus_when_absent() {
+        let mut s = EqSettings::default();
+        let mut manual = EffectsSettings::default();
+        manual.set("reverb", 80.0);
+        s.effects = Some(manual);
+        s.effects_enabled = true;
+        assert!(s.effects_active());
+
+        // A preset without effects disables the bus and clears old sliders.
+        assert!(s.apply_preset("flat"));
+        assert!(
+            !s.effects_enabled,
+            "a preset with no effects disables the bus"
+        );
+        assert_eq!(s.effects().get("reverb"), Some(0.0));
+        assert!(!s.effects_active());
+
+        // An effects preset starts from defaults, not from the old object.
+        let preset = crate::presets::BUILTIN_PRESETS
+            .iter()
+            .find(|p| p.enables_effects())
+            .expect("an effects preset");
+        let untouched = crate::presets::EFFECT_DEFS
+            .iter()
+            .map(|d| d.key)
+            .find(|key| preset.effect(key).is_none())
+            .expect("an effect the preset does not set");
+        let mut manual = EffectsSettings::default();
+        manual.set(untouched, 90.0);
+        s.effects = Some(manual);
+        s.effects_enabled = false;
+        assert!(s.apply_preset(preset.key));
+        assert!(s.effects_enabled, "an effects preset switches the bus on");
+        assert_eq!(
+            s.effects().get(untouched),
+            EffectsSettings::default().get(untouched),
+            "old overrides not in the preset must be cleared"
+        );
+        for (key, value) in preset.effects {
+            assert_eq!(s.effects().get(key), Some(*value), "preset override {key}");
+        }
+    }
+
+    #[test]
     fn presets_apply_and_quantise() {
         let mut s = EqSettings::default();
         assert!(s.apply_preset("rock"));
@@ -541,5 +609,18 @@ mod tests {
             assert_eq!(p.gains.len(), EQ_BAND_COUNT);
             assert!(!p.name.is_empty());
         }
+    }
+
+    #[test]
+    fn non_finite_sliders_and_quantisers_are_sanitized() {
+        let mut effects = EffectsSettings::default();
+        assert!(effects.set("dynamicEnhance", f32::NAN));
+        assert_eq!(effects.dynamic_enhance, 0.0);
+        assert!(effects.set("reverb", f32::INFINITY));
+        assert_eq!(effects.reverb, 0.0);
+        assert_eq!(quantise_gain(f32::NAN), 0.0);
+        assert_eq!(quantise_gain(f32::INFINITY), 0.0);
+        assert_eq!(quantise_q(f32::NAN), Q_DEFAULT);
+        assert_eq!(quantise_q(f32::NEG_INFINITY), Q_DEFAULT);
     }
 }

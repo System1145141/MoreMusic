@@ -154,6 +154,19 @@ impl Biquad {
         b
     }
 
+    /// Build a filter with WebAudio's Q rule (low/high-pass take Q in dB).
+    pub fn new_webaudio(
+        kind: BiquadKind,
+        freq: f32,
+        q_db: f32,
+        gain_db: f32,
+        sample_rate: f32,
+    ) -> Self {
+        let mut b = Self::identity();
+        b.set_params_webaudio(kind, freq, q_db, gain_db, sample_rate);
+        b
+    }
+
     /// RBJ coefficients with a **linear** quality factor.
     pub fn set_params(
         &mut self,
@@ -278,14 +291,26 @@ impl Biquad {
     }
 
     /// Process one sample of ch (0 = left, 1 = right) through the filter.
+    ///
+    /// A non-finite input (or a state that has gone non-finite from an
+    /// upstream NaN) is treated as silence: without this single NaN sample
+    /// poisons `z1`/`z2` for every following sample, silencing the track
+    /// until the next `reset()`.
     #[inline]
     pub fn process(&mut self, ch: usize, x: f32) -> f32 {
         let ch = ch & 1;
-        let x = x as f64;
+        let x = if x.is_finite() { x as f64 } else { 0.0 };
         let c = &self.coeffs;
         let y = c.b0 * x + self.z1[ch];
-        self.z1[ch] = c.b1 * x - c.a1 * y + self.z2[ch];
-        self.z2[ch] = c.b2 * x - c.a2 * y;
+        let z1 = c.b1 * x - c.a1 * y + self.z2[ch];
+        let z2 = c.b2 * x - c.a2 * y;
+        if !y.is_finite() || !z1.is_finite() || !z2.is_finite() {
+            self.z1[ch] = 0.0;
+            self.z2[ch] = 0.0;
+            return 0.0;
+        }
+        self.z1[ch] = z1;
+        self.z2[ch] = z2;
         y as f32
     }
 

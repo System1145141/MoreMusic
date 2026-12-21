@@ -372,10 +372,19 @@ pub struct Config {
 
 impl Config {
     /// Load from the default location, falling back to defaults on any error.
+    ///
+    /// A file that exists but cannot be parsed is copied to `config.toml.bak`
+    /// before the defaults are returned: the app saves its config on exit, which
+    /// would otherwise overwrite the only copy of the user's settings.
     pub fn load_or_default(paths: &AppPaths) -> (Self, Option<MError>) {
         match Self::load(paths) {
             Ok(c) => (c, None),
-            Err(e) => (Self::default(), Some(e)),
+            Err(e) => {
+                if let Err(err) = backup_corrupt(&paths.config_file()) {
+                    tracing::warn!("cannot back up the invalid config: {err}");
+                }
+                (Self::default(), Some(e))
+            }
         }
     }
 
@@ -387,7 +396,31 @@ impl Config {
         }
         let text = std::fs::read_to_string(&file).map_err(MError::Io)?;
         let cfg: Self = toml::from_str(&text)?;
+        for key in Self::unknown_keys(&text) {
+            tracing::warn!(key = %key, "ignoring unknown config key");
+        }
         Ok(cfg)
+    }
+
+    /// Dotted paths of keys in `text` that are not part of the config schema.
+    ///
+    /// Unknown keys are ignored by serde (so a newer file still opens in an
+    /// older build), but a typo in a real setting would otherwise silently do
+    /// nothing. `[keys]` is free-form (action -> binding), so its children are
+    /// never reported.
+    pub fn unknown_keys(text: &str) -> Vec<String> {
+        let Ok(actual) = toml::from_str::<toml::Table>(text) else {
+            return Vec::new();
+        };
+        let Ok(default_text) = toml::to_string(&Self::default()) else {
+            return Vec::new();
+        };
+        let Ok(schema) = toml::from_str::<toml::Table>(&default_text) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        collect_unknown_keys(&actual, &schema, "", &mut out);
+        out
     }
 
     /// Write to `paths.config_file()` atomically.
@@ -397,15 +430,109 @@ impl Config {
     }
 }
 
-/// Write `bytes` to `path` through a temporary file + rename.
+fn collect_unknown_keys(
+    actual: &toml::Table,
+    schema: &toml::Table,
+    prefix: &str,
+    out: &mut Vec<String>,
+) {
+    for (key, value) in actual {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        if prefix.is_empty() && key == "keys" {
+            continue;
+        }
+        match schema.get(key) {
+            None => out.push(path),
+            Some(expected) => {
+                if let (Some(actual_table), Some(schema_table)) =
+                    (value.as_table(), expected.as_table())
+                {
+                    collect_unknown_keys(actual_table, schema_table, &path, out);
+                }
+            }
+        }
+    }
+}
+
+/// Copy an unreadable config file to `<name>.bak` so a later save cannot erase it.
+fn backup_corrupt(file: &Path) -> std::io::Result<()> {
+    if !file.exists() {
+        return Ok(());
+    }
+    let backup = file.with_extension("toml.bak");
+    std::fs::copy(file, backup).map(|_| ())
+}
+
+/// Write `bytes` to `path` through a unique temporary file + rename.
+///
+/// The temporary name is hidden, per-process and unique (the old
+/// `path.with_extension("tmp")` clobbered unrelated `out.tmp` files in the same
+/// directory), it is cleaned up when writing or renaming fails, and the
+/// destination's permissions are carried over so a private 0600 config does not
+/// become world-readable after a save.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let candidate = parent.join(format!(".{name}.{pid}.{stamp}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
+    copy_permissions(path, &tmp);
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
+}
+
+/// Give the temporary file the destination's mode when it exists, or 0600 for
+/// a new private file; platforms without Unix modes do nothing.
+fn copy_permissions(destination: &Path, temporary: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(destination)
+            .map(|meta| meta.permissions().mode() & 0o777)
+            .unwrap_or(0o600);
+        let _ = std::fs::set_permissions(temporary, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (destination, temporary);
+    }
 }
 
 #[cfg(test)]
@@ -462,5 +589,68 @@ mod tests {
         assert_eq!(cfg.audio.volume, 0.5);
         assert_eq!(cfg.audio.buffer_ms, 40);
         assert_eq!(cfg.ui.theme, "default");
+    }
+
+    #[test]
+    fn unknown_keys_are_reported_but_kept_out_of_the_schema() {
+        let text = "[audio]\nvolume = 0.5\nbuferMs = 100\n[keys]\nplayPause = \"space\"\n[extra]\nfoo = 1\n";
+        let keys = Config::unknown_keys(text);
+        assert!(keys.contains(&"audio.buferMs".to_string()), "{keys:?}");
+        assert!(keys.contains(&"extra".to_string()), "{keys:?}");
+        assert!(
+            !keys
+                .iter()
+                .any(|key| key.starts_with("keys") || key == "audio.volume"),
+            "known keys and key bindings must not be reported: {keys:?}"
+        );
+        // A file the schema itself produces has no unknown keys.
+        let saved = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(Config::unknown_keys(&saved).is_empty());
+        // A malformed file is left to the normal parse error path.
+        assert!(Config::unknown_keys("not = [toml").is_empty());
+    }
+
+    #[test]
+    fn invalid_config_is_backed_up_before_defaults_are_returned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::at(dir.path());
+        let file = paths.config_file();
+        let original = "[playback]\nrepeat = \"random\"\n";
+        std::fs::write(&file, original).unwrap();
+        let (cfg, err) = Config::load_or_default(&paths);
+        assert!(err.is_some(), "a parse error must be reported");
+        let backup = file.with_extension("toml.bak");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            original,
+            "the unreadable file is copied before defaults can overwrite it"
+        );
+        // Saving the fallback defaults afterwards leaves the backup intact.
+        cfg.save(&paths).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+    }
+
+    #[test]
+    fn write_atomic_leaves_a_sibling_tmp_file_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let neighbor = dir.path().join("config.tmp");
+        std::fs::write(&neighbor, b"neighbour").unwrap();
+        let target = dir.path().join("config.json");
+        write_atomic(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&neighbor).unwrap(), b"neighbour");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_a_private_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("config.toml");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&target, b"new").unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

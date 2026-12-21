@@ -302,8 +302,27 @@ impl Read for GrowableFile {
             let read = self.file.read(&mut buf[..want])?;
             if read == 0 {
                 // The file is shorter than the published length (the writer has not flushed yet,
-                // or the file was replaced). Wait instead of reporting a premature end of stream.
+                // or the file was replaced). Wait instead of reporting a premature end of stream,
+                // but keep checking the failure/end/stall conditions here too: the top-of-loop
+                // checks are bypassed for as long as `available > 0` remains true.
                 let gate = self.progress.lock();
+                if let Some(message) = &gate.failed {
+                    return Err(io::Error::other(message.clone()));
+                }
+                if self.progress.is_done() {
+                    // Finished yet still shorter than published: clean EOF, not a hang.
+                    return Ok(0);
+                }
+                let since = *stalled_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= STALL_TIMEOUT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "stream file made no progress for {} s; giving up",
+                            STALL_TIMEOUT.as_secs()
+                        ),
+                    ));
+                }
                 let _ = self
                     .progress
                     .wake

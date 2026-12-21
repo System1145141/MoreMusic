@@ -336,6 +336,20 @@ pub struct FolderRow {
     pub track_count: usize,
 }
 
+/// One local playlist opened on the playlist screen: its tracks and where the
+/// playlist list cursor was, so closing returns to the same row.
+#[derive(Debug, Clone, Default)]
+pub struct PlaylistOpen {
+    /// Playlist id.
+    pub id: i64,
+    /// Playlist name (the panel title).
+    pub name: String,
+    /// Tracks in playlist order.
+    pub tracks: Vec<Track>,
+    /// Row index of the playlist in the list view.
+    pub return_selection: usize,
+}
+
 /// The library screen's view state.
 #[derive(Debug, Clone, Default)]
 pub struct LibraryView {
@@ -359,10 +373,30 @@ pub struct LibraryView {
     pub local_tab: LibraryTab,
     /// Playlists (loaded by mm-app).
     pub playlists: Vec<Playlist>,
+    /// A local playlist whose tracks are being browsed (set when Enter opens a
+    /// playlist on the 播放列表 tab). `selection`/`offset` then index its tracks.
+    pub playlist_open: Option<PlaylistOpen>,
     /// Favourite tracks for the 收藏 tab (loaded by mm-app).
     pub favorites: Vec<Track>,
     /// Recently played tracks for the 历史 tab, newest first (loaded by mm-app).
     pub history: Vec<Track>,
+}
+
+/// Album credit shown in the 专辑 tab: `album_artist` when tagged, else `artist`.
+fn album_credit(track: &Track) -> &str {
+    if track.album_artist.is_empty() {
+        track.artist.as_str()
+    } else {
+        track.album_artist.as_str()
+    }
+}
+
+/// Artist credits a track contributes to: its `artist` and, when different,
+/// its `album_artist` (the same rule the library's `artists` table uses).
+fn track_artist_credits(track: &Track) -> impl Iterator<Item = &str> {
+    let album_artist = (!track.album_artist.is_empty() && track.album_artist != track.artist)
+        .then_some(track.album_artist.as_str());
+    std::iter::once(track.artist.as_str()).chain(album_artist)
 }
 
 impl LibraryView {
@@ -375,6 +409,7 @@ impl LibraryView {
         track.title.to_lowercase().contains(&needle)
             || track.artist.to_lowercase().contains(&needle)
             || track.album.to_lowercase().contains(&needle)
+            || track.album_artist.to_lowercase().contains(&needle)
     }
 
     /// Filtered tracks in stored order.
@@ -391,7 +426,11 @@ impl LibraryView {
             LibraryTab::Tracks => self.filtered().count(),
             LibraryTab::Albums => self.albums().len(),
             LibraryTab::Artists => self.artists().len(),
-            LibraryTab::Playlists => self.playlists.len(),
+            LibraryTab::Playlists => self
+                .playlist_open
+                .as_ref()
+                .map(|open| open.tracks.len())
+                .unwrap_or(self.playlists.len()),
             LibraryTab::Folders => self.folders().len(),
             LibraryTab::Favorites => self.favorites.len(),
             LibraryTab::History => self.history.len(),
@@ -400,10 +439,15 @@ impl LibraryView {
 
     /// The selected track on the Tracks, Favorites and History tabs.
     pub fn selected_track(&self) -> Option<&Track> {
+        let selection = clamp_index(self.selection, self.visible_len());
         match self.tab {
-            LibraryTab::Tracks => self.filtered().nth(self.selection),
-            LibraryTab::Favorites => self.favorites.get(self.selection),
-            LibraryTab::History => self.history.get(self.selection),
+            LibraryTab::Tracks => self.filtered().nth(selection),
+            LibraryTab::Favorites => self.favorites.get(selection),
+            LibraryTab::History => self.history.get(selection),
+            LibraryTab::Playlists => self
+                .playlist_open
+                .as_ref()
+                .and_then(|open| open.tracks.get(selection)),
             _ => None,
         }
     }
@@ -415,20 +459,22 @@ impl LibraryView {
             LibraryTab::Tracks => self.selected_track(),
             LibraryTab::Albums => {
                 let albums = self.albums();
-                let album = albums.get(self.selection)?;
-                self.tracks
-                    .iter()
-                    .find(|t| t.album == album.name && t.artist == album.artist)
+                let album = albums.get(clamp_index(self.selection, albums.len()))?;
+                self.filtered()
+                    .find(|t| t.album == album.name && album_credit(t) == album.artist)
             }
             LibraryTab::Artists => {
                 let artists = self.artists();
-                let artist = artists.get(self.selection)?;
-                self.tracks.iter().find(|t| t.artist == artist.name)
+                let artist = artists.get(clamp_index(self.selection, artists.len()))?;
+                self.filtered().find(|t| {
+                    !artist.name.is_empty()
+                        && (t.artist == artist.name || t.album_artist == artist.name)
+                })
             }
             LibraryTab::Folders => {
                 let folders = self.folders();
-                let folder = folders.get(self.selection)?;
-                self.tracks.iter().find(|t| {
+                let folder = folders.get(clamp_index(self.selection, folders.len()))?;
+                self.filtered().find(|t| {
                     t.path
                         .as_deref()
                         .and_then(|p| p.parent())
@@ -436,7 +482,7 @@ impl LibraryView {
                         .unwrap_or(false)
                 })
             }
-            LibraryTab::Playlists => None,
+            LibraryTab::Playlists => self.selected_track(),
             LibraryTab::Favorites | LibraryTab::History => self.selected_track(),
         }
     }
@@ -444,6 +490,73 @@ impl LibraryView {
     /// Clamp the selection to the current tab length.
     pub fn clamp(&mut self) {
         self.selection = clamp_index(self.selection, self.visible_len());
+    }
+
+    /// Show the tracks of one local playlist; `selection`/`offset` then index
+    /// the track list instead of the playlist rows.
+    pub fn open_playlist(
+        &mut self,
+        id: i64,
+        name: String,
+        tracks: Vec<Track>,
+        return_selection: usize,
+    ) {
+        self.playlist_open = Some(PlaylistOpen {
+            id,
+            name,
+            tracks,
+            return_selection,
+        });
+        self.selection = 0;
+        self.offset = 0;
+    }
+
+    /// Replace the open playlist's tracks after a mutation (remove, refresh),
+    /// keeping the cursor inside the new list.
+    pub fn refresh_open_playlist_tracks(&mut self, tracks: Vec<Track>) {
+        if let Some(open) = self.playlist_open.as_mut() {
+            open.tracks = tracks;
+        }
+        self.clamp();
+    }
+
+    /// Move the selected row of the open playlist by `delta` rows (+1 down,
+    /// -1 up), returning `(playlist_id, from, to)` when it actually moved.
+    ///
+    /// The local copy is reordered immediately so the list redraws without
+    /// waiting for the database round-trip; `mm-app` persists the same indices
+    /// through the library crate's `move_playlist_item` and reloads the view.
+    pub fn move_open_playlist_item(&mut self, delta: i32) -> Option<(i64, usize, usize)> {
+        let open = self.playlist_open.as_mut()?;
+        let len = open.tracks.len();
+        if len < 2 {
+            return None;
+        }
+        let from = clamp_index(self.selection, len);
+        let to = if delta >= 0 {
+            (from + 1).min(len - 1)
+        } else {
+            from.saturating_sub(1)
+        };
+        if from == to {
+            return None;
+        }
+        let playlist = open.id;
+        let item = open.tracks.remove(from);
+        open.tracks.insert(to, item);
+        self.selection = to;
+        Some((playlist, from, to))
+    }
+
+    /// Leave an open playlist and return to its row in the playlist list.
+    /// Returns `false` when no playlist was open.
+    pub fn close_playlist(&mut self) -> bool {
+        let Some(open) = self.playlist_open.take() else {
+            return false;
+        };
+        self.selection = clamp_index(open.return_selection, self.playlists.len());
+        self.offset = 0;
+        true
     }
 
     /// Group the filtered tracks into albums, sorted by name.
@@ -477,22 +590,31 @@ impl LibraryView {
     }
 
     /// Group the filtered tracks into artists, sorted by name.
+    ///
+    /// A track counts for its `artist` and, when different, its `album_artist`,
+    /// matching the library's artists table: compilation and feat. credits must
+    /// show up as artists too.
     pub fn artists(&self) -> Vec<ArtistRow> {
         let mut out: Vec<ArtistRow> = Vec::new();
+        let mut albums: Vec<(String, String)> = Vec::new();
         for track in self.filtered() {
-            match out.iter_mut().find(|a| a.name == track.artist) {
-                Some(row) => row.track_count += 1,
-                None => out.push(ArtistRow {
-                    name: track.artist.clone(),
-                    album_count: 1,
-                    track_count: 1,
-                }),
+            for name in track_artist_credits(track) {
+                if name.trim().is_empty() {
+                    continue;
+                }
+                match out.iter_mut().find(|a| a.name == name) {
+                    Some(row) => row.track_count += 1,
+                    None => out.push(ArtistRow {
+                        name: name.to_string(),
+                        album_count: 0,
+                        track_count: 1,
+                    }),
+                }
+                if !track.album.trim().is_empty() {
+                    albums.push((name.to_string(), track.album.clone()));
+                }
             }
         }
-        let albums: Vec<(String, String)> = self
-            .filtered()
-            .map(|t| (t.artist.clone(), t.album.clone()))
-            .collect();
         for row in out.iter_mut() {
             let mut mine: Vec<&String> = albums
                 .iter()
@@ -587,9 +709,11 @@ impl LibraryView {
         let mut artists: Vec<&str> = Vec::new();
         let mut duration = 0u64;
         for t in &self.tracks {
-            albums.push((t.album.as_str(), t.artist.as_str()));
-            if !artists.contains(&t.artist.as_str()) {
-                artists.push(t.artist.as_str());
+            albums.push((t.album.as_str(), album_credit(t)));
+            for name in track_artist_credits(t) {
+                if !name.trim().is_empty() && !artists.contains(&name) {
+                    artists.push(name);
+                }
             }
             duration += t.duration_ms;
         }
@@ -1252,11 +1376,15 @@ impl Default for EqPanel {
 
 impl EqPanel {
     /// Slider array for the channel currently being edited.
+    ///
+    /// `Left` and `Right` run the shared stereo chain in the DSP (like the
+    /// browser plugin's shared `eqNodes`), so they edit `gains`; only
+    /// `Independent` has per-channel arrays.
     pub fn gains_mut(&mut self) -> &mut [f32; EQ_BAND_COUNT] {
         match self.settings.channel_mode {
-            ChannelMode::Stereo => &mut self.settings.gains,
-            ChannelMode::Left => &mut self.settings.left_gains,
-            ChannelMode::Right => &mut self.settings.right_gains,
+            ChannelMode::Stereo | ChannelMode::Left | ChannelMode::Right => {
+                &mut self.settings.gains
+            }
             ChannelMode::Independent => {
                 if self.editing_channel == 0 {
                     &mut self.settings.left_gains
@@ -1270,9 +1398,9 @@ impl EqPanel {
     /// Q array for the channel currently being edited.
     pub fn qs_mut(&mut self) -> &mut [f32; EQ_BAND_COUNT] {
         match self.settings.channel_mode {
-            ChannelMode::Stereo => &mut self.settings.q_values,
-            ChannelMode::Left => &mut self.settings.left_q_values,
-            ChannelMode::Right => &mut self.settings.right_q_values,
+            ChannelMode::Stereo | ChannelMode::Left | ChannelMode::Right => {
+                &mut self.settings.q_values
+            }
             ChannelMode::Independent => {
                 if self.editing_channel == 0 {
                     &mut self.settings.left_q_values
@@ -1283,31 +1411,48 @@ impl EqPanel {
         }
     }
 
-    /// Gain of a band on the edited channel (dB).
-    pub fn band_gain(&self, band: usize) -> f32 {
-        let gains = self.settings.active_gains();
-        gains.get(band).copied().unwrap_or(0.0)
-    }
-
-    /// Q of a band on the edited channel.
-    pub fn band_q(&self, band: usize) -> f32 {
+    /// Read-only gains array for the channel currently being edited.
+    fn edited_gains(&self) -> &[f32; EQ_BAND_COUNT] {
         match self.settings.channel_mode {
-            ChannelMode::Stereo => self.settings.q_values[band % EQ_BAND_COUNT],
-            ChannelMode::Left => self.settings.left_q_values[band % EQ_BAND_COUNT],
-            ChannelMode::Right => self.settings.right_q_values[band % EQ_BAND_COUNT],
+            ChannelMode::Stereo | ChannelMode::Left | ChannelMode::Right => &self.settings.gains,
             ChannelMode::Independent => {
                 if self.editing_channel == 0 {
-                    self.settings.left_q_values[band % EQ_BAND_COUNT]
+                    &self.settings.left_gains
                 } else {
-                    self.settings.right_q_values[band % EQ_BAND_COUNT]
+                    &self.settings.right_gains
                 }
             }
         }
     }
 
+    /// Read-only Q array for the channel currently being edited.
+    fn edited_qs(&self) -> &[f32; EQ_BAND_COUNT] {
+        match self.settings.channel_mode {
+            ChannelMode::Stereo | ChannelMode::Left | ChannelMode::Right => &self.settings.q_values,
+            ChannelMode::Independent => {
+                if self.editing_channel == 0 {
+                    &self.settings.left_q_values
+                } else {
+                    &self.settings.right_q_values
+                }
+            }
+        }
+    }
+
+    /// Gain of a band on the edited channel (dB).
+    pub fn band_gain(&self, band: usize) -> f32 {
+        let gains = self.edited_gains();
+        gains.get(band).copied().unwrap_or(0.0)
+    }
+
+    /// Q of a band on the edited channel.
+    pub fn band_q(&self, band: usize) -> f32 {
+        self.edited_qs()[band % EQ_BAND_COUNT]
+    }
+
     /// The 31 gains used to draw the response curve.
     pub fn curve_gains(&self) -> [f32; EQ_BAND_COUNT] {
-        self.settings.active_gains()
+        *self.edited_gains()
     }
 
     /// Move the band cursor by delta (saturating, wrapping at the ends is off).
@@ -1603,7 +1748,9 @@ impl EqPanel {
             AdvancedKey::DcFilter => on_off(s.dc_filter().enabled),
             AdvancedKey::DcCutoff => format!("{:.0} Hz", s.dc_filter().cutoff_freq),
             AdvancedKey::DcQ => format!("Q {:.2}", s.dc_filter().q),
-            AdvancedKey::LoudnessComp => on_off(s.effects_active()),
+            AdvancedKey::LoudnessComp => {
+                format!("{:.0}", s.effects().loudness_compensation)
+            }
             AdvancedKey::ShareExport => "导出 ▸".to_string(),
             AdvancedKey::ShareImport => "导入 ▸".to_string(),
             AdvancedKey::ResetAll => "重置 ▸".to_string(),
@@ -1687,7 +1834,14 @@ impl EqPanel {
                 self.with_dc_filter(|d| d.q = (d.q + delta as f32 * 0.05).clamp(0.1, 2.0));
             }
             AdvancedKey::LoudnessComp => {
-                self.settings.effects_enabled = !self.settings.effects_enabled;
+                // This row is the loudnessCompensation effect slider (0..100,
+                // 5-point steps like the Effects tab), not the effects-bus
+                // relay that EffectsEnabled already controls.
+                let mut effects = self.settings.effects();
+                effects.loudness_compensation =
+                    (effects.loudness_compensation + delta as f32 * 5.0).clamp(0.0, 100.0);
+                self.settings.effects = Some(effects);
+                self.settings.effects_enabled = true;
             }
             AdvancedKey::Reference
             | AdvancedKey::ClearReference
@@ -2247,7 +2401,7 @@ pub fn build_section(
                 SettingsKey::BufferMs,
                 "缓冲 (ms)",
                 SettingKind::Number {
-                    min: 5.0,
+                    min: 10.0,
                     max: 500.0,
                     step: 5.0,
                 },
@@ -2317,9 +2471,10 @@ pub fn build_section(
                     "off".to_string(),
                     "all".to_string(),
                     "one".to_string(),
+                    "shuffle".to_string(),
                 ]),
                 repeat_str(config.playback.repeat).to_string(),
-                "顺序 / 列表 / 单曲",
+                "顺序 / 列表 / 单曲 / 随机",
             );
             push(
                 SettingsKey::Shuffle,
@@ -2512,7 +2667,7 @@ pub fn build_section(
                 SettingsKey::ScrollLines,
                 "滚动行数",
                 SettingKind::Number {
-                    min: 0.0,
+                    min: 1.0,
                     max: 20.0,
                     step: 1.0,
                 },
@@ -2738,6 +2893,8 @@ pub enum DialogKind {
     ClearQueue,
     /// Delete one playlist by id.
     DeletePlaylist(i64),
+    /// Rename one playlist by id.
+    RenamePlaylist(i64),
     /// Remove one track from the current playlist.
     RemoveTrack(i64),
     /// Start a library rescan.
@@ -2758,6 +2915,10 @@ pub enum DialogKind {
     SaveCustomPreset,
     /// Rename the focused custom preset to a typed name.
     RenameCustomPreset,
+    /// Delete one custom EQ preset by id.
+    DeleteCustomPreset(String),
+    /// Reset the whole equalizer to its defaults.
+    ResetEq,
     /// EQ share code import/export.
     ShareCode,
     /// Non-fatal error report.
@@ -2851,6 +3012,26 @@ impl DialogState {
         )
     }
 
+    /// The custom EQ preset deletion confirmation.
+    pub fn delete_custom_preset(id: &str, name: &str) -> Self {
+        Self::new(
+            DialogKind::DeleteCustomPreset(id.to_string()),
+            "删除自定义预设",
+            format!("确定删除预设「{name}」吗？删除后无法恢复。"),
+            vec!["取消".to_string(), "删除".to_string()],
+        )
+    }
+
+    /// The equalizer reset-all confirmation.
+    pub fn reset_eq() -> Self {
+        Self::new(
+            DialogKind::ResetEq,
+            "重置均衡器",
+            "将均衡器、音效、动态 EQ、低切、抖动与真峰值设置恢复为默认值？",
+            vec!["取消".to_string(), "重置".to_string()],
+        )
+    }
+
     /// The track removal confirmation.
     ///
     /// `playlist_id` is the playlist the row was removed from; the caller resolves
@@ -2899,6 +3080,7 @@ impl DialogState {
             vec!["取消".to_string(), "导入".to_string()],
         );
         dialog.input = Some(TextEdit::new(None, "备份文件", ""));
+        dialog.focus = 1;
         dialog
     }
 
@@ -2928,6 +3110,19 @@ impl DialogState {
         dialog
     }
 
+    /// Rename-playlist dialog with the current name prefilled.
+    pub fn rename_playlist(id: i64, current: &str) -> Self {
+        let mut dialog = Self::new(
+            DialogKind::RenamePlaylist(id),
+            "重命名播放列表",
+            "输入新的播放列表名称。",
+            vec!["取消".to_string(), "重命名".to_string()],
+        );
+        dialog.input = Some(TextEdit::new(None, "名称", current));
+        dialog.focus = 1;
+        dialog
+    }
+
     /// Create-playlist dialog with a name field.
     pub fn create_playlist() -> Self {
         let mut dialog = Self::new(
@@ -2937,6 +3132,7 @@ impl DialogState {
             vec!["取消".to_string(), "创建".to_string()],
         );
         dialog.input = Some(TextEdit::new(None, "名称", ""));
+        dialog.focus = 1;
         dialog
     }
 
@@ -2950,6 +3146,7 @@ impl DialogState {
             vec!["取消".to_string(), "保存并扫描".to_string()],
         );
         dialog.input = Some(TextEdit::new(None, "音乐目录", initial));
+        dialog.focus = 1;
         dialog
     }
 
@@ -2998,6 +3195,9 @@ impl DialogState {
         };
         if import {
             dialog.input = Some(TextEdit::new(None, "分享码", "MEQ:2.0:"));
+            // Like every other input dialog: Enter must confirm the 导入 button,
+            // not the focused 取消 button it would otherwise start on.
+            dialog.focus = 1;
         }
         dialog
     }
@@ -3061,6 +3261,8 @@ pub enum DialogConfirm {
     ClearQueue,
     /// Delete one playlist by id.
     DeletePlaylist(i64),
+    /// Rename one playlist (the dialog has collected the new name).
+    RenamePlaylist { id: i64, name: String },
     /// Remove one track from a playlist (the track itself stays in the library).
     RemoveTrack { track: i64, playlist: i64 },
     /// Start a library rescan.
@@ -3083,6 +3285,10 @@ pub enum DialogConfirm {
     SaveCustomPreset(String),
     /// Rename the focused custom preset to this name.
     RenameCustomPreset(String),
+    /// Delete the custom EQ preset with this id.
+    DeleteCustomPreset(String),
+    /// Reset the equalizer to defaults.
+    ResetEq,
     /// Nothing to execute (info/error dialogs and an empty share code).
     None,
 }
@@ -3095,6 +3301,9 @@ impl DialogConfirm {
             DialogConfirm::ClearQueue => vec![Action::Player(PlayerCommand::ClearQueue)],
             DialogConfirm::DeletePlaylist(id) => {
                 vec![Action::Library(LibraryAction::DeletePlaylist(id))]
+            }
+            DialogConfirm::RenamePlaylist { id, name } => {
+                vec![Action::Library(LibraryAction::RenamePlaylist { id, name })]
             }
             DialogConfirm::RemoveTrack { track, playlist } => {
                 vec![Action::Library(LibraryAction::RemoveFromPlaylist {
@@ -3123,6 +3332,8 @@ impl DialogConfirm {
             }
             DialogConfirm::SaveCustomPreset(name) => vec![Action::SaveCustomPreset(name)],
             DialogConfirm::RenameCustomPreset(name) => vec![Action::RenameCustomPreset(name)],
+            DialogConfirm::DeleteCustomPreset(id) => vec![Action::DeleteCustomPreset(id)],
+            DialogConfirm::ResetEq => vec![Action::Player(PlayerCommand::ApplyEq(Box::default()))],
             DialogConfirm::None => vec![Action::None],
         }
     }
@@ -3513,6 +3724,16 @@ impl AppState {
             .collect();
     }
 
+    /// Rebuild the cached Settings rows from the current config snapshot.
+    ///
+    /// The Settings screen renders `settings.items`, which is only built on
+    /// entry/section switches. After a global shortcut (theme/repeat/shuffle),
+    /// player-bar click or coming back to Settings, this keeps the rows in step
+    /// with the live config instead of showing the old value.
+    pub fn refresh_settings_rows(&mut self) {
+        self.settings.rebuild(&self.config, &self.config.keys);
+    }
+
     /// Restore one settings section to its defaults, leaving the other sections
     /// (and every field the settings screen cannot edit) untouched.
     ///
@@ -3588,6 +3809,7 @@ impl AppState {
         self.theme = Theme::load(key);
         self.theme_name = key.to_string();
         self.config.ui.theme = key.to_string();
+        self.refresh_settings_rows();
     }
 
     /// Show a transient toast.
@@ -3646,10 +3868,16 @@ impl AppState {
     /// config snapshot the settings screen and status bar read.
     pub fn set_stop_after_queue(&mut self, enabled: bool) {
         self.config.playback.stop_after_queue = enabled;
+        self.refresh_settings_rows();
     }
 
     /// Go to a screen, remembering where we came from.
     pub fn navigate(&mut self, screen: Screen) {
+        // Entering the 自建歌单 destination always shows the playlist list;
+        // an open playlist is closed by Esc or by clicking another one.
+        if screen == Screen::Playlists {
+            self.library.playlist_open = None;
+        }
         if screen != self.screen {
             self.screen_stack.push(self.screen);
             if self.screen_stack.len() > 16 {
@@ -3659,39 +3887,74 @@ impl AppState {
             if screen != Screen::Account {
                 self.account.editing = AccountField::None;
             }
-            match screen {
-                Screen::Library => {
-                    self.library.tab = self.library.local_tab;
-                    self.library.clamp();
-                }
-                Screen::Favorites => {
-                    self.library.tab = LibraryTab::Favorites;
-                    self.library.clamp();
-                }
-                Screen::History => {
-                    self.library.tab = LibraryTab::History;
-                    self.library.clamp();
-                }
-                Screen::Playlists => {
-                    self.library.tab = LibraryTab::Playlists;
-                    self.library.clamp();
-                }
-                _ => {}
+            // Inline editors belong to the screen that opened them: an invisible
+            // search box or settings field must not keep swallowing keys on the
+            // screen the user navigated to.
+            self.search.editing = false;
+            self.settings.cancel_edit();
+            // The share-code overlay belongs to the EQ screen; leaving it (for
+            // example by a programmatic navigation) must not leave a stale
+            // modal that reappears on the next visit.
+            if screen != Screen::Eq {
+                self.eq.close_share();
             }
+            self.sync_library_tab();
+            if screen == Screen::Settings {
+                self.refresh_settings_rows();
+            }
+        }
+    }
+
+    /// Keep `library.tab` equal to the tab the current screen shows.
+    ///
+    /// `Library` renders the tab strip of `local_tab`, and the three collection
+    /// screens always show their own tab; restoring a screen (navigate or
+    /// `back`) must not leave another tab active behind the wrong title.
+    fn sync_library_tab(&mut self) {
+        match self.screen {
+            Screen::Library => {
+                self.library.tab = self.library.local_tab;
+                self.library.clamp();
+            }
+            Screen::Favorites => {
+                self.library.tab = LibraryTab::Favorites;
+                self.library.clamp();
+            }
+            Screen::History => {
+                self.library.tab = LibraryTab::History;
+                self.library.clamp();
+            }
+            Screen::Playlists => {
+                self.library.tab = LibraryTab::Playlists;
+                self.library.clamp();
+            }
+            _ => {}
         }
     }
 
     /// Go back one screen; returns false when already at the root.
     pub fn back(&mut self) -> bool {
-        if let Some(previous) = self.screen_stack.pop() {
+        let changed = if let Some(previous) = self.screen_stack.pop() {
             self.screen = previous;
-            return true;
-        }
-        if self.screen != Screen::Home {
+            true
+        } else if self.screen != Screen::Home {
             self.screen = Screen::Home;
-            return true;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.search.editing = false;
+            self.settings.cancel_edit();
+            if self.screen != Screen::Eq {
+                self.eq.close_share();
+            }
+            self.sync_library_tab();
+            if self.screen == Screen::Settings {
+                self.refresh_settings_rows();
+            }
         }
-        false
+        changed
     }
 
     /// Toggle the help overlay.
@@ -3723,16 +3986,7 @@ impl AppState {
     /// is not focused, or a required text field is empty); the dialog stays open
     /// and a toast explains why.
     pub fn take_dialog_confirm(&mut self) -> Option<DialogConfirm> {
-        let (
-            kind,
-            input,
-            button_count,
-            focused_confirm,
-            has_input,
-            dialog_playlist,
-            option,
-            option_count,
-        ) = {
+        let (kind, input, button_count, focused_confirm, dialog_playlist, option, option_count) = {
             let dialog = self.dialog.as_ref()?;
             (
                 dialog.kind.clone(),
@@ -3743,13 +3997,12 @@ impl AppState {
                     .unwrap_or_default(),
                 dialog.button_count(),
                 dialog.is_confirm(),
-                dialog.input.is_some(),
                 dialog.playlist,
                 dialog.option,
                 dialog.options.len(),
             )
         };
-        if button_count > 1 && !focused_confirm && !has_input {
+        if button_count > 1 && !focused_confirm {
             return None;
         }
         let value = input.trim().to_string();
@@ -3757,6 +4010,13 @@ impl AppState {
             DialogKind::Quit => DialogConfirm::Quit,
             DialogKind::ClearQueue => DialogConfirm::ClearQueue,
             DialogKind::DeletePlaylist(id) => DialogConfirm::DeletePlaylist(id),
+            DialogKind::RenamePlaylist(id) => {
+                if value.is_empty() {
+                    self.set_toast("播放列表名称不能为空");
+                    return None;
+                }
+                DialogConfirm::RenamePlaylist { id, name: value }
+            }
             DialogKind::RemoveTrack(id) => DialogConfirm::RemoveTrack {
                 track: id,
                 // The playlist travels with the dialog: `remove_track` took it from
@@ -3817,6 +4077,13 @@ impl AppState {
                     return None;
                 }
                 DialogConfirm::RenameCustomPreset(value)
+            }
+            DialogKind::DeleteCustomPreset(id) => DialogConfirm::DeleteCustomPreset(id),
+            DialogKind::ResetEq => {
+                // Reset the UI copy together with the action so the panel
+                // updates immediately and the player receives the same values.
+                self.eq.settings = EqSettings::default();
+                DialogConfirm::ResetEq
             }
             DialogKind::Error | DialogKind::Info => DialogConfirm::None,
         };
@@ -3894,12 +4161,13 @@ impl AppState {
     /// `None` when another tab is active or the tab is empty, so a key handler can
     /// tell "a playlist is selected" from "the cursor is somewhere else".
     pub fn playlist_at_selection(&self) -> Option<(i64, String)> {
-        if self.library.tab != LibraryTab::Playlists {
+        if self.library.tab != LibraryTab::Playlists || self.library.playlist_open.is_some() {
             return None;
         }
+        let selection = clamp_index(self.library.selection, self.library.playlists.len());
         self.library
             .playlists
-            .get(self.library.selection)
+            .get(selection)
             .map(|playlist| (playlist.id, playlist.name.clone()))
     }
 
@@ -3940,7 +4208,6 @@ impl AppState {
         self.now.position_ms = 0;
         self.lyrics_selection = 0;
         self.lyrics_follow = true;
-        self.help_offset = 0;
         self.lyrics = Lyrics::default();
         self.lyrics_status = LyricsStatus::Idle;
     }
@@ -3950,7 +4217,6 @@ impl AppState {
         self.lyrics = lyrics;
         self.lyrics_selection = 0;
         self.lyrics_follow = true;
-        self.help_offset = 0;
         self.lyrics_status = LyricsStatus::Idle;
     }
 
@@ -4118,7 +4384,6 @@ impl AppState {
                 self.lyrics = Lyrics::default();
                 self.lyrics_selection = 0;
                 self.lyrics_follow = true;
-                self.help_offset = 0;
                 self.lyrics_status = LyricsStatus::Idle;
                 self.cover = None;
             }
@@ -4335,6 +4600,80 @@ mod tests {
     }
 
     #[test]
+    fn artist_and_album_browsers_credit_album_artist() {
+        let mut view = LibraryView::default();
+        let feat = Track {
+            id: mm_core::TrackId(1),
+            title: "Feat".to_string(),
+            artist: "周杰伦 feat. 方文山".to_string(),
+            album_artist: "周杰伦".to_string(),
+            album: "叶惠美".to_string(),
+            duration_ms: 200_000,
+            ..Track::default()
+        };
+        let compilation = Track {
+            id: mm_core::TrackId(2),
+            title: "Comp".to_string(),
+            artist: "群星".to_string(),
+            album_artist: "Various Artists".to_string(),
+            album: "Mix".to_string(),
+            duration_ms: 100_000,
+            ..Track::default()
+        };
+        view.tracks = vec![feat, compilation];
+        view.apply_sort();
+
+        let artists = view.artists();
+        let names: Vec<&str> = artists.iter().map(|a| a.name.as_str()).collect();
+        assert!(
+            names.contains(&"周杰伦"),
+            "album artist credit missing: {names:?}"
+        );
+        assert!(names.contains(&"周杰伦 feat. 方文山"));
+        assert!(names.contains(&"Various Artists"));
+        let jay = artists
+            .iter()
+            .find(|a| a.name == "周杰伦")
+            .expect("album artist row");
+        assert_eq!(
+            jay.track_count, 1,
+            "a track counts once for its album artist credit"
+        );
+        assert_eq!(jay.album_count, 1);
+
+        view.tab = LibraryTab::Artists;
+        view.selection = artists
+            .iter()
+            .position(|a| a.name == "周杰伦")
+            .expect("jay index");
+        assert_eq!(
+            view.selected_track_or_first().map(|t| t.id),
+            Some(mm_core::TrackId(1)),
+            "Enter on an album-artist row must play its track"
+        );
+
+        // 专辑 groups by album_artist, so Enter must match on the same credit
+        // instead of the track's own artist.
+        view.tab = LibraryTab::Albums;
+        view.selection = 0;
+        let albums = view.albums();
+        assert_eq!(albums[0].name, "Mix");
+        assert_eq!(albums[0].artist, "Various Artists");
+        assert_eq!(
+            view.selected_track_or_first().map(|t| t.id),
+            Some(mm_core::TrackId(2)),
+            "Enter on a compilation album must find its track"
+        );
+
+        let stats = view.stats();
+        assert_eq!(stats.artists, artists.len());
+
+        // The filter matches album_artist credits like the database query does.
+        view.filter = "Various".to_string();
+        assert_eq!(view.filtered().count(), 1);
+    }
+
+    #[test]
     fn custom_preset_cursor_wraps_and_resolves_names() {
         let mut panel = EqPanel::default();
         panel.custom_presets = vec![
@@ -4406,6 +4745,104 @@ mod tests {
         assert_eq!(dialog.kind, DialogKind::DeletePlaylist(7));
         assert!(dialog.message.contains("深夜循环"));
         assert_eq!(dialog.buttons.last().map(String::as_str), Some("删除"));
+    }
+
+    #[test]
+    fn navigating_away_closes_inline_editors() {
+        let mut state = AppState::default();
+        state.navigate(Screen::Search);
+        state.search.editing = true;
+        state.navigate(Screen::Home);
+        assert!(
+            !state.search.editing,
+            "the hidden search box released the keys"
+        );
+
+        state.navigate(Screen::Settings);
+        state.settings.editing = Some(TextEdit::new(None, "x", "y"));
+        state.navigate(Screen::Home);
+        assert!(
+            !state.settings.is_editing(),
+            "the hidden settings field released the keys"
+        );
+        state.navigate(Screen::Settings);
+        state.settings.editing = Some(TextEdit::new(None, "x", "y"));
+        assert!(state.back());
+        assert!(!state.settings.is_editing(), "back also closes the editor");
+    }
+
+    #[test]
+    fn open_playlist_switches_rows_and_close_restores_the_playlist_row() {
+        let mut state = AppState::default();
+        state.library.playlists = vec![
+            mm_core::Playlist {
+                id: 3,
+                name: "喜欢".to_string(),
+                ..Default::default()
+            },
+            mm_core::Playlist {
+                id: 7,
+                name: "夜跑".to_string(),
+                ..Default::default()
+            },
+        ];
+        state.library.tab = LibraryTab::Playlists;
+        state.library.selection = 1;
+        let track = Track {
+            id: mm_core::TrackId(42),
+            title: "歌单曲目".to_string(),
+            ..Default::default()
+        };
+
+        state
+            .library
+            .open_playlist(7, "夜跑".to_string(), vec![track.clone()], 1);
+        assert_eq!(state.library.visible_len(), 1);
+        assert_eq!(
+            state.library.selected_track().map(|item| item.id),
+            Some(track.id)
+        );
+        assert!(
+            state.playlist_at_selection().is_none(),
+            "the open track list is not a playlist row"
+        );
+        assert_eq!(
+            state.library.playlist_open.as_ref().map(|open| open.id),
+            Some(7)
+        );
+
+        assert!(state.library.close_playlist());
+        assert!(state.library.playlist_open.is_none());
+        assert_eq!(state.library.visible_len(), 2);
+        assert_eq!(
+            state.library.selection, 1,
+            "closing returns to the playlist row that was opened"
+        );
+        assert_eq!(state.playlist_at_selection().map(|(id, _)| id), Some(7));
+    }
+
+    #[test]
+    fn rename_playlist_dialog_returns_the_new_name() {
+        let mut state = AppState::default();
+        state.open_dialog(DialogState::rename_playlist(7, "夜跑"));
+        let dialog = state.dialog.as_ref().expect("rename dialog");
+        assert_eq!(dialog.kind, DialogKind::RenamePlaylist(7));
+        assert_eq!(
+            dialog.input.as_ref().map(|edit| edit.buffer.as_str()),
+            Some("夜跑")
+        );
+        if let Some(input) = state.dialog.as_mut().and_then(|item| item.input.as_mut()) {
+            input.buffer = "晨跑".to_string();
+            input.cursor = 2;
+        }
+        let actions = state.confirm_dialog();
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Library(LibraryAction::RenamePlaylist { id: 7, name })] if name == "晨跑"
+            ),
+            "rename playlist: {actions:?}"
+        );
     }
 
     #[test]
@@ -4607,8 +5044,48 @@ mod tests {
         assert_eq!(dialog.kind, DialogKind::ShareCode);
         let input = dialog.input.as_ref().expect("input");
         assert_eq!(input.buffer, "MEQ:2.0:");
+        assert!(
+            dialog.is_confirm(),
+            "the import dialog must start with 导入 focused so Enter imports"
+        );
+        assert_eq!(dialog.focused_button(), "导入");
         let export = DialogState::share_code(false);
         assert!(export.input.is_none());
+    }
+
+    #[test]
+    fn channel_mode_sliders_edit_the_array_the_dsp_reads() {
+        let mut panel = EqPanel::default();
+        // Left/Right run the shared stereo chain in the DSP, so they must edit
+        // and display the same gains array.
+        panel.settings.channel_mode = ChannelMode::Left;
+        panel.set_gain(3, 2.5);
+        assert!((panel.settings.gains[3] - 2.5).abs() < 1e-6);
+        assert!((panel.band_gain(3) - 2.5).abs() < 1e-6);
+        panel.settings.channel_mode = ChannelMode::Right;
+        panel.band = 3;
+        panel.nudge_gain(1);
+        assert!((panel.settings.gains[3] - 3.0).abs() < 1e-6);
+        assert!((panel.curve_gains()[3] - 3.0).abs() < 1e-6);
+
+        // Independent keeps separate sets and follows the edited channel.
+        panel.settings.channel_mode = ChannelMode::Independent;
+        panel.editing_channel = 0;
+        panel.set_gain(5, 4.0);
+        assert!((panel.settings.left_gains[5] - 4.0).abs() < 1e-6);
+        assert!((panel.settings.right_gains[5]).abs() < 1e-6);
+        let left_shown = panel.band_gain(5);
+        panel.editing_channel = 1;
+        assert!((panel.band_gain(5)).abs() < 1e-6, "right starts flat");
+        assert!(
+            (left_shown - 4.0).abs() < 1e-6,
+            "left channel gain was visibly 4 dB before switching"
+        );
+        panel.set_gain(5, -2.0);
+        assert!((panel.settings.right_gains[5] + 2.0).abs() < 1e-6);
+        assert!((panel.band_gain(5) + 2.0).abs() < 1e-6);
+        panel.editing_channel = 0;
+        assert!((panel.band_gain(5) - 4.0).abs() < 1e-6);
     }
 
     #[test]
@@ -4649,6 +5126,49 @@ mod tests {
         state.queue_selection = 9;
         state.set_queue(demo_tracks().into_iter().take(3).collect());
         assert_eq!(state.queue_selection, 2);
+    }
+
+    #[test]
+    fn repeat_setting_offers_the_shuffle_mode_it_can_store() {
+        // Cycle: off -> all -> one -> shuffle -> off. If "shuffle" is missing
+        // from the choices, a config in RepeatMode::Shuffle shows the value
+        // "shuffle", cycle_value fails to find it (unwrap_or(0)) and jumps to
+        // "all" instead of wrapping to "off"; worse, the mode could not be
+        // selected from the settings screen at all.
+        let mut config = Config::default();
+        config.playback.repeat = RepeatMode::Off;
+        let mut view = SettingsView {
+            section: SettingsSection::Playback,
+            ..Default::default()
+        };
+        view.rebuild(&config, &config.keys);
+        let row = view
+            .items
+            .iter()
+            .position(|item| item.key == SettingsKey::Repeat)
+            .expect("repeat row");
+        view.row = row;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let edit = view.cycle_value(1).expect("choice edit");
+            if let SettingsEdit::Set(SettingsKey::Repeat, value) = edit {
+                seen.push(value);
+            }
+        }
+        assert_eq!(seen, vec!["all", "one", "shuffle", "off"]);
+
+        // A stored shuffle mode wraps forward to off, not back to all.
+        config.playback.repeat = RepeatMode::Shuffle;
+        view.rebuild(&config, &config.keys);
+        view.row = row;
+        let edit = view.cycle_value(1).expect("choice edit");
+        assert!(
+            matches!(
+                edit,
+                SettingsEdit::Set(SettingsKey::Repeat, ref value) if value == "off"
+            ),
+            "shuffle + 1 must wrap to off: {edit:?}"
+        );
     }
 
     #[test]
@@ -4802,7 +5322,7 @@ mod tests {
     }
 
     #[test]
-    fn lyric_follow_and_help_offset_reset_with_the_track() {
+    fn lyric_follow_resets_with_the_track_but_help_scroll_is_kept() {
         let mut state = AppState::default();
         assert!(state.lyrics_follow, "following is on by default");
         assert_eq!(state.help_offset, 0);
@@ -4811,7 +5331,80 @@ mod tests {
         state.help_offset = 7;
         state.set_now_track(Some(demo_tracks()[0].clone()));
         assert!(state.lyrics_follow);
-        assert_eq!(state.help_offset, 0);
+        assert_eq!(state.help_offset, 7, "a track change must not scroll Help");
+
+        state.lyrics_follow = false;
+        state.set_lyrics(sample_lyrics());
+        assert!(state.lyrics_follow);
+        assert_eq!(state.help_offset, 7);
+
+        state.lyrics_follow = false;
+        state.apply_event(PlayerEvent::Track(Some(demo_tracks()[1].clone())));
+        assert!(state.lyrics_follow);
+        assert_eq!(state.help_offset, 7);
+    }
+
+    #[test]
+    fn advanced_loudness_compensation_edits_the_effect_slider() {
+        let mut state = AppState::default();
+        let index = state
+            .eq
+            .advanced_items()
+            .iter()
+            .position(|item| item.label == "响度补偿")
+            .expect("loudness row");
+        state.eq.advanced_index = index;
+        state.eq.settings.effects_enabled = false;
+        assert_eq!(state.eq.advanced_value(AdvancedKey::LoudnessComp), "0");
+        state.eq.nudge_advanced(2);
+        assert_eq!(
+            state.eq.settings.effects().loudness_compensation,
+            10.0,
+            "nudging adjusts loudnessCompensation, not the effects relay"
+        );
+        assert!(state.eq.settings.effects_enabled);
+        assert_eq!(state.eq.advanced_value(AdvancedKey::LoudnessComp), "10");
+    }
+
+    #[test]
+    fn library_selection_clamps_when_collections_shrink() {
+        let mut state = AppState::demo();
+        state.library.tab = LibraryTab::Favorites;
+        state.library.favorites = state.library.tracks.iter().take(2).cloned().collect();
+        state.library.selection = 1;
+        let second = state.library.favorites[1].id;
+        state.library.favorites.truncate(1);
+        assert_eq!(
+            state.selected_track().map(|track| track.id),
+            Some(state.library.favorites[0].id),
+            "lookups clamp to the last survivor instead of returning None"
+        );
+        state.library.clamp();
+        assert_eq!(state.library.selection, 0);
+        let _ = second;
+    }
+
+    #[test]
+    fn settings_rows_refresh_after_external_config_changes() {
+        let mut state = AppState::default();
+        state.navigate(Screen::Settings);
+        state.settings.section = SettingsSection::Ui;
+        state.refresh_settings_rows();
+        let theme = |state: &AppState| {
+            state
+                .settings
+                .items
+                .iter()
+                .find(|item| item.key == crate::action::SettingsKey::Theme)
+                .map(|item| item.value.clone())
+                .expect("theme row")
+        };
+        state.set_theme("light");
+        assert_eq!(theme(&state), "light");
+        state.navigate(Screen::Home);
+        state.config.ui.theme = "default".to_string();
+        state.navigate(Screen::Settings);
+        assert_eq!(theme(&state), "default");
     }
 
     #[test]

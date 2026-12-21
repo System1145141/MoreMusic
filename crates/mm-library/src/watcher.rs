@@ -133,9 +133,13 @@ impl ChangeSet {
         match self.events.iter_mut().find(|slot| *slot.path() == path) {
             None => self.events.push(event),
             Some(slot) => {
+                // A later delete always wins; a later create/change supersedes
+                // an earlier delete (delete+recreate leaves the file present).
+                // Otherwise keep the first classification (create then writes
+                // is still "added").
                 let kept = match (&*slot, &event) {
-                    (WatchEvent::Removed(_), _) => slot.clone(),
                     (_, WatchEvent::Removed(_)) => event,
+                    (WatchEvent::Removed(_), _) => event,
                     (WatchEvent::Added(_), _) => slot.clone(),
                     (_, WatchEvent::Added(_)) => event,
                     _ => slot.clone(),
@@ -391,22 +395,30 @@ fn accumulate(
     extensions: &[String],
 ) {
     use notify::EventKind;
+    use notify::event::ModifyKind;
+    // Renames arrive as Modify(Name(From/To/Both)) and usually carry only the
+    // directory path; a removed folder has no audio extension either. Those
+    // paths must pass the filter so the library can drop the old subtree and
+    // index the new one.
+    let rename = matches!(&event.kind, EventKind::Modify(ModifyKind::Name(_)));
     let kind = match event.kind {
         EventKind::Create(_) => 0u8,
         EventKind::Modify(_) => 1u8,
         EventKind::Remove(_) => 2u8,
         _ => return,
     };
+    let directory_event = rename || kind == 2;
     for path in event.paths {
-        if path.is_dir() {
+        if path.is_dir() && !directory_event {
             continue;
         }
-        if !has_supported_extension(&path, extensions) {
+        if !directory_event && !has_supported_extension(&path, extensions) {
             continue;
         }
         let candidate = match kind {
             0 => WatchEvent::Added(path.clone()),
             2 => WatchEvent::Removed(path.clone()),
+            _ if path.is_dir() => WatchEvent::Added(path.clone()),
             _ => WatchEvent::Changed(path.clone()),
         };
         match pending.entry(path) {
@@ -414,9 +426,15 @@ fn accumulate(
                 slot.insert(candidate);
             }
             Entry::Occupied(mut slot) => {
-                // Keep the first classification (a create followed by writes is
-                // still "added"), but a deletion always wins: the file is gone.
-                if matches!(candidate, WatchEvent::Removed(_)) {
+                // A later delete always wins; a later create/change supersedes
+                // an earlier delete (delete+recreate leaves the file present).
+                // Keep the first classification otherwise (create then writes
+                // is still "added").
+                let replace = matches!(candidate, WatchEvent::Removed(_))
+                    || matches!(slot.get(), WatchEvent::Removed(_))
+                    || (matches!(candidate, WatchEvent::Added(_))
+                        && !matches!(slot.get(), WatchEvent::Added(_)));
+                if replace {
                     slot.insert(candidate);
                 }
             }

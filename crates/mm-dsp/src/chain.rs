@@ -49,6 +49,10 @@ pub struct Chain {
     limiter: Limiter,
     true_peak: TruePeakLimiter,
     dither: Dither,
+    dither_bits: u8,
+    dither_shaping: bool,
+    dither_output: Option<bool>,
+    dither_enabled: bool,
     pan: f32,
     meters: Meters,
     pre_analyser: SpectrumAnalyser,
@@ -77,12 +81,17 @@ impl Chain {
             eq: EqProcessor::new(sr),
             effects: EffectsBus::new(sr),
             dynamic_eq: DynamicEq::new(sr),
-            dc: Biquad::new(BiquadKind::HighPass, 20.0, 0.707, 0.0, sr),
+            dc: Biquad::new_webaudio(BiquadKind::HighPass, 20.0, 0.707, 0.0, sr),
             loudness_max: Compressor::new(0.0, 0.0, 1.0, 0.005, 0.05, sr),
             loudness_makeup: 1.0,
             limiter: Limiter::new(sr),
             true_peak: TruePeakLimiter::new(sr),
             dither: Dither::new(16, true),
+            dither_bits: 16,
+            dither_shaping: true,
+            // Settings 输出抖动 override; None keeps the EQ document's rule.
+            dither_output: None,
+            dither_enabled: true,
             pan: 0.0,
             meters: Meters::new(),
             pre_analyser: SpectrumAnalyser::new(2048),
@@ -106,6 +115,22 @@ impl Chain {
         self.sample_rate as u32
     }
 
+    /// Override the output dither stage from the Audio settings 输出抖动 toggle.
+    ///
+    /// The EQ document's own dither block stays the fallback when no override
+    /// was set (matching the plugin's "missing block means enabled" quirk).
+    pub fn set_dither_output(&mut self, enabled: bool) {
+        self.dither_output = Some(enabled);
+        self.dither_enabled = enabled;
+        self.dither
+            .configure(enabled, self.dither_bits, self.dither_shaping);
+    }
+
+    /// Whether the dither stage is currently active.
+    pub fn dither_enabled(&self) -> bool {
+        self.dither_enabled
+    }
+
     /// Apply a settings snapshot. This is the cold path: it may rebuild the
     /// linear-phase kernels and the reverb impulse.
     pub fn set_settings(&mut self, eq: &EqSettings) {
@@ -119,6 +144,13 @@ impl Chain {
         // A disabled plugin also forces the effects relay open, exactly like
         // tryApplySettings' early return in inject.js.
         let relay = !eq.plugin_disabled && eq.effects_enabled && self.effects.active();
+        if self.snapshot.relay_active && !relay {
+            // The relay bypass skips EffectsBus::process_frame entirely, so its
+            // delay lines and convolver would stay frozen with the pre-disable
+            // audio and replay it when effects are enabled again. Drop that
+            // state when the relay opens.
+            self.effects.reset();
+        }
 
         // The plugin forces the maximizer slider to 0 whenever effects are
         // disabled, but its makeup mapping still yields 10^0 = 1.
@@ -138,12 +170,17 @@ impl Chain {
         } else {
             (1.0, 0.707)
         };
+        // WebAudio interprets low/high-pass Q in dB; the plugin feeds the DC
+        // filter Q straight into such a node.
         self.dc
-            .set_params(BiquadKind::HighPass, dc_cutoff, dc_q, 0.0, sr);
+            .set_params_webaudio(BiquadKind::HighPass, dc_cutoff, dc_q, 0.0, sr);
 
         let dither_cfg = eq.dither();
+        self.dither_bits = dither_cfg.target_bits;
+        self.dither_shaping = dither_cfg.noise_shaping;
+        self.dither_enabled = self.dither_output.unwrap_or(dither_cfg.enabled);
         self.dither.configure(
-            dither_cfg.enabled,
+            self.dither_enabled,
             dither_cfg.target_bits,
             dither_cfg.noise_shaping,
         );
@@ -153,7 +190,9 @@ impl Chain {
             .set_config(tp.threshold, tp.ceiling, tp.release, tp.enabled, sr);
 
         let dyn_cfg = eq.dynamic_eq();
-        let dyn_enabled = dyn_cfg.enabled && !eq_cfg.linear_phase;
+        // Gate on the path that is actually active: linear phase is refused in
+        // mid/side mode, where the normal biquads run and dynamic EQ works.
+        let dyn_enabled = dyn_cfg.enabled && !self.eq.linear_phase_active();
         let base = eq.gains;
         self.dynamic_eq
             .configure(dyn_enabled, dyn_cfg.threshold, dyn_cfg.ratio, &base, sr);
@@ -183,6 +222,9 @@ impl Chain {
         while frame < frames {
             let n = BLOCK.min(frames - frame);
             let base = frame * 2;
+            // Peak/RMS are measured on the final output only (see the comment
+            // below); the pre-EQ input used to feed peak_l/peak_r too, so
+            // cutting every band by 6 dB still reported the input level.
             let mut peak_l = 0.0_f32;
             let mut peak_r = 0.0_f32;
             for i in 0..n {
@@ -192,8 +234,6 @@ impl Chain {
                 self.scratch_r[i] = r;
                 self.scratch_mono[i] = 0.5 * (l + r);
                 self.pre_acc[self.meter_fill + i] = self.scratch_mono[i];
-                peak_l = peak_l.max(l.abs());
-                peak_r = peak_r.max(r.abs());
             }
             self.eq
                 .process(&mut self.scratch_l[..n], &mut self.scratch_r[..n]);
@@ -329,6 +369,14 @@ impl Chain {
         self.eq.reset();
         self.effects.reset();
         self.dynamic_eq.reset();
+        // EqProcessor::reset clears filter history but keeps coefficients. Push
+        // the reset dynamic gains (base) back into them; otherwise a cut applied
+        // before a seek/track change sticks while the new signal is below the
+        // dynamic threshold.
+        if self.snapshot.dyn_enabled {
+            let gains = *self.dynamic_eq.gains();
+            self.eq.set_dynamic_gains(&gains);
+        }
         self.dc.reset();
         self.loudness_max.reset();
         self.limiter.reset();
@@ -336,6 +384,14 @@ impl Chain {
         self.dither.reset();
         self.meters = Meters::new();
         self.meters.latency_frames = self.latency_frames(self.sample_rate as u32);
+        // The FFT windows must not mix the previous track (or pre-seek audio)
+        // with the first samples after the reset: drop the partial accumulator
+        // and the last published spectra.
+        self.meter_fill = 0;
+        self.pre_acc.fill(0.0);
+        self.post_acc.fill(0.0);
+        self.pre_analyser.reset();
+        self.post_analyser.reset();
         // Make sure a reference accumulator that is mid-capture cannot keep
         // averaging the window that was measured before the reset.
         self.spectrum_seq = self.spectrum_seq.wrapping_add(1);
@@ -660,6 +716,183 @@ mod tests {
     }
 
     #[test]
+    fn a_single_nan_sample_does_not_poison_the_rest_of_the_track() {
+        let mut chain = default_chain();
+        let mut eq = EqSettings::default();
+        eq.dither = Some(mm_core::DitherSettings {
+            enabled: false,
+            ..Default::default()
+        });
+        eq.true_peak_limiter = Some(mm_core::TruePeakSettings {
+            enabled: false,
+            ..Default::default()
+        });
+        chain.set_settings(&eq);
+        // One NaN frame followed by a normal tone: the tone must come out.
+        let mut first = vec![0.0_f32; 64 * 2];
+        first[10] = f32::NAN;
+        first[11] = f32::NAN;
+        chain.process(&mut first, 48_000);
+        let mut tone_buf = vec![0.0_f32; 1024 * 2];
+        for i in 0..1024 {
+            let s = 0.5 * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin();
+            tone_buf[2 * i] = s;
+            tone_buf[2 * i + 1] = s;
+        }
+        chain.process(&mut tone_buf, 48_000);
+        assert!(tone_buf.iter().all(|v| v.is_finite()));
+        let peak = tone_buf.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert!(
+            peak > 0.3,
+            "after one NaN the following tone must not be silenced (peak {peak})"
+        );
+    }
+
+    #[test]
+    fn reset_drops_the_partial_spectrum_accumulator() {
+        let mut chain = default_chain();
+        // 1000 frames of a loud tone: less than one 2048-frame window, so it
+        // sits in the accumulator.
+        let mut tone = vec![0.0_f32; 1000 * 2];
+        for i in 0..1000 {
+            let s = 0.5 * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin();
+            tone[2 * i] = s;
+            tone[2 * i + 1] = s;
+        }
+        chain.process(&mut tone, 48_000);
+        let before = chain.output_spectrum_db().to_vec();
+        chain.reset();
+        let after = chain.output_spectrum_db();
+        assert!(
+            after.iter().all(|v| *v <= -100.0),
+            "a reset must not leave the previous track's spectrum visible"
+        );
+        // And the partial window is gone: 1048 zeros must not complete a
+        // window containing the old 1000 frames.
+        let mut zeros = vec![0.0_f32; 1048 * 2];
+        let seq_before = chain.spectrum_sequence();
+        chain.process(&mut zeros, 48_000);
+        let seq_after = chain.spectrum_sequence();
+        assert_eq!(
+            seq_after, seq_before,
+            "1000 old + 1048 new frames must not form a fresh window after reset"
+        );
+        let _ = before;
+    }
+
+    #[test]
+    fn reset_restores_the_static_eq_after_a_dynamic_cut() {
+        let eq = EqSettings {
+            gains: {
+                let mut gains = [0.0_f32; mm_core::EQ_BAND_COUNT];
+                gains[17] = 3.0;
+                gains
+            },
+            dynamic_eq: Some(mm_core::DynamicEqSettings {
+                enabled: true,
+                ..Default::default()
+            }),
+            effects_enabled: false,
+            dither: Some(mm_core::DitherSettings {
+                enabled: false,
+                ..Default::default()
+            }),
+            true_peak_limiter: Some(mm_core::TruePeakSettings {
+                enabled: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut chain = default_chain();
+        chain.set_settings(&eq);
+        let mut target = [0.0_f32; mm_core::EQ_BAND_COUNT];
+        target[17] = -21.0;
+        chain.eq.set_dynamic_gains(&target);
+        assert!((chain.eq.stereo_chain().magnitude_db(1000.0, 48_000.0) + 21.0).abs() < 0.1);
+        chain.reset();
+        assert!(
+            (chain.eq.stereo_chain().magnitude_db(1000.0, 48_000.0) - 3.0).abs() < 0.05,
+            "reset must restore the static base gain, not keep the pre-seek cut"
+        );
+    }
+
+    #[test]
+    fn disabling_the_effects_relay_clears_buffered_tails() {
+        let mut eq = EqSettings {
+            effects_enabled: true,
+            effects: Some(mm_core::EffectsSettings {
+                reverb: 80.0,
+                ..Default::default()
+            }),
+            dither: Some(mm_core::DitherSettings {
+                enabled: false,
+                ..Default::default()
+            }),
+            true_peak_limiter: Some(mm_core::TruePeakSettings {
+                enabled: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut chain = default_chain();
+        chain.set_settings(&eq);
+        // Fill the reverb buffers and delay lines.
+        let mut tone = vec![0.0_f32; 4800 * 2];
+        for i in 0..4800 {
+            let s = 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin();
+            tone[2 * i] = s;
+            tone[2 * i + 1] = s;
+        }
+        chain.process(&mut tone, 48_000);
+        // Disable the relay while the reverb slider is still non-zero.
+        eq.effects_enabled = false;
+        chain.set_settings(&eq);
+        let mut silence = vec![0.0_f32; 9600 * 2];
+        chain.process(&mut silence, 48_000);
+        // Re-enable and feed zeros: no pre-disable tail may replay.
+        eq.effects_enabled = true;
+        chain.set_settings(&eq);
+        let mut probe = vec![0.0_f32; 2048 * 2];
+        chain.process(&mut probe, 48_000);
+        let peak = probe.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert!(
+            peak < 1e-5,
+            "re-enabling effects replayed pre-disable audio (peak {peak})"
+        );
+    }
+
+    #[test]
+    fn peak_meter_measures_the_output_not_the_input() {
+        // Every band at -6 dB: output ~0.25 for a 0.5 sine, so the peak meter
+        // must read the attenuated level (~-12 dB), not the pre-EQ ~-6 dB.
+        let mut chain = default_chain();
+        let mut eq = EqSettings::default();
+        eq.gains = [-6.0; mm_core::EQ_BAND_COUNT];
+        eq.effects_enabled = false;
+        eq.dither = Some(mm_core::DitherSettings {
+            enabled: false,
+            ..Default::default()
+        });
+        eq.true_peak_limiter = Some(mm_core::TruePeakSettings {
+            enabled: false,
+            ..Default::default()
+        });
+        chain.set_settings(&eq);
+        let mut buf = vec![0.0_f32; 4096 * 2];
+        for i in 0..4096 {
+            let s = 0.5 * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin();
+            buf[2 * i] = s;
+            buf[2 * i + 1] = s;
+        }
+        chain.process(&mut buf, 48_000);
+        let peak = chain.meters().peak_l_db;
+        assert!(
+            peak < -10.0,
+            "peak must reflect the -6 dB EQ output, got {peak} dB"
+        );
+    }
+
+    #[test]
     fn partial_blocks_do_not_overflow_the_meter_accumulator() {
         // A host callback can hand us any frame count; previously a partial
         // block could leave meter_fill at 2000 and the next 512-frame chunk
@@ -690,8 +923,43 @@ mod tests {
         // changed; any other drift means the sound moved.
         // Captured from the reference graph at sample rate 48000 with the
         // default settings and a 0.5 impulse. Regenerate only for an
-        // intentional sound change.
-        assert_eq!(h, 0xb97e_1118_cd3e_d503);
+        // intentional sound change; the DC high-pass now uses WebAudio's
+        // dB Q rule (Q_linear = 10^(0.707/20)) per docs/parity.md.
+        assert_eq!(h, 0xff7d_1b61_54c3_806a);
+    }
+
+    #[test]
+    fn dither_output_override_wins_over_the_plugin_document() {
+        let mut chain = default_chain();
+        let eq = EqSettings {
+            dither: Some(mm_core::DitherSettings {
+                enabled: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        chain.set_settings(&eq);
+        assert!(!chain.dither_enabled(), "document off with no override");
+        chain.set_dither_output(true);
+        assert!(chain.dither_enabled());
+        chain.set_settings(&eq);
+        assert!(
+            chain.dither_enabled(),
+            "the Settings override survives a later EQ snapshot"
+        );
+        chain.set_dither_output(false);
+        let on = EqSettings {
+            dither: Some(mm_core::DitherSettings {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        chain.set_settings(&on);
+        assert!(
+            !chain.dither_enabled(),
+            "the Settings output switch wins even when the document enables dither"
+        );
     }
 
     #[test]

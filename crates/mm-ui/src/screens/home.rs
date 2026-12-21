@@ -116,11 +116,11 @@ fn render_recent(frame: &mut Frame, area: Rect, state: &AppState) {
         let selected = index == state.home.selection;
         let number = format!(" {:>2} ", index + 1);
         let room = usize::from(inner.width.saturating_sub(12));
-        let name = text::truncate(&format!("{} — {}", track.artist, track.title), room);
+        let name = text::pad_right(&format!("{} — {}", track.artist, track.title), room);
         lines.push(
             Line::from(vec![
                 Span::styled(number, theme.dim_style()),
-                Span::styled(format!("{:<1$}", name, room), Style::default().fg(theme.fg)),
+                Span::styled(name, Style::default().fg(theme.fg)),
                 Span::styled(
                     format!(" {:>5}", text::duration(track.duration_ms)),
                     theme.dim_style(),
@@ -169,7 +169,7 @@ fn render_side(frame: &mut Frame, area: Rect, state: &AppState) {
             break;
         }
         lines.push(Line::from(vec![
-            Span::styled(format!("{label:<8}"), theme.dim_style()),
+            Span::styled(text::pad_right(label, 8), theme.dim_style()),
             Span::styled(value, Style::default().fg(theme.fg)),
         ]));
     }

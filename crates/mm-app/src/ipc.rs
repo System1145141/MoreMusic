@@ -101,7 +101,17 @@ impl IpcServer {
             .name("ipc".into())
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    let _ = handle_client(stream, &expect, &tx);
+                    // One thread per connection: a client that connects and
+                    // stalls must not delay every other request by its read
+                    // timeout (which made a second launch look like a timeout).
+                    let expect = expect.clone();
+                    let tx = tx.clone();
+                    let _ =
+                        std::thread::Builder::new()
+                            .name("ipc-client".into())
+                            .spawn(move || {
+                                let _ = handle_client(stream, &expect, &tx);
+                            });
                 }
             })?;
 
@@ -173,7 +183,11 @@ fn handle_client(
         IpcRequest::Quit => "quitting",
         _ => "ok",
     };
-    let _ = tx.try_send(req);
+    if tx.try_send(req).is_err() {
+        // The channel is full or the app is shutting down: tell the client the
+        // request was not accepted instead of replying ok and dropping it.
+        return reply(stream, &IpcReply::err("播放器正忙，请稍后重试"));
+    }
     reply(
         stream,
         &IpcReply {
@@ -226,10 +240,17 @@ pub fn try_send(paths: &AppPaths, req: &IpcRequest) -> std::io::Result<Option<Ip
     let addr = SocketAddr::from(([127, 0, 0, 1], disc.port));
     match exchange(addr, &disc.token, req) {
         Ok(r) => Ok(Some(r)),
-        Err(_) => {
-            // Stale discovery file from a crashed instance: take over.
-            let _ = std::fs::remove_file(&file);
-            Ok(None)
+        Err(err) => {
+            // Only a refused connection proves the primary is gone. A read
+            // timeout on a busy instance must not delete its discovery file:
+            // another launch would then start a second full player.
+            if err.kind() == std::io::ErrorKind::ConnectionRefused {
+                // Stale discovery file from a crashed instance: take over.
+                let _ = std::fs::remove_file(&file);
+                Ok(None)
+            } else {
+                Err(err)
+            }
         }
     }
 }
@@ -273,6 +294,18 @@ mod tests {
         );
         drop(server);
         assert!(try_send(&paths, &IpcRequest::PlayPause).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_full_request_queue_is_reported_as_busy() {
+        let (_dir, paths) = temp_paths();
+        let (server, rx) = IpcServer::start(&paths).unwrap();
+        drop(rx);
+        let reply = server.request(&IpcRequest::PlayPause).unwrap();
+        assert!(
+            !reply.ok,
+            "a dropped request must not be acknowledged as accepted: {reply:?}"
+        );
     }
 
     #[test]

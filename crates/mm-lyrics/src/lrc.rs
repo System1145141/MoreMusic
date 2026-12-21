@@ -25,6 +25,9 @@ pub const TRAILING_LINE_MS: u64 = 5_000;
 #[derive(Debug, Clone)]
 pub(crate) struct RawLine {
     pub(crate) start_ms: u64,
+    /// Explicit end, when the source carried one (KRC line duration). LRC stamps
+    /// have none and let [`merge_and_finish`] infer it from the next line.
+    pub(crate) end_ms: Option<u64>,
     pub(crate) text: String,
     pub(crate) words: Vec<LyricWord>,
     pub(crate) translation: Option<String>,
@@ -55,6 +58,7 @@ pub fn parse_lrc(text: &str) -> Lyrics {
         for stamp in stamps {
             raw.push(RawLine {
                 start_ms: stamp,
+                end_ms: None,
                 text: body.clone(),
                 words: words.clone(),
                 translation: None,
@@ -101,7 +105,7 @@ pub(crate) fn merge_and_finish(mut raw: Vec<RawLine>) -> Vec<LyricLine> {
     for raw in merged {
         out.push(LyricLine {
             start_ms: raw.start_ms,
-            end_ms: raw.start_ms,
+            end_ms: raw.end_ms.unwrap_or(raw.start_ms).max(raw.start_ms),
             text: raw.text,
             words: raw.words,
             translation: raw.translation,
@@ -121,7 +125,11 @@ fn finish_ends(lines: &mut [LyricLine]) {
             lines[i].start_ms.saturating_add(TRAILING_LINE_MS)
         };
         let line = &mut lines[i];
-        line.end_ms = end.max(line.start_ms);
+        // A source-carried duration (KRC) is kept; LRC lines start with
+        // end == start and get the inferred end here.
+        if line.end_ms <= line.start_ms {
+            line.end_ms = end.max(line.start_ms);
+        }
         let words = line.words.len();
         let line_end = line.end_ms;
         for j in 0..words {
@@ -163,9 +171,11 @@ fn shift_value(value: u64, delta: i64) -> u64 {
 }
 
 /// Read the [offset:...] tag, in milliseconds, defaulting to 0.
-fn read_offset_tag(text: &str) -> i64 {
+pub(crate) fn read_offset_tag(text: &str) -> i64 {
     for line in text.lines() {
-        let line = line.trim();
+        // A UTF-8 BOM on the first line is invisible to `trim` and would hide
+        // a leading `[offset:...]` tag (the line loop strips it separately).
+        let line = line.trim().trim_start_matches('\u{feff}').trim();
         let Some(rest) = line.strip_prefix("[offset:") else {
             continue;
         };
@@ -179,7 +189,13 @@ fn read_offset_tag(text: &str) -> i64 {
     0
 }
 
-/// Consume the leading [..] groups: stamps are collected, metadata tags are dropped.
+/// Consume the leading [..] groups: stamps are collected, leading metadata tags
+/// are dropped, and bracketed text *after* a valid timestamp stays in the body.
+///
+/// `[ti:x]` before any stamp is metadata, but `[00:01.00][Chorus] Hello` and
+/// `[00:01.00][笑]` carry `[Chorus]` / `[笑]` as lyric text; consuming every
+/// leading bracket used to drop those words (and the whole line when only the
+/// bracket remained).
 fn split_stamps(mut rest: &str) -> (Vec<u64>, &str) {
     let mut stamps: Vec<u64> = Vec::new();
     loop {
@@ -193,9 +209,15 @@ fn split_stamps(mut rest: &str) -> (Vec<u64>, &str) {
             break;
         };
         let inner = &head[..close];
-        rest = &head[close + 1..];
         if let Some(ms) = parse_stamp(inner) {
             stamps.push(ms);
+            rest = &head[close + 1..];
+        } else if !stamps.is_empty() {
+            // A bracket after a timestamp is lyric content, not metadata.
+            rest = trimmed;
+            break;
+        } else {
+            rest = &head[close + 1..];
         }
     }
     (stamps, rest)
@@ -243,7 +265,12 @@ pub(crate) fn parse_stamp(text: &str) -> Option<u64> {
             _ => value,
         };
     }
-    Some(minutes * 60_000 + seconds * 1_000 + frac as u64)
+    // Malformed huge stamps must be skipped, not panic in debug builds or wrap
+    // silently in release (the parser contract is "never fails").
+    minutes
+        .checked_mul(60_000)?
+        .checked_add(seconds.checked_mul(1_000)?)?
+        .checked_add(u64::from(frac))
 }
 
 fn parse_int(text: &str) -> Option<u64> {
@@ -286,10 +313,14 @@ fn split_words(rest: &str) -> (String, Vec<LyricWord>) {
     let mut words: Vec<LyricWord> = Vec::with_capacity(timed.len());
     for (i, (start, body)) in timed.iter().enumerate() {
         let end = timed.get(i + 1).map(|w| w.0).unwrap_or(*start);
+        // Keep trailing spaces: `line.text` contains them, and karaoke
+        // highlighting maps started word lengths onto a prefix of `line.text`.
+        // Trimming them shifted every following word's highlight one cell left
+        // and left the final characters permanently unhighlighted.
         words.push(LyricWord {
             start_ms: *start,
             end_ms: end,
-            text: body.trim_end().to_string(),
+            text: body.clone(),
         });
     }
     (text, words)
@@ -361,6 +392,16 @@ mod tests {
     }
 
     #[test]
+    fn malformed_huge_stamps_are_skipped_without_panicking() {
+        // u64::MAX / 60000 + 1 minutes: multiplication would overflow.
+        assert_eq!(parse_stamp("307445734561826:00.00"), None);
+        assert_eq!(parse_stamp("18446744073709551615:59.99"), None);
+        let lyrics = parse_lrc("[307445734561826:00.00]boom\n[00:01.00]fine\n");
+        assert_eq!(lyrics.lines.len(), 1);
+        assert_eq!(lyrics.lines[0].text, "fine");
+    }
+
+    #[test]
     fn stamp_variants() {
         assert_eq!(parse_stamp("00:12.34"), Some(12_340));
         assert_eq!(parse_stamp("00:12.3"), Some(12_300));
@@ -387,5 +428,28 @@ mod tests {
         let started = line.words[0].text.chars().count() + line.words[1].text.chars().count();
         assert_eq!(line.highlight_chars(1_600), started);
         assert_eq!(line.highlight_chars(50), 0);
+        // Word lengths must cover the whole line text (including spaces) so
+        // the highlighted prefix matches the text that has actually started.
+        let covered: usize = line.words.iter().map(|w| w.text.chars().count()).sum();
+        assert_eq!(covered, line.text.chars().count());
+        assert_eq!(line.highlight_chars(1_600), "Hello world".chars().count());
+        assert_eq!(line.highlight_chars(2_100), line.text.chars().count());
+    }
+
+    #[test]
+    fn offset_tag_is_read_after_a_utf8_bom() {
+        let doc = "\u{feff}[offset:+500]\n[00:01.00]hello\n";
+        let lyrics = parse_lrc(doc);
+        assert_eq!(lyrics.lines[0].start_ms, 1_500);
+        assert_eq!(lyrics.lines[0].text, "hello");
+    }
+
+    #[test]
+    fn bracketed_lyric_text_after_a_stamp_is_kept() {
+        let doc = "[00:01.00][Chorus] Hello\n[00:02.00][笑]\n";
+        let lyrics = parse_lrc(doc);
+        assert_eq!(lyrics.lines.len(), 2);
+        assert_eq!(lyrics.lines[0].text, "[Chorus] Hello");
+        assert_eq!(lyrics.lines[1].text, "[笑]");
     }
 }

@@ -17,7 +17,7 @@ try {
   if (-not ($selftest -match "31")) { Fail "selftest did not report 31 bands" }
 
   Step "generate test media"
-  & ffmpeg -v error -f lavfi -i "sine=frequency=440:duration=6" -ac 2 -ar 44100 (Join-Path $tmp "media/sine.wav")
+  & ffmpeg -v error -f lavfi -i "sine=frequency=440:duration=14" -ac 2 -ar 44100 (Join-Path $tmp "media/sine.wav")
   & ffmpeg -v error -f lavfi -i "sine=frequency=880:duration=6" -ac 2 -ar 48000 (Join-Path $tmp "media/tone.flac")
 
   Step "scan"
@@ -45,7 +45,7 @@ try {
   Step "reference capture"
   $capture = & $bin --capture (Join-Path $tmp "media/sine.wav")
   $capture | Out-Host
-  if (-not ($capture -match "captured")) { Fail "no reference profile captured" }
+  if (-not ($capture -match "^captured [1-9][0-9]* bins")) { Fail "no reference profile captured" }
 
   Step "list devices"
   & $bin --list-devices | Select-Object -First 5 | Out-Host

@@ -4,6 +4,7 @@
 mod app;
 mod cli;
 mod ipc;
+mod logging;
 mod login;
 mod session;
 mod stream_cache;
@@ -46,6 +47,9 @@ fn run() -> anyhow::Result<ExitCode> {
         None => AppPaths::discover(),
     };
     paths.ensure()?;
+    if let Err(err) = logging::init(&paths.logs_dir(), cli.log_level.as_deref()) {
+        eprintln!("warning: cannot open log file: {err}");
+    }
     let (mut config, cfg_err) = Config::load_or_default(&paths);
     if let Some(e) = cfg_err {
         eprintln!("warning: {e}; using defaults");
@@ -286,8 +290,16 @@ fn login_qr(paths: &AppPaths, config: &Config) -> anyhow::Result<ExitCode> {
         }
     }
     println!("{}", ticket.url);
+    // Bound the poll loop by the ticket TTL: a server that keeps answering
+    // Waiting after expiry must not make the CLI hang forever.
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(ticket.expires_in_secs.max(1));
     let mut stage = "";
     loop {
+        if std::time::Instant::now() >= deadline {
+            eprintln!("二维码已过期，请重新运行 --login-qr");
+            return Ok(ExitCode::FAILURE);
+        }
         std::thread::sleep(std::time::Duration::from_millis(1_500));
         match client.qr_status(&ticket.key) {
             Ok(QrStatus::Waiting) => {
@@ -338,6 +350,11 @@ fn play_online(
     use mm_core::{AudioQuality, MusicProvider, PlayerEvent, SearchRequest, Track};
 
     let provider = mm_provider::kugou(&config.provider);
+    // Use the stored account like the TUI does; otherwise a signed-in member
+    // probing the command line was served the anonymous 128 kbps / trial tier.
+    if let Some(auth) = mm_core::AccountFile::load(paths)? {
+        provider.set_auth(Some(auth));
+    }
     let request = SearchRequest {
         query: query.to_string(),
         page: 1,
@@ -388,7 +405,10 @@ fn play_online(
         return Ok(ExitCode::FAILURE);
     };
 
-    let cache = std::sync::Arc::new(stream_cache::StreamCache::new(paths));
+    let cache = std::sync::Arc::new(stream_cache::StreamCache::with_provider(
+        paths,
+        &config.provider,
+    ));
     let key = format!("{}-probe", remote.id);
     println!("mode: {}", probe_mode(&info));
     let started = std::time::Instant::now();
@@ -416,18 +436,11 @@ fn play_online(
         ),
     }
 
-    let eq = session::load_eq(&paths.eq_file()).unwrap_or_default();
+    let eq = session::load_eq_or_default(paths);
     // Same master chain the TUI runs, so the probe exercises the EQ, dynamics,
-    // limiter and dither instead of a passthrough. The chain is built at the
-    // configured (or nominal 48 kHz) rate; the callback still hands it the real
-    // device rate for every buffer.
-    let chain_rate = config.audio.sample_rate.unwrap_or(48_000);
-    let (player, events) = mm_audio::spawn_with_chain(
-        paths.clone(),
-        config.audio.clone(),
-        eq,
-        Box::new(crate::app::DspAdapter::new(chain_rate)),
-    );
+    // limiter and dither instead of a passthrough (and can expose the post-EQ
+    // analyser for reference capture).
+    let (player, events) = crate::app::spawn_player(paths.clone(), &config.audio, eq);
     let mut track = Track::local(source.path.clone());
     track.title = remote.title.clone();
     track.artist = remote.artist.clone();
@@ -494,11 +507,14 @@ fn play_online(
 /// `album_audio_id|h128|...` string) when it decodes to a rendition hash;
 /// anything else is searched and the first hit is used, so a title works as
 /// well as a hash.
-fn fetch_lyric_only(_paths: &AppPaths, config: &Config, query: &str) -> anyhow::Result<ExitCode> {
+fn fetch_lyric_only(paths: &AppPaths, config: &Config, query: &str) -> anyhow::Result<ExitCode> {
     use mm_core::MusicProvider as _;
     use mm_core::provider::LyricRequest;
 
     let provider = mm_provider::kugou(&config.provider);
+    if let Some(auth) = mm_core::AccountFile::load(paths)? {
+        provider.set_auth(Some(auth));
+    }
     let decoded = mm_provider::TrackId::decode(query)
         .and_then(|id| id.playback_hash().map(str::to_string))
         .filter(|hash| !hash.is_empty());
@@ -751,26 +767,37 @@ fn capture_only(paths: &AppPaths, config: &Config, cli: &cli::Cli) -> anyhow::Re
         true => session::load_eq(&paths.eq_file())?,
         false => mm_core::EqSettings::default(),
     };
-    let (player, events) = mm_audio::spawn(paths.clone(), config.audio.clone(), eq);
+    // The passthrough chain from `mm_audio::spawn` has no post-EQ analyser,
+    // so capture always warned that no spectrum was available; use the same
+    // master-chain player as the TUI and `--play-online`.
+    let (player, events) = crate::app::spawn_player(paths.clone(), &config.audio, eq);
     player.load(Track::local(source.clone()));
     player.play();
     println!("capturing a reference spectrum from {}", source.display());
 
-    let deadline = Instant::now() + Duration::from_secs(12);
+    // 250 fresh 2048-frame windows take ~11.6 s at 44.1 kHz after the 0.8 s
+    // warm-up, so the old 12 s deadline could expire right as capture finished.
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut requested = false;
+    let mut latest_eq: Option<mm_core::EqSettings> = None;
     let mut saved: Option<mm_core::EqSettings> = None;
-    let mut played = false;
     while Instant::now() < deadline && saved.is_none() {
         match events.recv_timeout(Duration::from_millis(100)) {
             Ok(PlayerEvent::Position { position_ms, .. }) => {
-                if !requested && (position_ms >= 800 || played) {
+                if !requested && position_ms >= 800 {
                     requested = true;
                     player.capture_reference();
                 }
-                played = true;
             }
-            Ok(PlayerEvent::ReferenceCaptured) => {}
-            Ok(PlayerEvent::Eq(settings)) if requested => saved = Some(*settings),
+            Ok(PlayerEvent::ReferenceCaptured) => {
+                if requested {
+                    // The capture publishes its Eq snapshot immediately before
+                    // this event; saving only on ReferenceCaptured cannot pick
+                    // up an unrelated earlier Eq event.
+                    saved = latest_eq.take();
+                }
+            }
+            Ok(PlayerEvent::Eq(settings)) => latest_eq = Some(*settings),
             Ok(PlayerEvent::Warning(message)) => eprintln!("warning: {message}"),
             Ok(_) => {}
             Err(_) => {}

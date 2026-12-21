@@ -356,6 +356,19 @@ pub fn render_bands(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Them
             .or_else(|| panel.custom_name(preset_key))
             .unwrap_or(preset_key)
     };
+    let channel = if panel.settings.channel_mode == ChannelMode::Independent {
+        format!(
+            "{}·编辑{}",
+            channel_label(panel.settings.channel_mode),
+            if panel.editing_channel == 0 {
+                "左"
+            } else {
+                "右"
+            }
+        )
+    } else {
+        channel_label(panel.settings.channel_mode).to_string()
+    };
     let mut info = vec![
         Span::styled(
             format!(" {label} "),
@@ -365,14 +378,7 @@ pub fn render_bands(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Them
         ),
         Span::styled(format!("{gain:+.1} dB "), Style::default().fg(theme.fg)),
         Span::styled(format!("Q {q:.1} "), theme.dim_style()),
-        Span::styled(
-            format!(
-                "│ {} │ 预设 {} ",
-                channel_label(panel.settings.channel_mode),
-                preset
-            ),
-            theme.dim_style(),
-        ),
+        Span::styled(format!("│ {channel} │ 预设 {preset} "), theme.dim_style()),
     ];
     if panel.settings.enabled {
         info.push(Span::styled(
@@ -681,12 +687,17 @@ fn on_off(value: bool) -> &'static str {
     if value { "开" } else { "关" }
 }
 
+/// Geometry of the share-code modal drawn over the equalizer.
+pub fn share_rect(area: Rect) -> Rect {
+    widgets::modal(area, 72, 10)
+}
+
 /// The share-code modal drawn over the equalizer.
 pub fn render_share(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Theme) {
     let Some(buffer) = panel.share_buffer.as_ref() else {
         return;
     };
-    let rect = widgets::modal(area, 72, 10);
+    let rect = share_rect(area);
     frame.render_widget(Clear, rect);
     let title = if panel.share_import {
         "导入分享码"

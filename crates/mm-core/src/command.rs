@@ -82,6 +82,10 @@ pub enum PlayerCommand {
     ClearReference,
     /// Select the audio output device by name.
     SetDevice(Option<String>),
+    /// Replace the audio output settings (sample rate, buffer, exclusive mode,
+    /// crossfade, gapless, dither) so Settings changes take effect without a
+    /// restart. Volume and normalization travel separately.
+    SetAudioSettings(Box<crate::config::AudioSettings>),
     /// Seek within the current stream, loading a new source file if needed.
     SwitchSource(PathBuf),
     /// Shut the player thread down and flush state.

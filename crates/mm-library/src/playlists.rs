@@ -209,9 +209,43 @@ impl Library {
 
     /// Rewrite the order of the listed tracks (unlisted tracks keep their place
     /// after them). Positions start at 0.
+    ///
+    /// The unlisted rows are renumbered after the listed ones too: leaving them
+    /// at their old positions gave ties (listed D,C at 0,1 vs unlisted A,B at
+    /// 0,1), so `playlist_tracks` broke them arbitrarily instead of keeping
+    /// `[D, C, A, B]`.
     pub fn reorder_playlist(&mut self, id: i64, ordered: &[TrackId]) -> Result<()> {
         let tx = self.conn.transaction().map_err(schema::db)?;
-        for (position, track) in ordered.iter().enumerate() {
+        let current: Vec<TrackId> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT track_id FROM playlist_items WHERE playlist_id = ?1 \
+                     ORDER BY position, added_at, track_id",
+                )
+                .map_err(schema::db)?;
+            let rows = stmt
+                .query_map(params![id], |row| row.get::<_, i64>(0))
+                .map_err(schema::db)?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(TrackId(row.map_err(schema::db)?));
+            }
+            ids
+        };
+        // Listed ids in the requested order (ignoring ids not in the playlist),
+        // then the unlisted ones in their current order.
+        let mut final_order: Vec<TrackId> = Vec::with_capacity(current.len());
+        for track in ordered {
+            if current.contains(track) && !final_order.contains(track) {
+                final_order.push(*track);
+            }
+        }
+        for track in current {
+            if !final_order.contains(&track) {
+                final_order.push(track);
+            }
+        }
+        for (position, track) in final_order.iter().enumerate() {
             tx.execute(
                 "UPDATE playlist_items SET position = ?3 \
                  WHERE playlist_id = ?1 AND track_id = ?2",

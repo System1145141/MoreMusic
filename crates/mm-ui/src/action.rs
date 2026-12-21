@@ -105,16 +105,26 @@ pub enum LoginAction {
 pub enum LibraryAction {
     /// Reload the playlist list.
     LoadPlaylists,
+    /// Load one local playlist's tracks for the playlist browser.
+    LoadPlaylistTracks(i64),
     /// Create an empty playlist with this name.
     CreatePlaylist(String),
     /// Append a track to a playlist.
     AddToPlaylist { track: TrackId, playlist: i64 },
     /// Remove a track from a playlist (the track itself stays in the library).
     RemoveFromPlaylist { track: TrackId, playlist: i64 },
+    /// Move one playlist item (0-based positions) to another row.
+    MovePlaylistItem {
+        playlist: i64,
+        from: usize,
+        to: usize,
+    },
     /// Toggle the favourite flag and return the new state via `Track` events.
     ToggleFavorite(TrackId),
     /// Delete a playlist (the dialog has already asked for confirmation).
     DeletePlaylist(i64),
+    /// Rename a playlist (the dialog has already gathered the new name).
+    RenamePlaylist { id: i64, name: String },
     /// Set the star rating, 0..=5.
     SetRating { track: TrackId, stars: u8 },
     /// Write a JSON backup of the library.
@@ -136,6 +146,8 @@ pub enum ProviderAction {
     LoadPlaylist(String),
     /// Load the rank (排行榜) list.
     LoadRanks,
+    /// Load one ranking board's songs by its composite id.
+    LoadRank(String),
     /// Load the signed-in account's playlists (云歌单).
     LoadUserPlaylists,
     /// Request the next result page of the current query.

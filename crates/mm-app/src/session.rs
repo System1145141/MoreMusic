@@ -11,8 +11,31 @@ pub fn load(paths: &AppPaths) -> SessionState {
         return SessionState::default();
     }
     match std::fs::read_to_string(&file) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-        Err(_) => SessionState::default(),
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(session) => session,
+            Err(err) => {
+                tracing::warn!("cannot parse session.json: {err}");
+                backup_file(&file, "json.bak");
+                SessionState::default()
+            }
+        },
+        Err(err) => {
+            tracing::warn!("cannot read session.json: {err}");
+            SessionState::default()
+        }
+    }
+}
+
+/// Copy `file` to `<stem>.json.bak` (best effort) before a fallback save can
+/// overwrite the only readable snapshot.
+fn backup_file(file: &Path, extension: &str) {
+    let backup = file.with_extension(extension);
+    if let Err(err) = std::fs::copy(file, &backup) {
+        tracing::warn!(
+            path = %backup.display(),
+            error = %err,
+            "cannot back up the unreadable file"
+        );
     }
 }
 
@@ -51,6 +74,26 @@ pub fn load_eq(file: &Path) -> Result<mm_core::EqSettings, mm_core::MError> {
     let text = std::fs::read_to_string(file)?;
     serde_json::from_str::<mm_core::EqSettings>(&text)
         .map_err(|e| mm_core::MError::Config(format!("{}: {e}", file.display())))
+}
+
+/// Load `eq.json` for a normal run, falling back to defaults.
+///
+/// A malformed file is copied to `eq.json.bak` first: the app saves its EQ
+/// snapshot on exit and after preset changes, which would otherwise overwrite
+/// the user's only copy with the fallback defaults.
+pub fn load_eq_or_default(paths: &AppPaths) -> mm_core::EqSettings {
+    let file = paths.eq_file();
+    if !file.exists() {
+        return mm_core::EqSettings::default();
+    }
+    match load_eq(&file) {
+        Ok(eq) => eq,
+        Err(err) => {
+            tracing::warn!("cannot load eq.json: {err}");
+            backup_file(&file, "json.bak");
+            mm_core::EqSettings::default()
+        }
+    }
 }
 
 /// Write EQ settings as plugin-compatible JSON.
@@ -93,5 +136,38 @@ mod tests {
         save_eq(&file, &eq).unwrap();
         let back = load_eq(&file).unwrap();
         assert_eq!(back.gains[3], 4.5);
+    }
+
+    #[test]
+    fn corrupt_session_file_is_backed_up_before_defaults_are_used() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::at(dir.path());
+        paths.ensure().expect("paths");
+        let file = paths.session_file();
+        let original = "{broken session";
+        std::fs::write(&file, original).expect("write");
+        let session = load(&paths);
+        assert!(session.queue.is_empty());
+        let backup = file.with_extension("json.bak");
+        assert_eq!(std::fs::read_to_string(&backup).expect("backup"), original);
+        save(&paths, &session).expect("save");
+        assert_eq!(std::fs::read_to_string(&backup).expect("backup"), original);
+    }
+
+    #[test]
+    fn corrupt_eq_file_is_backed_up_before_defaults_are_used() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::at(dir.path());
+        paths.ensure().expect("paths");
+        let file = paths.eq_file();
+        let original = "{not valid eq json";
+        std::fs::write(&file, original).expect("write");
+        let eq = load_eq_or_default(&paths);
+        assert_eq!(eq.gains, mm_core::EqSettings::default().gains);
+        let backup = file.with_extension("json.bak");
+        assert_eq!(std::fs::read_to_string(&backup).expect("backup"), original);
+        // Saving the fallback afterwards leaves the backup intact.
+        save_eq(&file, &eq).expect("save");
+        assert_eq!(std::fs::read_to_string(&backup).expect("backup"), original);
     }
 }

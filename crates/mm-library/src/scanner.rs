@@ -367,6 +367,41 @@ pub fn is_hidden(entry: &walkdir::DirEntry) -> bool {
     name.starts_with('.') || has_windows_hidden_attribute(entry)
 }
 
+/// True when a watched path is hidden relative to the library `roots`: any
+/// dot-prefixed component below a root (so a file inside a `.hidden/` folder
+/// counts too), or the Windows hidden attribute. Components above the root
+/// (a temp dir like `/tmp/.tmpXXXX`) never count.
+pub fn is_hidden_path(path: &Path, roots: &[PathBuf]) -> bool {
+    let hidden = match roots.iter().find_map(|root| path.strip_prefix(root).ok()) {
+        Some(relative) => relative
+            .components()
+            .any(|part| part.as_os_str().to_string_lossy().starts_with('.')),
+        // No configured root covers the path (a watch opened explicitly): only
+        // the file name is in scope; parent temp directories may be dot-dirs
+        // without the file itself being hidden.
+        None => path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with('.')),
+    };
+    if hidden {
+        return true;
+    }
+    has_windows_hidden_path(path)
+}
+
+#[cfg(windows)]
+fn has_windows_hidden_path(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    path.metadata()
+        .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
+}
+
+#[cfg(not(windows))]
+fn has_windows_hidden_path(_path: &Path) -> bool {
+    false
+}
+
 #[cfg(windows)]
 fn has_windows_hidden_attribute(entry: &walkdir::DirEntry) -> bool {
     use std::os::windows::fs::MetadataExt;

@@ -4,8 +4,10 @@
 //! reports back through a channel that the event loop drains. Nothing in this
 //! module touches the terminal, the player or the database.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use mm_core::{AuthMaterial, DeviceIdentity, ProviderAccount, ProviderSettings};
@@ -14,10 +16,12 @@ use mm_provider::auth::{LoginClient, QrStatus, QrTicket};
 /// One completed (or failed) login step.
 #[derive(Debug)]
 pub enum LoginEvent {
-    /// A fresh QR code is ready to be drawn.
-    Qr(Box<QrTicket>),
+    /// A fresh QR code is ready to be drawn (tagged with its flow generation).
+    Qr { flow: u64, ticket: Box<QrTicket> },
     /// The QR code changed state (waiting, scanned, expired).
-    QrState(QrStatus),
+    QrState { flow: u64, status: QrStatus },
+    /// The QR flow failed; stale generations are ignored by the app.
+    QrFailed { flow: u64, message: String },
     /// The SMS code request was accepted.
     CodeSent,
     /// A full session was obtained (QR or SMS).
@@ -36,6 +40,10 @@ pub struct LoginService {
     device: DeviceIdentity,
     tx: Sender<LoginEvent>,
     rx: Receiver<LoginEvent>,
+    /// Generation of the newest QR flow (0 before the first one). Polling
+    /// threads check it before every event, so a refreshed QR or a logout
+    /// silences the previous flow instead of leaking threads and stale states.
+    qr_seq: Arc<AtomicU64>,
 }
 
 impl LoginService {
@@ -47,12 +55,30 @@ impl LoginService {
             device,
             tx,
             rx,
+            qr_seq: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Generation of the QR flow the app is currently showing.
+    pub fn qr_generation(&self) -> u64 {
+        self.qr_seq.load(Ordering::SeqCst)
+    }
+
+    /// Abandon the active QR flow (logout or leaving the login screen): the
+    /// polling thread stops at its next step and its late events are stale.
+    pub fn cancel_qr(&mut self) {
+        let _ = self.qr_seq.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The receiving end drained by the event loop.
     pub fn receiver(&self) -> &Receiver<LoginEvent> {
         &self.rx
+    }
+
+    /// Follow a provider configuration change (proxy, timeout, cookie), so the
+    /// next login request uses the new HTTP settings without a restart.
+    pub fn set_config(&mut self, cfg: ProviderSettings) {
+        self.cfg = cfg;
     }
 
     fn client(&self) -> LoginClient {
@@ -61,51 +87,107 @@ impl LoginService {
 
     /// Fetch a QR code and poll it until it is confirmed, expires or fails.
     ///
-    /// The thread ends by itself; a new call simply starts another watcher.
-    pub fn start_qr(&self) {
+    /// Every call starts a new generation; the previous polling thread sees
+    /// that its generation is no longer current and exits, so a refresh (or a
+    /// logout) cannot be clobbered by an older ticket's late answer.
+    pub fn start_qr(&mut self) {
         let client = self.client();
         let tx = self.tx.clone();
+        let generation = self.qr_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = Arc::clone(&self.qr_seq);
         thread::spawn(move || {
+            let active = || seq.load(Ordering::SeqCst) == generation;
             let ticket = match client.qr_ticket() {
                 Ok(ticket) => ticket,
                 Err(err) => {
-                    let _ = tx.send(LoginEvent::Failed(format!("获取二维码失败：{err}")));
+                    if active() {
+                        let _ = tx.send(LoginEvent::QrFailed {
+                            flow: generation,
+                            message: format!("获取二维码失败：{err}"),
+                        });
+                    }
                     return;
                 }
             };
+            if !active() {
+                return;
+            }
             let key = ticket.key.clone();
-            let _ = tx.send(LoginEvent::Qr(Box::new(ticket)));
+            let expires_in = ticket.expires_in_secs.max(1);
+            let _ = tx.send(LoginEvent::Qr {
+                flow: generation,
+                ticket: Box::new(ticket),
+            });
             let mut failures = 0u32;
-            for _ in 0..120 {
-                thread::sleep(Duration::from_millis(1_500));
+            // Poll until the ticket's own TTL instead of a fixed 120 x 1.5 s:
+            // a 60 s ticket was polled three times too long and a 300 s ticket
+            // was marked expired at 180 s while the server still accepted it.
+            let deadline = Instant::now() + Duration::from_secs(expires_in);
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let step =
+                    Duration::from_millis(1_500).min(deadline.saturating_duration_since(now));
+                thread::sleep(step);
+                if !active() {
+                    return;
+                }
                 match client.qr_status(&key) {
                     Ok(QrStatus::Waiting) => {
                         failures = 0;
-                        let _ = tx.send(LoginEvent::QrState(QrStatus::Waiting));
+                        if active() {
+                            let _ = tx.send(LoginEvent::QrState {
+                                flow: generation,
+                                status: QrStatus::Waiting,
+                            });
+                        }
                     }
                     Ok(QrStatus::Scanned) => {
                         failures = 0;
-                        let _ = tx.send(LoginEvent::QrState(QrStatus::Scanned));
+                        if active() {
+                            let _ = tx.send(LoginEvent::QrState {
+                                flow: generation,
+                                status: QrStatus::Scanned,
+                            });
+                        }
                     }
                     Ok(QrStatus::Confirmed(auth)) => {
-                        let _ = tx.send(LoginEvent::LoggedIn(auth));
+                        if active() {
+                            let _ = tx.send(LoginEvent::LoggedIn(auth));
+                        }
                         return;
                     }
                     Ok(QrStatus::Expired) => {
-                        let _ = tx.send(LoginEvent::QrState(QrStatus::Expired));
+                        if active() {
+                            let _ = tx.send(LoginEvent::QrState {
+                                flow: generation,
+                                status: QrStatus::Expired,
+                            });
+                        }
                         return;
                     }
                     Err(err) => {
                         failures += 1;
                         if failures >= 5 {
-                            let _ =
-                                tx.send(LoginEvent::Failed(format!("二维码状态查询失败：{err}")));
+                            if active() {
+                                let _ = tx.send(LoginEvent::QrFailed {
+                                    flow: generation,
+                                    message: format!("二维码状态查询失败：{err}"),
+                                });
+                            }
                             return;
                         }
                     }
                 }
             }
-            let _ = tx.send(LoginEvent::QrState(QrStatus::Expired));
+            if active() {
+                let _ = tx.send(LoginEvent::QrState {
+                    flow: generation,
+                    status: QrStatus::Expired,
+                });
+            }
         });
     }
 

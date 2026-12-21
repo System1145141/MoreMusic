@@ -109,12 +109,9 @@ pub fn render(
                     ));
                 }
                 Some((key, label)) => {
-                    let key_col = format!("{:<12}", text::truncate(key, 12));
+                    let key_col = text::pad_right(key, 12);
                     spans.push(Span::styled(key_col, Style::default().fg(theme.fg)));
-                    spans.push(Span::styled(
-                        format!("{:<18}", text::truncate(label, 18)),
-                        theme.dim_style(),
-                    ));
+                    spans.push(Span::styled(text::pad_right(label, 18), theme.dim_style()));
                 }
                 None => spans.push(Span::raw(" ".repeat(usize::from(col_w)))),
             }

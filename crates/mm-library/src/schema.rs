@@ -11,7 +11,7 @@ use mm_core::{MError, Result};
 use rusqlite::Connection;
 
 /// Schema version this crate produces.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Column list of `tracks`, in the order [crate::library] maps rows.
 pub(crate) const TRACK_COLUMNS: &str = "t.id, t.path, t.title, t.artist, t.album_artist, \
@@ -167,8 +167,26 @@ INSERT INTO kv (key, value) VALUES ('cjk-index', '0')
     ON CONFLICT (key) DO NOTHING;
 ";
 
+/// Version 4: album browse rows keyed by the album artist credit.
+///
+/// `albums` used to store `tracks.artist`, splitting one album into a row per
+/// track artist (compilations / feat. credits). It now matches the 专辑 tab's
+/// grouping: `album_artist` when tagged, else `artist`. Existing rows are
+/// rebuilt here because incremental scans skip unchanged files.
+const V4: &str = "
+DELETE FROM albums;
+INSERT INTO albums (name, artist, year, cover_path)
+SELECT t.album,
+       COALESCE(NULLIF(t.album_artist, ''), t.artist) AS album_credit,
+       MIN(t.year),
+       MAX(t.cover_path)
+FROM tracks t
+WHERE t.album <> ''
+GROUP BY t.album, album_credit;
+";
+
 /// All migrations, in order. Index `i` upgrades version `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 /// Open (creating if needed) the database at `path` and bring it up to date.
 pub fn open(path: &Path) -> Result<Connection> {
@@ -193,6 +211,11 @@ pub fn open_in_memory() -> Result<Connection> {
 
 /// Apply the connection pragmas every handle must share.
 pub fn configure(conn: &Connection) -> Result<()> {
+    // Set the busy timeout before the journal-mode pragma: a scan runs on its
+    // own connection while the worker keeps the first one busy, and opening a
+    // second handle during a write burst must wait rather than fail at once.
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(db)?;
     // `journal_mode` returns a row, so it cannot go through `execute`.
     let mode: String = conn
         .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -201,8 +224,6 @@ pub fn configure(conn: &Connection) -> Result<()> {
         tracing::warn!(mode = %mode, "sqlite journal mode is not WAL");
     }
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
-        .map_err(db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(db)?;
     Ok(())
 }
@@ -344,7 +365,7 @@ mod tests {
         conn.execute_batch(V2).expect("v2");
         conn.execute_batch("PRAGMA user_version = 2;")
             .expect("stamp");
-        assert_eq!(migrate(&conn).expect("migrate"), 3);
+        assert_eq!(migrate(&conn).expect("migrate"), SCHEMA_VERSION);
         let names: Vec<String> = {
             let mut stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'tracks_cjk%'")
@@ -368,6 +389,6 @@ mod tests {
             "0"
         );
         // Re-running the migration is a no-op and keeps the marker.
-        assert_eq!(migrate(&conn).expect("migrate again"), 3);
+        assert_eq!(migrate(&conn).expect("migrate again"), SCHEMA_VERSION);
     }
 }

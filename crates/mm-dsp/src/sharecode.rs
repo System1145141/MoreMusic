@@ -346,7 +346,11 @@ pub fn decode(code: &str) -> Result<EqSettings, ShareCodeError> {
     if !SUPPORTED_VERSIONS.contains(&version) {
         return Err(ShareCodeError::UnsupportedVersion(version.to_string()));
     }
-    let json = decompress_from_base64(body).ok_or(ShareCodeError::Corrupt)?;
+    // "Q===" decompresses to an empty string; spec §12.3 treats that as
+    // corrupt data, not as JSON EOF.
+    let json = decompress_from_base64(body)
+        .filter(|json| !json.is_empty())
+        .ok_or(ShareCodeError::Corrupt)?;
     let value: Value =
         serde_json::from_str(&json).map_err(|e| ShareCodeError::Json(e.to_string()))?;
 
@@ -592,6 +596,11 @@ mod tests {
     #[test]
     fn corrupt_payload_reports_the_plugin_message() {
         let err = decode("MEQ:2.0:").unwrap_err();
+        assert_eq!(err, ShareCodeError::Corrupt);
+        assert_eq!(err.to_string(), "分享码解压失败（数据损坏）");
+        // The LZString empty-input encoding decodes to "", which is corrupt
+        // payload data rather than a JSON parse error.
+        let err = decode("MEQ:2.0:Q===").unwrap_err();
         assert_eq!(err, ShareCodeError::Corrupt);
         assert_eq!(err.to_string(), "分享码解压失败（数据损坏）");
     }

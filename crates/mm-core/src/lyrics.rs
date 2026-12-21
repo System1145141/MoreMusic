@@ -66,13 +66,21 @@ impl Lyrics {
         self.lines.is_empty()
     }
 
+    /// Playback position with the user's lyric offset applied (clamped at 0).
+    ///
+    /// Both line selection ([`Lyrics::active_index`]) and karaoke highlight
+    /// must use this same adjusted clock; otherwise adjusting the offset moves
+    /// the active line but leaves the highlight a full offset behind.
+    pub fn adjusted_position(&self, position_ms: u64) -> u64 {
+        (position_ms as i64 + self.offset_ms as i64).max(0) as u64
+    }
+
     /// Index of the line active at `position_ms`, using binary search.
     pub fn active_index(&self, position_ms: u64) -> Option<usize> {
         if self.lines.is_empty() {
             return None;
         }
-        let pos = position_ms as i64 + self.offset_ms as i64;
-        let pos = pos.max(0) as u64;
+        let pos = self.adjusted_position(position_ms);
         let idx = self.lines.partition_point(|l| l.start_ms <= pos);
         if idx == 0 { None } else { Some(idx - 1) }
     }
@@ -80,5 +88,35 @@ impl Lyrics {
     /// The line active at `position_ms`.
     pub fn active_line(&self, position_ms: u64) -> Option<&LyricLine> {
         self.active_index(position_ms).map(|i| &self.lines[i])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjusted_position_shifts_both_ways_and_clamps() {
+        let mut lyrics = Lyrics {
+            lines: vec![LyricLine {
+                start_ms: 1_000,
+                end_ms: 2_000,
+                text: "line".to_string(),
+                ..LyricLine::default()
+            }],
+            offset_ms: 300,
+            ..Lyrics::default()
+        };
+        assert_eq!(lyrics.adjusted_position(1_000), 1_300);
+        assert_eq!(
+            lyrics.active_index(700),
+            Some(0),
+            "+offset makes the line early"
+        );
+        assert_eq!(lyrics.adjusted_position(100), 400);
+        lyrics.offset_ms = -500;
+        assert_eq!(lyrics.adjusted_position(100), 0, "clamped at zero");
+        assert_eq!(lyrics.adjusted_position(1_200), 700);
+        assert_eq!(lyrics.active_index(1_200), None, "-offset delays the line");
     }
 }

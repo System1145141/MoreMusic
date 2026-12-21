@@ -13,7 +13,7 @@ use std::time::Duration;
 use mm_core::PlayerCommand;
 use mm_core::presets::EFFECT_DEFS;
 
-use crate::action::{Action, ProviderAction};
+use crate::action::{Action, LibraryAction, ProviderAction};
 use crate::screens::lyrics as lyrics_screen;
 use crate::screens::now_playing as now_playing_screen;
 use crate::state::{
@@ -247,6 +247,12 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
         Screen::Scan => {}
     }
 
+    // The EQ share-code overlay is a modal too: without a blocker its clicks
+    // fell through to the sliders and sidebar behind it.
+    if state.screen == Screen::Eq && state.eq.share_buffer.is_some() {
+        map.push((area, Target::Blocked));
+        map.push((eq_panel::share_rect(area), Target::Dialog));
+    }
     // A modal owns the whole frame. Everything the modal does not claim lands on
     // this blocker instead of the screen (or status bar) underneath.
     if state.dialog.is_some() || state.help_visible {
@@ -305,7 +311,10 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             vec![Action::None]
         }
         Target::QuickAction(index) => quick_action(state, index),
-        Target::NowPlaying => vec![Action::Navigate(Screen::NowPlaying)],
+        Target::NowPlaying => {
+            state.navigate(Screen::NowPlaying);
+            vec![Action::Navigate(Screen::NowPlaying)]
+        }
         Target::TabStrip { kind, index } => {
             switch_tab(state, kind, index);
             vec![Action::None]
@@ -381,6 +390,10 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             });
             if double {
                 state.mouse.last_click = None;
+                if key == AdvancedKey::ResetAll {
+                    state.open_dialog(crate::state::DialogState::reset_eq());
+                    return vec![Action::None];
+                }
                 state
                     .eq
                     .activate_advanced()
@@ -418,9 +431,11 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
         Target::Status | Target::DialogInput | Target::Dialog => vec![Action::None],
         Target::HelpPanel => help_click(state),
         Target::Blocked => {
-            // Under a dialog every stray click is swallowed; under the help
-            // overlay a click outside the panel closes it.
-            if state.help_visible && state.dialog.is_none() {
+            // Under a dialog every stray click is swallowed; outside the help
+            // or EQ share overlay a click dismisses the overlay.
+            if state.dialog.is_none() && !state.help_visible && state.eq.share_buffer.is_some() {
+                state.eq.close_share();
+            } else if state.help_visible && state.dialog.is_none() {
                 state.help_visible = false;
             }
             vec![Action::None]
@@ -605,7 +620,11 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
             }
         }
         Pane::LibraryGrouped => {
-            if let Some(track) = state.library.selected_track_or_first().cloned() {
+            if state.library.tab == LibraryTab::Playlists && state.library.playlist_open.is_none() {
+                if let Some((id, _)) = state.playlist_at_selection() {
+                    return vec![Action::Library(LibraryAction::LoadPlaylistTracks(id))];
+                }
+            } else if let Some(track) = state.library.selected_track_or_first().cloned() {
                 return play_track(track);
             }
         }
@@ -628,9 +647,7 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
         Pane::Online => match state.online.tab {
             OnlineTab::Ranks => {
                 if let Some(rank) = state.online.ranks.get(index) {
-                    return vec![Action::Provider(ProviderAction::LoadPlaylist(
-                        rank.id.clone(),
-                    ))];
+                    return vec![Action::Provider(ProviderAction::LoadRank(rank.id.clone()))];
                 }
             }
             OnlineTab::Playlists => {
@@ -672,9 +689,10 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
                 )))];
             }
         }
-        Pane::Settings | Pane::SettingsSection => {
+        Pane::Settings => {
             return crate::keymap::activate_settings_row(state);
         }
+        Pane::SettingsSection => {}
     }
     vec![Action::None]
 }
@@ -792,13 +810,15 @@ fn seek(state: &mut AppState, rect: Rect, column: u16, throttle: bool) -> Vec<Ac
 }
 
 fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
+    // Rows moved per wheel notch: the 滚动行数 setting, not a hard-wired 3.
+    let lines = state.config.ui.scroll_lines.max(1);
     match pane {
         Pane::Library | Pane::Favorites | Pane::History | Pane::LibraryGrouped => {
             let len = state.library.visible_len();
             if len == 0 {
                 return;
             }
-            let selection = step(state.library.selection, len, down);
+            let selection = step(state.library.selection, len, down, lines);
             state.library.offset = scroll_window(state.library.offset, selection, visible, len);
             state.library.selection = selection;
         }
@@ -807,7 +827,7 @@ fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
             if len == 0 {
                 return;
             }
-            let selection = step(state.queue_selection, len, down);
+            let selection = step(state.queue_selection, len, down, lines);
             state.queue_offset = scroll_window(state.queue_offset, selection, visible, len);
             state.queue_selection = selection;
         }
@@ -816,7 +836,7 @@ fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
             if len == 0 {
                 return;
             }
-            let selection = step(state.online.selection, len, down);
+            let selection = step(state.online.selection, len, down, lines);
             state.online.offset = scroll_window(state.online.offset, selection, visible, len);
             state.online.selection = selection;
         }
@@ -826,7 +846,7 @@ fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
                 if len == 0 {
                     return;
                 }
-                let selection = step(detail.selection, len, down);
+                let selection = step(detail.selection, len, down, lines);
                 detail.offset = scroll_window(detail.offset, selection, visible, len);
                 detail.selection = selection;
             }
@@ -836,7 +856,7 @@ fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
             if len == 0 {
                 return;
             }
-            let selection = step(state.search.selection, len, down);
+            let selection = step(state.search.selection, len, down, lines);
             state.search.offset = scroll_window(state.search.offset, selection, visible, len);
             state.search.selection = selection;
         }
@@ -845,7 +865,7 @@ fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
             if len == 0 {
                 return;
             }
-            let selection = step(state.search.selection, len, down);
+            let selection = step(state.search.selection, len, down, lines);
             state.search.offset = scroll_window(state.search.offset, selection, visible, len);
             state.search.selection = selection;
         }
@@ -854,7 +874,7 @@ fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
             if len == 0 {
                 return;
             }
-            let selection = step(state.home.selection, len, down);
+            let selection = step(state.home.selection, len, down, lines);
             state.home.selection = selection;
         }
         Pane::Lyrics => {
@@ -862,14 +882,14 @@ fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
             if len == 0 {
                 return;
             }
-            state.lyrics_selection = step(state.lyrics_selection, len, down);
+            state.lyrics_selection = step(state.lyrics_selection, len, down, lines);
         }
         Pane::Settings => {
             let len = state.settings.items.len();
             if len == 0 {
                 return;
             }
-            let selection = step(state.settings.row, len, down);
+            let selection = step(state.settings.row, len, down, lines);
             state.settings.row = selection;
         }
         Pane::SettingsSection => {
@@ -888,12 +908,13 @@ fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
     }
 }
 
-fn step(current: usize, len: usize, down: bool) -> usize {
+fn step(current: usize, len: usize, down: bool, lines: usize) -> usize {
     let current = clamp_index(current, len);
+    let lines = lines.max(1);
     if down {
-        (current + 3).min(len - 1)
+        current.saturating_add(lines).min(len - 1)
     } else {
-        current.saturating_sub(3)
+        current.saturating_sub(lines)
     }
 }
 
@@ -928,33 +949,45 @@ fn push_library(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
         LibraryTab::History => Pane::History,
         _ => Pane::LibraryGrouped,
     };
-    match state.library.tab {
-        LibraryTab::Tracks | LibraryTab::Favorites | LibraryTab::History => {
-            let list = if body.width >= 108 {
-                split_pct(body, 70).0
-            } else {
-                body
-            };
-            push_table(
-                map,
-                list,
-                state.library.offset,
-                state.library.selection,
-                len,
-                pane,
-            );
-        }
-        _ => {
-            let list = plain_body(body);
-            push_plain_rows(
-                map,
-                list,
-                0,
-                state.library.selection,
-                len,
-                Pane::LibraryGrouped,
-            );
-        }
+    let playlist_tracks =
+        state.library.tab == LibraryTab::Playlists && state.library.playlist_open.is_some();
+    if matches!(
+        state.library.tab,
+        LibraryTab::Tracks | LibraryTab::Favorites | LibraryTab::History
+    ) || playlist_tracks
+    {
+        let list = if body.width >= 108 {
+            split_pct(body, 70).0
+        } else {
+            body
+        };
+        push_table(
+            map,
+            list,
+            state.library.offset,
+            state.library.selection,
+            len,
+            pane,
+        );
+    } else {
+        // render_grouped puts a one-row header ("共 N 项 …") inside the pane
+        // before the first row, and scrolls by the remaining body height.
+        let inner = plain_body(body);
+        let header = 1.min(inner.height);
+        let list = Rect::new(
+            inner.x,
+            inner.y + header,
+            inner.width,
+            inner.height.saturating_sub(header),
+        );
+        push_plain_rows(
+            map,
+            list,
+            0,
+            state.library.selection,
+            len,
+            Pane::LibraryGrouped,
+        );
     }
 }
 
@@ -1578,6 +1611,38 @@ mod tests {
     }
 
     #[test]
+    fn share_modal_blocks_the_eq_underneath_and_outside_click_dismisses_it() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Eq;
+        state.eq.tab = EqTab::Bands;
+        draw(&mut state, 80, 24);
+        let before = state.eq.band_gain(15);
+
+        state.eq.share_buffer = Some("MEQ:2.0:abc".to_string());
+        draw(&mut state, 80, 24);
+        let modal = eq_panel::share_rect(state.viewport);
+        // Clicking the modal body must not reach the slider underneath.
+        let actions = handle_mouse(
+            &mut state,
+            down(modal.x + modal.width / 2, modal.y + modal.height / 2),
+        );
+        assert!(actions.iter().all(Action::is_none));
+        assert_eq!(state.eq.band_gain(15), before);
+        assert!(
+            state.eq.share_buffer.is_some(),
+            "clicking the modal keeps it open"
+        );
+
+        // Clicking outside dismisses the overlay without changing the EQ.
+        handle_mouse(
+            &mut state,
+            down(modal.x.saturating_sub(1), modal.y.saturating_sub(1)),
+        );
+        assert!(state.eq.share_buffer.is_none());
+        assert_eq!(state.eq.band_gain(15), before);
+    }
+
+    #[test]
     fn eq_slider_drag_is_continuous() {
         let mut state = AppState::demo();
         state.screen = Screen::Eq;
@@ -1673,6 +1738,12 @@ mod tests {
         let event = mouse(MouseEventKind::ScrollDown, rect.x + 1, rect.y);
         handle_mouse(&mut state, event);
         assert_eq!(state.library.selection, 3);
+
+        // 滚动行数 in Settings controls the wheel step.
+        state.config.ui.scroll_lines = 7;
+        state.library.selection = 0;
+        handle_mouse(&mut state, event);
+        assert_eq!(state.library.selection, 7);
     }
 
     // ---- Home, lyrics, settings and the status bar ----
@@ -1802,6 +1873,114 @@ mod tests {
                 .iter()
                 .any(|action| matches!(action, Action::Player(PlayerCommand::Play))),
             "double click should start playback: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn clicking_the_player_bar_opens_now_playing() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Home;
+        draw(&mut state, 120, 40);
+        let actions = click(&mut state, Target::NowPlaying);
+        assert_eq!(state.screen, Screen::NowPlaying);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Navigate(Screen::NowPlaying)]
+        ));
+    }
+
+    #[test]
+    fn double_clicking_a_settings_section_does_not_activate_its_first_row() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Settings;
+        state.settings.section = crate::state::SettingsSection::ALL[0];
+        state.settings.row = 0;
+        draw(&mut state, 120, 40);
+        let target = Target::ListRow {
+            pane: Pane::SettingsSection,
+            index: 1,
+        };
+        let first = click(&mut state, target);
+        assert!(matches!(first.as_slice(), [Action::None]));
+        let second = click(&mut state, target);
+        assert_eq!(
+            state.settings.section,
+            crate::state::SettingsSection::ALL[1]
+        );
+        assert!(
+            matches!(second.as_slice(), [Action::None]),
+            "the second click of a double-click must not run row 0: {second:?}"
+        );
+        assert!(state.settings.editing.is_none());
+    }
+
+    #[test]
+    fn grouped_library_rows_start_under_the_header() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Library;
+        state.show_sidebar = true;
+        state.library.tab = LibraryTab::Albums;
+        state.library.local_tab = LibraryTab::Albums;
+        state.library.selection = 0;
+        draw(&mut state, 120, 40);
+
+        let row0 = rect_of(
+            &state,
+            Target::ListRow {
+                pane: Pane::LibraryGrouped,
+                index: 0,
+            },
+        );
+        // render_grouped draws "共 N 项 …" on the first inner line; the first
+        // clickable row must be the line below it.
+        let header = down(row0.x + 2, row0.y - 1);
+        handle_mouse(&mut state, header);
+        assert_eq!(
+            state.library.selection, 0,
+            "clicking the header must not select row 1"
+        );
+
+        let second = rect_of(
+            &state,
+            Target::ListRow {
+                pane: Pane::LibraryGrouped,
+                index: 1,
+            },
+        );
+        assert_eq!(second.y, row0.y + 1);
+        handle_mouse(&mut state, down(second.x + 2, second.y));
+        assert_eq!(
+            state.library.selection, 1,
+            "clicking the second visual row must select index 1, not 2"
+        );
+    }
+
+    #[test]
+    fn double_clicking_a_playlist_opens_its_tracks() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Playlists;
+        state.library.tab = LibraryTab::Playlists;
+        state.library.playlist_open = None;
+        state.library.playlists = vec![mm_core::Playlist {
+            id: 7,
+            name: "夜跑".to_string(),
+            ..Default::default()
+        }];
+        state.library.selection = 0;
+        draw(&mut state, 120, 40);
+        let target = Target::ListRow {
+            pane: Pane::LibraryGrouped,
+            index: 0,
+        };
+        let first = click(&mut state, target);
+        assert!(matches!(first.as_slice(), [Action::None]));
+        let second = click(&mut state, target);
+        assert!(
+            matches!(
+                second.as_slice(),
+                [Action::Library(LibraryAction::LoadPlaylistTracks(7))]
+            ),
+            "double click opens the playlist: {second:?}"
         );
     }
 

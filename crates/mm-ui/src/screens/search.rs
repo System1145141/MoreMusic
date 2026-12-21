@@ -22,7 +22,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let (body, foot) = vsplit_bottom(rest, 1);
     let caret = if state.search.editing { "█" } else { "" };
     let query = if state.search.query.is_empty() {
-        "输入关键词，回车搜索".to_string()
+        if state.search.editing {
+            // An empty box being edited still needs a visible caret.
+            format!("{caret} 输入关键词，回车搜索")
+        } else {
+            "输入关键词，回车搜索".to_string()
+        }
     } else {
         format!("{}{caret}", state.search.query)
     };
@@ -36,7 +41,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         format!(
             "共 {} 项 · 第 {} 页{}",
             state.search.total,
-            state.search.page + 1,
+            state.search.page.max(1),
             if state.search.loading {
                 " · 加载中"
             } else {
@@ -183,4 +188,43 @@ fn render_online(frame: &mut Frame, area: Rect, state: &AppState) {
         );
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Screen;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn draw(state: &mut AppState) -> String {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), state))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..24 {
+            for x in 0..80 {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn an_empty_query_being_edited_still_shows_the_caret() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Search);
+        state.search.query.clear();
+        state.search.editing = false;
+        assert!(!draw(&mut state).contains('█'));
+        state.search.editing = true;
+        let editing = draw(&mut state);
+        assert!(
+            editing.contains('█'),
+            "editing an empty search box must still show a caret: {editing}"
+        );
+    }
 }

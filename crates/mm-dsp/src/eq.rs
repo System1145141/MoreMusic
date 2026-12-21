@@ -157,7 +157,7 @@ impl EqBandChain {
     /// Apply the dynamic EQ target gains without touching the stored values.
     pub fn set_dynamic_gains(&mut self, gains: &[f32; 31], sample_rate: f32) {
         for band in 0..31 {
-            let g = sanitize_gain(gains[band]);
+            let g = sanitize_dynamic_gain(gains[band]);
             self.filters[band].set_params(
                 BiquadKind::Peaking,
                 EQ_FREQUENCIES[band],
@@ -239,6 +239,16 @@ impl EqBandChain {
 fn sanitize_gain(gain_db: f32) -> f32 {
     if gain_db.is_finite() {
         gain_db.clamp(GAIN_MIN, GAIN_MAX)
+    } else {
+        0.0
+    }
+}
+
+/// Dynamic EQ targets can cut down to -40 dB (spec §7); only the static
+/// sliders are limited to ±6 dB.
+fn sanitize_dynamic_gain(gain_db: f32) -> f32 {
+    if gain_db.is_finite() {
+        gain_db.clamp(-40.0, GAIN_MAX)
     } else {
         0.0
     }
@@ -677,6 +687,20 @@ mod tests {
         assert!((eq.stereo_chain().magnitude_db(1000.0, 48_000.0) + 6.0).abs() < 0.01);
         eq.clear_dynamic_gains();
         assert!((eq.stereo_chain().magnitude_db(1000.0, 48_000.0) - 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn dynamic_gains_cut_deeper_than_the_static_six_db_limit() {
+        let mut eq = EqProcessor::new(48_000.0);
+        eq.configure(&EqConfig::default());
+        let mut target = [0.0_f32; 31];
+        target[17] = -21.0;
+        eq.set_dynamic_gains(&target);
+        let measured = eq.stereo_chain().magnitude_db(1000.0, 48_000.0);
+        assert!(
+            (measured + 21.0).abs() < 0.1,
+            "dynamic target must not be clamped to -6 dB: measured {measured}"
+        );
     }
 
     #[test]

@@ -172,9 +172,20 @@ impl Resampler {
     }
 
     /// Drop internal state (used on seek).
+    ///
+    /// rubato's `reset()` also restores the resample ratio to the one the
+    /// resampler was built with, so a non-1.0 playback speed has to be pushed
+    /// back afterwards; otherwise audio silently returns to 1.0× after every
+    /// seek / reopen while `speed()` still reports the old value.
     pub fn reset(&mut self) {
         self.pending.clear();
         self.inner.reset();
+        if !self.is_bypass() {
+            let ratio = self.ratio();
+            if let Err(err) = self.inner.set_resample_ratio(ratio, false) {
+                tracing::warn!(error = %err, "cannot restore the resample ratio after reset");
+            }
+        }
     }
 
     /// Resample `input` (interleaved at [`Resampler::in_rate`]) and return every ready output frame
@@ -315,6 +326,41 @@ mod tests {
         assert!(
             error < 0.05,
             "expected about {expected} frames, got {out_frames}"
+        );
+    }
+
+    #[test]
+    fn reset_keeps_the_speed_ratio() {
+        let mut resampler = Resampler::new(48_000, 48_000, 2).expect("resampler");
+        resampler.set_speed(2.0).expect("speed");
+        let mono: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.01).sin()).collect();
+        let mut interleaved = Vec::with_capacity(mono.len() * 2);
+        for s in &mono {
+            interleaved.push(*s);
+            interleaved.push(*s);
+        }
+        let before = resampler.process(&interleaved).len();
+        resampler.reset();
+        assert_eq!(resampler.speed(), 2.0);
+        assert!(
+            (resampler.ratio() - 0.5).abs() < 1e-9,
+            "ratio() is out/in / speed = 0.5 at 2x, got {}",
+            resampler.ratio()
+        );
+        // After reset the output must still be produced at the 2x rate: about
+        // half the interleaved samples of a 1x resampler (4096 input frames ->
+        // ~2047 frames at 2x, i.e. ~4094 samples).
+        let after = resampler.process(&interleaved).len();
+        let mut plain = Resampler::new(48_000, 48_000, 2).expect("plain");
+        let samples_1x = plain.process(&interleaved).len();
+        assert!(after > 0 && samples_1x > 0);
+        assert!(
+            (after as f64) < (samples_1x as f64) * 0.7,
+            "after reset the ratio must not snap back to 1x (1x {samples_1x} samples, after {after})"
+        );
+        assert!(
+            (before as f64) < (samples_1x as f64) * 0.7,
+            "the pre-reset output is also at 2x (before {before}, 1x {samples_1x})"
         );
     }
 

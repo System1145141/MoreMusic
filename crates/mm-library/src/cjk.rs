@@ -73,27 +73,41 @@ pub fn segment(text: &str) -> String {
     bigrams(text).join(" ")
 }
 
-/// Split a user query into `(cjk bigrams, ascii terms)`.
+/// Split a user query into `(cjk bigrams, ascii terms, cjk terms with no bigram)`.
 ///
 /// The bigrams are matched with `AND` against `tracks_cjk`; the ASCII terms are
-/// applied as a `LIKE` filter on top, so `"jay 晴天"` still narrows correctly.
-pub fn split_query(text: &str) -> (Vec<String>, Vec<String>) {
+/// applied as per-term `LIKE` filters on top, so `"jay 晴天"` still narrows
+/// correctly. A term that contains CJK but produces no bigram (a single
+/// character like `"天"`, or a run broken by punctuation) is returned
+/// separately instead of being silently dropped: the bigram/FTS stages cannot
+/// match it, but a required substring `LIKE` can.
+pub fn split_query_with_singles(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut grams: Vec<String> = Vec::new();
     let mut ascii: Vec<String> = Vec::new();
+    let mut singles: Vec<String> = Vec::new();
     for term in text.split_whitespace() {
         let term_grams = bigrams(term);
-        if term_grams.is_empty() {
-            if !term.chars().any(is_cjk) {
-                ascii.push(term.to_string());
-            }
-        } else {
+        if !term_grams.is_empty() {
             for gram in term_grams {
                 if !grams.contains(&gram) {
                     grams.push(gram);
                 }
             }
+        } else if term.chars().any(is_cjk) {
+            if !singles.contains(&term.to_string()) {
+                singles.push(term.to_string());
+            }
+        } else {
+            ascii.push(term.to_string());
         }
     }
+    (grams, ascii, singles)
+}
+
+/// Split a user query into `(cjk bigrams, ascii terms)`, dropping single
+/// characters (use [`split_query_with_singles`] when they must be kept).
+pub fn split_query(text: &str) -> (Vec<String>, Vec<String>) {
+    let (grams, ascii, _) = split_query_with_singles(text);
     (grams, ascii)
 }
 
@@ -238,6 +252,16 @@ mod tests {
 
         let (grams, ascii) = split_query("   ");
         assert!(grams.is_empty() && ascii.is_empty());
+
+        // Single CJK characters are kept as their own required terms.
+        let (grams, ascii, singles) = split_query_with_singles("jay 天");
+        assert!(grams.is_empty());
+        assert_eq!(ascii, ["jay"]);
+        assert_eq!(singles, ["天"]);
+        let (grams, ascii, singles) = split_query_with_singles("周杰伦 伦");
+        assert_eq!(grams, ["周杰", "杰伦"]);
+        assert!(ascii.is_empty());
+        assert_eq!(singles, ["伦"]);
     }
 
     #[test]

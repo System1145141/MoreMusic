@@ -86,8 +86,15 @@ impl std::fmt::Display for CliError {
 impl std::error::Error for CliError {}
 
 fn value<I: Iterator<Item = String>>(it: &mut I, option: &str) -> Result<String, CliError> {
-    it.next()
-        .ok_or_else(|| CliError::MissingValue(option.to_string()))
+    match it.next() {
+        // `--theme --no-mouse` is a missing value, not a theme named
+        // "--no-mouse": flags must not be swallowed as option values.
+        Some(value) if value.starts_with('-') && value.len() > 1 => {
+            Err(CliError::MissingValue(option.to_string()))
+        }
+        Some(value) => Ok(value),
+        None => Err(CliError::MissingValue(option.to_string())),
+    }
 }
 
 /// True when the token can only be the `--capture` output file: a plain name
@@ -104,8 +111,14 @@ fn is_json_path(arg: &str) -> bool {
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
     let mut cli = Cli::default();
     let mut it = args.into_iter().peekable();
+    let mut end_of_options = false;
     while let Some(arg) = it.next() {
+        if end_of_options {
+            cli.paths.push(PathBuf::from(arg));
+            continue;
+        }
         match arg.as_str() {
+            "--" => end_of_options = true,
             "-h" | "--help" => cli.help = true,
             "-V" | "--version" => cli.version = true,
             "--selftest" => cli.selftest = true,
@@ -206,7 +219,7 @@ OPTIONS:
         --user-playlists    print the account's playlists (云歌单), then exit
         --playlist-songs N  print the songs of account playlist N (1-based) or ID, then exit
         --no-mouse          do not capture the mouse (text selection still works)
-        --log-level LEVEL   error|warn|info|debug|trace (default: warn)
+        --log-level LEVEL   error|warn|info|debug|trace (default: warn; logs/moremusic.log)
 
 KEYS (inside the TUI):
     space   play/pause        arrows  navigate / seek
@@ -320,5 +333,21 @@ mod tests {
     fn single_dash_is_a_path() {
         let c = p(&["-"]).unwrap();
         assert_eq!(c.paths, vec![PathBuf::from("-")]);
+    }
+
+    #[test]
+    fn a_flag_is_not_swallowed_as_an_option_value() {
+        assert_eq!(
+            p(&["--theme", "--no-mouse"]).unwrap_err(),
+            CliError::MissingValue("--theme".into())
+        );
+        assert_eq!(
+            p(&["--config-dir", "--scan"]).unwrap_err(),
+            CliError::MissingValue("--config-dir".into())
+        );
+        // `--` ends option parsing so paths starting with a dash still work.
+        let c = p(&["--no-mouse", "--", "-odd.flac"]).unwrap();
+        assert!(c.no_mouse);
+        assert_eq!(c.paths, vec![PathBuf::from("-odd.flac")]);
     }
 }

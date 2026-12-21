@@ -6,7 +6,7 @@
 //! |-----------------|--------------|-------|
 //! | false | true  | sidecar .krc, sidecar .lrc, embedded |
 //! | true  | true  | embedded, sidecar .krc, sidecar .lrc |
-//! | false | false | none (no lyrics) |
+//! | false | false | embedded (sidecar scan off) |
 //! | true  | false | embedded |
 //!
 //! Sidecars are looked up next to the audio file as STem.krc, STem.lrc (then the
@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use lofty::file::TaggedFileExt;
-use lofty::tag::ItemKey;
+use lofty::tag::{ItemKey, Tag};
 use mm_core::{Lyrics, LyricsSettings, Track};
 
 use crate::krc::{decrypt_krc, encrypt_krc, parse_krc};
@@ -156,21 +156,35 @@ pub fn load_lyrics(track: &Track, settings: &LyricsSettings) -> Option<Lyrics> {
 /// Read the USLT / UNSYNCEDLYRICS tag of an audio file.
 ///
 /// Every tag in the file is checked, not just the primary one, so MP4 ilst, Vorbis
-/// comments and ID3v2 all work.
+/// comments and ID3v2 all work. Lofty maps ID3v2 `USLT` and Vorbis
+/// `UNSYNCEDLYRICS` to [`ItemKey::UnsyncLyrics`] (not [`ItemKey::Lyrics`]), so
+/// both keys must be probed or common MP3/FLAC embedded lyrics are missed.
 pub fn embedded_lyrics(path: &Path) -> Option<String> {
     let tagged = lofty::read_from_path(path).ok()?;
-    for tag in tagged.tags() {
-        let Some(raw) = tag.get_string(ItemKey::Lyrics) else {
-            continue;
-        };
-        // Some writers separate multiple languages with a lone NUL byte.
-        let text = raw
-            .split('\u{0}')
-            .find(|part| !part.trim().is_empty())
-            .map(str::trim)
-            .filter(|part| !part.is_empty());
-        if let Some(text) = text {
-            return Some(text.to_string());
+    lyrics_from_tags(tagged.tags())
+}
+
+/// First usable lyric text among every tag on a file.
+///
+/// Split out from [embedded_lyrics] so the key handling can be tested without
+/// crafting a full audio container: MP4 `©lyr` and ID3v2 `SYLT` map to
+/// [`ItemKey::Lyrics`], while ID3v2 `USLT` / Vorbis `UNSYNCEDLYRICS` map to
+/// [`ItemKey::UnsyncLyrics`].
+fn lyrics_from_tags(tags: &[Tag]) -> Option<String> {
+    for tag in tags {
+        for key in [ItemKey::Lyrics, ItemKey::UnsyncLyrics] {
+            let Some(raw) = tag.get_string(key) else {
+                continue;
+            };
+            // Some writers separate multiple languages with a lone NUL byte.
+            let text = raw
+                .split('\u{0}')
+                .find(|part| !part.trim().is_empty())
+                .map(str::trim)
+                .filter(|part| !part.is_empty());
+            if let Some(text) = text {
+                return Some(text.to_string());
+            }
         }
     }
     None
@@ -179,9 +193,12 @@ pub fn embedded_lyrics(path: &Path) -> Option<String> {
 /// Look for STem.krc / STem.lrc next to the audio file.
 pub fn sidecar_lyrics(audio_path: &Path) -> Option<(PathBuf, LyricKind, String)> {
     let parent = audio_path.parent()?;
-    let stem = audio_path.file_stem()?.to_string_lossy().to_string();
+    // Keep the stem as an OsStr: lossy conversion turned non-UTF-8 bytes into
+    // U+FFFD and could never locate a sidecar next to such an audio file (even
+    // though `save_alongside` writes it under the real stem).
+    let stem = audio_path.file_stem()?;
     for extension in ["krc", "lrc", "KRC", "LRC"] {
-        let candidate = parent.join(format!("{stem}.{extension}"));
+        let candidate = sibling(parent, stem, extension);
         if !candidate.is_file() {
             continue;
         }
@@ -398,10 +415,18 @@ mod tests {
         let picked = choose_source(Some(embedded.clone()), Some(file.clone()), &settings);
         assert_eq!(picked.map(|s| s.label()), Some("embedded"));
 
-        // scan_sidecar = false ignores the file entirely.
+        // scan_sidecar = false ignores the file entirely but embedded lyrics
+        // are still available even when not preferred over a sidecar.
         settings.scan_sidecar = false;
         let picked = choose_source(Some(embedded.clone()), Some(file.clone()), &settings);
         assert_eq!(picked.map(|s| s.label()), Some("embedded"));
+        settings.prefer_embedded = false;
+        let picked = choose_source(Some(embedded.clone()), Some(file.clone()), &settings);
+        assert_eq!(
+            picked.map(|s| s.label()),
+            Some("embedded"),
+            "turning sidecar scanning off must not hide embedded tags"
+        );
         assert!(choose_source(None, Some(file.clone()), &settings).is_none());
 
         // Only one candidate: it is used regardless of preference.
@@ -431,6 +456,53 @@ mod tests {
         write_wav(&audio);
         assert!(embedded_lyrics(&audio).is_none());
         assert!(embedded_lyrics(&dir.path().join("missing.wav")).is_none());
+    }
+
+    #[test]
+    fn unsynced_lyrics_key_is_read_from_every_tag() {
+        use lofty::tag::TagType;
+
+        // ID3v2 USLT and Vorbis UNSYNCEDLYRICS both land in UnsyncLyrics.
+        let mut id3 = Tag::new(TagType::Id3v2);
+        assert!(id3.insert_text(ItemKey::UnsyncLyrics, "[00:01.00]from uslt".into()));
+        assert_eq!(
+            lyrics_from_tags(std::slice::from_ref(&id3)).as_deref(),
+            Some("[00:01.00]from uslt")
+        );
+        let mut vorbis = Tag::new(TagType::VorbisComments);
+        assert!(vorbis.insert_text(
+            ItemKey::UnsyncLyrics,
+            "[00:01.00]from vorbis\u{0}[00:01.00]other language".into()
+        ));
+        assert_eq!(
+            lyrics_from_tags(std::slice::from_ref(&vorbis)).as_deref(),
+            Some("[00:01.00]from vorbis"),
+            "NUL-separated language variants keep the first non-empty one"
+        );
+        let mut mp4 = Tag::new(TagType::Mp4Ilst);
+        assert!(mp4.insert_text(ItemKey::Lyrics, "[00:01.00]from mp4".into()));
+        assert_eq!(
+            lyrics_from_tags(&[id3, vorbis, mp4]).as_deref(),
+            Some("[00:01.00]from uslt")
+        );
+        assert!(lyrics_from_tags(&[]).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_is_found_for_a_non_utf8_stem() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempdir().expect("tempdir");
+        let audio = dir.path().join(OsString::from_vec(b"caf\xe9.wav".to_vec()));
+        write_wav(&audio);
+        let lrc = dir.path().join(OsString::from_vec(b"caf\xe9.lrc".to_vec()));
+        fs::write(&lrc, "[00:01.00]caf\u{e9}\n").expect("lrc");
+        let track = Track::local(&audio);
+        let source = find_lyrics(&track, &LyricsSettings::default()).expect("sidecar");
+        assert_eq!(source.path(), Some(lrc.as_path()));
+        assert_eq!(source.parse().lines[0].text, "caf\u{e9}");
     }
 
     #[test]

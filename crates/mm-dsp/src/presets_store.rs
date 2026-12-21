@@ -140,12 +140,16 @@ impl PresetStore {
                 Ok(list) => list.into_iter().map(normalise).collect(),
                 Err(err) => {
                     tracing::warn!(path = %path.display(), %err, "忽略损坏的用户预设文件");
+                    backup_corrupt(&path);
                     Vec::new()
                 }
             },
             Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(err) => {
                 tracing::warn!(path = %path.display(), %err, "读取用户预设文件失败");
+                // This includes invalid UTF-8 (InvalidData): the file exists but
+                // cannot be decoded, so preserve it before the next save replaces it.
+                backup_corrupt(&path);
                 Vec::new()
             }
         };
@@ -188,9 +192,8 @@ impl PresetStore {
         }
         let json = serde_json::to_string_pretty(&self.presets)
             .map_err(|e| PresetError::Json(e.to_string()))?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|e| PresetError::Io(e.to_string()))?;
-        fs::rename(&tmp, &self.path).map_err(|e| PresetError::Io(e.to_string()))
+        mm_core::config::write_atomic(&self.path, json.as_bytes())
+            .map_err(|e| PresetError::Io(e.to_string()))
     }
 
     /// Create a preset and persist the store. Rejects duplicate names with
@@ -270,12 +273,28 @@ impl PresetStore {
             .ok_or_else(|| PresetError::NotFound(id.to_string()))?;
         eq.gains = sanitize_gains(preset.gains);
         eq.q_values = sanitize_qs(preset.q_values);
-        if preset.effects.is_some() {
-            eq.effects = preset.effects.clone();
-            eq.effects_enabled = true;
-        }
-        eq.preset = preset.name.clone();
+        // Same semantics as a factory preset (spec §12.1): every preset starts
+        // from the default effect values and switches the bus on only when it
+        // carries an effects snapshot; an old preset without one must not keep
+        // the previous reverb/delay/shapers audible.
+        eq.effects = Some(preset.effects.clone().unwrap_or_default());
+        eq.effects_enabled = preset.effects.is_some();
+        // `preset` is the stable custom_<id> identifier used by eq.json,
+        // share codes and the UI chip highlight (spec §12.2/§13.1).
+        eq.preset = preset.id.clone();
         Ok(())
+    }
+}
+
+/// Keep the unreadable file as `*.json.bak` before a fallback save can erase it.
+fn backup_corrupt(path: &Path) {
+    let backup = path.with_extension("json.bak");
+    if let Err(err) = fs::copy(path, &backup) {
+        tracing::warn!(
+            path = %backup.display(),
+            error = %err,
+            "无法备份损坏的用户预设文件"
+        );
     }
 }
 
@@ -386,7 +405,10 @@ mod tests {
         assert_eq!(eq.gains[30], -4.0);
         assert_eq!(eq.q_values, [1.4; EQ_BAND_COUNT]);
         assert_eq!(eq.effects, Some(effects));
-        assert_eq!(eq.preset, "自定义");
+        assert_eq!(
+            eq.preset, p.id,
+            "the stable preset id is stored as identity"
+        );
         assert!(eq.effects_enabled);
         let _ = fs::remove_file(&path);
     }
@@ -404,11 +426,54 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_loads_as_empty_store() {
+    fn corrupt_file_loads_as_empty_store_and_is_backed_up() {
         let path = temp_path("corrupt");
         fs::write(&path, "{not json").expect("write");
         let store = PresetStore::load(&path);
         assert!(store.presets().is_empty());
+        let backup = path.with_extension("json.bak");
+        assert_eq!(
+            fs::read_to_string(&backup).expect("backup copy"),
+            "{not json",
+            "the unreadable presets must be preserved before a save can overwrite them"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&backup);
+    }
+
+    #[test]
+    fn invalid_utf8_preset_file_is_backed_up_before_a_save() {
+        let path = temp_path("utf8");
+        let raw = [0xff_u8, 0xfe, 0x00];
+        fs::write(&path, raw).expect("write");
+        let mut store = PresetStore::load(&path);
+        assert!(store.presets().is_empty());
+        let backup = path.with_extension("json.bak");
+        assert_eq!(fs::read(&backup).expect("backup"), raw);
+        store
+            .create("新预设", gains(1.0), [1.4; EQ_BAND_COUNT], None)
+            .expect("create");
+        assert_eq!(fs::read(&backup).expect("backup"), raw);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&backup);
+    }
+
+    #[test]
+    fn apply_without_effects_resets_effects_and_disables_the_bus() {
+        let path = temp_path("no-effects");
+        let mut store = PresetStore::load(&path);
+        let preset = store
+            .create("无音效", gains(1.0), [1.4; EQ_BAND_COUNT], None)
+            .expect("create");
+        let mut eq = EqSettings::default();
+        eq.effects = Some(EffectsSettings {
+            bass_boost: 50.0,
+            ..EffectsSettings::default()
+        });
+        eq.effects_enabled = true;
+        store.apply(&preset.id, &mut eq).expect("apply");
+        assert_eq!(eq.effects, Some(EffectsSettings::default()));
+        assert!(!eq.effects_enabled);
         let _ = fs::remove_file(&path);
     }
 

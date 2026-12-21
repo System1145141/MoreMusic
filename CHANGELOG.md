@@ -19,6 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search paging controls** — online search gains `p` for the previous page (the
   online tab claims `n`/`p`; on the local tab they remain next/prev track), and a
   truncated local search (200-row cap) now says so in the header and toast.
+- **Local playlist browser** — `Enter` on a playlist in 自建歌单 (or a double-click on
+  its row) loads its tracks onto the same screen: `j`/`k` select, `Enter` plays, `d`
+  removes the track from that playlist (with confirmation), `p` adds it to another
+  playlist, and `Esc`/`Left` returns to the playlist list at the row that was opened.
+- **Playlist rename** — `F2` on 自建歌单 opens a rename dialog prefilled with the
+  current name; duplicate and empty names are rejected with the library's own error.
+- **Playlist track reordering** — while browsing a local playlist (`Enter` on 自建歌单),
+  `J` / `K` move the selected track down / up through `move_playlist_item`; the view
+  updates immediately and reloads the persisted order from SQLite (or rolls back on
+  failure), matching the queue's `J` / `K` reorder keys.
 
 ### Changed
 
@@ -35,11 +45,130 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now asks for confirmation like playlist removal; `Shift-Z` steps a rating down.
 - **Narrow terminals** — 80×24 keeps the player-bar thumbnail and a 24-cell cover on
   the now-playing page (previously no cover appeared below 80 content columns / 26 rows).
+- **Online reliability** — album, playlist, rank, rank-song and account-playlist
+  requests now retry once after a token refresh, like search and streaming; the rank
+  walk reports a failure instead of leaving the screen without an event, and a late
+  search answer (or failure) from an older query is ignored so it cannot overwrite
+  the results the user asked for last. A token exchanged by any of these background
+  requests is now persisted to `account.json` and reflected in the account view, not
+  just kept in provider memory until the next launch.
+- **Download cache** — stream cache filenames are hashed from the whole key (quality,
+  trial and probe suffixes no longer get truncated away), and downloads follow the
+  configured provider proxy and per-read/connect timeout instead of hanging forever
+  when a CDN stops sending bytes.
+- **Playback correctness** — the DSP chain is rebuilt at the real output sample rate
+  (44.1/96 kHz no longer run the EQ and effects at a 48 kHz time base); a failed track
+  load unloads the previous source; switching to a local track or queue forgets any
+  in-flight online resolve/download; and directory-watch rename/move events remove the
+  stale old path instead of leaving a dead entry in the library.
 
 ### Fixed
 
+- **歌词字形 setting did nothing** — choosing 原始 / 简体 / 繁体 in Settings never
+  converted the lyrics on screen: `keymap` pre-set `state.lyrics.script` to the new
+  value, so the app's `apply_settings` saw the script as already applied and
+  short-circuited. The untouched document is now kept (`App::lyrics_source`) and the
+  visible text is re-derived from it, so 繁体 converts, switching back to 原始 restores
+  the exact source characters, a settings change does not reset the reading position or
+  the 在线 KRC footer, and resetting the Lyrics section re-derives the view too.
+- **在线服务 settings only applied after a restart** — toggling 启用在线音乐 off left the
+  running session online, and turning it back on built a provider without the stored
+  login (silently dropping to the guest/trial tier) and without updating the status
+  bar. Proxy, timeout and cookie changes also never reached the live provider's HTTP
+  agent or the stream-cache downloader. Those rows now rebuild the provider (with the
+  signed-in session carried over), the login service and the download cache, and
+  `provider.*` section resets take effect immediately as well.
+- **启动界面 setting ignored** — `ui.startScreen` was offered in Settings and saved,
+  but nothing read it at startup: the app always opened Home (or the saved screen).
+  `restore_plan` now falls back to `ui.startScreen` when no screen is restored
+  (`restoreScreen` off, first run, or `--no-restore`).
+- **逐字高亮 setting ignored** — `lyrics.karaoke` was saved and shown in Settings, but
+  both the lyrics screen and the player screen always drew the per-character karaoke
+  highlight. Switching it off now shows the active line in one accent style instead.
+- **循环模式 setting could not select 随机播放** — the 播放 section offered only
+  off / all / one, so a config in `RepeatMode::Shuffle` showed a value that was not in
+  the choice list and cycling from it jumped to 列表循环 instead of wrapping. The
+  fourth mode is now a choice like the `r` key cycle.
+- **音频 output settings only applied after a restart** — 采样率、缓冲、独占模式、
+  淡入淡出 and 无缝播放 were saved to config.toml but never reached the running
+  player. They now go through a new `PlayerCommand::SetAudioSettings`: queue-level
+  fields (crossfade, gapless) apply immediately, stream-shaping fields (sample rate,
+  buffer, exclusive mode) reopen the output keeping the audible position and play
+  state. Choosing 自动 for 采样率 also used to store a 48 000 Hz override because
+  "自动" was parsed as a number and fell back; it now stores `None` (follow the
+  device).
+- **Real KRC lyrics parsed to nothing** — Kugou KRC line stamps are
+  `[start_ms,duration_ms]` (the bundled fixture opens with `[0,4410]<0,630,0>周…`), but
+  `parse_krc` only accepted the legacy `[mm:ss,mmm]` form, so every real online KRC
+  (and `.krc` sidecar) produced zero lines and the app fell back to LRC. The parser now
+  reads both stamps, keeps the line duration, decodes the real
+  `[language:{"content":[{"type":1,…}]}]` schema (type 1 = translation, type 0 =
+  romanization), and assigns translations by document order instead of the sorted index.
+- **Album / rank durations were 1000× too long** — `audio_info.duration` on the album
+  and chart endpoints is already milliseconds (`album-songs.json` has 226873 for a 3:47
+  track), but both mappers multiplied it by 1000 again; they now use it as-is like the
+  playlist and cloud mappers do.
+- **Member accounts tried 128 kbps before FLAC** — `pick_candidate` ranked lower tiers
+  with `100 + diff` on a `u8` bucket, so a request for HiRes ordered the candidates
+  `[Standard, High, Lossless]` (farthest first) and the first `/v5/url` attempt asked
+  for the 128k hash. The bucket now grows away from the requested tier
+  (`100 + |diff|`), closest lower tier first.
+- **专辑 / 榜单 stopped at page 1** — `album_tracks` and `rank_songs` sent a fixed
+  `page: 1`, so a TOP500 chart returned only `page_size` (30) entries; both now walk
+  pages until the reported `total` is reached. Search `has_more` now uses the
+  server-reported `pagesize` rather than the requested one, and the search hit's
+  `trans_param` (snake_case in the payload) deserializes again instead of being dropped
+  by the PascalCase rename.
+- **音乐库 settings only applied after a restart** — `library.*` rows (忽略隐藏文件、
+  跟随符号链接、最短时长、扫描后清理缺失、索引内嵌歌词) never reached the running library
+  worker; they are now pushed through `LibraryHandle::set_settings` and take effect on
+  the next scan/watch ingest, including after a section reset. The watcher also receives
+  normalised extensions (dot/uppercase config entries used to silence watch events), skips
+  dot-files like a scan does when 忽略隐藏文件 is on, and a removed/renamed folder drops the
+  rows of every file that lived under it. Deleting a track prunes orphan album/artist rows;
+  the artist browser now counts and lists `album_artist` credits (it used to show them with
+  0 tracks); `reorder_playlist` renumbers unlisted rows after the listed ones instead of
+  leaving duplicate positions; and backup restore counts unknown favourite/history/rating
+  paths in `missing` and only counts rows it actually changed or inserted.
+- **Equalizer reset left independent / mid-side bands and Q values behind** —
+  `EqSettings::reset_bands` cleared only the stereo `gains`; it now resets
+  `left/right/mid/side` gains and all Q arrays to their defaults.
+- **One NaN poisoned the whole DSP chain** — a single non-finite sample (or a state that
+  had already gone non-finite) turned the DC/EQ biquad `z1`/`z2` into NaN, silencing
+  every following block until the next seek; `Biquad::process` now sanitises non-finite
+  input and recovers a non-finite state. `Chain::reset` now also drops the partial
+  spectrum accumulator and the analysers' last window (a seek used to mix the previous
+  track into the next 2048-frame FFT), `EffectsBus::reset` resets the multiband
+  crossover filters, peak meters measure the final output instead of the pre-EQ input,
+  and `SpectrumAnalyser::analyse` zero-pads short slices instead of returning -120 dB.
+- **LRC timestamp overflow** — a malformed huge stamp (`[307445734561826:00.00]x`)
+  panicked in debug builds; `parse_stamp` now rejects stamps whose millisecond value
+  does not fit in `u64`.
+- **Playback speed silently dropped to 1× after Seek** — `Resampler::reset` called
+  rubato's `reset()`, which restores the construction ratio and discards a non-1.0
+  speed; the ratio is now re-applied after reset, so 2× stays 2× across seek, replay and
+  device reopen.
+- **Stop while paused stalled 500 ms and replayed stale audio** — a paused CPAL stream
+  never acknowledged the flush epoch, so the next track waited out `FLUSH_TIMEOUT` and
+  pushed on top of the un-drained ring; `request_flush` now wakes a paused stream just
+  long enough to drain and acknowledge. Long crossfades (> 2 s at 48 kHz) are no longer
+  clamped to the ring size (the tail was cut off), a manual Next in 单曲循环 advances
+  instead of restarting the same track, `Shutdown` actually exits the player thread even
+  while a handle lives, `fail()` pauses/unloads the stream, and leaving 随机播放 clears
+  the shuffle flag so 顺序/列表循环 really play in order.
 - **Home data sources** — 最近播放 was the tail of the sorted library and 我的收藏 was
   rating-filtered, so both disagreed with the library views.
+- **Rank boards opened as playlists** — `Enter` on 排行榜 passed the composite rank id
+  (`rankid|rank_cid`) to the playlist endpoint, which knows nothing about it; the
+  dedicated `LoadRank` action now calls `rank_songs` (`/kmr/v2/rank/audio`) and builds
+  a 榜单 detail view. Double-clicking a rank in the online list does the same.
+- **Online search page number** — the page header added 1 to a page counter that is
+  already 1-based, so the first result page read 第 2 页.
+- **Album and rank loading state** — a successful album detail never cleared
+  `online.loading`, and a failed rank request never cleared it either; both now do.
+- **Local playlists were unopenable** — the playlist screen advertised `Enter 打开`,
+  but `Enter` looked for a track and the playlist tab never yields one, so a saved
+  playlist could not be viewed or played.
 - **Equalizer reverb** — the 2 s convolution impulse is now scaled by Web Audio's
   `ConvolverNode` equal-power normalisation (`normalize = true`, which the plugin never
   disables). Without it the wet branch ran at the raw impulse energy (~+30 dB broadband and
@@ -51,6 +180,292 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remembered lookup stopped a second online request, so the lyrics never came back.
   Resolved online documents are now remembered per track (bounded, oldest evicted)
   and restored instantly on a restart; only a failed lookup stays unretried.
+- **Lyrics offset highlight** — the user offset shifted the active line but not the
+  karaoke highlight; both now use the same adjusted clock.
+- **Stream reader stall** — `GrowableFile::read` spin-waited forever when the published
+  length was ahead of the file and a read returned 0, ignoring failure and timeout
+  checks; that branch now reports failure, EOF or timeout like the rest of the reader.
+- **Online URL cache across accounts** — signing in, out, switching accounts or
+  refreshing a token now clears the provider's resolved-URL cache, so a cached trial
+  URL from a guest session cannot be replayed after signing in and a member URL cannot
+  leak after signing out.
+- **Session restore cursor** — restoring a saved queue located the current track by
+  its old index after filtering deleted files, so a missing track before the cursor
+  moved playback to another song and seeked the saved position onto it; it now follows
+  the current track id (falling back to the nearest earlier survivor).
+- **CLI used the guest tier** — `--play-online` and `--fetch-lyric` now load the stored
+  account session like the TUI, instead of always asking anonymously.
+- **Startup with a large library** — the startup scan is queued after the watcher and
+  session-restore reads so a long inline scan cannot time them out after 30 seconds.
+- **First play / device switch delay** — an empty ring no longer waits 500 ms for a
+  flush acknowledgement from a paused audio callback.
+- **Inline editors leaked across screens** — navigating away from Search or Settings
+  now closes the hidden search box / settings field so keys are not swallowed on the
+  new screen. Text dialogs start focused on their confirming button, and Enter on a
+  focused 取消 (including in 新建播放列表 / 导入备份 / 添加音乐目录) cancels.
+- **Mouse/branch consistency** — clicking the player-bar cover/title opens 正在播放;
+  double-clicking a settings section only switches sections (no longer runs its first
+  row); Enter on albums/artists/folders plays their first track like double-click;
+  `频谱显示` / `显示快捷键` / `EQ 曲线叠加` / `歌词翻译` settings apply immediately.
+- **CJK row alignment** — the Home recent list and Help overlay pad by display width,
+  so Chinese/Japanese titles no longer push the duration or next column off-screen.
+- **EQ channel modes edited the wrong array** — in 仅左声道 / 仅右声道 the band slider wrote
+  `left_gains`/`right_gains` while the DSP (and the drawn slider) read the stereo `gains`,
+  so the slider never moved and the edit was inaudible; in 独立左右 both the slider and the
+  info line always read the left set even when 编辑右声道 was active. Editing now matches
+  the array each mode actually runs (`gains` for stereo/left/right, `left_gains`/
+  `right_gains` for independent), the info line names the edited channel, and switching
+  channels resets the slider display to the newly selected set.
+- **Share-code import dialog lost the typed code on Enter** — `DialogState::share_code(true)`
+  started with 取消 focused, so pressing Enter (as the message instructed) cancelled and
+  discarded the buffer; it now focuses 导入 like every other input dialog.
+- **Grouped library mouse rows were off by one** — the hit map ignored the `共 N 项` header
+  line that 专辑 / 艺术家 / 播放列表 / 文件夹 draw above the list, so clicking visual row k
+  selected row k+1, clicking the header selected row 0, the last visible row was
+  unclickable and scrolled clicks drifted.
+- **Library tab keys** — Esc on 我最喜爱 / 播放历史 / 自建歌单 silently swapped the body to
+  曲目 while the screen title stayed; it now goes back like every other screen. `Left` /
+  `Right` / `h` / `BackTab` now cycle the four 本地音乐 tabs without crossing into
+  another screen's tab, write `local_tab` so the strip and the body agree, and reset the
+  selection/offset like Tab.
+- **Lyrics page aliases** — following and `r` (refresh lyrics) only worked on the merged
+  NowPlaying screen; the 歌词 screen (`l`) and the legacy Player alias never advanced the
+  cursor or refreshed lyrics. All three aliases now share the lyric behaviour, Enter seeks
+  the highlighted active line in follow mode instead of the stale manual selection, and
+  `←` / `→` (`h` also seeks back) seek ±5 s (Shift ±30 s) on the now-playing page as
+  documented.
+- **EQ tabs / Account digits from Help** — `1/2/3` on the EQ screen switched screens
+  (Home / Online / Favorites) instead of the 均衡器 / 音效增强 / 高级功能 tabs advertised by
+  Help, `BackTab` was missing on EQ, and digits on the Account QR/Info tabs were swallowed
+  instead of navigating (only the Phone tab is a text field). Digits 4–9 on EQ stay global
+  screen shortcuts.
+- **Settings inline editor caret** — the caret was always drawn at the end of the buffer
+  even though Left/Right/Delete work on `edit.cursor`; the field now renders a reverse-video
+  caret at the cursor and scrolls it into view.
+
+- **音乐库分组忽略专辑艺术家** — UI 的 艺术家 / 专辑 浏览与首页统计只按 track artist 分组，
+  与数据库的 artists 表（把 album_artist 作为署名）不一致：合辑/feat. 的专辑艺术家不出现，
+  专辑按 album_artist 分组后 Enter 却用 track artist 找曲目导致选不中。两处现在都用
+  album_artist 署名，选中曲目也只在当前筛选结果里查找（筛选下不会再选中隐藏曲目）。
+  目录监视批量移除时 `IncrementalReport.removed` 也只按目录记 1 而不是实际行数，已修正。
+
+- **CLI overrides became permanent settings** — `--theme`, `--device` and `--no-mouse`
+  were written into config.toml on the next normal exit, so a one-off `--no-mouse` disabled
+  mouse input forever. The override now applies to the run only; saving restores the file's
+  value unless the field was changed in Settings during the session.
+- **Invalid config.toml silently lost** — a parse error loaded defaults and the exit save then
+  overwrote the user's file; the unreadable file is now copied to `config.toml.bak` before the
+  fallback defaults are used.
+- **CLI value options swallowed the next flag** — `--theme --no-mouse` took `--no-mouse` as
+  the theme instead of reporting a missing value, and `--` could not end option parsing; both
+  are handled now.
+- **Logout left plaintext credentials in `account.json.bak`** — on platforms without DPAPI the
+  backup copy still held the session; `AccountFile::clear` now removes the backup too.
+- **`write_atomic` clobbered sibling `*.tmp` files and reset permissions** — exporting
+  `out.json` overwrote an unrelated `out.tmp`, and a 0600 config became world-readable after a
+  save; temp files are now hidden/unique, cleaned on failure, and inherit the destination mode
+  (0600 for new files).
+- **`ui.scrollLines` was a dead setting** — the mouse wheel always moved 3 rows; it now uses
+  the configured 滚动行数.
+- **Failed online resolve stuck on “正在加载中”** — a provider error during resolve/stream setup
+  never cleared `pending_remote`, so clicking the same track again was refused until another
+  track played. Resolve failures now release the guard (keyed, so late answers for a track the
+  user left are ignored), and the 音质 / 试听片段 events are keyed as well.
+- **Volume not persisted and lost with 启动时继续 off** — `SetVolume` never updated
+  `config.audio.volume`, and `restore_plan` dropped the saved volume whenever
+  `resumeOnStart` was off; both now keep the user's volume. 刷新间隔 (`ui.tickMs`) also applies
+  live instead of after a restart.
+- **Restored Online / Search screens opened empty** — session restore called
+  `AppState::navigate` without the loaders `on_navigate` runs, so a saved 探索发现 or 搜索 screen
+  showed no ranks/playlists/results until the user left and returned; the restored screen now
+  populates like a fresh navigation.
+- **QR login refresh clobbered by older polls and leaked threads** — every `r` refresh spawned
+  another poller whose events were untagged, so an expired old ticket could mark the new QR
+  expired or a late confirmation could log in. QR flows now carry a generation, stale polls
+  stop at their next step, and logout cancels the active flow.
+- **Logout undone by in-flight auth refresh / profile** — a late `AuthRefreshed`, `Refreshed`
+  or `Profile` event recreated `account.json` and marked the UI signed in again after logout.
+  Refreshed tokens are now persisted on the UI thread and ignored when the account signed out
+  or changed in the meantime.
+- **Single-instance IPC** — a stalled client (or a read timeout) could make the client delete
+  the running instance's `ipc.json` and launch a second full player; the server now accepts
+  connections concurrently, the discovery file is only removed on a refused connection, and a
+  full request queue replies busy instead of acknowledging a dropped request.
+
+- **Concurrent downloads of one online track corrupted the cache** — leaving a track
+  mid-download and clicking it again started a second fetch that truncated and renamed the
+  same `.part` file. Growing files are now unique per download, and every fetch / resolve /
+  quality / audition event carries an attempt number so a late `Ready`/`Done`/`Failed` from
+  the abandoned download can no longer be mistaken for the new one.
+- **Online detail requests could overwrite newer views** — album, playlist and rank detail
+  requests are now sequenced: a slower answer (or failure) for the previously selected row is
+  dropped instead of replacing the detail the user picked last.
+
+- **数据库的专辑表仍按曲目艺术家归类** — `albums` 表用 `tracks.artist` 建键，合辑和
+  feat. 曲目会按歌手拆成多张“专辑”，与界面专辑页（按 `album_artist`）不一致。建表/查询/
+  清理现在都使用专辑艺术家署名，并新增 schema v4 迁移在打开旧库时重建专辑行（增量扫描会
+  跳过未改动文件，旧行不能等下次扫描修正）。
+
+- **空搜索框进入编辑时没有光标** — 在搜索页按 `/` 或 `i` 开始编辑但尚未输入时，占位提示
+  处没有光标反馈；现在空框编辑会显示光标。
+
+- **Applying a preset kept the old effects matrix** — `EqSettings::apply_preset` left
+  previous effects values behind when a preset omitted them and kept `effects_enabled` as
+  it was; it now resets the effect sliders (including output gain and stereo balance) to
+  defaults, merges the preset's own effects over them, and enables the bus only when the
+  preset turns effects on, matching the MoeKoe spec §12.1.
+- **Turning reverb off kept its buffered tail ringing** — the effects bus muted the wet mix
+  but never cleared the convolver state, so re-enabling reverb replayed old audio; setting
+  reverb to zero (or resetting the bus) now clears its 2 s impulse tail.
+- **Dynamic EQ switched off in mid/side mode** — the gate tested the raw linear-phase flag
+  instead of the active path, so choosing 中侧声道 (which refuses linear phase and runs the
+  normal biquads) also disabled dynamic EQ; the gate now follows the EQ processor's active
+  path.
+- **Reference capture/match survived seeks and track changes** — an in-flight reference task
+  kept averaging spectrum windows across a jump, mixing the old and new position; seeks,
+  track changes, aborts and device reopens now cancel it with a warning.
+- **LP/HP filters ignored WebAudio's dB quality rule** — the DC filter, surround HP,
+  sub-harmonic LP, exciter HP, multiband crossover and crossfade LP treated Q as a linear
+  factor although WebAudio's `BiquadFilterNode` reads low/high-pass Q in dB
+  (`Q_linear = 10^(Q_db/20)`); they now go through `Biquad::new_webaudio` /
+  `set_params_webaudio` (the golden impulse hash is regenerated for this intentional sound
+  change).
+- **输出抖动 setting never reached the audio chain** — `AudioSettings.dither_output` was
+  saved to config.toml but the chain always followed the EQ document's dither block; the
+  Settings switch now overrides the dither stage live, survives later EQ snapshots, and is
+  replayed when a device sample-rate change rebuilds the chain.
+- **A failed output switch left the player “Playing” over silence** — `SetDevice` /
+  `SetAudioSettings` did not retry the previous device when the new one failed, could
+  leave the old source attached with no stream, and ignored a failed track reopen; they now
+  reopen the previous device, stop when no output exists, and report through `fail()` if
+  reopening the track errors.
+- **Changing playback speed jumped the clock** — frames already queued in the ring were
+  produced at the old speed, but the position clock converted them with the new speed; the
+  clock anchor now compensates for the queued frames' old-rate duration before the new speed
+  takes over.
+
+- **A long library scan blocked the whole UI** — scans ran inline on the library worker, so
+  any track/album/playlist read queued behind a large folder tree and timed out after 30 s;
+  scans now run on their own thread and SQLite connection (with the busy timeout set before
+  the WAL pragma so the second handle waits instead of failing), a scan requested while one
+  is running is remembered and starts when the current one finishes, and the worker keeps
+  serving queries and watch batches throughout.
+- **`--log-level` did nothing and config typos were silent** — no tracing subscriber was
+  installed, so every `tracing` warning was dropped and the documented `--log-level` flag
+  was dead. Logs now append to `<config-dir>/logs/moremusic.log` filtered by the chosen
+  level (default warn, rotating to `.log.1` past 2 MiB), and `Config::load` warns about
+  unknown `config.toml` keys (such as a typo in `[audio]`) while keeping `[keys]`
+  free-form for rebinding.
+
+- **输出抖动 toggle only took effect after a restart** — the Settings row updated
+  `config.audio.dither_output` but never pushed the snapshot to the player, so the DSP
+  chain kept the old dither setting until the next launch; it now calls
+  `set_audio_settings` like the other Audio rows.
+- **Failed terminal setup left the shell in raw mode** — `TermGuard::enter` enabled raw
+  mode before entering the alternate screen and building the ratatui terminal, so an
+  error in either step returned without restoring the console. Any setup failure now
+  leaves the alternate screen, disables mouse capture/raw mode and shows the cursor.
+- **Custom presets ignored file safety and kept old effects** — `eq-presets.json` was
+  written through the old non-atomic `.tmp` rename instead of `write_atomic`, a malformed
+  file was silently overwritten by the next save with no `.bak` copy, and applying a
+  custom preset without an effects snapshot left the previous reverb/delay/shapers
+  enabled instead of resetting effects and switching the bus off like the plugin's
+  preset semantics.
+
+- **内嵌歌词读不到 USLT / UNSYNCEDLYRICS** — `embedded_lyrics` 只检查了
+  `ItemKey::Lyrics`，但 lofty 把 ID3v2 `USLT` 与 Vorbis `UNSYNCEDLYRICS` 映射到
+  `ItemKey::UnsyncLyrics`，常见的 MP3/FLAC 内嵌歌词因此完全找不到；现在会遍历每个
+  标签并同时检查这两个键。
+- **增强 LRC 逐字高亮错位** — 解析单词时删掉了尾随空格，而整行文本保留空格，逐字
+  高亮的字数求和在 `Hello world!` 这类行上始终少一格，导致高亮整体左移、末尾字符永远
+  点不亮；单词现在保留原空格，逐字区间与整行文本严格对齐。
+- **KRC 偏移标签被忽略** — KRC 文档里的 `[offset:...]` 以前被当作未知元数据跳过，
+  现在和 LRC 一样把偏移烘焙进行与逐字时间戳。
+- **KRC 空正文行导致翻译错位** — `[language:]` 的翻译按时间行在文档中的顺序索引，
+  以前空正文的时间行被提前丢弃，导致后续歌词拿到上一行翻译；现在每个带时间戳的行都
+  占用自己的翻译行号。
+- **KRC 歌词中的字面 `<` 破坏逐字区间** — `split_segments` 以前遇到任意 `<` 就截断
+  当前单词，`I <3 you` 这类歌词的逐字字数与整行不符；现在只有完整的
+  `<offset,duration,flag>` 三元组才开启新单词。
+- **LRC 偏移标签在 UTF-8 BOM 后失效** — `read_offset_tag` 现在跳过首行 BOM，
+  `\u{feff}[offset:+500]` 不再被忽略。
+- **LRC 时间戳后的方括号歌词被丢弃** — `[00:01.00][Chorus] Hello` 与
+  `[00:01.00][笑]` 以前会把时间戳后的 `[...]` 当元数据吞掉（只剩括号时整行消失）；
+  现在首个时间戳之后的方括号文本保留为歌词正文，时间戳之前的标签仍按元数据处理。
+- **非 UTF-8 文件名找不到同目录歌词** — `sidecar_lyrics` 用 `to_string_lossy` 构造
+  候选路径，无法命中真实文件名（而 `save_alongside` 能写出却读不回）；现在与写入端
+  一样保留 `OsStr` 文件名词干。
+
+- **`--capture` 永远捕获不到参考频谱** — 该命令还在用 `mm_audio::spawn` 生成的
+  PassthroughChain（没有 EQ 后的分析器），`capture_reference` 每次只会提示“当前 DSP 链
+  没有提供 EQ 之后的频谱”并等到超时，`eq.json` 里永远没有 referenceProfile。现在它和
+  TUI / `--play-online` 共用新的 `spawn_player`（DspAdapter），等待 0.8 秒预热后再捕获、
+  只在 `ReferenceCaptured` 事件到达时保存 Eq 快照，超时延长到 20 秒；`scripts/smoke.sh`
+  / `smoke.ps1` 的正弦测试音频改为 14 秒，并严格匹配 `captured N bins`（旧 grep 会把
+  “no reference captured”误判成成功）。
+- **QR 登录轮询不按票面有效期结束** — TUI 固定轮询 120×1.5 秒（180 秒），服务端下发
+  60 秒票时多轮询两分钟、下发 300 秒票时提前三分钟显示过期；无头 `--login-qr` 更是
+  没有截止时间。两处现在都按 `ticket.expires_in_secs` 结束并提示过期。
+- **代理警告会泄露 URL 凭据** — 新增文件日志后，provider 与下载缓存的两处无效代理警告
+  会把完整代理 URL 写入 `logs/moremusic.log`（代理可能内嵌 `user:password`）；日志现在
+  只保留解析错误，不再记录代理地址本身。
+
+- **输出设备「自动」被存成同名真实设备** — Settings 把 `device = None` 显示为可编辑文本
+  `自动`，进入编辑后原样回车会把 `Some("自动")` 写入 config 并调用 `set_device`，导致关闭
+  输出、重开失败并提示恢复上一设备；现在空白 / `自动` / `auto` 都按系统默认设备处理。
+  同时修正两处行范围与 app 钳制不一致：缓冲下限从 5 改为 10 ms、滚动行数下限从 0 改为 1。
+- **EQ 高级「响度补偿」实际切的是音效总线** — 该行以前显示并切换 `effects_enabled`，与
+  「音效段开关」重复而真正的 `loudnessCompensation` 滑块从未被它控制；现在按 0–100、
+  每步 5 显示和调整该效果值，并像音效标签页一样启用效果段。
+- **EQ 分享码弹层可穿透点击并残留** — 弹层没有进入鼠标命中图，点击/拖拽会改到背后的
+  EQ 滑块或侧栏，离开页面后 `share_buffer` 仍留下旧弹层；现在整屏拦截背后目标，点击弹层
+  外部可关闭，离开 EQ 页面也会清理。
+- **设置页行缓存过期** — Settings 只渲染进入分区时生成的 `items` 快照，离开后按全局快捷键
+  切主题、切循环模式/随机，或点击播放条循环按钮、触发“队列结束即停”后返回，行值仍是旧的；
+  现在导航进入 Settings、返回以及外部配置变更（主题/循环/随机/队列即停）都会重建行。
+- **中文标签按字符数补齐导致列错位** — 曲目详情、首页资料库、账号信息使用 `{:<10}` /
+  `{:<8}` 按字符补齐，中文标签实际占两倍单元格并挤出或裁掉值；曲目列表表头的 `时长`
+  同样按字符右对齐导致后面列右移两格。现在统一用 `text::pad_right` / `pad_left` 按终端宽度
+  补齐并同步扣减值区域宽度。
+- **删除自定义预设 / 重置 EQ 没有确认** — `F4` 直接删除持久化的自定义预设，EQ 高级页
+  `r` 与「全部重置」直接清空整个均衡器；现在都先弹确认对话框（鼠标双击「全部重置」同样
+  确认），确认后才发出 DeleteCustomPreset / ApplyEq 默认设置。
+- **列表缩短后选择索引越界** — 收藏或歌单变短后 `library.selection` 仍停在旧位置，界面把
+  高亮钳到最后一行，但 Enter / F2 / d 仍按越界索引查找导致“无选中曲目/请先选择歌单”；
+  曲目/专辑/艺术家/文件夹/歌单的选中查询、列表渲染以及 app 重载收藏与歌单后都会钳制索引。
+- **切歌会把帮助页滚回顶部** — `set_now_track`、`set_lyrics` 与 `Track` 事件都会把无关的
+  `help_offset` 清零；现在切歌/歌词变更只重置歌词光标与跟随状态，Help 滚动位置保持不变
+  （仅在关闭 Help 时归零）。
+- **损坏的 `eq.json` / `session.json` 会被默认值覆盖** — 启动时解析失败的 EQ 或会话文件
+  会静默退回默认值，退出保存随即覆盖用户唯一的文件；现在解析前先复制为 `.bak`（TUI 启动与
+  `--play-online` 的 EQ 加载共用 `load_eq_or_default`），再使用默认值，备份保留不被后续保存破坏。
+- **损坏的 `device.json` 让每次启动都换设备身份** — 解析失败时 `load_or_create` 返回错误，
+  TUI 只能临时 `generate()` 一个新身份且不落盘；现在先备份 `device.json.bak`，再生成并保存
+  新的稳定设备身份，后续启动保持一致。
+- **库备份导出仍用旧式 `.tmp` 写入** — `backup()` 仍通过固定的 `*.json.tmp` 再重命名，
+  同一秒内的两次导出或同名残留会冲突且失败时留下临时文件；现在改用 `write_atomic`。
+
+- **动态 EQ 衰减被限到 ±6 dB** — `EqBandChain::set_dynamic_gains` 复用了静态滑杆的 ±6 dB
+  钳制，而规范允许最大衰减到 −40 dB，真实响度下动态 EQ 几乎不起作用；动态目标现在钳到
+  −40..+6 dB。切歌/Seek 时 `Chain::reset` 也会把基准增益重新写回均衡器，避免旧动态衰减
+  在新曲安静段落一直粘住。
+- **环绕声道延迟不对称被抹平** — surround 原来把左右声道都送进两条延迟支路再全部混回
+  左右输出，每声道得到两个回声且失去声道间延迟差；现在左声道仅走 25 ms、右声道仅走
+  45 ms 的独立支路。
+- **关闭效果继电器后重开回放旧尾音** — 继电器关闭时 `Chain::process` 跳过效果总线，混响/
+  延迟状态被冻结，重新启用时回放关闭前的音频；继电器从开启切到关闭时会清空效果总线状态。
+- **自定义预设套用后丢失身份** — `PresetStore::apply` 把显示名字写进 `EqSettings.preset`，
+  而 UI 与分享码按 `custom_<id>` 识别当前自定义预设，导致预设 chip 不高亮、同名内置预设被
+  误高亮；现在保存稳定 ID，提示与 eq.json 镜像也使用正确名称/标识。
+- **空分享码载荷 `Q===` 被误报为 JSON 错误** — LZString 解压空串返回 `Some("")`，
+  `decode` 现在要求解压结果非空并返回 `分享码解压失败（数据损坏）`，与规范一致。
+- **NaN 滑杆值绕过钳制并毒化 DSP** — core 的 `EffectsSettings::set`、`quantise_gain`/
+  `quantise_q` 以及 dsp 的 `dynamic_enhance_params` / `multiband_params` /
+  `loudness_maximizer_params` / `widener_matrix` 遇到 NaN/Infinity 会传播非有限值；
+  非有限输入现在分别回落 0 dB/Q 默认/0 档位，效果总线保持有限输出。
+- **无效 UTF-8 预设文件未备份就被覆盖** — `PresetStore::load` 只在 JSON 解析失败时备份，
+  读取到非 UTF-8 字节时直接当空 store，下一次保存会覆盖原文件且没有 `.bak`；现在所有
+  非 NotFound 的读取失败都会先备份为 `eq-presets.json.bak`。
 
 ## [0.1.0] - 2026-12-18
 

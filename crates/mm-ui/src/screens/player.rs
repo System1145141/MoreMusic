@@ -156,7 +156,16 @@ fn karaoke_line(state: &AppState) -> Line<'static> {
     let Some(line) = state.lyrics.lines.get(index) else {
         return Line::from(Span::raw(""));
     };
-    let highlighted = line.highlight_chars(position);
+    if !state.config.lyrics.karaoke {
+        // 逐字高亮 off: show the whole active line in the accent style.
+        return Line::from(Span::styled(
+            line.text.clone(),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let highlighted = line.highlight_chars(state.lyrics.adjusted_position(position));
     let mut spans: Vec<Span<'static>> = Vec::new();
     for (index, ch) in line.text.chars().enumerate() {
         let style = if index < highlighted {

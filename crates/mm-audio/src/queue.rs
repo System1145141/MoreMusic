@@ -149,12 +149,17 @@ impl Queue {
     ///
     /// `RepeatMode::Shuffle` is EchoMusic's "random" play mode: it turns the
     /// shuffle flag on (reshuffling when it was off) and wraps like `All`.
+    /// Leaving `Shuffle` clears the flag again, otherwise cycling back to
+    /// 顺序/列表/单曲 kept playing the shuffled order (the status bar and the
+    /// queue's own `next_index` disagreed).
     pub fn set_repeat(&mut self, repeat: RepeatMode) {
         if repeat == RepeatMode::Shuffle {
             if !self.shuffle {
                 self.reshuffle();
             }
             self.shuffle = true;
+        } else if self.repeat == RepeatMode::Shuffle {
+            self.shuffle = false;
         }
         self.repeat = repeat;
     }
@@ -333,6 +338,36 @@ impl Queue {
         }
         self.current = Some(index);
         Some(index)
+    }
+
+    /// The index a manual "next track" should play, honouring repeat and shuffle.
+    ///
+    /// Unlike [`Queue::next_index`], Repeat-One does not trap Next on the same
+    /// entry: pressing Next in 单曲循环 advances like the list loop (EchoMusic's
+    /// `resolveOrderedPlaybackMode('single', explicitAdvance = true) -> 'list'`),
+    /// while the natural end of the track still repeats it through
+    /// [`Queue::next_index`].
+    pub fn next_index_manual(&self) -> Option<usize> {
+        let cur = self.current?;
+        if self.tracks.is_empty() {
+            return None;
+        }
+        if self.repeat != RepeatMode::One {
+            return self.next_index();
+        }
+        if self.shuffle {
+            let pos = self.order.iter().position(|slot| *slot == cur)?;
+            if let Some(next) = self.order.get(pos + 1) {
+                return Some(*next);
+            }
+            return self.order.first().copied();
+        }
+        let after = cur + 1;
+        if after < self.tracks.len() {
+            Some(after)
+        } else {
+            Some(0)
+        }
     }
 
     /// The index that should play after the current one, honouring repeat and shuffle.
@@ -686,6 +721,40 @@ mod tests {
             queue.current().map(|t| t.title.clone()),
             Some("Track 0".to_string())
         );
+    }
+
+    #[test]
+    fn leaving_random_clears_shuffle_and_manual_next_advances_in_single_mode() {
+        let mut queue = queue_of(4);
+        queue.set_repeat(RepeatMode::Shuffle);
+        assert!(queue.shuffle());
+        // Cycle back out of random: sequential must be sequential again.
+        queue.set_repeat(RepeatMode::Off);
+        assert!(
+            !queue.shuffle(),
+            "leaving random must clear the shuffle flag"
+        );
+        queue.jump(0);
+        assert_eq!(queue.next_index(), Some(1));
+        queue.set_repeat(RepeatMode::All);
+        assert!(!queue.shuffle());
+        queue.jump(1);
+        assert_eq!(queue.next_index(), Some(2));
+
+        // Repeat-One keeps auto-advance on the same track ...
+        let mut queue = queue_of(4);
+        queue.set_repeat(RepeatMode::One);
+        queue.jump(2);
+        assert_eq!(queue.next_index(), Some(2), "auto end repeats the track");
+        // ... but a manual Next moves on (list-style, wrapping).
+        assert_eq!(queue.next_index_manual(), Some(3));
+        queue.jump(3);
+        assert_eq!(queue.next_index_manual(), Some(0));
+        // A single-track queue has nowhere else to go.
+        let mut one = Queue::new();
+        one.push(track(1));
+        one.set_repeat(RepeatMode::One);
+        assert_eq!(one.next_index_manual(), Some(0));
     }
 
     #[test]

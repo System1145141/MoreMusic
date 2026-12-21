@@ -23,14 +23,14 @@ presets, the share-code format and the plugin's quirks.
 
 | Check | Result |
 | --- | --- |
-| `cargo test --workspace` | all crates green, 0 failing (2 ignored: live-network and the 5 000-track perf gate); mm-ui alone has 207 unit tests — measured after the EchoMusic shell refactor |
+| `cargo test --workspace` | 723 passed, 0 failing (2 ignored: live-network and the 5 000-track perf gate); mm-ui alone has 238 unit tests — measured after the 2026-12-20 audit fixes |
 | `cargo clippy --workspace --all-targets -D warnings` | clean |
 | `scripts/smoke.sh` | indexes 2 files, EQ JSON round-trip, captures a 64-bin reference, lists devices |
 | 31-band plugin parity | 5 golden tests against the plugin's own constants (frequencies, 35 presets, 23 effects, advanced defaults, JSON keys) |
 | Local playback | 44.1 kHz WAV + 48 kHz FLAC via Bluetooth WASAPI, 0 underruns |
 | Online playback | `--play-online 晴天 --seconds 5` -> signed with the concept-version profile (appid 3116, pid 411), 0 underruns |
 | Login | `--login-qr` fetches a real Kugou concept QR ticket and renders it; `--login-status` reports `未登录` without a stored account |
-| Mouse | 23 hit-testing tests through a `TestBackend` (sidebar sections/playlists/tools, content tabs, library/home/now-playing lyrics/settings rows, EQ slider + drag, EQ effect/advanced targets, player-bar cover/transport/progress/volume, dialog, wheel, modal/help) |
+| Mouse | 31 hit-testing tests through a `TestBackend` (sidebar sections/playlists/tools, content tabs, library/home/now-playing lyrics/settings rows, EQ slider + drag, EQ effect/advanced targets, player-bar cover/transport/progress/volume, dialog, wheel, modal/help) |
 
 ## Install
 
@@ -70,6 +70,9 @@ Requires Rust 1.90+. Windows 10/11 is the primary target; Linux/macOS build from
 | `--list-devices` | list output devices (`*` marks the default) |
 | `--selftest` | print version, config dir, preset/band/effect counts |
 | `--config-dir DIR`, `--theme NAME`, `--device NAME`, `--no-restore`, `--log-level L` | overrides |
+
+Logs from `--log-level` (and warnings such as unknown `config.toml` keys) are appended to
+`<config-dir>/logs/moremusic.log`, rotating to `moremusic.log.1` past 2 MiB.
 
 `scripts/smoke.sh` / `scripts/smoke.ps1` run the headless end-to-end check in an isolated
 `MOREMUSIC_HOME`; `scripts/check.sh` runs fmt + clippy `-D warnings` + the full test suite.
@@ -123,7 +126,8 @@ to (this path is not verified against a real member account). The player reports
 | R | with no music folders configured, ask for a folder to add; otherwise rescan (confirm); Settings `Shift-R` resets **all** settings (confirm) |
 | a / A | enqueue / insert right after the currently playing entry (shuffle puts it at the shuffle tail; the toast says so) |
 | p | add the selected track to a playlist chosen from a picker (↑↓ or j/k, Enter; mouse-clickable) |
-| d / J / K / o | remove (confirm; the queue asks too) / reorder the queue / cycle sort |
+| Enter / F2 | 自建歌单: open the selected playlist's tracks (or double-click the row) / rename the playlist; Esc returns to the playlist list |
+| d / J / K / o | remove (confirm; the queue asks too) / reorder the queue or an open playlist / cycle sort |
 | z / Z | rating +1 / −1 (both wrap around 0–5) |
 | / | search (online results: `n` / `p` page forward / back) |
 | 1-9 | 推荐 / 探索发现 / 我最喜爱 / 本地音乐 / 播放历史 / 自建歌单 / 播放队列 / 均衡器 / 设置 |

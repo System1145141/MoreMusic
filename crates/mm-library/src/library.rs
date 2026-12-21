@@ -165,11 +165,17 @@ impl Library {
     }
 
     /// Remove a track (playlist entries, favorite and history rows cascade).
+    ///
+    /// Also drops the album/artist browse rows this was the last track for, so
+    /// deleting the only song of an album does not leave an empty album behind.
     pub fn delete_track(&mut self, id: TrackId) -> Result<bool> {
         let n = self
             .conn
             .execute("DELETE FROM tracks WHERE id = ?1", params![id.0])
             .map_err(schema::db)?;
+        if n > 0 {
+            prune_orphans_conn(&self.conn)?;
+        }
         Ok(n > 0)
     }
 
@@ -233,10 +239,19 @@ impl Library {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(rows) = self.search_cjk(text, limit)?
-            && !rows.is_empty()
-        {
-            return Ok(rows);
+        let (_, _, singles) = cjk::split_query_with_singles(text);
+        if let Some(rows) = self.search_cjk(text, limit)? {
+            if !singles.is_empty() {
+                // A single-character CJK term cannot be matched by the bigram
+                // index or by FTS prefix queries; the term-aware LIKE search is
+                // authoritative even when it finds nothing.
+                return Ok(rows);
+            }
+            if !rows.is_empty() {
+                return Ok(rows);
+            }
+        } else if !singles.is_empty() {
+            return self.search_like(text, limit);
         }
         if let Some(fts) = fts_query(text) {
             let sql = format!(
@@ -270,32 +285,40 @@ impl Library {
         self.search(text, limit)
     }
 
-    /// CJK stage of [Library::search]; `None` when the query has no CJK bigram.
+    /// CJK / term stage of [Library::search].
+    ///
+    /// Returns `None` when the query has no CJK bigram and no single CJK term
+    /// (pure ASCII, left to FTS/LIKE). Bigrams are matched through `tracks_cjk`;
+    /// each ASCII term and each single-character CJK term is an independent
+    /// required `LIKE` substring so "jay 天" and "sunny day 晴天" both narrow.
     fn search_cjk(&self, text: &str, limit: usize) -> Result<Option<Vec<Track>>> {
-        let (grams, latin) = cjk::split_query(text);
-        let Some(expr) = cjk::match_expression(&grams) else {
+        let (grams, latin, singles) = cjk::split_query_with_singles(text);
+        if grams.is_empty() && singles.is_empty() {
             return Ok(None);
-        };
-        let mut sql = format!(
-            "SELECT {TRACK_COLUMNS} FROM tracks t \
-             JOIN tracks_cjk ON tracks_cjk.rowid = t.id \
-             WHERE tracks_cjk MATCH ?1"
-        );
-        let mut args = vec![rusqlite::types::Value::Text(expr)];
-        if !latin.is_empty() {
-            // Mixed query ("jay 晴天"): the ASCII part narrows the CJK hits.
-            sql.push_str(
-                " AND (t.title LIKE ?2 ESCAPE '\\' OR t.artist LIKE ?2 ESCAPE '\\' \
-                   OR t.album LIKE ?2 ESCAPE '\\' OR t.album_artist LIKE ?2 ESCAPE '\\')",
-            );
+        }
+        let mut sql = format!("SELECT {TRACK_COLUMNS} FROM tracks t");
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let mut relevance = "t.title COLLATE NOCASE, t.id";
+        if let Some(expr) = cjk::match_expression(&grams) {
+            sql.push_str(" JOIN tracks_cjk ON tracks_cjk.rowid = t.id WHERE tracks_cjk MATCH ?1");
+            args.push(rusqlite::types::Value::Text(expr));
+            relevance = "bm25(tracks_cjk, 8.0, 4.0, 1.0), t.id";
+        } else {
+            sql.push_str(" WHERE 1=1");
+        }
+        for term in latin.iter().chain(singles.iter()) {
+            let marker = args.len() + 1;
+            sql.push_str(&format!(
+                " AND (t.title LIKE ?{marker} ESCAPE '\\' OR t.artist LIKE ?{marker} ESCAPE '\\' \
+                   OR t.album LIKE ?{marker} ESCAPE '\\' OR t.album_artist LIKE ?{marker} ESCAPE '\\')"
+            ));
             args.push(rusqlite::types::Value::Text(format!(
                 "%{}%",
-                escape_like(&latin.join(" "))
+                escape_like(term)
             )));
-            sql.push_str(" ORDER BY bm25(tracks_cjk, 8.0, 4.0, 1.0), t.id LIMIT ?3");
-        } else {
-            sql.push_str(" ORDER BY bm25(tracks_cjk, 8.0, 4.0, 1.0), t.id LIMIT ?2");
         }
+        let limit_marker = args.len() + 1;
+        sql.push_str(&format!(" ORDER BY {relevance} LIMIT ?{limit_marker}"));
         args.push(rusqlite::types::Value::Integer(
             i64::try_from(limit).unwrap_or(i64::MAX),
         ));
@@ -361,7 +384,8 @@ impl Library {
                 "SELECT al.id, al.name, al.artist, al.year, al.cover_path, \
                         count(t.id), COALESCE(sum(t.duration_ms), 0) \
                  FROM albums al LEFT JOIN tracks t \
-                      ON t.album = al.name AND t.artist = al.artist \
+                      ON t.album = al.name \
+                     AND COALESCE(NULLIF(t.album_artist, ''), t.artist) = al.artist \
                  GROUP BY al.id ORDER BY al.artist COLLATE NOCASE, al.name COLLATE NOCASE",
             )
             .map_err(schema::db)?;
@@ -393,7 +417,8 @@ impl Library {
             .conn
             .prepare(&format!(
                 "SELECT {TRACK_COLUMNS} FROM tracks t \
-                 JOIN albums al ON t.album = al.name AND t.artist = al.artist \
+                 JOIN albums al ON t.album = al.name \
+                      AND COALESCE(NULLIF(t.album_artist, ''), t.artist) = al.artist \
                  WHERE al.id = ?1 \
                  ORDER BY t.disc_no, t.track_no, t.title COLLATE NOCASE, t.id"
             ))
@@ -409,13 +434,18 @@ impl Library {
     }
 
     /// Every artist with track and album counts.
+    ///
+    /// A track belongs to its `artist` and to its `album_artist` (the browse
+    /// table registers both, and [`crate::query::TrackQuery::artist`] matches
+    /// either), so the counts have to do the same or an album artist shows up
+    /// with zero tracks.
     pub fn artists(&self) -> Result<Vec<ArtistEntry>> {
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT ar.id, ar.name, \
-                        (SELECT count(*) FROM tracks t WHERE t.artist = ar.name), \
-                        (SELECT count(DISTINCT t.album) FROM tracks t WHERE t.artist = ar.name) \
+                        (SELECT count(*) FROM tracks t WHERE t.artist = ar.name OR t.album_artist = ar.name), \
+                        (SELECT count(DISTINCT t.album) FROM tracks t WHERE (t.artist = ar.name OR t.album_artist = ar.name) AND t.album <> '') \
                  FROM artists ar ORDER BY ar.name COLLATE NOCASE",
             )
             .map_err(schema::db)?;
@@ -436,13 +466,14 @@ impl Library {
         Ok(out)
     }
 
-    /// Tracks credited to one artist row (by artist, not album artist).
+    /// Tracks credited to one artist row (`artist` or `album_artist`, the same
+    /// pair `artists()` counts and [`crate::query::TrackQuery::artist`] filters).
     pub fn artist_tracks(&self, artist_id: i64) -> Result<Vec<Track>> {
         let mut stmt = self
             .conn
             .prepare(&format!(
                 "SELECT {TRACK_COLUMNS} FROM tracks t \
-                 JOIN artists ar ON t.artist = ar.name \
+                 JOIN artists ar ON t.artist = ar.name OR t.album_artist = ar.name \
                  WHERE ar.id = ?1 \
                  ORDER BY t.album COLLATE NOCASE, t.disc_no, t.track_no, t.id"
             ))
@@ -578,6 +609,13 @@ impl Library {
         if !path.is_file() {
             return Ok(None);
         }
+        // A watched directory reports the same files a scan would see: dot
+        // files (and the Windows hidden attribute) stay out when ignore_hidden
+        // is on, otherwise a new `.hidden.mp3` appeared in the library even
+        // though a scan never indexed it.
+        if self.settings.ignore_hidden && scanner::is_hidden_path(path, &self.settings.roots) {
+            return Ok(None);
+        }
         let covers_dir = self.paths.covers_dir();
         std::fs::create_dir_all(&covers_dir)?;
         let mut track = scanner::read_track(path, &covers_dir).map_err(MError::other)?;
@@ -612,10 +650,51 @@ impl Library {
         let mut report = IncrementalReport::default();
         for event in changes.events() {
             let path = event.path().clone();
+            // A directory event (an album folder renamed, moved or removed)
+            // carries no file extension; the watcher drops directories, so the
+            // old path arrives here only through a rename/delete of a parent.
+            // Drop the stale rows of every file under it.
+            if !path.is_file() && !path.exists() {
+                let removed = remove_under(&self.conn, &path)?;
+                if removed > 0 {
+                    report.removed += u64::try_from(removed).unwrap_or(u64::MAX);
+                    continue;
+                }
+            }
+            // A renamed/moved directory now lives at this path: scan its tree
+            // like a scoped scan so the tracks under the new name appear.
+            if path.is_dir() {
+                match self.scan(std::slice::from_ref(&path), &|_| {}) {
+                    Ok(scan) => {
+                        report.indexed += scan.indexed;
+                        report.removed += scan.removed;
+                        report.skipped += scan.skipped;
+                        report.errors.extend(scan.errors);
+                    }
+                    Err(err) => report.errors.push(scanner::ScanError {
+                        path: path.clone(),
+                        message: err.to_string(),
+                    }),
+                }
+                continue;
+            }
             match event {
                 crate::watcher::WatchEvent::Added(_) | crate::watcher::WatchEvent::Changed(_) => {
                     match self.ingest_path(&path) {
                         Ok(Some(_)) => report.indexed += 1,
+                        Ok(None) if !path.is_file() => {
+                            // A rename/move reports the old path as a change;
+                            // it no longer exists, so drop its stale row instead
+                            // of leaving a dead entry behind.
+                            match self.remove_path(&path) {
+                                Ok(true) => report.removed += 1,
+                                Ok(false) => report.skipped += 1,
+                                Err(err) => report.errors.push(scanner::ScanError {
+                                    path,
+                                    message: err.to_string(),
+                                }),
+                            }
+                        }
                         Ok(None) => report.skipped += 1,
                         Err(err) => report.errors.push(scanner::ScanError {
                             path,
@@ -623,14 +702,29 @@ impl Library {
                         }),
                     }
                 }
-                crate::watcher::WatchEvent::Removed(_) => match self.remove_path(&path) {
-                    Ok(true) => report.removed += 1,
-                    Ok(false) => report.skipped += 1,
-                    Err(err) => report.errors.push(scanner::ScanError {
-                        path,
-                        message: err.to_string(),
-                    }),
-                },
+                crate::watcher::WatchEvent::Removed(_) => {
+                    if path.is_file() {
+                        // Delete+recreate inside one debounce window: the file is
+                        // back, so index it again instead of dropping its row.
+                        match self.ingest_path(&path) {
+                            Ok(Some(_)) => report.indexed += 1,
+                            Ok(None) => report.skipped += 1,
+                            Err(err) => report.errors.push(scanner::ScanError {
+                                path,
+                                message: err.to_string(),
+                            }),
+                        }
+                    } else {
+                        match self.remove_path(&path) {
+                            Ok(true) => report.removed += 1,
+                            Ok(false) => report.skipped += 1,
+                            Err(err) => report.errors.push(scanner::ScanError {
+                                path,
+                                message: err.to_string(),
+                            }),
+                        }
+                    }
+                }
             }
         }
         if report.removed > 0 {
@@ -742,7 +836,7 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
             "UPDATE tracks SET title = ?2, artist = ?3, album_artist = ?4, album = ?5, \
                     duration_ms = ?6, track_no = ?7, disc_no = ?8, year = ?9, genre = ?10, \
                     sample_rate = ?11, channels = ?12, bitrate_kbps = ?13, format = ?14, \
-                    cover_path = COALESCE(?15, cover_path), file_size = ?16, mtime_ns = ?17, \
+                    cover_path = ?15, file_size = ?16, mtime_ns = ?17, \
                     updated_at = ?18, source = ?19 \
              WHERE id = ?1",
             params![
@@ -819,20 +913,41 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
 /// Maintain the `albums` and `artists` browse tables for one track.
 fn link_album_artist(conn: &Connection, track: &Track) -> Result<()> {
     if !track.album.trim().is_empty() {
+        // The album's credit is its album_artist when tagged, else the track
+        // artist — the same grouping the 专辑 tab and the V4 rebuild use.
+        let credit = if track.album_artist.is_empty() {
+            track.artist.as_str()
+        } else {
+            track.album_artist.as_str()
+        };
         conn.execute(
             "INSERT INTO albums (name, artist, year, cover_path) VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT (name, artist) DO UPDATE SET \
                  year = COALESCE(albums.year, excluded.year), \
-                 cover_path = COALESCE(albums.cover_path, excluded.cover_path)",
+                 cover_path = COALESCE(excluded.cover_path, albums.cover_path)",
             params![
                 track.album,
-                track.artist,
+                credit,
                 track.year.map(i64::from),
                 track
                     .cover
                     .as_ref()
                     .map(|c| c.to_string_lossy().to_string()),
             ],
+        )
+        .map_err(schema::db)?;
+        // Recompute the album's art from the tracks that currently belong to
+        // it: new art replaces the old file and removing embedded art clears
+        // both instead of leaving a stale cover_path forever.
+        conn.execute(
+            "UPDATE albums SET cover_path = ( \
+                 SELECT t.cover_path FROM tracks t \
+                 WHERE t.album = albums.name \
+                   AND COALESCE(NULLIF(t.album_artist, ''), t.artist) = albums.artist \
+                   AND t.cover_path IS NOT NULL \
+                 ORDER BY t.id LIMIT 1) \
+             WHERE name = ?1 AND artist = ?2",
+            params![track.album, credit],
         )
         .map_err(schema::db)?;
     }
@@ -947,13 +1062,33 @@ pub(crate) fn prune_missing_conn(conn: &Connection, roots: &[PathBuf]) -> Result
     Ok(report)
 }
 
+/// Delete every track row whose path lives under `dir` (a removed/renamed
+/// directory from the watcher). Returns how many rows went away.
+fn remove_under(conn: &Connection, dir: &Path) -> Result<usize> {
+    let prefix = dir.to_string_lossy().to_string();
+    // Match the directory itself or anything below it; the separator check
+    // keeps `/music/ab` from matching `/music/abc`. `escape_like` escapes `%`,
+    // `_` and the backslash itself, so append the wildcard after escaping.
+    let escaped = escape_like(&prefix);
+    let like_sep = format!("{escaped}/%");
+    let like_bs = format!("{escaped}\\%");
+    let n = conn
+        .execute(
+            "DELETE FROM tracks WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\' OR path LIKE ?3 ESCAPE '\\'",
+            params![prefix, like_sep, like_bs],
+        )
+        .map_err(schema::db)?;
+    Ok(n)
+}
+
 /// Delete browse rows no track references any more.
 pub(crate) fn prune_orphans_conn(conn: &Connection) -> Result<PruneReport> {
     let albums = conn
         .execute(
             "DELETE FROM albums WHERE NOT EXISTS ( \
                  SELECT 1 FROM tracks t \
-                 WHERE t.album = albums.name AND t.artist = albums.artist)",
+                 WHERE t.album = albums.name \
+                   AND COALESCE(NULLIF(t.album_artist, ''), t.artist) = albums.artist)",
             [],
         )
         .map_err(schema::db)? as u64;

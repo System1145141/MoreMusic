@@ -7,7 +7,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::state::{scroll_window, sort_glyph};
+use crate::state::{clamp_index, scroll_window, sort_glyph};
 use crate::theme::Theme;
 use crate::widgets::text;
 
@@ -149,8 +149,8 @@ pub fn header(
     if cols.duration {
         spans.push(Span::styled(
             format!(
-                " {:>5} {}",
-                "时长",
+                " {} {}",
+                text::pad_left("时长", 5),
                 sort_glyph(sort == SortKey::Duration, desc)
             ),
             style,
@@ -355,6 +355,7 @@ pub fn render_with_empty(
         );
         return offset;
     }
+    let selection = clamp_index(selection, tracks.len());
     let offset = scroll_window(offset, selection, usize::from(visible), tracks.len());
     for row_i in 0..visible {
         let index = offset + usize::from(row_i);
@@ -420,6 +421,20 @@ mod tests {
         let text2: String = other.spans.iter().map(|s| s.content.to_string()).collect();
         assert!(text2.contains('▲'));
         assert!(text2.contains("艺术家"));
+    }
+
+    #[test]
+    fn duration_header_uses_display_width_not_char_count() {
+        let theme = Theme::dark();
+        let line = header(100, &Columns::default(), SortKey::Duration, false, &theme);
+        let span = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("时长"))
+            .expect("duration header");
+        // " " + pad_left(时长, 5) + " " + sort glyph = 8 display cells; using
+        // `{:>5}` on a 2-char CJK word produced 10 and shifted later columns.
+        assert_eq!(text::width(&span.content), 8, "{:?}", span.content);
     }
 
     #[test]

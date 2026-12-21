@@ -123,11 +123,17 @@ impl SpectrumAnalyser {
     /// padded). Returns one dB value per non-negative frequency bin.
     pub fn analyse(&mut self, mono: &[f32]) -> &[f32] {
         let n = self.size;
+        // A short slice is left-zero-padded inside the FFT window (its last
+        // samples sit at the end of the window, older samples are zero), as
+        // the doc comment says. The old code zeroed *everything* when
+        // `mono.len() < n`, turning every short analysis into -120 dB.
+        let pad = n.saturating_sub(mono.len());
+        let src_start = mono.len().saturating_sub(n);
         for (i, slot) in self.buf.iter_mut().enumerate() {
-            let src = if mono.len() >= n {
-                mono[mono.len() - n + i]
-            } else {
+            let src = if i < pad {
                 0.0
+            } else {
+                mono[src_start + (i - pad)]
             };
             let w = self.window[i];
             *slot = Complex32::new(if src.is_finite() { src * w } else { 0.0 }, 0.0);
@@ -170,6 +176,12 @@ impl SpectrumAnalyser {
     pub fn analyse_to_bars(&mut self, mono: &[f32], sample_rate: u32, out: &mut [f32]) {
         let _ = self.analyse(mono);
         self.bars(sample_rate, out);
+    }
+
+    /// Forget the last analysed spectrum (track change / seek): the next
+    /// `db()` read before a fresh window is silence, not the old track.
+    pub fn reset(&mut self) {
+        self.mags_db.fill(-120.0);
     }
 }
 
@@ -255,6 +267,48 @@ mod tests {
         a.bars(sr, &mut bars);
         let loud = bars.iter().filter(|v| **v > 0.5).count();
         assert!((1..=6).contains(&loud), "loud bars {loud}");
+    }
+
+    #[test]
+    fn a_short_slice_is_zero_padded_not_silenced() {
+        let sr = 48_000u32;
+        let mut a = SpectrumAnalyser::new(2048);
+        let f = 1_000.0_f32;
+        // 512 samples (a quarter of the FFT window) at bin-centred frequency.
+        let mono: Vec<f32> = (0..512)
+            .map(|i| (std::f32::consts::TAU * f * i as f32 / sr as f32).sin() * 0.5)
+            .collect();
+        let db = a.analyse(&mono).to_vec();
+        let bin = (f * 2048.0 / sr as f32).round() as usize;
+        // The Hann window tapers the first quarter of the window heavily, so
+        // the peak is attenuated (~-33 dB) — but the old zero-fill made every
+        // bin -120 dB. Any clearly visible peak proves the samples were kept.
+        assert!(
+            db[bin] > -60.0,
+            "a short slice must still show its tone, got {} dB",
+            db[bin]
+        );
+        assert!(db[bin] > -100.0 + 30.0);
+        // A short all-zero slice still reads silence, not garbage.
+        let silent = a.analyse(&vec![0.0_f32; 128]);
+        assert!(silent.iter().all(|v| *v <= -100.0));
+    }
+
+    #[test]
+    fn reset_forgets_the_last_spectrum() {
+        let sr = 48_000u32;
+        let mut a = SpectrumAnalyser::new(2048);
+        let mono: Vec<f32> = (0..2048)
+            .map(|i| (std::f32::consts::TAU * 1_000.0 * i as f32 / sr as f32).sin() * 0.5)
+            .collect();
+        a.analyse(&mono);
+        let bin = (1_000.0 * 2048.0 / sr as f32).round() as usize;
+        assert!(a.db()[bin] > -20.0);
+        a.reset();
+        assert!(
+            a.db().iter().all(|v| *v <= -100.0),
+            "after reset the old track's spectrum must not linger"
+        );
     }
 
     #[test]

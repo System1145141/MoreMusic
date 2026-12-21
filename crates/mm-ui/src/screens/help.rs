@@ -45,9 +45,9 @@ const EQ_KEYS: &[(&str, &str)] = &[
 
 /// Transport keys that are hard-wired in the player screen.
 const PLAYER_KEYS: &[(&str, &str)] = &[
-    ("← / →", "快退 / 快进 5 秒"),
+    ("← / →", "快退 / 快进 5 秒（Shift 30 秒）"),
     ("h", "播放页快退 5 秒（l 打开歌词）"),
-    ("c", "封面 / 频谱视图"),
+    ("c", "播放队列（播放页）"),
 ];
 
 /// Navigation and mouse hints.

@@ -356,7 +356,10 @@ fn render_info_tab(frame: &mut Frame, area: Rect, state: &AppState) {
         let selected = index == selection;
         lines.push(
             Line::from(vec![
-                Span::styled(format!(" {label:<10}"), theme.dim_style()),
+                Span::styled(
+                    format!(" {}", text::pad_right(label, 10)),
+                    theme.dim_style(),
+                ),
                 Span::styled(
                     text::truncate(&value, usize::from(inner.width.saturating_sub(12))),
                     Style::default().fg(if selected {

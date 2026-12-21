@@ -152,16 +152,27 @@ fn render_inner(frame: &mut Frame, inner: Rect, state: &mut AppState) {
         let is_active = Some(index) == active;
         let mut spans: Vec<Span<'static>> = Vec::new();
         if is_active {
-            let highlighted = line.highlight_chars(position);
-            for (char_index, ch) in line.text.chars().enumerate() {
-                let style = if char_index < highlighted {
+            if state.config.lyrics.karaoke {
+                let highlighted = line.highlight_chars(state.lyrics.adjusted_position(position));
+                for (char_index, ch) in line.text.chars().enumerate() {
+                    let style = if char_index < highlighted {
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.fg)
+                    };
+                    spans.push(Span::styled(ch.to_string(), style));
+                }
+            } else {
+                // 逐字高亮 off: the active line is still standing out as a
+                // whole, without per-character progress.
+                spans.push(Span::styled(
+                    line.text.clone(),
                     Style::default()
                         .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme.fg)
-                };
-                spans.push(Span::styled(ch.to_string(), style));
+                        .add_modifier(Modifier::BOLD),
+                ));
             }
         } else {
             let style = if is_cursor {
@@ -428,5 +439,58 @@ mod tests {
             !text.contains("跟随中"),
             "the long mode label should be dropped first: {text}"
         );
+    }
+
+    #[test]
+    fn karaoke_setting_controls_the_per_character_highlight() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Lyrics);
+        let mut lyrics = mm_core::Lyrics::default();
+        lyrics.lines.push(mm_core::LyricLine {
+            start_ms: 0,
+            end_ms: 4_000,
+            text: "一二三四".to_string(),
+            ..Default::default()
+        });
+        state.set_lyrics(lyrics);
+        state.now.position_ms = 1_000; // 25% -> one or two characters lit
+        state.config.lyrics.karaoke = true;
+        assert!(
+            has_two_styles(&mut state, 80, 24),
+            "karaoke on highlights partially"
+        );
+
+        state.config.lyrics.karaoke = false;
+        assert!(
+            !has_two_styles(&mut state, 80, 24),
+            "karaoke off shows the active line in one style"
+        );
+    }
+
+    /// True when some cell of the rendered lyrics body uses the accent colour
+    /// while another uses the normal foreground (a partial highlight).
+    fn has_two_styles(state: &mut AppState, width: u16, height: u16) -> bool {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), state))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let theme = state.theme;
+        let mut accent = false;
+        let mut normal = false;
+        for y in 0..height {
+            for x in 0..width {
+                let cell = &buffer[(x, y)];
+                if matches!(cell.symbol(), "一" | "二" | "三" | "四") {
+                    if cell.fg == theme.accent {
+                        accent = true;
+                    } else if cell.fg == theme.fg {
+                        normal = true;
+                    }
+                }
+            }
+        }
+        accent && normal
     }
 }

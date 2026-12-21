@@ -105,6 +105,23 @@ pub fn frames_to_ms(frames: u64, sample_rate: u32, speed: f32) -> f64 {
     frames as f64 * 1_000.0 * f64::from(speed) / f64::from(sample_rate)
 }
 
+/// Clock anchor after a speed change with `queued` frames already in the ring.
+///
+/// The queued frames were produced at `old_speed` and still play at that rate,
+/// so the anchor compensates for the difference between the old and new frame
+/// clock before the new speed takes over.
+fn speed_anchor_ms(
+    position_ms: f64,
+    queued: u64,
+    sample_rate: u32,
+    old_speed: f32,
+    new_speed: f32,
+) -> f64 {
+    let old_queued = frames_to_ms(queued, sample_rate, old_speed);
+    let new_queued = frames_to_ms(queued, sample_rate, new_speed);
+    (position_ms + old_queued - new_queued).max(0.0)
+}
+
 /// State shared with the realtime callback.
 #[derive(Debug)]
 struct SharedOutput {
@@ -368,6 +385,13 @@ impl PlayerHandle {
     /// Select the output device by name (`None` = system default).
     pub fn set_device(&self, device: Option<String>) -> bool {
         self.send(PlayerCommand::SetDevice(device))
+    }
+
+    /// Replace the audio output settings (sample rate, buffer, exclusive mode,
+    /// crossfade, gapless, dither) at runtime. The output stream is reopened
+    /// only when one of the stream-shaping fields changed.
+    pub fn set_audio_settings(&self, settings: AudioSettings) -> bool {
+        self.send(PlayerCommand::SetAudioSettings(Box::new(settings)))
     }
 
     /// Play a different file inside the current queue entry.
@@ -670,6 +694,9 @@ struct Player {
     base_played: u64,
     pending_device: Option<String>,
     flush_started: Option<Instant>,
+    /// Set by `PlayerCommand::Shutdown`; makes `handle` return `true` so the
+    /// main loop exits even while a `PlayerHandle` is still alive.
+    shutdown_requested: bool,
     reference_job: Option<ReferenceJob>,
     last_position: Instant,
     last_spectrum: Instant,
@@ -720,6 +747,7 @@ impl Player {
             base_played: 0,
             pending_device: None,
             flush_started: None,
+            shutdown_requested: false,
             reference_job: None,
             last_position: Instant::now(),
             last_spectrum: Instant::now(),
@@ -735,6 +763,7 @@ impl Player {
             "mm-audio player starting, library root {}",
             self.paths.root().display()
         );
+        self.chain.set_dither_output(self.settings.dither_output);
         self.attach_output(self.settings.device.clone());
         self.emit_initial();
         loop {
@@ -759,7 +788,9 @@ impl Player {
                 self.fail(&err);
             }
         }
-        self.finish();
+        if !self.shutdown_requested {
+            self.finish();
+        }
     }
 
     /// Emit the state the UI needs before the first command arrives.
@@ -791,8 +822,28 @@ impl Player {
     }
 
     /// Report a fatal error and stop.
+    ///
+    /// Pause the stream and unload the source like `stop()`, otherwise the
+    /// queued audio kept playing after a decode error while the UI said
+    /// stopped, and Play re-entered the same erroring source.
     fn fail(&mut self, err: &MError) {
         self.state = PlaybackState::Stopped;
+        self.request_flush();
+        if let Some(out) = &self.out {
+            out.pause();
+        }
+        self.src = None;
+        self.next = None;
+        self.next_index = None;
+        self.next_blocked = None;
+        self.crossfade = None;
+        self.pending_eof = false;
+        self.base_ms = 0.0;
+        self.base_played = self.shared.played();
+        self.reference_job = None;
+        self.shared.waiting_for_data.store(false, Ordering::Relaxed);
+        self.chain.reset();
+        self.refresh_gain();
         self.emit(PlayerEvent::Error(err.to_string()));
         self.emit(PlayerEvent::State(PlaybackState::Stopped));
     }
@@ -1056,6 +1107,7 @@ impl Player {
         self.base_ms = frames_to_ms(total as u64, self.device_rate, self.speed);
         self.base_played = self.shared.played() + self.queued_frames() as u64;
         self.pending_eof = false;
+        self.cancel_reference();
         self.chain.reset();
         self.refresh_gain();
         if let Some(track) = self.queue.current().cloned() {
@@ -1078,6 +1130,7 @@ impl Player {
         self.src = Some(source);
         self.next_blocked = None;
         self.pending_eof = false;
+        self.cancel_reference();
         self.base_ms = 0.0;
         self.base_played = self.shared.played() + self.queued_frames() as u64;
         // New track: drop the previous track's reverb tail, limiter envelope,
@@ -1180,9 +1233,13 @@ impl Player {
         let frames_per_ms =
             f64::from(self.device_rate) / (1_000.0 * f64::from(self.speed.max(MIN_SPEED)));
         let total = (remaining_ms.max(0.0) * frames_per_ms).round() as usize;
+        // Fade over exactly the remaining audio. (The old upper clamp to
+        // RING_FRAMES cut every fade longer than ~2 s at 48 kHz short and made
+        // finish_crossfade drop the rest of the outgoing track, although the
+        // settings screen allows up to 12 s.)
         self.crossfade = Some(Crossfade {
             done: 0,
-            total: total.clamp(2, RING_FRAMES),
+            total: total.max(2),
         });
         Ok(())
     }
@@ -1297,10 +1354,26 @@ impl Player {
         let source = match source {
             Ok(source) => source,
             Err(err) => {
+                // Unload the old source too: leaving it installed would let a
+                // later Play resume the previous song while the queue and UI
+                // point at the one that just failed.
                 self.state = PlaybackState::Stopped;
+                self.request_flush();
                 if let Some(out) = &self.out {
                     out.pause();
                 }
+                self.src = None;
+                self.next = None;
+                self.next_index = None;
+                self.next_blocked = None;
+                self.crossfade = None;
+                self.pending_eof = false;
+                self.base_ms = 0.0;
+                self.base_played = self.shared.played();
+                self.reference_job = None;
+                self.shared.waiting_for_data.store(false, Ordering::Relaxed);
+                self.chain.reset();
+                self.refresh_gain();
                 self.emit(PlayerEvent::Error(format!(
                     "无法播放“{}”：{err}",
                     track.display_name()
@@ -1322,6 +1395,7 @@ impl Player {
         self.next_blocked = None;
         self.crossfade = None;
         self.pending_eof = false;
+        self.cancel_reference();
         self.request_flush();
         self.chain.reset();
         self.refresh_gain();
@@ -1352,6 +1426,7 @@ impl Player {
         self.next_blocked = None;
         self.crossfade = None;
         self.pending_eof = false;
+        self.cancel_reference();
         self.request_flush();
         // Device change / source switch: the filter state belongs to the old
         // stream, not to the audio we are about to produce (contracts.md:66).
@@ -1387,12 +1462,47 @@ impl Player {
     }
 
     /// Ask the callback to drop everything queued before the next frame.
+    ///
+    /// The callback only acknowledges a new epoch while it is running. When
+    /// the output stream is paused (after Stop, a failed load, or a seek while
+    /// paused) it cannot run, so waiting for the acknowledgement stalled the
+    /// next track for `FLUSH_TIMEOUT` and then pushed the new track on top of
+    /// the un-drained ring; the callback's next run then discarded both. A
+    /// paused stream is woken just long enough here to drain the ring and
+    /// acknowledge the epoch, then paused again.
     fn request_flush(&mut self) {
         if self.producer.is_none() {
             return;
         }
+        if self.flush_settled() && self.queued_frames() == 0 {
+            self.flush_started = None;
+            return;
+        }
+        let paused = self.out.as_ref().is_some_and(|out| out.is_paused());
+        let epoch = self.shared.flush_seq.fetch_add(1, Ordering::Relaxed) + 1;
         self.flush_started = Some(Instant::now());
-        self.shared.flush_seq.fetch_add(1, Ordering::Relaxed);
+        if !paused {
+            return;
+        }
+        // Wake the callback only to drain (the drain produces zeros, which
+        // must not be counted as an underrun).
+        let was_waiting = self.shared.waiting_for_data.swap(true, Ordering::Relaxed);
+        if let Some(out) = &self.out {
+            out.resume();
+        }
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while self.shared.flush_ack.load(Ordering::Relaxed) < epoch && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        if let Some(out) = &self.out {
+            out.pause();
+        }
+        self.shared
+            .waiting_for_data
+            .store(was_waiting, Ordering::Relaxed);
+        if self.shared.flush_ack.load(Ordering::Relaxed) >= epoch {
+            self.flush_started = None;
+        }
     }
 
     /// True when the callback has applied every flush we asked for.
@@ -1571,18 +1681,82 @@ impl Player {
         self.close_output();
         self.settings.device = name.clone();
         let opened = self.attach_output(name);
-        if !opened && previous != self.settings.device {
+        if !opened {
+            // Even when the name did not change (device unplugged, exclusive
+            // mode grabbed) try the previous device; otherwise the player
+            // stayed "Playing" with no output producer at all.
             self.emit(PlayerEvent::Warning("正在恢复上一个输出设备".to_string()));
             self.settings.device = previous.clone();
             let _ = self.attach_output(previous);
         }
-        if !was_stopped && self.producer.is_some() {
+        if self.producer.is_none() {
+            if !was_stopped {
+                self.stop();
+            }
+            return Ok(());
+        }
+        if !was_stopped {
             let resume = self.state == PlaybackState::Playing;
             if let Err(err) = self.reopen_current(position, resume) {
-                self.emit(PlayerEvent::Warning(format!(
-                    "切换设备后重新打开音轨失败：{err}"
-                )));
+                // Do not leave a source built for the old stream attached.
+                self.fail(&err);
             }
+        }
+        Ok(())
+    }
+
+    /// Apply the audio output settings changed in the Settings screen.
+    ///
+    /// The stream-shaping fields (sample rate, buffer, exclusive mode, device)
+    /// only take effect by reopening the CPAL stream, so that case mirrors
+    /// [`Self::set_device`]: keep the audible position and play state. The
+    /// queue-level fields (crossfade length, gapless) need no reopen: an
+    /// in-flight fade sized for the old length is dropped and the gapless
+    /// preload is re-evaluated on the next tick.
+    ///
+    /// Volume and normalization are deliberately not copied from `settings`:
+    /// they travel as their own commands (SetVolume / SetNormalization), and a
+    /// stale app snapshot must not undo a knob turn.
+    fn set_audio_settings(&mut self, settings: AudioSettings) -> MResult<()> {
+        let previous = self.settings.clone();
+        let stream_changed = audio_stream_changed(&previous, &settings);
+        self.settings.sample_rate = settings.sample_rate;
+        self.settings.buffer_ms = settings.buffer_ms;
+        self.settings.exclusive = settings.exclusive;
+        self.settings.device = settings.device;
+        self.settings.crossfade_ms = settings.crossfade_ms;
+        self.settings.gapless = settings.gapless;
+        self.settings.dither_output = settings.dither_output;
+        self.chain.set_dither_output(self.settings.dither_output);
+        if stream_changed {
+            let position = self.position_ms();
+            let previous_device = self.device.clone();
+            let was_stopped = self.state == PlaybackState::Stopped;
+            let name = self.settings.device.clone();
+            self.close_output();
+            let opened = self.attach_output(name);
+            if !opened {
+                self.emit(PlayerEvent::Warning("正在恢复上一个输出设备".to_string()));
+                self.settings.device = previous_device.clone();
+                let _ = self.attach_output(previous_device);
+            }
+            if self.producer.is_none() {
+                // No output after both attempts: stop instead of reporting
+                // Playing over silence.
+                if !was_stopped {
+                    self.stop();
+                }
+            } else if !was_stopped {
+                let resume = self.state == PlaybackState::Playing;
+                if let Err(err) = self.reopen_current(position, resume) {
+                    self.fail(&err);
+                }
+            }
+        }
+        if previous.crossfade_ms != self.settings.crossfade_ms
+            || previous.gapless != self.settings.gapless
+        {
+            self.drop_prepared();
         }
         Ok(())
     }
@@ -1640,7 +1814,7 @@ impl Player {
         if let Err(err) = result {
             self.fail(&err);
         }
-        false
+        self.shutdown_requested
     }
 
     /// Queue a single growing file and start decoding it (`[`Control::LoadStream`]`).
@@ -1840,10 +2014,10 @@ impl Player {
             PlayerCommand::MatchReference => self.match_reference(),
             PlayerCommand::ClearReference => self.clear_reference(),
             PlayerCommand::SetDevice(name) => self.set_device(name)?,
+            PlayerCommand::SetAudioSettings(settings) => self.set_audio_settings(*settings)?,
             PlayerCommand::SwitchSource(path) => self.switch_source(path)?,
             PlayerCommand::Shutdown => {
-                self.state = PlaybackState::Stopped;
-                self.emit(PlayerEvent::State(PlaybackState::Stopped));
+                self.shutdown_requested = true;
                 self.finish();
             }
         }
@@ -1929,6 +2103,7 @@ impl Player {
         self.next_index = None;
         self.next_blocked = None;
         self.pending_eof = false;
+        self.cancel_reference();
         self.request_flush();
         // Seek: the filter/delay state describes the audio before the jump, not
         // after it (contracts.md:66).
@@ -1942,9 +2117,10 @@ impl Player {
         Ok(())
     }
 
-    /// Advance to the next queue entry.
+    /// Advance to the next queue entry (a manual Next: Repeat-One advances
+    /// like the list loop instead of restarting the same track).
     fn next_track(&mut self) -> MResult<()> {
-        match self.queue.next_index() {
+        match self.queue.next_index_manual() {
             Some(index) => {
                 if self.queue.jump(index).is_some() {
                     let track = self.queue.current().cloned();
@@ -2032,7 +2208,16 @@ impl Player {
             return Ok(());
         }
         let position = self.position_ms();
-        self.base_ms = position;
+        // Frames already queued in the ring were produced at the old speed and
+        // still play at that rate; without this compensation every speed change
+        // left a permanent offset of queued * (new - old).
+        self.base_ms = speed_anchor_ms(
+            position,
+            self.queued_frames() as u64,
+            self.device_rate,
+            self.speed,
+            speed,
+        );
         self.base_played = self.shared.played();
         self.speed = speed;
         if let Some(source) = self.src.as_mut() {
@@ -2044,6 +2229,16 @@ impl Player {
         self.emit(PlayerEvent::Speed(speed));
         self.emit_position();
         Ok(())
+    }
+
+    /// Cancel an in-progress reference capture/match when playback jumps:
+    /// windows taken before and after the jump must not be averaged together.
+    fn cancel_reference(&mut self) {
+        if self.reference_job.take().is_some() {
+            self.emit(PlayerEvent::Warning(
+                "播放位置已变化，参考曲线任务已取消".to_string(),
+            ));
+        }
     }
 
     /// Start the 250-frame capture of the post-EQ analyser spectrum (spec §9).
@@ -2241,6 +2436,15 @@ fn build_callback(
     }
 }
 
+/// Whether moving from `a` to `b` changes a field that shapes the opened
+/// output stream (and therefore needs the stream reopened).
+fn audio_stream_changed(a: &AudioSettings, b: &AudioSettings) -> bool {
+    a.sample_rate != b.sample_rate
+        || a.buffer_ms != b.buffer_ms
+        || a.exclusive != b.exclusive
+        || a.device != b.device
+}
+
 /// Linear gain from volume and normalization.
 fn gain_for(settings: &AudioSettings) -> f32 {
     gain_for_with(settings, 0.0)
@@ -2402,6 +2606,100 @@ mod tests {
         assert!((frames_to_ms(48_000, 48_000, 2.0) - 2_000.0).abs() < 1e-6);
         assert!((frames_to_ms(44_100, 44_100, 0.5) - 500.0).abs() < 1e-6);
         assert_eq!(frames_to_ms(1_000, 0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn speed_anchor_keeps_queued_frames_on_the_old_clock() {
+        // 2400 frames at 48 kHz play in 50 ms at 1x and 100 ms at 2x; the
+        // anchor starts 50 ms earlier so the audible position is unchanged
+        // when the change happens and advances 50 ms once they have played.
+        let anchor = speed_anchor_ms(1_000.0, 2_400, 48_000, 1.0, 2.0);
+        assert!((anchor - 950.0).abs() < 1e-6, "anchor {anchor}");
+        let after = anchor + frames_to_ms(2_400, 48_000, 2.0);
+        assert!((after - 1_050.0).abs() < 1e-6, "after {after}");
+        // Slowing down needs the mirror-image compensation.
+        let anchor = speed_anchor_ms(1_000.0, 2_400, 48_000, 2.0, 1.0);
+        assert!((anchor - 1_050.0).abs() < 1e-6, "anchor {anchor}");
+        // A change before the track start clamps at zero.
+        assert_eq!(speed_anchor_ms(10.0, 4_800, 48_000, 1.0, 2.0), 0.0);
+    }
+
+    #[test]
+    fn stream_shaping_audio_fields_are_told_apart_from_queue_level_ones() {
+        let base = AudioSettings::default();
+        // Queue-level fields never need the CPAL stream reopened.
+        let mut crossed = base.clone();
+        crossed.crossfade_ms = 3_000;
+        crossed.gapless = !base.gapless;
+        assert!(!audio_stream_changed(&base, &crossed));
+        // Stream-shaping fields do.
+        let mut rate = base.clone();
+        rate.sample_rate = Some(44_100);
+        assert!(audio_stream_changed(&base, &rate));
+        let mut buffer = base.clone();
+        buffer.buffer_ms = 120;
+        assert!(audio_stream_changed(&base, &buffer));
+        let mut exclusive = base.clone();
+        exclusive.exclusive = true;
+        assert!(audio_stream_changed(&base, &exclusive));
+        let mut device = base.clone();
+        device.device = Some("Speakers".to_string());
+        assert!(audio_stream_changed(&base, &device));
+        // Volume / normalization / dither travel separately or live.
+        let mut rest = base.clone();
+        rest.volume = 0.2;
+        rest.normalization_gain = Some(3.0);
+        rest.dither_output = true;
+        assert!(!audio_stream_changed(&base, &rest));
+    }
+
+    #[test]
+    fn set_audio_settings_applies_queue_level_fields_without_a_stream() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut player, _events) = player_for_test(dir.path());
+        let settings = AudioSettings {
+            crossfade_ms: 2_500,
+            gapless: false,
+            ..player.settings.clone()
+        };
+        player.set_audio_settings(settings).expect("apply settings");
+        assert_eq!(player.settings.crossfade_ms, 2_500);
+        assert!(!player.settings.gapless);
+        // The player has no output stream in this unit test (no CPAL device);
+        // the call must still succeed and leave the state usable.
+        assert_eq!(player.state, PlaybackState::Stopped);
+    }
+
+    #[test]
+    fn set_audio_settings_applies_dither_output_without_a_stream() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut player, _events) = player_for_test(dir.path());
+        let mut settings = player.settings.clone();
+        settings.dither_output = true;
+        player.set_audio_settings(settings).expect("apply settings");
+        assert!(
+            player.settings.dither_output,
+            "the output switch must stick"
+        );
+        let mut settings = player.settings.clone();
+        settings.dither_output = false;
+        player.set_audio_settings(settings).expect("apply settings");
+        assert!(!player.settings.dither_output);
+    }
+
+    #[test]
+    fn set_audio_settings_never_overwrites_live_volume() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut player, _events) = player_for_test(dir.path());
+        player.settings.volume = 0.35;
+        // The app snapshot still holds the startup 0.8; applying unrelated
+        // fields must not undo the knob the user turned.
+        let settings = AudioSettings {
+            crossfade_ms: 1_000,
+            ..AudioSettings::default()
+        };
+        player.set_audio_settings(settings).expect("apply settings");
+        assert!((player.settings.volume - 0.35).abs() < 1e-6);
     }
 
     #[test]
@@ -2676,6 +2974,85 @@ mod tests {
             warnings.is_empty(),
             "unexpected preload warning: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn manual_next_in_repeat_one_advances_and_shutdown_exits_the_loop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("one.wav");
+        let second = dir.path().join("two.wav");
+        write_wav(&first, 0.5, 8_000, 440.0);
+        write_wav(&second, 0.5, 8_000, 660.0);
+        let (mut player, _events) = player_for_test(dir.path());
+        player.queue.replace(vec![
+            Track::local(first.clone()),
+            Track::local(second.clone()),
+        ]);
+        player.queue.set_repeat(RepeatMode::One);
+        player.queue.jump(0);
+        player.start_current().expect("start");
+        assert_eq!(player.queue.current_index(), Some(0));
+
+        // A manual Next must advance even in 单曲循环.
+        player.next_track().expect("next");
+        assert_eq!(
+            player.queue.current_index(),
+            Some(1),
+            "Next in repeat-one advances to the following entry"
+        );
+        assert_eq!(
+            player.src.as_ref().map(|source| source.path()),
+            Some(second.as_path())
+        );
+
+        // Shutdown makes handle() report true (so run() exits) and does not
+        // leave the player waiting for the handle to be dropped.
+        let stop = player.handle(Control::Command(PlayerCommand::Shutdown));
+        assert!(stop, "Shutdown must break the player loop");
+    }
+
+    #[test]
+    fn a_long_crossfade_is_not_clamped_to_the_ring_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("a.wav");
+        let second = dir.path().join("b.wav");
+        write_wav(&first, 3.0, 48_000, 440.0);
+        write_wav(&second, 0.5, 48_000, 660.0);
+        let (mut player, _events) = player_for_test(dir.path());
+        player.settings.crossfade_ms = 3_000;
+        player.queue.replace(vec![
+            Track::local(first.clone()),
+            Track::local(second.clone()),
+        ]);
+        player.queue.jump(0);
+        player.start_current().expect("start");
+        player.prepare_next().expect("prepare next");
+        assert!(player.next.is_some());
+        player.maybe_start_crossfade().expect("start crossfade");
+        let fade = player.crossfade.expect("crossfade in flight");
+        assert!(
+            fade.total > RING_FRAMES,
+            "a 3 s fade at 48 kHz is 144 000 frames, got {}",
+            fade.total
+        );
+    }
+
+    #[test]
+    fn a_failed_source_unloads_and_stops_the_player() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("ok.wav");
+        write_wav(&first, 0.5, 8_000, 440.0);
+        let (mut player, _events) = player_for_test(dir.path());
+        player.queue.replace(vec![Track::local(first)]);
+        player.queue.jump(0);
+        player.start_current().expect("start");
+        assert!(player.src.is_some());
+
+        player.fail(&MError::Audio("decoder failed".to_string()));
+        assert_eq!(player.state, PlaybackState::Stopped);
+        assert!(player.src.is_none(), "the failing source must be unloaded");
+        assert!(player.next.is_none());
+        assert!(player.crossfade.is_none());
     }
 
     #[test]

@@ -21,7 +21,7 @@ grep -q "31" "$TMP/selftest.txt" || fail "selftest did not report 31 bands"
 
 step "generate test media"
 mkdir -p "$TMP/media"
-ffmpeg -v error -f lavfi -i "sine=frequency=440:duration=6" -ac 2 -ar 44100 "$TMP/media/sine.wav"
+ffmpeg -v error -f lavfi -i "sine=frequency=440:duration=14" -ac 2 -ar 44100 "$TMP/media/sine.wav"
 ffmpeg -v error -f lavfi -i "sine=frequency=880:duration=6" -ac 2 -ar 48000 "$TMP/media/tone.flac"
 
 step "scan"
@@ -52,7 +52,7 @@ PY
 
 step "reference capture"
 "$BIN" --capture "$TMP/media/sine.wav" | tee "$TMP/capture.txt"
-grep -q "captured" "$TMP/capture.txt" || fail "no reference profile captured"
+grep -Eq "^captured [1-9][0-9]* bins" "$TMP/capture.txt" || fail "no reference profile captured"
 python - "$MOREMUSIC_HOME/eq.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))

@@ -19,16 +19,29 @@ pub struct TermGuard {
 
 impl TermGuard {
     /// Enter raw mode + alternate screen and build the ratatui terminal.
+    ///
+    /// Any failure after `enable_raw_mode` rolls the console back: without
+    /// this, a terminal that rejects the alternate-screen/mouse escape or whose
+    /// size probe fails would leave the user's shell in raw mode (or on the
+    /// alternate screen) for the rest of the session.
     pub fn enter(mouse: bool) -> io::Result<Self> {
         enable_raw_mode()?;
-        let mut out = io::stdout();
-        if mouse {
-            execute!(out, EnterAlternateScreen, EnableMouseCapture, Hide)?;
-        } else {
-            execute!(out, EnterAlternateScreen, Hide)?;
-        }
-        let backend = CrosstermBackend::new(out);
-        let terminal = Terminal::new(backend)?;
+        let setup = (|| -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
+            let mut out = io::stdout();
+            if mouse {
+                execute!(out, EnterAlternateScreen, EnableMouseCapture, Hide)?;
+            } else {
+                execute!(out, EnterAlternateScreen, Hide)?;
+            }
+            Terminal::new(CrosstermBackend::new(out))
+        })();
+        let terminal = match setup {
+            Ok(terminal) => terminal,
+            Err(err) => {
+                restore_console();
+                return Err(err);
+            }
+        };
         install_panic_hook();
         Ok(Self {
             terminal,
@@ -64,17 +77,23 @@ impl Drop for TermGuard {
     }
 }
 
+/// Best-effort restoration through stdout when no `TermGuard` can be used
+/// (failed setup or a panic unwinding).
+fn restore_console() {
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        io::stdout(),
+        Show,
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    );
+}
+
 /// Make a crash leave the terminal usable.
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            Show,
-            LeaveAlternateScreen,
-            DisableMouseCapture
-        );
+        restore_console();
         previous(info);
     }));
 }

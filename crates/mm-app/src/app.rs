@@ -20,8 +20,9 @@ use mm_core::MusicProvider as _;
 use mm_core::provider::LyricRequest;
 use mm_core::{
     AccountFile, AlbumDetail, AppPaths, AudioQuality, AuthMaterial, Config, DeviceIdentity,
-    EqSettings, Lyrics, PlayerCommand, PlayerEvent, PlaylistDetail, ProviderAccount, RankList,
-    RepeatMode, SearchPage, SearchRequest, SessionState, Track,
+    EqSettings, Lyrics, LyricsSettings, PlayerCommand, PlayerEvent, PlaylistDetail,
+    ProviderAccount, RankList, RemoteTrack, RepeatMode, SearchPage, SearchRequest, SessionState,
+    Track,
 };
 use mm_library::TrackQuery;
 use mm_library::actor::{LibEvent, LibraryHandle, LibraryWorker};
@@ -44,12 +45,19 @@ use crate::term::TermGuard;
 /// path runs the same master chain as the TUI instead of a passthrough.
 pub(crate) struct DspAdapter {
     chain: mm_dsp::Chain,
+    /// Last settings snapshot, replayed when a device sample-rate change forces
+    /// the chain to be rebuilt at the real device rate.
+    settings: EqSettings,
+    /// Settings 输出抖动 override, replayed after a sample-rate rebuild.
+    dither_output: Option<bool>,
 }
 
 impl DspAdapter {
     pub(crate) fn new(sample_rate: u32) -> Self {
         Self {
             chain: mm_dsp::Chain::new(sample_rate),
+            settings: EqSettings::default(),
+            dither_output: None,
         }
     }
 }
@@ -115,11 +123,33 @@ fn adopt_toast(toast: &mut Option<(String, u64)>, deadline_ms: &mut Option<u64>,
 
 impl AudioChain for DspAdapter {
     fn process(&mut self, buffer: &mut [f32], sample_rate: u32) {
-        self.chain.process(buffer, sample_rate);
+        let rate = if sample_rate == 0 {
+            48_000
+        } else {
+            sample_rate
+        };
+        if self.chain.sample_rate() != rate {
+            // Filters, delays and envelopes are built for a fixed rate; a
+            // device running at 44.1/96 kHz would otherwise run the whole chain
+            // at the wrong time base. Rebuild at the real rate and replay the
+            // current EQ settings.
+            self.chain = mm_dsp::Chain::new(rate);
+            self.chain.set_settings(&self.settings);
+            if let Some(enabled) = self.dither_output {
+                self.chain.set_dither_output(enabled);
+            }
+        }
+        self.chain.process(buffer, rate);
     }
 
     fn set_settings(&mut self, eq: &EqSettings) {
+        self.settings = eq.clone();
         self.chain.set_settings(eq);
+    }
+
+    fn set_dither_output(&mut self, enabled: bool) {
+        self.dither_output = Some(enabled);
+        self.chain.set_dither_output(enabled);
     }
 
     fn meters(&self) -> Meters {
@@ -151,6 +181,27 @@ impl AudioChain for DspAdapter {
         self.chain.latency_frames(sample_rate)
     }
 }
+
+/// Start the player with the master DSP chain shared by the TUI and the
+/// headless `--play-online` / `--capture` commands.
+///
+/// `mm_audio::spawn` installs a `PassthroughChain`, which has no post-EQ
+/// analyser and therefore cannot capture or match a reference spectrum; using
+/// this helper keeps every caller on the real `DspAdapter` chain.
+pub(crate) fn spawn_player(
+    paths: AppPaths,
+    audio: &mm_core::AudioSettings,
+    eq: EqSettings,
+) -> (PlayerHandle, crossbeam_channel::Receiver<PlayerEvent>) {
+    let chain_rate = audio.sample_rate.unwrap_or(48_000);
+    mm_audio::spawn_with_chain(
+        paths,
+        audio.clone(),
+        eq,
+        Box::new(DspAdapter::new(chain_rate)),
+    )
+}
+
 /// Outcome of one online lyric lookup, handed back from the fetch thread.
 ///
 /// `key` is the [`track_lyric_key`] of the track that asked, so a result that
@@ -167,8 +218,10 @@ pub struct LyricsResult {
     pub key: String,
 }
 
-/// The document a finished lookup actually put on screen.
+/// The document a finished lookup actually resolved.
 ///
+/// `lyrics` is the untouched document as parsed (no script conversion or
+/// offset); the visible view is re-derived from it whenever settings change.
 /// Returned so the application can remember it for a later repeat of the same
 /// track (see [`App::lyrics_documents`]).
 struct AppliedLyrics {
@@ -182,9 +235,34 @@ enum ProviderEvent {
     Search {
         page: SearchPage,
         append: bool,
+        /// The request this answer belongs to; a newer search makes it stale.
+        seq: u64,
     },
-    Album(Box<AlbumDetail>),
-    Playlist(Box<PlaylistDetail>),
+    /// A search request failed (`seq` lets a late failure be ignored too).
+    SearchFailed {
+        seq: u64,
+        message: String,
+    },
+    Album {
+        seq: u64,
+        detail: Box<AlbumDetail>,
+    },
+    Playlist {
+        seq: u64,
+        detail: Box<PlaylistDetail>,
+    },
+    /// One ranking board's songs (`rank_songs`, not `playlist`).
+    RankDetail {
+        seq: u64,
+        name: String,
+        subtitle: String,
+        tracks: Vec<RemoteTrack>,
+    },
+    /// An album / playlist / rank detail request failed; ignored when superseded.
+    DetailFailed {
+        seq: u64,
+        message: String,
+    },
     Ranks(Vec<RankList>),
     /// The signed-in account's playlists (云歌单).
     UserPlaylists(Vec<PlaylistDetail>),
@@ -192,10 +270,26 @@ enum ProviderEvent {
     /// An online lyric lookup finished (see [`LyricsResult`]).
     Lyrics(Box<LyricsResult>),
     /// Delivery quality of the stream that just resolved (`stream_label`).
-    Quality(Option<String>),
+    ///
+    /// Keyed by the resolving track so a late answer for a track the user left
+    /// cannot relabel the stream that is playing now.
+    Quality {
+        key: String,
+        attempt: u64,
+        label: Option<String>,
+    },
     /// The provider handed out a trial clip: the track needs a membership.
     Audition {
+        key: String,
+        attempt: u64,
         secs: u64,
+    },
+    /// Resolving one online track failed before any download started; releases
+    /// the pending guard for `(key, attempt)`.
+    ResolveFailed {
+        key: String,
+        attempt: u64,
+        message: String,
     },
     /// The expired token was exchanged for a fresh one.
     AuthRefreshed(Box<AuthMaterial>),
@@ -208,6 +302,10 @@ enum ProviderEvent {
 pub struct App {
     paths: AppPaths,
     config: Config,
+    /// Command-line settings overrides paired with the config.toml value they
+    /// replaced, so `save_config` writes the file's own value back unless the
+    /// user changed that field during the session.
+    cli_overrides: CliOverrides,
     session: SessionState,
     state: AppState,
     keymap: Keymap,
@@ -224,15 +322,28 @@ pub struct App {
     fetch_tx: crossbeam_channel::Sender<FetchEvent>,
     ipc: Option<IpcServer>,
     ipc_events: Option<CbReceiver<IpcRequest>>,
-    pending_remote: Option<(String, Track)>,
+    /// `(key, track, attempt)` of the online track being resolved or downloaded.
+    pending_remote: Option<(String, Track, u64)>,
+    /// Attempt number of the next online resolve. Every fetch event carries the
+    /// attempt of the resolve that started it, so a late answer from a download
+    /// the user abandoned cannot be mistaken for the new one.
+    next_fetch: u64,
+    /// Sequence of the latest album/playlist/rank detail request; a slower
+    /// answer for an earlier row cannot replace the detail the user picked last.
+    detail_seq: u64,
     /// Key of the remote track that currently plays from a growing `.part` file.
     stream_key: Option<String>,
+    /// Attempt number of the stream currently playing.
+    stream_attempt: Option<u64>,
     /// Progress slot of that download. Dropped when the file is complete, which
     /// is what re-enables seeking.
     stream_progress: Option<Arc<StreamProgress>>,
     remote_now: Option<Track>,
     search_page: u32,
     search_query: String,
+    /// Generation of the latest online search request, so a slower answer to
+    /// an older query cannot overwrite the results the user asked for last.
+    search_seq: u64,
     /// Length of the trial clip the provider announced for the current track.
     ///
     /// Known from the resolve response, so the limit can be shown before playback
@@ -262,6 +373,11 @@ pub struct App {
     lyrics_documents: HashMap<String, (Lyrics, mm_ui::LyricsStatus)>,
     /// Insertion order of [`App::lyrics_documents`], for the cap above.
     lyrics_document_order: VecDeque<String>,
+    /// Untouched document of the track on screen (as parsed, before script
+    /// conversion and offset). `AppState::lyrics` is a view derived from it, so
+    /// changing 歌词字形 or 歌词偏移 can re-derive the text instead of converting
+    /// an already-converted document in place (which lost the original).
+    lyrics_source: Option<Lyrics>,
     /// Wall-clock instant ([`now_ms`]) at which the toast on screen dies, see
     /// [`adopt_toast`]. `None` when no toast is showing.
     toast_deadline_ms: Option<u64>,
@@ -276,8 +392,10 @@ impl App {
         state: AppState,
         paths: AppPaths,
         config: Config,
+        on_disk: &Config,
         eq: EqSettings,
     ) -> anyhow::Result<Self> {
+        let cli_overrides = CliOverrides::from_cli(cli, on_disk);
         let mut state = state;
         let presets = mm_dsp::PresetStore::open(&paths);
         state.eq.custom_presets = presets
@@ -294,32 +412,33 @@ impl App {
             eq.clone(),
             Box::new(DspAdapter::new(48_000)),
         );
-        let cache = Arc::new(StreamCache::new(&paths));
+        let cache = Arc::new(StreamCache::with_provider(&paths, &config.provider));
         let (fetch_tx, fetch_events) = crossbeam_channel::unbounded();
         let (provider_tx, provider_events) = mpsc::channel();
-        let provider = config
-            .provider
-            .enabled
-            .then(|| Arc::new(mm_provider::kugou(&config.provider)));
         let device = DeviceIdentity::load_or_create(&paths).unwrap_or_else(|err| {
             tracing::warn!("cannot load device.json: {err}");
             DeviceIdentity::generate()
         });
         let login = LoginService::new(config.provider.clone(), device);
-        match AccountFile::load(&paths) {
+        // Load the stored account first so the provider is built with it:
+        // re-enabling online music later rebuilds the provider from
+        // `state.account.account` and must keep the session.
+        let stored_auth = match AccountFile::load(&paths) {
             Ok(Some(auth)) => {
-                if let Some(provider) = provider.as_ref() {
-                    provider.set_auth(Some(auth.clone()));
-                }
-                state.set_auth_material(auth);
+                state.set_auth_material(auth.clone());
+                Some(auth)
             }
-            Ok(None) => {}
-            Err(err) => tracing::warn!("cannot read account.json: {err}"),
-        }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!("cannot read account.json: {err}");
+                None
+            }
+        };
+        let provider = build_provider(&config.provider, stored_auth);
         // An expired token is exchanged in the background: the network round trip
         // must not delay the first frame, and a failure keeps the stored one.
         if let Some(provider) = provider.clone() {
-            spawn_token_refresh(provider, provider_tx.clone(), paths.clone());
+            spawn_token_refresh(provider, provider_tx.clone());
         }
         let (ipc, ipc_events) = match IpcServer::start(&paths) {
             Ok((server, rx)) => (Some(server), Some(rx)),
@@ -331,6 +450,7 @@ impl App {
         let keymap = Keymap::from_config(&config.keys);
         Ok(Self {
             paths,
+            cli_overrides,
             config,
             session,
             state,
@@ -349,11 +469,15 @@ impl App {
             ipc,
             ipc_events,
             pending_remote: None,
+            next_fetch: 0,
+            detail_seq: 0,
             stream_key: None,
+            stream_attempt: None,
             stream_progress: None,
             remote_now: None,
             search_page: 1,
             search_query: String::new(),
+            search_seq: 0,
             audition_secs: None,
             trial_warned: false,
             eq,
@@ -362,6 +486,7 @@ impl App {
             lyrics_pending: None,
             lyrics_documents: HashMap::new(),
             lyrics_document_order: VecDeque::new(),
+            lyrics_source: None,
             toast_deadline_ms: None,
             initial_paths: cli.paths.clone(),
             scan_started: None,
@@ -375,8 +500,10 @@ impl App {
         terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
     ) -> anyhow::Result<()> {
         self.restore_session();
-        let tick = Duration::from_millis(self.state.tick_ms().max(16));
         while !self.quit && !self.state.should_quit {
+            // Re-read the tick interval every frame so 刷新间隔 in Settings
+            // takes effect immediately instead of on the next launch.
+            let tick = Duration::from_millis(self.state.tick_ms().max(16));
             terminal.draw(|frame| mm_ui::render(frame, &mut self.state))?;
             if event::poll(tick)? {
                 match event::read()? {
@@ -438,9 +565,6 @@ impl App {
         self.player.apply_eq(self.eq.clone());
         self.player
             .set_normalization(self.config.audio.normalization_gain);
-        if self.config.library.scan_on_start && !self.config.library.roots.is_empty() {
-            self.library.scan(self.config.library.roots.clone());
-        }
         if self.config.library.watch
             && !self.config.library.roots.is_empty()
             && let Err(err) = self.library.start_watch(self.config.library.roots.clone())
@@ -459,6 +583,37 @@ impl App {
         self.state.shuffle = self.config.playback.shuffle;
         // Explicit CLI paths win over the saved queue.
         self.resume_session(!cli_paths);
+        // Start the long scan only after the synchronous startup reads have
+        // been answered: the library actor runs a scan inline and would
+        // otherwise time out `start_watch` and the session restore queries.
+        if self.config.library.scan_on_start && !self.config.library.roots.is_empty() {
+            self.library.scan(self.config.library.roots.clone());
+        }
+    }
+
+    /// Populate a screen restored at start-up with the data its loader fetches.
+    ///
+    /// `AppState::navigate` only switches the screen; Online and Search get
+    /// their lists from provider / database loaders that normally run in
+    /// `on_navigate` when the user navigates there. Without this a session
+    /// saved on 探索发现 opened with empty panes and a restored 搜索 showed
+    /// nothing until the user left and came back.
+    fn load_screen_data(&mut self, screen: mm_ui::Screen) {
+        match screen {
+            mm_ui::Screen::Online => {
+                if self.state.online.ranks.is_empty() {
+                    self.load_ranks();
+                }
+                if self.state.online.account.logged_in && self.state.online.playlists.is_empty() {
+                    self.load_user_playlists();
+                }
+            }
+            mm_ui::Screen::Search if self.state.search.tab == SearchTab::Local => {
+                let query = self.state.search.query.clone();
+                self.search_local(&query);
+            }
+            _ => {}
+        }
     }
 
     /// Reapply the session read at start-up (`--no-restore` leaves it empty).
@@ -476,6 +631,7 @@ impl App {
         }
         if let Some(screen) = plan.screen {
             self.state.navigate(screen);
+            self.load_screen_data(screen);
         }
         if !restore_queue || plan.queue.is_empty() {
             return;
@@ -496,7 +652,7 @@ impl App {
         if tracks.is_empty() {
             return;
         }
-        let index = plan.index.min(tracks.len() - 1);
+        let index = restored_queue_index(&plan.queue, plan.index, &tracks);
         self.state.set_queue(tracks.clone());
         self.state.queue_selection = index;
         self.player.play_queue(tracks.clone(), index);
@@ -614,9 +770,12 @@ impl App {
 
     fn apply_custom_preset(&mut self, id: &str) {
         let mut settings = self.state.eq.settings.clone();
+        let preset_name = self.presets.get(id).map(|preset| preset.name.clone());
         match self.presets.apply(id, &mut settings) {
             Ok(()) => {
-                let name = settings.preset.clone();
+                // `settings.preset` is now the stable custom_<id>; show the
+                // user-facing display name in the toast.
+                let name = preset_name.unwrap_or_else(|| settings.preset.clone());
                 self.player.apply_eq(settings.clone());
                 self.state.eq.settings = settings.clone();
                 self.eq = settings;
@@ -728,18 +887,24 @@ impl App {
     /// lookup that already resolved it will not run a second time.
     fn after_track_change(&mut self, track: &Track) {
         let key = track_lyric_key(track);
+        // The new track's document (if any) replaces the old one; a track with
+        // no lyrics must not let a later settings change resurrect the old ones.
+        self.lyrics_source = None;
         if track.source == mm_core::SourceKind::Local {
             // Local files have no delivery quality: clear the label a previous
             // online track left in the status bar.
             self.state.set_stream_quality(None);
-            let local = mm_lyrics::load_lyrics(track, &self.config.lyrics);
+            // Parse without applying settings: the untouched document is kept in
+            // `lyrics_source` so script/offset changes re-derive a fresh view.
+            let local =
+                mm_lyrics::find_lyrics(track, &self.config.lyrics).map(|source| source.parse());
             let remembered = self.lyrics_documents.get(&key).cloned();
-            let (mut lyrics, status) = lyric_state_for_track(local, remembered);
+            let (raw, status) = lyric_state_for_track(local, remembered);
             let timed = matches!(status, mm_ui::LyricsStatus::Loaded { .. });
-            // A remembered document follows the settings in force now, exactly
-            // as a fresh local load would; re-applying to one that already did
-            // is a no-op because its `script` matches.
-            mm_lyrics::apply_settings(&mut lyrics, &self.config.lyrics);
+            if !raw.is_empty() {
+                self.lyrics_source = Some(raw.clone());
+            }
+            let lyrics = lyric_view(raw, &self.config.lyrics);
             self.state.set_lyrics(lyrics);
             self.state.set_lyrics_status(status);
             if timed {
@@ -760,10 +925,11 @@ impl App {
                 // waiting for the next library reload.
                 self.state.note_played(track);
             }
-        } else if let Some((mut lyrics, status)) = self.lyrics_documents.get(&key).cloned() {
+        } else if let Some((raw, status)) = self.lyrics_documents.get(&key).cloned() {
             // Online track: no local file to read, so the remembered document
             // is the only way back to the words after a loop.
-            mm_lyrics::apply_settings(&mut lyrics, &self.config.lyrics);
+            self.lyrics_source = Some(raw.clone());
+            let lyrics = lyric_view(raw, &self.config.lyrics);
             self.state.set_lyrics(lyrics);
             self.state.set_lyrics_status(status);
             // An in-flight answer for a different track must not replace this
@@ -798,7 +964,7 @@ impl App {
     /// following on: a manual `j`/`k` turns `lyrics_follow` off (`keymap`), and
     /// that must not be undone by the next playback tick.
     fn follow_lyrics(&mut self) {
-        if !self.state.lyrics_follow || self.state.screen != mm_ui::Screen::NowPlaying {
+        if !self.state.lyrics_follow || !shows_lyrics_page(self.state.screen) {
             return;
         }
         let active = self.state.lyrics.active_index(self.state.now.position_ms);
@@ -867,15 +1033,17 @@ impl App {
         let lyrics_config = self.config.lyrics.clone();
         let tx = self.provider_tx.clone();
         std::thread::spawn(move || {
-            let result = provider.with_auth_retry(|| provider.lyric_for(&request));
+            let result = authed_call(&provider, &tx, || provider.lyric_for(&request));
             let outcome = match result {
                 Ok(remote) => {
                     match mm_lyrics::parse_online(remote.krc.as_deref(), remote.lrc.as_deref()) {
-                        Some(mut lyrics) => {
+                        Some(lyrics) => {
                             // Named after the format that actually produced the
-                            // document, not the one that was requested.
+                            // document, not the one that was requested. The
+                            // document stays untouched here: the UI view is
+                            // derived from it under the settings in force when
+                            // it arrives, and re-derived when they change.
                             let detail = online_detail(&remote, &lyrics.format);
-                            mm_lyrics::apply_settings(&mut lyrics, &lyrics_config);
                             if lyrics_config.save_online
                                 && let Some(path) = local_path.as_deref()
                             {
@@ -984,7 +1152,10 @@ impl App {
 
     fn on_provider_event(&mut self, event: ProviderEvent) {
         match event {
-            ProviderEvent::Search { page, append } => {
+            ProviderEvent::Search { page, append, seq } => {
+                if seq != self.search_seq {
+                    return;
+                }
                 self.search_page = page.page;
                 self.state.online.message = None;
                 // Mirror into the search screen before the page is consumed.
@@ -1001,7 +1172,20 @@ impl App {
                 }
                 self.state.set_online_results(page, append);
             }
-            ProviderEvent::Album(detail) => {
+            ProviderEvent::SearchFailed { seq, message } => {
+                if seq != self.search_seq {
+                    return;
+                }
+                self.state.search.loading = false;
+                self.state.online.loading = false;
+                self.state.online.message = Some(message.clone());
+                self.toast(message);
+            }
+            ProviderEvent::Album { seq, detail } => {
+                if seq != self.detail_seq {
+                    return;
+                }
+                self.state.online.loading = false;
                 self.state.online.message = None;
                 let mut view = OnlineDetail::new(
                     DetailKind::Album,
@@ -1012,7 +1196,10 @@ impl App {
                 view.tracks = detail.tracks.clone();
                 self.state.online.detail = Some(view);
             }
-            ProviderEvent::Playlist(detail) => {
+            ProviderEvent::Playlist { seq, detail } => {
+                if seq != self.detail_seq {
+                    return;
+                }
                 self.state.online.loading = false;
                 let empty = detail.tracks.is_empty();
                 self.state.online.message = if empty {
@@ -1036,6 +1223,47 @@ impl App {
                 if empty {
                     self.toast("歌单暂无可用歌曲");
                 }
+            }
+            ProviderEvent::RankDetail {
+                seq,
+                name,
+                subtitle,
+                tracks,
+            } => {
+                if seq != self.detail_seq {
+                    return;
+                }
+                self.state.online.loading = false;
+                let empty = tracks.is_empty();
+                self.state.online.message = if empty {
+                    Some("榜单暂无可用歌曲".to_string())
+                } else {
+                    None
+                };
+                let title = if name.is_empty() {
+                    "榜单".to_string()
+                } else {
+                    name
+                };
+                let meta = if subtitle.is_empty() {
+                    format!("{} 首", tracks.len())
+                } else {
+                    format!("{subtitle} · {} 首", tracks.len())
+                };
+                let mut view = OnlineDetail::new(DetailKind::Rank, title, meta);
+                view.tracks = tracks;
+                self.state.online.detail = Some(view);
+                if empty {
+                    self.toast("榜单暂无可用歌曲");
+                }
+            }
+            ProviderEvent::DetailFailed { seq, message } => {
+                if seq != self.detail_seq {
+                    return;
+                }
+                self.state.online.loading = false;
+                self.state.online.message = Some(message.clone());
+                self.toast(message);
             }
             ProviderEvent::Ranks(ranks) => {
                 self.state.online.message = None;
@@ -1064,11 +1292,40 @@ impl App {
                     &mut self.lyrics_attempted,
                     *result,
                 ) {
+                    // Keep the untouched document and show the view derived
+                    // from it under the current 歌词字形 / 偏移 settings.
+                    self.lyrics_source = Some(applied.lyrics.clone());
+                    let view = lyric_view(applied.lyrics.clone(), &self.config.lyrics);
+                    self.state.set_lyrics(view);
+                    self.state.set_lyrics_status(applied.status.clone());
                     self.remember_lyrics(applied);
                 }
             }
-            ProviderEvent::Quality(label) => self.state.set_stream_quality(label),
-            ProviderEvent::Audition { secs } => {
+            ProviderEvent::Quality {
+                key,
+                attempt,
+                label,
+            } => {
+                if online_key_current(
+                    &self.pending_remote,
+                    self.stream_key.as_deref(),
+                    self.stream_attempt,
+                    &key,
+                    attempt,
+                ) {
+                    self.state.set_stream_quality(label);
+                }
+            }
+            ProviderEvent::Audition { key, attempt, secs } => {
+                if !online_key_current(
+                    &self.pending_remote,
+                    self.stream_key.as_deref(),
+                    self.stream_attempt,
+                    &key,
+                    attempt,
+                ) {
+                    return;
+                }
                 // Known before a single byte is decoded, so the limit is not a
                 // surprise 60 seconds in.
                 self.audition_secs = Some(secs);
@@ -1076,12 +1333,53 @@ impl App {
                 self.state.online.message = Some(message.clone());
                 self.toast(message);
             }
+            ProviderEvent::ResolveFailed {
+                key,
+                attempt,
+                message,
+            } => {
+                // Clear the pending guard first: otherwise clicking the same
+                // track again hits "该在线曲目正在加载中" forever. A late failure
+                // for a track the user already left (or a newer attempt of the
+                // same track) is ignored.
+                if !fail_pending_remote(
+                    &mut self.pending_remote,
+                    self.stream_key.as_deref(),
+                    self.stream_attempt,
+                    &key,
+                    attempt,
+                ) {
+                    return;
+                }
+                self.state.online.loading = false;
+                self.state.online.message = Some(message.clone());
+                self.toast(message);
+            }
             ProviderEvent::AuthRefreshed(auth) => {
-                // The thread already saved the token and installed it on the
-                // provider; only the UI snapshot is left.
+                // A logout (or another account signing in) while a background
+                // refresh was in flight must win over the late answer: do not
+                // recreate account.json or mark the UI signed in again.
+                let Some(current) = self.state.account.account.as_ref() else {
+                    if let Some(provider) = self.provider.as_ref() {
+                        provider.set_auth(None);
+                    }
+                    return;
+                };
+                if current.userid != auth.userid {
+                    return;
+                }
+                // `with_auth_retry` already installed the token on the provider;
+                // persist it and bring the UI snapshot in step. A duplicate
+                // event from a concurrent caller must not toast twice.
+                let already = current.token == auth.token;
+                if !already && let Err(err) = AccountFile::save(&self.paths, &auth) {
+                    tracing::warn!("cannot save the refreshed token: {err}");
+                }
                 self.state.set_auth_material(*auth);
                 self.state.account.busy = false;
-                self.toast("登录凭证已自动续期");
+                if !already {
+                    self.toast("登录凭证已自动续期");
+                }
             }
             ProviderEvent::AuthRefreshFailed(message) => {
                 tracing::warn!("token refresh failed; keeping the stored session: {message}");
@@ -1089,7 +1387,6 @@ impl App {
             }
             ProviderEvent::Error(message) => {
                 self.state.online.loading = false;
-                self.state.search.loading = false;
                 self.state.online.message = Some(message.clone());
                 self.toast(message);
             }
@@ -1100,17 +1397,20 @@ impl App {
         match event {
             FetchEvent::Progress {
                 key,
+                attempt,
                 received,
                 total,
             } => {
-                // Ignore a download the user already moved away from: its
-                // percentage would overwrite the status of the current one.
-                if self
-                    .pending_remote
-                    .as_ref()
-                    .map(|(pending_key, _)| pending_key != &key)
-                    .unwrap_or(false)
-                {
+                // Ignore a download the user already moved away from (or an
+                // older attempt for the same track): its percentage would
+                // overwrite the status of the current one.
+                if !online_key_current(
+                    &self.pending_remote,
+                    self.stream_key.as_deref(),
+                    self.stream_attempt,
+                    &key,
+                    attempt,
+                ) {
                     return;
                 }
                 let text = if total > 0 {
@@ -1123,11 +1423,21 @@ impl App {
             }
             FetchEvent::Ready {
                 key,
+                attempt,
                 path,
                 progress,
-            } => self.on_stream_ready(key, path, progress),
-            FetchEvent::Done { key, path, part } => self.on_fetch_done(key, path, part),
-            FetchEvent::Failed { key, message } => self.on_fetch_failed(key, message),
+            } => self.on_stream_ready(key, attempt, path, progress),
+            FetchEvent::Done {
+                key,
+                attempt,
+                path,
+                part,
+            } => self.on_fetch_done(key, attempt, path, part),
+            FetchEvent::Failed {
+                key,
+                attempt,
+                message,
+            } => self.on_fetch_failed(key, attempt, message),
         }
     }
 
@@ -1135,11 +1445,17 @@ impl App {
     ///
     /// `pending_remote` is **kept** — the download still has to report `Done`
     /// so the path can be promoted to its final name.
-    fn on_stream_ready(&mut self, key: String, path: PathBuf, progress: Arc<StreamProgress>) {
-        let Some((pending_key, mut track)) = self.pending_remote.clone() else {
+    fn on_stream_ready(
+        &mut self,
+        key: String,
+        attempt: u64,
+        path: PathBuf,
+        progress: Arc<StreamProgress>,
+    ) {
+        let Some((pending_key, mut track, pending_attempt)) = self.pending_remote.clone() else {
             return;
         };
-        if pending_key != key {
+        if pending_key != key || pending_attempt != attempt {
             return;
         }
         if !is_partial_path(&path) {
@@ -1150,6 +1466,7 @@ impl App {
         self.remote_now = Some(track.clone());
         self.trial_warned = false;
         self.stream_key = Some(key);
+        self.stream_attempt = Some(attempt);
         self.stream_progress = Some(Arc::clone(&progress));
         self.state.online.message = None;
         self.player.load_stream(track.clone(), progress);
@@ -1166,17 +1483,35 @@ impl App {
     /// The promotion has to reach the player queue as well: a loop (repeat one/
     /// all) or gapless preload reopens the same entry, and after the download's
     /// rename its old `.part` path no longer exists.
-    fn on_fetch_done(&mut self, key: String, path: PathBuf, part: Option<PathBuf>) {
+    fn on_fetch_done(&mut self, key: String, attempt: u64, path: PathBuf, part: Option<PathBuf>) {
         if let Some(part) = part {
             self.player.update_track_path(part, path.clone());
         }
-        if !done_needs_reload(self.stream_key.as_deref(), &key) {
+        // A download that no longer belongs to the pending or playing remote
+        // track (or is an older attempt for the same track) may still promote
+        // its own queue path, but must not touch the state of the track the
+        // user switched to since.
+        if !online_key_current(
+            &self.pending_remote,
+            self.stream_key.as_deref(),
+            self.stream_attempt,
+            &key,
+            attempt,
+        ) {
+            return;
+        }
+        if !done_needs_reload(self.stream_key.as_deref(), &key)
+            && self.stream_attempt == Some(attempt)
+        {
             self.stream_key = None;
+            self.stream_attempt = None;
             self.stream_progress = None;
             if self
                 .pending_remote
                 .as_ref()
-                .map(|(pending_key, _)| pending_key == &key)
+                .map(|(pending_key, _, pending_attempt)| {
+                    pending_key == &key && *pending_attempt == attempt
+                })
                 .unwrap_or(false)
             {
                 self.pending_remote = None;
@@ -1193,11 +1528,11 @@ impl App {
             return;
         }
         let pending = self.pending_remote.take();
-        let Some((pending_key, mut track)) = pending else {
+        let Some((pending_key, mut track, pending_attempt)) = pending else {
             return;
         };
-        if pending_key != key {
-            self.pending_remote = Some((pending_key, track));
+        if pending_key != key || pending_attempt != attempt {
+            self.pending_remote = Some((pending_key, track, pending_attempt));
             return;
         }
         track.path = Some(path.clone());
@@ -1211,16 +1546,29 @@ impl App {
     }
 
     /// The download died: unblock the decoder, forget the pending play and say why.
-    fn on_fetch_failed(&mut self, key: String, message: String) {
-        if self.stream_key.as_deref() == Some(key.as_str()) {
+    fn on_fetch_failed(&mut self, key: String, attempt: u64, message: String) {
+        if !online_key_current(
+            &self.pending_remote,
+            self.stream_key.as_deref(),
+            self.stream_attempt,
+            &key,
+            attempt,
+        ) {
+            return;
+        }
+        if self.stream_key.as_deref() == Some(key.as_str()) && self.stream_attempt == Some(attempt)
+        {
             fail_stream(&self.stream_progress, &message);
             self.stream_key = None;
+            self.stream_attempt = None;
             self.stream_progress = None;
         }
         if self
             .pending_remote
             .as_ref()
-            .map(|(k, _)| k == &key)
+            .map(|(pending_key, _, pending_attempt)| {
+                pending_key == &key && *pending_attempt == attempt
+            })
             .unwrap_or(false)
         {
             self.pending_remote = None;
@@ -1281,7 +1629,10 @@ impl App {
                 if self.state.screen == mm_ui::Screen::Search {
                     let query = self.state.search.query.clone();
                     self.search_local(&query);
-                } else if self.state.screen == mm_ui::Screen::NowPlaying {
+                } else if shows_lyrics_page(self.state.screen) {
+                    // `r` on the lyrics page refreshes the lyrics; the lyrics
+                    // key handler emits Action::Refresh for all three aliases
+                    // (Player, Lyrics and the merged NowPlaying page).
                     self.refresh_lyrics();
                 } else {
                     self.refresh();
@@ -1298,7 +1649,9 @@ impl App {
                     self.config.playback.repeat = RepeatMode::Off;
                     self.player.set_repeat(RepeatMode::Off);
                     self.state.repeat = RepeatMode::Off;
+                    self.state.config.playback.repeat = RepeatMode::Off;
                 }
+                self.state.refresh_settings_rows();
                 self.toast(if enabled {
                     "队列结束即停：开（循环已关闭）"
                 } else {
@@ -1346,6 +1699,7 @@ impl App {
         }
         self.config.library.roots = roots;
         let note = self.reapply_config();
+        self.sync_library();
         self.save_config();
         self.library.scan(self.config.library.roots.clone());
         match note {
@@ -1436,11 +1790,24 @@ impl App {
                 self.toast("正在切换曲库目录");
             }
             PlayerCommand::Load(track) => {
-                self.remote_now = None;
-                self.stream_key = None;
-                self.stream_progress = None;
-                self.audition_secs = None;
+                self.leave_remote_playback();
                 self.player.load(track);
+            }
+            PlayerCommand::JumpTo(index) => {
+                self.leave_remote_playback();
+                self.player.send(PlayerCommand::JumpTo(index));
+            }
+            PlayerCommand::Next => {
+                self.leave_remote_playback();
+                self.player.next();
+            }
+            PlayerCommand::Prev => {
+                self.leave_remote_playback();
+                self.player.prev();
+            }
+            PlayerCommand::ClearQueue => {
+                self.leave_remote_playback();
+                self.player.send(PlayerCommand::ClearQueue);
             }
             // Seeking inside a file that is still being written would silently
             // do nothing (or seek past the buffered bytes): say so instead.
@@ -1461,6 +1828,9 @@ impl App {
             // A `.part` file belongs to a download thread; queueing it would let
             // the gapless/crossfade preload open a second reader on it.
             PlayerCommand::PlayQueue { tracks, start } => {
+                // A new local queue is a deliberate move away from whatever
+                // online track was still resolving or streaming.
+                self.leave_remote_playback();
                 self.player.play_queue(without_partial(tracks), start);
             }
             PlayerCommand::Enqueue(tracks) => {
@@ -1496,6 +1866,7 @@ impl App {
                     self.state.set_stop_after_queue(false);
                 }
                 self.player.send(PlayerCommand::SetRepeat(mode));
+                self.state.refresh_settings_rows();
                 self.toast(format!("循环模式：{}", mm_ui::state::repeat_label(mode)));
                 self.save_config();
             }
@@ -1504,7 +1875,22 @@ impl App {
                 self.state.config.playback.shuffle = shuffle;
                 self.state.shuffle = shuffle;
                 self.player.send(PlayerCommand::SetShuffle(shuffle));
+                self.state.refresh_settings_rows();
                 self.save_config();
+            }
+            // A volume change is a user preference: keep config.toml (and the
+            // Config snapshot the settings screen reads) in step, otherwise a
+            // restart without a restored queue fell back to the stale value.
+            PlayerCommand::SetVolume(volume) => {
+                let volume = if volume.is_finite() {
+                    volume.clamp(0.0, 1.0)
+                } else {
+                    self.state.now.volume
+                };
+                self.config.audio.volume = volume;
+                self.state.config.audio.volume = volume;
+                self.state.now.volume = volume;
+                self.player.send(PlayerCommand::SetVolume(volume));
             }
             other => {
                 self.player.send(other);
@@ -1512,9 +1898,22 @@ impl App {
         }
     }
 
+    /// Forget online-playback state when the user chooses local playback, so a
+    /// slow resolve/download that finishes later cannot hijack what is playing.
+    fn leave_remote_playback(&mut self) {
+        self.pending_remote = None;
+        self.remote_now = None;
+        self.stream_key = None;
+        self.stream_attempt = None;
+        self.stream_progress = None;
+        self.audition_secs = None;
+        self.state.online.message = None;
+    }
+
     fn on_library_action(&mut self, action: LibraryAction) {
         match action {
             LibraryAction::LoadPlaylists => self.reload_playlists(),
+            LibraryAction::LoadPlaylistTracks(id) => self.open_playlist(id),
             LibraryAction::CreatePlaylist(name) => match self.library.create_playlist(&name) {
                 Ok(_) => {
                     self.toast(format!("已创建歌单：{name}"));
@@ -1550,6 +1949,20 @@ impl App {
                     Err(err) => self.toast(format!("移除失败：{err}")),
                 }
             }
+            LibraryAction::MovePlaylistItem { playlist, from, to } => {
+                match self.library.move_playlist_item(playlist, from, to) {
+                    Ok(()) => {
+                        self.reload_playlists();
+                        self.toast("已调整歌单顺序");
+                    }
+                    Err(err) => {
+                        self.toast(format!("调整歌单顺序失败：{err}"));
+                        // Re-read the persisted order so the optimistic UI move is
+                        // rolled back if the database rejected it.
+                        self.reload_playlists();
+                    }
+                }
+            }
             LibraryAction::ToggleFavorite(track) => match self.library.toggle_favorite(track) {
                 Ok(state) => {
                     self.toast(if state {
@@ -1568,6 +1981,15 @@ impl App {
                 }
                 Err(err) => self.toast(format!("删除歌单失败：{err}")),
             },
+            LibraryAction::RenamePlaylist { id, name } => {
+                match self.library.rename_playlist(id, &name) {
+                    Ok(()) => {
+                        self.toast(format!("歌单已重命名为：{name}"));
+                        self.reload_playlists();
+                    }
+                    Err(err) => self.toast(format!("重命名歌单失败：{err}")),
+                }
+            }
             LibraryAction::SetRating { track, stars } => {
                 if let Err(err) = self.library.set_rating(track, stars) {
                     self.toast(format!("评分失败：{err}"));
@@ -1597,6 +2019,7 @@ impl App {
             ProviderAction::PlayTrack(track) => self.play_remote(track),
             ProviderAction::LoadAlbum(id) => self.load_album(id),
             ProviderAction::LoadPlaylist(id) => self.load_playlist(id),
+            ProviderAction::LoadRank(id) => self.load_rank(id),
             ProviderAction::LoadRanks => self.load_ranks(),
             ProviderAction::LoadUserPlaylists => self.load_user_playlists(),
             ProviderAction::NextPage => {
@@ -1665,42 +2088,76 @@ impl App {
     fn reapply_config(&mut self) -> Option<String> {
         self.keymap = Keymap::from_config(&self.config.keys);
         self.state.apply_config(&self.config);
+        // A reset may have moved lyrics.script / lyrics.offsetMs: rebuild the
+        // visible document from the untouched one, like the settings rows do.
+        self.apply_lyrics_settings();
+        // Same for provider.*: a section reset must take effect now, not on the
+        // next launch.
+        self.sync_provider();
         self.player.set_volume(self.config.audio.volume);
         self.player.set_speed(self.config.playback.speed);
         self.player.set_repeat(self.config.playback.repeat);
         self.player.set_shuffle(self.config.playback.shuffle);
         self.player
             .set_normalization(self.config.audio.normalization_gain);
+        // audio.sampleRate / bufferMs / exclusive / crossfadeMs / gapless may
+        // have been reset too; the device row is re-applied last so it wins.
+        self.player.set_audio_settings(self.config.audio.clone());
+        self.player.set_device(self.config.audio.device.clone());
+        // library.* (filters, symlinks, prune, ...) is reset with its section.
+        self.sync_library();
         self.restart_watch()
     }
 
     fn apply_setting(&mut self, key: SettingsKey, value: &str) {
         match key {
             SettingsKey::OutputDevice => {
-                let device = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(value.trim().to_string())
-                };
+                // The Settings row displays None as the editable text "自动";
+                // committing it unchanged must keep the auto sentinel instead
+                // of turning it into a literal device named 自动.
+                let device = parse_output_device(value);
                 self.config.audio.device = device.clone();
                 self.player.set_device(device);
             }
             SettingsKey::SampleRate => {
-                self.config.audio.sample_rate = Some(
-                    num_u32(value, self.config.audio.sample_rate.unwrap_or(48_000))
-                        .clamp(8_000, 384_000),
-                );
+                // The 采样率 row's first choice is 自动 ("follow the device"):
+                // it means `None`, not a 48 kHz override. Parsing "自动" as a
+                // number used to fall back to the current/48 000 value, so
+                // choosing 自动 silently forced 48 kHz on the next start.
+                let rate = match value.trim() {
+                    "" | "自动" | "auto" => None,
+                    other => Some(
+                        num_u32(other, self.config.audio.sample_rate.unwrap_or(48_000))
+                            .clamp(8_000, 384_000),
+                    ),
+                };
+                self.config.audio.sample_rate = rate;
+                self.player.set_audio_settings(self.config.audio.clone());
             }
             SettingsKey::BufferMs => {
                 self.config.audio.buffer_ms =
-                    num_u32(value, self.config.audio.buffer_ms).clamp(10, 500)
+                    num_u32(value, self.config.audio.buffer_ms).clamp(10, 500);
+                self.player.set_audio_settings(self.config.audio.clone());
             }
-            SettingsKey::Exclusive => self.config.audio.exclusive = truthy(value),
+            SettingsKey::Exclusive => {
+                self.config.audio.exclusive = truthy(value);
+                self.player.set_audio_settings(self.config.audio.clone());
+            }
             SettingsKey::CrossfadeMs => {
-                self.config.audio.crossfade_ms = num_u32(value, self.config.audio.crossfade_ms)
+                self.config.audio.crossfade_ms =
+                    num_u32(value, self.config.audio.crossfade_ms).min(12_000);
+                self.player.set_audio_settings(self.config.audio.clone());
             }
-            SettingsKey::Gapless => self.config.audio.gapless = truthy(value),
-            SettingsKey::DitherOutput => self.config.audio.dither_output = truthy(value),
+            SettingsKey::Gapless => {
+                self.config.audio.gapless = truthy(value);
+                self.player.set_audio_settings(self.config.audio.clone());
+            }
+            SettingsKey::DitherOutput => {
+                self.config.audio.dither_output = truthy(value);
+                // The output dither toggle lives in the chain, not in a stream
+                // field: push the new snapshot so it applies without a restart.
+                self.player.set_audio_settings(self.config.audio.clone());
+            }
             SettingsKey::NormalizationGain => {
                 self.config.audio.normalization_gain = value.trim().parse().ok();
                 // Live: the player multiplies it with the track's ReplayGain gain
@@ -1737,24 +2194,39 @@ impl App {
                     .filter(|part| !part.is_empty())
                     .map(PathBuf::from)
                     .collect();
+                self.sync_library();
                 self.sync_watch();
             }
             SettingsKey::Watch => {
                 self.config.library.watch = truthy(value);
+                self.sync_library();
                 self.sync_watch();
             }
-            SettingsKey::ScanOnStart => self.config.library.scan_on_start = truthy(value),
-            SettingsKey::FollowSymlinks => self.config.library.follow_symlinks = truthy(value),
-            SettingsKey::IgnoreHidden => self.config.library.ignore_hidden = truthy(value),
+            SettingsKey::ScanOnStart => {
+                self.config.library.scan_on_start = truthy(value);
+                self.sync_library();
+            }
+            SettingsKey::FollowSymlinks => {
+                self.config.library.follow_symlinks = truthy(value);
+                self.sync_library();
+            }
+            SettingsKey::IgnoreHidden => {
+                self.config.library.ignore_hidden = truthy(value);
+                self.sync_library();
+            }
             SettingsKey::MinDurationSecs => {
                 self.config.library.min_duration_secs =
-                    num_u32(value, self.config.library.min_duration_secs)
+                    num_u32(value, self.config.library.min_duration_secs);
+                self.sync_library();
             }
             SettingsKey::IndexEmbeddedLyrics => {
-                self.config.library.index_embedded_lyrics = truthy(value)
+                self.config.library.index_embedded_lyrics = truthy(value);
+                self.sync_library();
             }
-            // Read by the scanner on the next run (`LibrarySettings::prune_missing`).
-            SettingsKey::PruneMissing => self.config.library.prune_missing = truthy(value),
+            SettingsKey::PruneMissing => {
+                self.config.library.prune_missing = truthy(value);
+                self.sync_library();
+            }
             SettingsKey::Theme => {
                 self.state.set_theme(value);
                 self.config.ui.theme = value.to_string();
@@ -1762,14 +2234,20 @@ impl App {
             SettingsKey::TickMs => {
                 self.config.ui.tick_ms = num_u64(value, self.config.ui.tick_ms).max(16)
             }
-            SettingsKey::Spectrum => self.config.ui.spectrum = truthy(value),
+            SettingsKey::Spectrum => {
+                self.config.ui.spectrum = truthy(value);
+                self.state.show_spectrum = self.config.ui.spectrum;
+            }
             SettingsKey::CoverMode => {
                 self.config.ui.cover_mode = value.to_string();
                 // Re-pick the terminal image protocol right away instead of on
                 // the next start.
                 self.state.apply_cover_mode(value);
             }
-            SettingsKey::ShowHints => self.config.ui.show_hints = truthy(value),
+            SettingsKey::ShowHints => {
+                self.config.ui.show_hints = truthy(value);
+                self.state.show_hints = self.config.ui.show_hints;
+            }
             SettingsKey::Sidebar => {
                 self.config.ui.sidebar = truthy(value);
                 self.state.show_sidebar = self.config.ui.sidebar;
@@ -1779,7 +2257,10 @@ impl App {
                     num_u64(value, self.config.ui.scroll_lines as u64).max(1) as usize
             }
             SettingsKey::RestoreScreen => self.config.ui.restore_screen = truthy(value),
-            SettingsKey::EqCurve => self.config.ui.eq_curve = truthy(value),
+            SettingsKey::EqCurve => {
+                self.config.ui.eq_curve = truthy(value);
+                self.state.eq_curve = self.config.ui.eq_curve;
+            }
             SettingsKey::StartScreen => self.config.ui.start_screen = value.to_string(),
             SettingsKey::LyricsOffsetMs => {
                 self.config.lyrics.offset_ms =
@@ -1795,7 +2276,10 @@ impl App {
                 self.apply_lyrics_settings();
             }
 
-            SettingsKey::ShowTranslation => self.config.lyrics.show_translation = truthy(value),
+            SettingsKey::ShowTranslation => {
+                self.config.lyrics.show_translation = truthy(value);
+                self.state.show_translation = self.config.lyrics.show_translation;
+            }
             SettingsKey::Karaoke => self.config.lyrics.karaoke = truthy(value),
             SettingsKey::PreferEmbedded => self.config.lyrics.prefer_embedded = truthy(value),
             SettingsKey::ScanSidecar => self.config.lyrics.scan_sidecar = truthy(value),
@@ -1803,9 +2287,10 @@ impl App {
             SettingsKey::SaveOnlineLyrics => self.config.lyrics.save_online = truthy(value),
             SettingsKey::ProviderEnabled => {
                 self.config.provider.enabled = truthy(value);
-                if self.config.provider.enabled && self.provider.is_none() {
-                    self.provider = Some(Arc::new(mm_provider::kugou(&self.config.provider)));
-                }
+                // Take effect now: disabling drops the provider (calls report
+                // 在线音乐未启用 and the status bar shows 离线), re-enabling
+                // rebuilds it with the stored session intact.
+                self.sync_provider();
             }
             SettingsKey::ProviderQuality => self.config.provider.quality = value.to_string(),
             SettingsKey::ProviderPageSize => {
@@ -1814,19 +2299,29 @@ impl App {
             }
             SettingsKey::ProviderTimeoutSecs => {
                 self.config.provider.timeout_secs =
-                    num_u64(value, self.config.provider.timeout_secs).clamp(1, 120)
+                    num_u64(value, self.config.provider.timeout_secs).clamp(1, 120);
+                // The HTTP agents (provider + download cache) are built from
+                // the timeout, so rebuild them for the change to apply.
+                self.sync_provider();
             }
             SettingsKey::StreamCacheSecs => {
                 self.config.provider.stream_cache_secs =
-                    num_u64(value, self.config.provider.stream_cache_secs)
+                    num_u64(value, self.config.provider.stream_cache_secs);
+                // The URL cache window is a field of the provider built at
+                // construction; rebuild it so the new window applies now.
+                self.sync_provider();
             }
             SettingsKey::ProviderCookie => {
                 self.config.provider.cookie =
                     (!value.trim().is_empty()).then(|| value.trim().to_string());
+                self.sync_provider();
             }
             SettingsKey::ProviderProxy => {
                 self.config.provider.proxy =
                     (!value.trim().is_empty()).then(|| value.trim().to_string());
+                // Proxy is baked into the provider's and the stream cache's
+                // HTTP agent: rebuild both so downloads use it immediately.
+                self.sync_provider();
             }
             SettingsKey::Key(action) => {
                 self.config.keys.insert(action, value.to_string());
@@ -1845,15 +2340,62 @@ impl App {
         self.save_config();
     }
 
+    /// Rebuild the provider and download cache after `provider.*` changed, so
+    /// enabled / timeout / cookie / proxy settings take effect without a
+    /// restart.
+    ///
+    /// The login from the account screen is carried over (re-enabling or
+    /// changing the proxy must never silently drop the session back to the
+    /// guest tier), the login service follows the new HTTP settings, and
+    /// `state.provider_name` tracks whether a provider is live (the status
+    /// bar renders an empty name as 离线).
+    fn sync_provider(&mut self) {
+        let auth = self.state.account.account.clone();
+        self.provider = build_provider(&self.config.provider, auth);
+        self.state.provider_name = self
+            .provider
+            .as_ref()
+            .map(|provider| provider_display_name(provider.as_ref()))
+            .unwrap_or_default();
+        self.login.set_config(self.config.provider.clone());
+        // The cache agent bakes in the proxy and timeouts as well.
+        self.cache = Arc::new(StreamCache::with_provider(
+            &self.paths,
+            &self.config.provider,
+        ));
+    }
+
     /// Re-derive the visible lyrics from `lyrics.*` (`script` conversion and the
     /// global offset) without waiting for the next track.
     fn apply_lyrics_settings(&mut self) {
-        let changed = mm_lyrics::apply_settings(&mut self.state.lyrics, &self.config.lyrics);
-        if !changed {
+        let Some(source) = self.lyrics_source.clone() else {
+            // No document yet (or an untimed placeholder): nothing to convert,
+            // but the offset is still installed on the (empty) pane.
+            self.state.lyrics.offset_ms = self.config.lyrics.offset_ms;
             return;
-        }
+        };
+        let view = lyric_view(source, &self.config.lyrics);
+        let selection = self.state.lyrics_selection;
+        let follow = self.state.lyrics_follow;
+        let status = self.state.lyrics_status.clone();
+        self.state.set_lyrics(view);
+        // `set_lyrics` resets the cursor, follow mode and the load status; a
+        // settings tweak must not throw the user back to the top, leave manual
+        // browsing, or blank the "在线 KRC · ..." footer of the loaded document.
         let lines = self.state.lyrics.lines.len();
-        self.state.lyrics_selection = self.state.lyrics_selection.min(lines.saturating_sub(1));
+        self.state.lyrics_selection = selection.min(lines.saturating_sub(1));
+        self.state.lyrics_follow = follow;
+        self.state.set_lyrics_status(status);
+    }
+
+    /// Push the current `library.*` settings to the worker so changes made in
+    /// the Settings screen (hidden files, symlinks, minimum length, prune,
+    /// embedded lyrics) apply to the next scan or watched-path ingest instead
+    /// of waiting for a restart.
+    fn sync_library(&mut self) {
+        if let Err(err) = self.library.set_settings(self.config.library.clone()) {
+            tracing::warn!("cannot update library settings: {err}");
+        }
     }
 
     /// Start, restart or stop the directory watcher after `library.watch` or
@@ -1895,18 +2437,17 @@ impl App {
     }
 
     fn save_config(&mut self) {
-        if let Err(err) = self.config.save(&self.paths) {
+        if let Err(err) = self.cli_overrides.apply_to(&self.config).save(&self.paths) {
             self.state.last_error = Some(format!("配置保存失败：{err}"));
         }
     }
 
     fn persist_eq(&mut self) {
         self.eq = self.state.eq.settings.clone();
-        let preset = self
-            .state
-            .eq
-            .current_preset()
-            .map(|def| def.key.to_string());
+        // Mirror the actual preset identity (built-in key or custom_<id>), not
+        // the built-in chip cursor, which is unrelated after applying a custom
+        // preset.
+        let preset = (!self.eq.preset.is_empty()).then(|| self.eq.preset.clone());
         self.config.eq_preset = preset;
         if let Err(err) = session::save_eq(&self.paths.eq_file(), &self.eq) {
             self.toast(format!("均衡器保存失败：{err}"));
@@ -1954,11 +2495,14 @@ impl App {
             return;
         };
         if track.source == mm_core::SourceKind::Local
-            && let Some(lyrics) = mm_lyrics::load_lyrics(&track, &self.config.lyrics)
-            && mm_lyrics::has_timing(&lyrics)
+            && let Some(raw) =
+                mm_lyrics::find_lyrics(&track, &self.config.lyrics).map(|source| source.parse())
+            && mm_lyrics::has_timing(&raw)
         {
-            let origin = local_origin(&lyrics);
-            let detail = format!("本地 {}", lyrics.format.to_uppercase());
+            let origin = local_origin(&raw);
+            let detail = format!("本地 {}", raw.format.to_uppercase());
+            self.lyrics_source = Some(raw.clone());
+            let lyrics = lyric_view(raw, &self.config.lyrics);
             self.state.set_lyrics(lyrics);
             self.state
                 .set_lyrics_status(mm_ui::LyricsStatus::Loaded { origin, detail });
@@ -2030,6 +2574,10 @@ impl App {
             Ok(tracks) => self.state.library.history = tracks,
             Err(err) => tracing::warn!("cannot load history: {err}"),
         }
+        // Lists can shrink after an unfavourite or a deleted history row: keep
+        // the raw selection inside the new length so Enter/F2/d still act on
+        // the highlighted row instead of a stale out-of-range index.
+        self.state.library.clamp();
         // Home shelves share these collections; recompute after both arrive.
         self.state.refresh_home();
     }
@@ -2049,8 +2597,52 @@ impl App {
 
     fn reload_playlists(&mut self) {
         match self.library.playlists() {
-            Ok(playlists) => self.state.library.playlists = playlists,
+            Ok(playlists) => {
+                self.state.library.playlists = playlists;
+                self.state.library.clamp();
+                // An open playlist has to follow the same reload: removing a
+                // track from it (or a rescan) otherwise leaves the old list on
+                // screen until the user reopens it.
+                if let Some(id) = self
+                    .state
+                    .library
+                    .playlist_open
+                    .as_ref()
+                    .map(|open| open.id)
+                {
+                    match self.library.playlist_tracks(id) {
+                        Ok(tracks) => self.state.library.refresh_open_playlist_tracks(tracks),
+                        Err(err) => tracing::warn!("cannot refresh the open playlist: {err}"),
+                    }
+                }
+            }
             Err(err) => self.toast(format!("读取歌单失败：{err}")),
+        }
+    }
+
+    /// Browse one local playlist's tracks on the 自建歌单 screen.
+    fn open_playlist(&mut self, id: i64) {
+        let name = self
+            .state
+            .library
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == id)
+            .map(|playlist| playlist.name.clone())
+            .unwrap_or_else(|| "播放列表".to_string());
+        let return_selection = self
+            .state
+            .library
+            .playlists
+            .iter()
+            .position(|playlist| playlist.id == id)
+            .unwrap_or(0);
+        match self.library.playlist_tracks(id) {
+            Ok(tracks) => self
+                .state
+                .library
+                .open_playlist(id, name, tracks, return_selection),
+            Err(err) => self.toast(format!("读取歌单歌曲失败：{err}")),
         }
     }
 
@@ -2065,6 +2657,8 @@ impl App {
             return;
         }
         self.search_query = query.clone();
+        self.search_seq = self.search_seq.wrapping_add(1);
+        let seq = self.search_seq;
         // search_page advances only when the response arrives, so a failed
         // page request cannot leave the next-page counter out of step.
         self.state.search.loading = true;
@@ -2080,15 +2674,19 @@ impl App {
             };
             // An expired session is retried once after a token exchange instead
             // of failing the search.
-            match provider.with_auth_retry(|| provider.search(&request)) {
+            match authed_call(&provider, &tx, || provider.search(&request)) {
                 Ok(results) => {
                     let _ = tx.send(ProviderEvent::Search {
                         page: results,
                         append,
+                        seq,
                     });
                 }
                 Err(err) => {
-                    let _ = tx.send(ProviderEvent::Error(format!("搜索失败：{err}")));
+                    let _ = tx.send(ProviderEvent::SearchFailed {
+                        seq,
+                        message: format!("搜索失败：{err}"),
+                    });
                 }
             }
         });
@@ -2101,10 +2699,23 @@ impl App {
         };
         let quality = parse_quality(&self.config.provider.quality);
         let key = format!("{}-{}", remote.id, quality_key(quality));
+        // Clicking the same row again while it is resolving or streaming must
+        // not start a second download writing the same `.part` file.
+        if self
+            .pending_remote
+            .as_ref()
+            .is_some_and(|(pending_key, _, _)| pending_key == &key)
+        {
+            self.toast("该在线曲目正在加载中");
+            return;
+        }
         let mut track = provider.to_track(&remote);
         track.source = mm_core::SourceKind::Remote;
-        self.pending_remote = Some((key.clone(), track));
+        self.next_fetch = self.next_fetch.wrapping_add(1);
+        let attempt = self.next_fetch;
+        self.pending_remote = Some((key.clone(), track, attempt));
         self.stream_key = None;
+        self.stream_attempt = None;
         self.stream_progress = None;
         self.audition_secs = None;
         self.remote_now = None;
@@ -2117,7 +2728,7 @@ impl App {
         let id = remote.id.clone();
         let advertised_ms = remote.duration_ms;
         std::thread::spawn(move || {
-            match provider.with_auth_retry(|| provider.stream(&id, quality)) {
+            match authed_call(&provider, &tx, || provider.stream(&id, quality)) {
                 Ok(mut info) => {
                     // An excerpt can also arrive from the normal request shape, where
                     // the provider has no flag to report it: fall back to the length
@@ -2129,21 +2740,45 @@ impl App {
                     }
                     // What was actually delivered, not what was asked for: the status
                     // bar shows `requested → delivered` (W8).
-                    let _ = tx.send(ProviderEvent::Quality(Some(stream_label(&info))));
+                    let _ = tx.send(ProviderEvent::Quality {
+                        key: key.clone(),
+                        attempt,
+                        label: Some(stream_label(&info)),
+                    });
                     // A trial clip is knowable from the resolve response, so say it
                     // before playback instead of 60 seconds in.
                     if let Some(secs) = info.audition_secs.filter(|secs| *secs > 0) {
-                        let _ = tx.send(ProviderEvent::Audition { secs: secs.into() });
+                        let _ = tx.send(ProviderEvent::Audition {
+                            key: key.clone(),
+                            attempt,
+                            secs: secs.into(),
+                        });
                     }
-                    if let Err(err) = spawn_fetch(cache, key, info, fetch_tx, streaming) {
-                        let _ = tx.send(ProviderEvent::Error(format!("下载失败：{err}")));
+                    if let Err(err) =
+                        spawn_fetch(cache, key.clone(), attempt, info, fetch_tx, streaming)
+                    {
+                        let _ = tx.send(ProviderEvent::ResolveFailed {
+                            key,
+                            attempt,
+                            message: format!("下载失败：{err}"),
+                        });
                     }
                 }
                 Err(err) => {
-                    let _ = tx.send(ProviderEvent::Error(format!("无法播放：{err}")));
+                    let _ = tx.send(ProviderEvent::ResolveFailed {
+                        key,
+                        attempt,
+                        message: format!("无法播放：{err}"),
+                    });
                 }
             }
         });
+    }
+
+    /// Register a new album/playlist/rank detail request; returns its sequence.
+    fn next_detail_request(&mut self) -> u64 {
+        self.detail_seq = self.detail_seq.wrapping_add(1);
+        self.detail_seq
     }
 
     fn load_album(&mut self, id: String) {
@@ -2153,14 +2788,23 @@ impl App {
         };
         let tx = self.provider_tx.clone();
         self.state.online.loading = true;
-        std::thread::spawn(move || match provider.album(&id) {
-            Ok(detail) => {
-                let _ = tx.send(ProviderEvent::Album(Box::new(detail)));
-            }
-            Err(err) => {
-                let _ = tx.send(ProviderEvent::Error(format!("专辑加载失败：{err}")));
-            }
-        });
+        let seq = self.next_detail_request();
+        std::thread::spawn(
+            move || match authed_call(&provider, &tx, || provider.album(&id)) {
+                Ok(detail) => {
+                    let _ = tx.send(ProviderEvent::Album {
+                        seq,
+                        detail: Box::new(detail),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::DetailFailed {
+                        seq,
+                        message: format!("专辑加载失败：{err}"),
+                    });
+                }
+            },
+        );
     }
 
     fn load_playlist(&mut self, id: String) {
@@ -2171,12 +2815,64 @@ impl App {
         let tx = self.provider_tx.clone();
         self.state.online.loading = true;
         self.state.online.message = Some("正在获取歌单歌曲…".to_string());
-        std::thread::spawn(move || match provider.playlist(&id) {
-            Ok(detail) => {
-                let _ = tx.send(ProviderEvent::Playlist(Box::new(detail)));
-            }
-            Err(err) => {
-                let _ = tx.send(ProviderEvent::Error(format!("歌单加载失败：{err}")));
+        let seq = self.next_detail_request();
+        std::thread::spawn(
+            move || match authed_call(&provider, &tx, || provider.playlist(&id)) {
+                Ok(detail) => {
+                    let _ = tx.send(ProviderEvent::Playlist {
+                        seq,
+                        detail: Box::new(detail),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::DetailFailed {
+                        seq,
+                        message: format!("歌单加载失败：{err}"),
+                    });
+                }
+            },
+        );
+    }
+
+    /// Fetch the songs of one ranking board.
+    ///
+    /// A rank id (`"<rankid>|<rank_cid>"`) is not a playlist id: passing it to
+    /// `playlist` made the 排行榜 detail ask `/v3/get_list_info` for a
+    /// collection that does not exist. `rank_songs` is the endpoint that knows
+    /// the composite form.
+    fn load_rank(&mut self, id: String) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        let (name, subtitle) = self
+            .state
+            .online
+            .ranks
+            .iter()
+            .find(|rank| rank.id == id)
+            .map(|rank| (rank.name.clone(), rank.update_frequency.clone()))
+            .unwrap_or_default();
+        let tx = self.provider_tx.clone();
+        self.state.online.loading = true;
+        self.state.online.message = Some("正在获取榜单歌曲…".to_string());
+        let seq = self.next_detail_request();
+        std::thread::spawn(move || {
+            match authed_call(&provider, &tx, || provider.rank_songs(&id)) {
+                Ok(tracks) => {
+                    let _ = tx.send(ProviderEvent::RankDetail {
+                        seq,
+                        name,
+                        subtitle,
+                        tracks,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::DetailFailed {
+                        seq,
+                        message: format!("榜单歌曲加载失败：{err}"),
+                    });
+                }
             }
         });
     }
@@ -2188,11 +2884,23 @@ impl App {
         let tx = self.provider_tx.clone();
         self.state.online.loading = true;
         std::thread::spawn(move || {
-            if let Ok(ranks) = provider.ranks() {
-                let _ = tx.send(ProviderEvent::Ranks(ranks));
+            // A failed rank walk still has to reach the UI: without an event the
+            // loading flag stays set and the screen never leaves "加载中".
+            match authed_call(&provider, &tx, || provider.ranks()) {
+                Ok(ranks) => {
+                    let _ = tx.send(ProviderEvent::Ranks(ranks));
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::Error(format!("榜单加载失败：{err}")));
+                }
             }
-            if let Ok(account) = provider.account() {
-                let _ = tx.send(ProviderEvent::Account(Box::new(account)));
+            match authed_call(&provider, &tx, || provider.account()) {
+                Ok(account) => {
+                    let _ = tx.send(ProviderEvent::Account(Box::new(account)));
+                }
+                Err(err) => {
+                    tracing::warn!("cannot load the account profile: {err}");
+                }
             }
         });
     }
@@ -2213,12 +2921,14 @@ impl App {
         let tx = self.provider_tx.clone();
         self.state.online.loading = true;
         self.state.online.message = Some("正在获取账号歌单…".to_string());
-        std::thread::spawn(move || match provider.user_playlists() {
-            Ok(playlists) => {
-                let _ = tx.send(ProviderEvent::UserPlaylists(playlists));
-            }
-            Err(err) => {
-                let _ = tx.send(ProviderEvent::Error(format!("账号歌单加载失败：{err}")));
+        std::thread::spawn(move || {
+            match authed_call(&provider, &tx, || provider.user_playlists()) {
+                Ok(playlists) => {
+                    let _ = tx.send(ProviderEvent::UserPlaylists(playlists));
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::Error(format!("账号歌单加载失败：{err}")));
+                }
             }
         });
     }
@@ -2322,6 +3032,9 @@ impl App {
                 self.login.submit_code(mobile, code, None);
             }
             LoginAction::Logout => {
+                // Stop any QR poll still running so its late answer cannot log
+                // the user back in after signing out.
+                self.login.cancel_qr();
                 if let Err(err) = AccountFile::clear(&self.paths) {
                     self.toast(format!("退出登录失败：{err}"));
                 }
@@ -2351,7 +3064,10 @@ impl App {
 
     fn on_login_event(&mut self, event: LoginEvent) {
         match event {
-            LoginEvent::Qr(ticket) => {
+            LoginEvent::Qr { flow, ticket } => {
+                if flow != self.login.qr_generation() {
+                    return;
+                }
                 self.state.account.qr = mm_ui::widgets::qr::build_qr(&ticket.url);
                 self.state.account.qr_status = mm_ui::QrStatus::Waiting;
                 self.state.account.busy = false;
@@ -2360,7 +3076,10 @@ impl App {
                     ticket.expires_in_secs
                 ));
             }
-            LoginEvent::QrState(status) => {
+            LoginEvent::QrState { flow, status } => {
+                if flow != self.login.qr_generation() {
+                    return;
+                }
                 self.state.account.qr_status = match status {
                     mm_provider::auth::QrStatus::Waiting => mm_ui::QrStatus::Waiting,
                     mm_provider::auth::QrStatus::Scanned => mm_ui::QrStatus::Scanned,
@@ -2371,6 +3090,14 @@ impl App {
                     self.state.account.message = Some("二维码已过期，按 r 刷新".into());
                 }
             }
+            LoginEvent::QrFailed { flow, message } => {
+                if flow != self.login.qr_generation() {
+                    return;
+                }
+                self.state.account.busy = false;
+                self.state.account.message = Some(message.clone());
+                self.toast(message);
+            }
             LoginEvent::CodeSent => {
                 self.state.account.busy = false;
                 self.state.account.message = None;
@@ -2378,6 +3105,14 @@ impl App {
             }
             LoginEvent::LoggedIn(auth) => self.adopt_auth(*auth),
             LoginEvent::Refreshed(auth) => {
+                // A logout or another account signing in while the refresh was
+                // in flight wins over the late answer.
+                let Some(current) = self.state.account.account.as_ref() else {
+                    return;
+                };
+                if current.userid != auth.userid {
+                    return;
+                }
                 if let Err(err) = AccountFile::save(&self.paths, &auth) {
                     self.toast(format!("保存登录凭证失败：{err}"));
                 }
@@ -2389,15 +3124,21 @@ impl App {
                 self.toast("登录状态已刷新");
             }
             LoginEvent::Profile(profile) => {
-                if let Some(mut auth) = self.state.account.account.clone() {
-                    auth.nickname = profile.nickname.clone();
-                    auth.avatar = profile.avatar.clone();
-                    auth.vip_type = profile.vip_type;
-                    if let Err(err) = AccountFile::save(&self.paths, &auth) {
-                        self.toast(format!("保存登录凭证失败：{err}"));
-                    }
-                    self.state.set_auth_material(auth);
+                // Without a signed-in account this profile is late news from a
+                // session that was already logged out.
+                let Some(mut auth) = self.state.account.account.clone() else {
+                    return;
+                };
+                if profile.userid.is_some_and(|id| id != auth.userid) {
+                    return;
                 }
+                auth.nickname = profile.nickname.clone();
+                auth.avatar = profile.avatar.clone();
+                auth.vip_type = profile.vip_type;
+                if let Err(err) = AccountFile::save(&self.paths, &auth) {
+                    self.toast(format!("保存登录凭证失败：{err}"));
+                }
+                self.state.set_auth_material(auth);
                 self.state.set_account(*profile);
                 self.state.account.busy = false;
             }
@@ -2446,6 +3187,26 @@ impl App {
 fn provider_display_name(provider: &KugouProvider) -> String {
     use mm_core::MusicProvider as _;
     provider.display_name().to_string()
+}
+
+/// Build the online provider from `cfg` and the stored session, or `None` when
+/// online music is switched off.
+///
+/// Passed the session explicitly so a provider rebuilt at runtime (toggling
+/// 启用在线音乐, changing the proxy or timeout) keeps the signed-in account
+/// instead of dropping to the anonymous trial tier.
+fn build_provider(
+    cfg: &mm_core::ProviderSettings,
+    auth: Option<AuthMaterial>,
+) -> Option<Arc<KugouProvider>> {
+    if !cfg.enabled {
+        return None;
+    }
+    let provider = Arc::new(mm_provider::kugou(cfg));
+    if let Some(auth) = auth {
+        provider.set_auth(Some(auth));
+    }
+    Some(provider)
 }
 
 /// Length of a rendition that is clearly shorter than the track advertises.
@@ -2501,6 +3262,14 @@ fn fail_stream(progress: &Option<Arc<StreamProgress>>, message: &str) {
     }
 }
 
+/// The screens that render the merged now-playing page with lyrics.
+fn shows_lyrics_page(screen: mm_ui::Screen) -> bool {
+    matches!(
+        screen,
+        mm_ui::Screen::NowPlaying | mm_ui::Screen::Lyrics | mm_ui::Screen::Player
+    )
+}
+
 /// Upper bound on the rows the local search tab keeps in memory.
 const LOCAL_SEARCH_LIMIT: usize = 200;
 
@@ -2524,6 +3293,58 @@ fn local_search(
     }
 }
 
+/// Settings a CLI flag overrides for this run only.
+///
+/// Each entry pairs the value the flag forced with what config.toml held.
+/// `save_config` writes the file's own value back when the field still has the
+/// forced value, so `moremusic --no-mouse` or `--theme light` does not become
+/// permanent after the next exit, while a settings change made during the run
+/// still persists.
+#[derive(Debug, Clone, Default)]
+struct CliOverrides {
+    theme: Option<(String, String)>,
+    device: Option<(Option<String>, Option<String>)>,
+    mouse: Option<(bool, bool)>,
+}
+
+impl CliOverrides {
+    fn from_cli(cli: &Cli, on_disk: &Config) -> Self {
+        Self {
+            theme: cli
+                .theme
+                .as_ref()
+                .map(|forced| (forced.clone(), on_disk.ui.theme.clone())),
+            device: cli
+                .device
+                .as_ref()
+                .map(|forced| (Some(forced.clone()), on_disk.audio.device.clone())),
+            mouse: cli.no_mouse.then_some((false, on_disk.ui.mouse)),
+        }
+    }
+
+    /// The config to persist: untouched CLI-forced fields get their file value
+    /// back, anything the user changed during the run wins.
+    fn apply_to(&self, current: &Config) -> Config {
+        let mut out = current.clone();
+        if let Some((forced, original)) = &self.theme
+            && out.ui.theme == *forced
+        {
+            out.ui.theme = original.clone();
+        }
+        if let Some((forced, original)) = &self.device
+            && out.audio.device == *forced
+        {
+            out.audio.device = original.clone();
+        }
+        if let Some((forced, original)) = self.mouse
+            && out.ui.mouse == forced
+        {
+            out.ui.mouse = original;
+        }
+        out
+    }
+}
+
 /// What the saved session should restore, after the config flags are applied.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct RestorePlan {
@@ -2539,16 +3360,86 @@ struct RestorePlan {
     screen: Option<mm_ui::Screen>,
 }
 
+/// Index in the restored (filtered) queue for the track that was current when
+/// the session was saved.
+///
+/// Missing tracks shift every later position, so follow the old current track's
+/// id instead of reusing `requested`. When that track is gone too, stay as
+/// close as possible: the nearest earlier entry that survived, then a clamped
+/// index.
+fn restored_queue_index(queue: &[i64], requested: usize, tracks: &[Track]) -> usize {
+    let current_id = queue.get(requested).copied();
+    current_id
+        .and_then(|id| tracks.iter().position(|track| track.id.0 == id))
+        .or_else(|| {
+            queue[..requested.min(queue.len())]
+                .iter()
+                .rev()
+                .find_map(|id| tracks.iter().position(|track| track.id.0 == *id))
+        })
+        .unwrap_or_else(|| requested.min(tracks.len().saturating_sub(1)))
+}
+
+/// True when a provider answer for `(key, attempt)` still belongs to the online
+/// track the user is waiting for or hearing.
+fn online_key_current(
+    pending: &Option<(String, Track, u64)>,
+    stream_key: Option<&str>,
+    stream_attempt: Option<u64>,
+    key: &str,
+    attempt: u64,
+) -> bool {
+    pending
+        .as_ref()
+        .is_some_and(|(pending_key, _, pending_attempt)| {
+            pending_key == key && *pending_attempt == attempt
+        })
+        || (stream_key == Some(key) && stream_attempt == Some(attempt))
+}
+
+/// Handle a failed online resolve: drop the pending guard when it belongs to
+/// `(key, attempt)`, and say whether the failure still concerns the current
+/// action.
+fn fail_pending_remote(
+    pending: &mut Option<(String, Track, u64)>,
+    stream_key: Option<&str>,
+    stream_attempt: Option<u64>,
+    key: &str,
+    attempt: u64,
+) -> bool {
+    let matched = pending
+        .as_ref()
+        .is_some_and(|(pending_key, _, pending_attempt)| {
+            pending_key == key && *pending_attempt == attempt
+        });
+    if matched {
+        *pending = None;
+    }
+    matched || (stream_key == Some(key) && stream_attempt == Some(attempt))
+}
+
 /// Decide what to restore: `playback.resumeOnStart` gates the queue,
 /// `playback.rememberPosition` the play head, `ui.restoreScreen` the screen.
+///
+/// With `restoreScreen` off — or when the session saved no screen (first run,
+/// `--no-restore`) — the start-up screen is `ui.startScreen` (the Settings row
+/// 启动界面); it must not stay dead config. An unknown key falls back to Home.
 fn restore_plan(session: &SessionState, config: &Config) -> RestorePlan {
-    let screen = if config.ui.restore_screen {
+    let restored = if config.ui.restore_screen {
         session.screen.as_deref().and_then(mm_ui::Screen::from_key)
     } else {
         None
     };
+    let screen = Some(
+        restored
+            .or_else(|| mm_ui::Screen::from_key(&config.ui.start_screen))
+            .unwrap_or(mm_ui::Screen::Home),
+    );
     if !config.playback.resume_on_start {
         return RestorePlan {
+            // The volume is a preference, not part of the queue: keep restoring
+            // it even when 启动时继续 is off.
+            volume: session.volume,
             screen,
             ..RestorePlan::default()
         };
@@ -2576,20 +3467,39 @@ fn session_for_start(paths: &AppPaths, cli: &Cli) -> SessionState {
     }
 }
 
+/// Run a provider call that may exchange an expired token, and hand the fresh
+/// session back to the app when it did. Without this, a refresh triggered by a
+/// search or stream stayed only in provider memory: `account.json` kept the old
+/// token and the account page showed the old hint.
+fn authed_call<T>(
+    provider: &KugouProvider,
+    tx: &Sender<ProviderEvent>,
+    op: impl FnMut() -> Result<T, mm_core::provider::ProviderError>,
+) -> Result<T, mm_core::provider::ProviderError> {
+    let before = provider.auth().map(|auth| auth.token);
+    let result = provider.with_auth_retry(op);
+    if let Some(auth) = provider.auth()
+        && before.as_deref() != Some(auth.token.as_str())
+    {
+        let _ = tx.send(ProviderEvent::AuthRefreshed(Box::new(auth)));
+    }
+    result
+}
+
 /// Exchange an expired token off the UI thread.
 ///
 /// `Ok(None)` means the token was still fresh (no network). A failed refresh
 /// leaves the stored token installed — the thread only reports it, and
 /// `mm-provider` guarantees the old session survives (`ensure_fresh`).
-fn spawn_token_refresh(provider: Arc<KugouProvider>, tx: Sender<ProviderEvent>, paths: AppPaths) {
+fn spawn_token_refresh(provider: Arc<KugouProvider>, tx: Sender<ProviderEvent>) {
     if !provider.auth_needs_refresh() {
         return;
     }
     std::thread::spawn(move || match provider.ensure_fresh() {
+        // The UI thread persists the refreshed session: that way a logout
+        // that happened during this request can still reject the late token
+        // instead of the worker recreating account.json behind its back.
         Ok(Some(auth)) => {
-            if let Err(err) = AccountFile::save(&paths, &auth) {
-                tracing::warn!("cannot save the refreshed token: {err}");
-            }
             let _ = tx.send(ProviderEvent::AuthRefreshed(Box::new(auth)));
         }
         Ok(None) => {}
@@ -2642,6 +3552,17 @@ fn online_fetch_wanted(force: bool, pane_documented: bool, attempt: Option<bool>
         return true;
     }
     !pane_documented && attempt != Some(false)
+}
+
+/// Derive the visible lyric document from the untouched `raw` document under
+/// `settings` (script conversion and global offset).
+///
+/// Never convert in place: the raw document is kept so switching 原始 -> 繁体 ->
+/// 原始 restores the exact source characters.
+fn lyric_view(mut raw: Lyrics, settings: &LyricsSettings) -> Lyrics {
+    raw.script = mm_core::ScriptVariant::Original;
+    mm_lyrics::apply_settings(&mut raw, settings);
+    raw
 }
 
 /// What the lyrics pane should hold for a track that just (re)started.
@@ -2833,6 +3754,16 @@ fn parse_repeat(value: &str) -> RepeatMode {
     }
 }
 
+/// Parse the 输出设备 text row; blank / 自动 / auto mean the system default.
+fn parse_output_device(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "自动" || trimmed.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn truthy(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -2882,13 +3813,14 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
     }
 
     let (mut config, config_error) = Config::load_or_default(&paths);
+    let on_disk = config.clone();
     session::apply_overrides(&mut config, &cli);
-    let eq = session::load_eq(&paths.eq_file()).unwrap_or_default();
+    let eq = session::load_eq_or_default(&paths);
 
     let mut guard = TermGuard::enter(config.ui.mouse)?;
     let picker = mm_ui::init_picker();
     let state = AppState::with_config(Some(picker), &config);
-    let app = match App::new(&cli, state, paths, config, eq) {
+    let app = match App::new(&cli, state, paths, config, &on_disk, eq) {
         Ok(app) => app,
         Err(err) => {
             guard.restore();
@@ -2916,6 +3848,99 @@ mod tests {
         if let Some(dialog) = state.dialog.as_mut() {
             dialog.focus = dialog.button_count().saturating_sub(1);
         }
+    }
+
+    #[test]
+    fn lyrics_page_aliases_all_sync_and_refresh_lyrics() {
+        // Player, Lyrics and NowPlaying all render the merged page with the
+        // lyric pane; following and `r` must treat them alike.
+        for screen in [Screen::NowPlaying, Screen::Lyrics, Screen::Player] {
+            assert!(shows_lyrics_page(screen), "{screen:?}");
+        }
+        assert!(!shows_lyrics_page(Screen::Home));
+        assert!(!shows_lyrics_page(Screen::Queue));
+    }
+
+    #[test]
+    fn cli_overrides_are_not_written_back_unless_the_session_changed_them() {
+        let mut on_disk = Config::default();
+        on_disk.ui.theme = "moekoe".to_string();
+        on_disk.audio.device = Some("Speakers".to_string());
+        on_disk.ui.mouse = true;
+        let cli = Cli {
+            theme: Some("light".to_string()),
+            device: Some("HDMI".to_string()),
+            no_mouse: true,
+            ..Cli::default()
+        };
+        let mut runtime = on_disk.clone();
+        session::apply_overrides(&mut runtime, &cli);
+        let overrides = CliOverrides::from_cli(&cli, &on_disk);
+        let saved = overrides.apply_to(&runtime);
+        assert_eq!(saved.ui.theme, "moekoe");
+        assert_eq!(saved.audio.device.as_deref(), Some("Speakers"));
+        assert!(saved.ui.mouse);
+
+        // A settings change made during the session still persists.
+        runtime.ui.theme = "mono".to_string();
+        runtime.audio.device = Some("USB DAC".to_string());
+        let saved = overrides.apply_to(&runtime);
+        assert_eq!(saved.ui.theme, "mono");
+        assert_eq!(saved.audio.device.as_deref(), Some("USB DAC"));
+    }
+
+    #[test]
+    fn a_failed_resolve_releases_the_pending_guard() {
+        let mut pending = Some((
+            "song-1-lossless".to_string(),
+            Track::local("/music/song.flac"),
+            7,
+        ));
+        assert!(fail_pending_remote(
+            &mut pending,
+            None,
+            None,
+            "song-1-lossless",
+            7
+        ));
+        assert!(pending.is_none(), "the guard must be released for a retry");
+        assert!(
+            !fail_pending_remote(&mut pending, None, None, "song-1-lossless", 7),
+            "a second late failure is ignored instead of toasting twice"
+        );
+        // A failure for a different key or an older attempt of the same track
+        // never clears the current guard.
+        let mut pending = Some((
+            "song-2-lossless".to_string(),
+            Track::local("/music/song2.flac"),
+            8,
+        ));
+        assert!(!fail_pending_remote(
+            &mut pending,
+            None,
+            None,
+            "song-1-lossless",
+            8
+        ));
+        assert!(!fail_pending_remote(
+            &mut pending,
+            None,
+            None,
+            "song-2-lossless",
+            7
+        ));
+        assert!(pending.is_some());
+        assert!(
+            !online_key_current(&pending, None, None, "song-2-lossless", 7),
+            "an older attempt's late event is not current"
+        );
+        assert!(online_key_current(
+            &pending,
+            None,
+            None,
+            "song-2-lossless",
+            8
+        ));
     }
 
     #[test]
@@ -3032,6 +4057,89 @@ mod tests {
     }
 
     #[test]
+    fn restored_queue_index_follows_the_current_track_id() {
+        fn track(id: i64) -> Track {
+            Track {
+                id: mm_core::TrackId(id),
+                ..Default::default()
+            }
+        }
+        // Queue [1,2,3] saved with 2 current; track 1 was deleted.
+        assert_eq!(
+            restored_queue_index(&[1, 2, 3], 1, &[track(2), track(3)]),
+            0,
+            "a missing earlier track must not move the cursor to 3"
+        );
+        // The current track itself is gone: the nearest earlier survivor wins.
+        assert_eq!(
+            restored_queue_index(&[1, 2, 3], 2, &[track(1), track(2)]),
+            1
+        );
+        // Out-of-range and first-entry cases still clamp safely.
+        assert_eq!(restored_queue_index(&[4, 5], 9, &[track(4), track(5)]), 1);
+        assert_eq!(restored_queue_index(&[4, 5], 0, &[track(4), track(5)]), 0);
+    }
+
+    #[test]
+    fn dsp_adapter_follows_the_device_sample_rate() {
+        let mut adapter = DspAdapter::new(48_000);
+        adapter.set_settings(&EqSettings::default());
+        let mut buffer = vec![0.0_f32; 8];
+        adapter.process(&mut buffer, 44_100);
+        assert_eq!(
+            adapter.chain.sample_rate(),
+            44_100,
+            "the chain must be rebuilt for the real device rate"
+        );
+        adapter.process(&mut buffer, 44_100);
+        assert_eq!(adapter.chain.sample_rate(), 44_100);
+    }
+
+    #[test]
+    fn dsp_adapter_exposes_the_post_eq_reference_spectrum() {
+        let adapter = DspAdapter::new(48_000);
+        let spectrum = adapter
+            .reference_spectrum()
+            .expect("the master chain must expose its post-EQ analyser");
+        assert_eq!(spectrum.sample_rate, 48_000);
+        assert_eq!(spectrum.fft_size, 2048);
+        assert_eq!(spectrum.bins_db.len(), 2048 / 2 + 1);
+    }
+
+    #[test]
+    fn dsp_adapter_replays_the_dither_override_after_a_rate_rebuild() {
+        let mut adapter = DspAdapter::new(48_000);
+        let eq = EqSettings {
+            dither: Some(mm_core::DitherSettings {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        adapter.set_settings(&eq);
+        adapter.set_dither_output(false);
+        assert!(!adapter.chain.dither_enabled());
+        let mut buffer = vec![0.0_f32; 8];
+        adapter.process(&mut buffer, 44_100);
+        assert_eq!(adapter.chain.sample_rate(), 44_100);
+        assert!(
+            !adapter.chain.dither_enabled(),
+            "a sample-rate rebuild must keep the Settings output switch"
+        );
+    }
+
+    #[test]
+    fn output_device_sentinel_means_system_default() {
+        assert_eq!(parse_output_device(""), None);
+        assert_eq!(parse_output_device("  自动 "), None);
+        assert_eq!(parse_output_device("auto"), None);
+        assert_eq!(
+            parse_output_device("Speakers"),
+            Some("Speakers".to_string())
+        );
+    }
+
+    #[test]
     fn restore_plan_follows_the_config_flags() {
         let session = SessionState {
             queue: vec![4, 5],
@@ -3056,14 +4164,45 @@ mod tests {
         assert_eq!(restore_plan(&session, &config).position_ms, 0);
 
         config.ui.restore_screen = false;
-        assert_eq!(restore_plan(&session, &config).screen, None);
+        assert_eq!(
+            restore_plan(&session, &config).screen,
+            Some(Screen::Home),
+            "restoreScreen off falls back to the default start screen"
+        );
+        config.ui.start_screen = "eq".to_string();
+        assert_eq!(
+            restore_plan(&session, &config).screen,
+            Some(Screen::Eq),
+            "ui.startScreen must be honoured when no screen is restored"
+        );
+        config.ui.start_screen = "nonsense".to_string();
+        assert_eq!(
+            restore_plan(&session, &config).screen,
+            Some(Screen::Home),
+            "an unknown start screen falls back to Home"
+        );
+        // With restoreScreen on the saved screen still wins over startScreen.
+        config.ui.restore_screen = true;
+        config.ui.start_screen = "eq".to_string();
+        assert_eq!(restore_plan(&session, &config).screen, Some(Screen::Queue));
+        // A first run (no saved screen) uses startScreen even with restoreScreen on.
+        let fresh = SessionState::default();
+        assert_eq!(
+            restore_plan(&fresh, &config).screen,
+            Some(Screen::Eq),
+            "first run opens ui.startScreen"
+        );
 
         config.playback.resume_on_start = false;
         let plan = restore_plan(&session, &config);
         assert!(plan.queue.is_empty(), "no queue without resumeOnStart");
         assert_eq!(plan.index, 0);
         assert_eq!(plan.position_ms, 0);
-        assert_eq!(plan.volume, None);
+        assert_eq!(
+            plan.volume,
+            Some(0.5),
+            "volume is a preference and is restored even without the queue"
+        );
     }
 
     #[test]
@@ -3180,6 +4319,85 @@ mod tests {
             online_detail(&mm_core::RemoteLyric::default(), "lrc"),
             "在线 LRC"
         );
+    }
+
+    #[test]
+    fn provider_settings_rebuild_the_provider_with_the_session_and_toggle_offline() {
+        let auth = AuthMaterial::new(
+            mm_core::Platform::Lite,
+            42,
+            "token-abc",
+            DeviceIdentity::default(),
+        );
+        let enabled = mm_core::ProviderSettings {
+            enabled: true,
+            ..Default::default()
+        };
+
+        // Building with a session installs it on the new provider.
+        let provider = build_provider(&enabled, Some(auth.clone())).expect("enabled provider");
+        assert_eq!(
+            provider.auth().map(|item| item.token).as_deref(),
+            Some("token-abc"),
+            "a rebuilt provider must keep the signed-in session"
+        );
+
+        // Disabling yields no provider at all (calls report 离线 / 未启用).
+        let disabled = mm_core::ProviderSettings {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(build_provider(&disabled, Some(auth.clone())).is_none());
+
+        // A guest provider stays anonymous.
+        let guest = build_provider(&enabled, None).expect("guest provider");
+        assert!(guest.auth().is_none());
+    }
+
+    #[test]
+    fn switching_the_lyric_script_re_derives_the_visible_text() {
+        let source = mm_lyrics::parse_lrc("[00:01.00]我们都说国语\n[00:03.00]后来才知道");
+        assert_eq!(source.lines[0].text, "我们都说国语");
+
+        // 繁体 converts the raw document...
+        let traditional = lyric_view(
+            source.clone(),
+            &LyricsSettings {
+                script: mm_core::ScriptVariant::Traditional,
+                ..Default::default()
+            },
+        );
+        assert_eq!(traditional.lines[0].text, "我們都說國語");
+        assert_eq!(traditional.script, mm_core::ScriptVariant::Traditional);
+
+        // ...and going back to 原始 restores the exact source characters,
+        // because the view is always derived from the untouched document.
+        let original = lyric_view(source.clone(), &LyricsSettings::default());
+        assert_eq!(original.lines[0].text, "我们都说国语");
+        assert_eq!(original.script, mm_core::ScriptVariant::Original);
+
+        // Offset travels with the same derivation.
+        let shifted = lyric_view(
+            source.clone(),
+            &LyricsSettings {
+                offset_ms: 500,
+                ..Default::default()
+            },
+        );
+        assert_eq!(shifted.offset_ms, 500);
+        assert_eq!(shifted.lines[0].start_ms, 1_000, "timestamps never move");
+
+        // The 简体 direction works from the same raw document.
+        let traditional_source = mm_lyrics::parse_lrc("[00:01.00]我們都說國語");
+        let simplified = lyric_view(
+            traditional_source,
+            &LyricsSettings {
+                script: mm_core::ScriptVariant::Simplified,
+                ..Default::default()
+            },
+        );
+        assert_eq!(simplified.lines[0].text, "我们都说国语");
+        assert_eq!(simplified.script, mm_core::ScriptVariant::Simplified);
     }
 
     #[test]

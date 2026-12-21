@@ -24,6 +24,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 crossterm = { workspace = true }
 ureq = { workspace = true }
+md-5 = { workspace = true }
 ratatui = { workspace = true }
 crossbeam-channel = { workspace = true }
 [dev-dependencies]

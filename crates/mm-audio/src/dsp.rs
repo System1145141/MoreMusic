@@ -104,6 +104,13 @@ pub trait AudioChain: Send {
         None
     }
 
+    /// Apply the Audio settings 输出抖动 switch to the dither stage.
+    ///
+    /// Chains without a configurable dither stage ignore it.
+    fn set_dither_output(&mut self, enabled: bool) {
+        let _ = enabled;
+    }
+
     /// Reset all order-sensitive state (seek, track change, device change).
     fn reset(&mut self);
 

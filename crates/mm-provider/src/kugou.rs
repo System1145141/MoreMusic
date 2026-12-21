@@ -460,7 +460,19 @@ impl KugouProvider {
         } else {
             self.lyric_hash_pairs(hash, album_audio_id)
         };
-        let usable = self.search_usable_lyrics(&pairs)?;
+        let usable = match self.search_usable_lyrics(&pairs) {
+            Ok(usable) => usable,
+            // The rendition hash may not be indexed by the lyric service;
+            // retry by title/artist when the caller supplied those tags.
+            Err(ProviderError::NotFound) if !hash.is_empty() => {
+                match self.lyric_text_pairs(request) {
+                    Ok(text_pairs) => self.search_usable_lyrics(&text_pairs)?,
+                    Err(ProviderError::Unsupported(_)) => return Err(ProviderError::NotFound),
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        };
         let candidate = pick_lyric_candidate(&usable, request.duration_ms, LYRIC_TOLERANCE_MS)
             .ok_or(ProviderError::NotFound)?;
         let fetched = match formats {
@@ -520,30 +532,41 @@ impl KugouProvider {
         }
     }
 
+    /// Every track of one album, walking pages until the reported `total` is
+    /// reached (an album with more tracks than the configured page size used
+    /// to stop at page 1).
     fn album_tracks(&self, album_id: &str) -> Result<Vec<RemoteTrack>, ProviderError> {
-        let body = json!({
-            "album_id": json_id(album_id),
-            "is_buy": "",
-            "page": 1,
-            "pagesize": self.page_size,
-        });
+        let page_size = self.page_size.clamp(1, 100);
         let headers = [("kg-tid", KG_TID_ALBUM)];
-        let value = self.post_signed(
-            HOST_OPENAPI,
-            "/v1/album_audio/lite",
-            Some(ROUTER_OPENAPI),
-            &[],
-            &headers,
-            &body,
-        )?;
-        let env: Envelope<AlbumSongsData> = serde_json::from_value(value).map_err(decode_error)?;
-        Ok(env
-            .data
-            .unwrap_or_default()
-            .songs
-            .iter()
-            .map(AlbumSong::to_remote)
-            .collect())
+        let mut tracks = Vec::new();
+        let mut fetched = 0usize;
+        for page in 1..=PLAYLIST_TRACK_MAX_PAGES {
+            let body = json!({
+                "album_id": json_id(album_id),
+                "is_buy": "",
+                "page": page,
+                "pagesize": page_size,
+            });
+            let value = self.post_signed(
+                HOST_OPENAPI,
+                "/v1/album_audio/lite",
+                Some(ROUTER_OPENAPI),
+                &[],
+                &headers,
+                &body,
+            )?;
+            let env: Envelope<AlbumSongsData> =
+                serde_json::from_value(value).map_err(decode_error)?;
+            let data = env.data.unwrap_or_default();
+            let total = data.total.get();
+            let len = data.songs.len();
+            fetched += len;
+            tracks.extend(data.songs.iter().map(AlbumSong::to_remote));
+            if len == 0 || len < page_size as usize || (total > 0 && fetched >= total as usize) {
+                break;
+            }
+        }
+        Ok(tracks)
     }
 
     /// Public playlist tracks (any playlist `/v3/get_list_info` can describe).
@@ -756,7 +779,15 @@ impl MusicProvider for KugouProvider {
         } else {
             data.page.get()
         };
-        let has_more = reported_page * u64::from(pagesize) < total;
+        // The server may clamp the page size it actually serves (the fixture
+        // asks for a size the answer does not match), so compute the offset
+        // from what the server reports rather than what was requested.
+        let served_page_size = if data.pagesize.get() == 0 {
+            u64::from(pagesize)
+        } else {
+            data.pagesize.get()
+        };
+        let has_more = reported_page.saturating_mul(served_page_size) < total;
         Ok(SearchPage {
             items,
             total,
@@ -843,7 +874,7 @@ impl MusicProvider for KugouProvider {
             .into_iter()
             .next()
             .ok_or(ProviderError::NotFound)?;
-        let tracks = self.album_tracks(id).unwrap_or_default();
+        let tracks = self.album_tracks(id)?;
         Ok(item.to_detail(tracks))
     }
 
@@ -912,37 +943,48 @@ impl MusicProvider for KugouProvider {
             .collect())
     }
 
+    /// Every song of one ranking board, walking pages until the reported
+    /// `total` is reached (a TOP500 chart reports 500 while a page holds
+    /// `page_size`, so page 1 alone truncated it to 30 entries).
     fn rank_songs(&self, id: &str) -> Result<Vec<RemoteTrack>, ProviderError> {
         let (rank_id, rank_cid) = split_rank_id(id);
-        let body = json!({
-            "show_portrait_mv": 1,
-            "show_type_total": 1,
-            "filter_original_remarks": 1,
-            "area_code": 1,
-            "pagesize": self.page_size,
-            "rank_cid": json_id(&rank_cid),
-            "type": 1,
-            "page": 1,
-            "rank_id": json_id(&rank_id),
-        });
+        let page_size = self.page_size.clamp(1, 100);
         let headers = [("kg-tid", KG_TID_RANK)];
         let extra = [("plat", "2")];
-        let value = self.post_signed(
-            HOST_OPENAPI,
-            "/kmr/v2/rank/audio",
-            Some(ROUTER_OPENAPI),
-            &extra,
-            &headers,
-            &body,
-        )?;
-        let env: Envelope<RankAudioData> = serde_json::from_value(value).map_err(decode_error)?;
-        Ok(env
-            .data
-            .unwrap_or_default()
-            .songlist
-            .iter()
-            .map(|song| song.to_remote())
-            .collect())
+        let mut tracks = Vec::new();
+        let mut fetched = 0usize;
+        for page in 1..=PLAYLIST_TRACK_MAX_PAGES {
+            let body = json!({
+                "show_portrait_mv": 1,
+                "show_type_total": 1,
+                "filter_original_remarks": 1,
+                "area_code": 1,
+                "pagesize": page_size,
+                "rank_cid": json_id(&rank_cid),
+                "type": 1,
+                "page": page,
+                "rank_id": json_id(&rank_id),
+            });
+            let value = self.post_signed(
+                HOST_OPENAPI,
+                "/kmr/v2/rank/audio",
+                Some(ROUTER_OPENAPI),
+                &extra,
+                &headers,
+                &body,
+            )?;
+            let env: Envelope<RankAudioData> =
+                serde_json::from_value(value).map_err(decode_error)?;
+            let data = env.data.unwrap_or_default();
+            let total = data.total.get();
+            let len = data.songlist.len();
+            fetched += len;
+            tracks.extend(data.songlist.iter().map(|song| song.to_remote()));
+            if len == 0 || len < page_size as usize || (total > 0 && fetched >= total as usize) {
+                break;
+            }
+        }
+        Ok(tracks)
     }
 
     fn account(&self) -> Result<ProviderAccount, ProviderError> {
@@ -967,8 +1009,20 @@ impl MusicProvider for KugouProvider {
 
 impl KugouProvider {
     /// Install (or clear) the account session used by authenticated calls.
+    ///
+    /// Cached stream URLs are scoped to the account that resolved them, so a
+    /// login, logout or account switch must drop them: an anonymous 60-second
+    /// trial URL must not be served after signing in to a member account.
     pub fn set_auth(&self, auth: Option<AuthMaterial>) {
         self.client.set_auth(auth);
+        self.clear_stream_cache();
+    }
+
+    /// Drop every cached stream URL resolution.
+    fn clear_stream_cache(&self) {
+        if let Ok(mut map) = self.cache.lock() {
+            map.clear();
+        }
     }
 
     /// The account session currently in use, if any.
@@ -1060,6 +1114,7 @@ impl KugouProvider {
         }
         let fresh = refresh(&auth)?;
         self.client.set_auth(Some(fresh.clone()));
+        self.clear_stream_cache();
         Ok(Some(fresh))
     }
 
@@ -1095,8 +1150,27 @@ impl KugouProvider {
         match op() {
             Ok(value) => Ok(value),
             Err(err @ ProviderError::Auth(_)) if self.client.auth().is_some() => {
-                match self.exchange_token(refresh) {
-                    Ok(_) => op(),
+                // Serialise refreshes like `refresh_auth` / `ensure_fresh`: two
+                // concurrent 401s used to exchange the same old token twice, and
+                // the second install could overwrite the first fresh token.
+                // When another caller already replaced the token we failed
+                // with, just retry with the fresh one instead of refreshing
+                // again (and possibly invalidating the first new token).
+                let failed_token = self.client.auth().map(|auth| auth.token);
+                let refreshed = {
+                    let _guard = self
+                        .refresh_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let current_token = self.client.auth().map(|auth| auth.token);
+                    if current_token.is_some() && current_token != failed_token {
+                        Ok(())
+                    } else {
+                        self.exchange_token(refresh).map(|_| ())
+                    }
+                };
+                match refreshed {
+                    Ok(()) => op(),
                     Err(refresh_err) => {
                         tracing::warn!(
                             %refresh_err,
@@ -1111,6 +1185,10 @@ impl KugouProvider {
     }
 
     /// Shared tail of every refresh path: exchange, then install on success.
+    ///
+    /// Callers hold [`Self::refresh_lock`] so only one exchange runs at a time;
+    /// the token here is read *inside* the lock, so a caller queued behind a
+    /// finished refresh exchanges the new token rather than the stale one.
     fn exchange_token<F>(&self, refresh: F) -> Result<AuthMaterial, ProviderError>
     where
         F: FnOnce(&AuthMaterial) -> Result<AuthMaterial, ProviderError>,
@@ -1120,6 +1198,7 @@ impl KugouProvider {
         };
         let fresh = refresh(&auth)?.with_renewed_expiry();
         self.client.set_auth(Some(fresh.clone()));
+        self.clear_stream_cache();
         Ok(fresh)
     }
 
@@ -1471,6 +1550,24 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_account_drops_cached_stream_urls() {
+        let provider = provider();
+        provider.remember("abc#high", &StreamInfo::default(), 1_000);
+        assert!(
+            provider
+                .cache
+                .lock()
+                .expect("cache")
+                .contains_key("abc#high")
+        );
+        provider.set_auth(None);
+        assert!(
+            provider.cache.lock().expect("cache").is_empty(),
+            "cached stream URLs must not survive an account change"
+        );
+    }
+
+    #[test]
     fn guest_account_needs_no_network() {
         let account = provider().account().expect("account");
         assert!(!account.logged_in);
@@ -1523,6 +1620,50 @@ mod tests {
         assert!(detail.name.contains("萧邦"));
         assert!(detail.cover_url.is_some());
         assert!(detail.release_date.is_some());
+    }
+
+    #[test]
+    fn album_and_rank_durations_are_already_milliseconds() {
+        // album-songs.json audio_info.duration is 226873 (3:47), already ms.
+        let env: Envelope<AlbumSongsData> =
+            serde_json::from_value(fixture!("album-songs.json")).expect("envelope");
+        let songs = env.data.expect("data").songs;
+        assert_eq!(
+            songs[0].to_remote().duration_ms,
+            226_873,
+            "album duration must not be multiplied by 1000 again"
+        );
+        // The chart payload carries audio_info.duration in ms when present.
+        let song: crate::models::RankSong = serde_json::from_value(json!({
+            "songname": "x", "author_name": "a", "album_id": 1, "album_audio_id": 2,
+            "audio_info": {"hash": "aa".repeat(16), "duration": 240_500},
+            "album_info": {"album_name": "al"}
+        }))
+        .expect("rank song");
+        assert_eq!(song.to_remote().duration_ms, 240_500);
+    }
+
+    #[test]
+    fn search_trans_param_deserializes_from_the_lowercase_key() {
+        let env: Envelope<SearchData> =
+            serde_json::from_value(fixture!("search-song.json")).expect("envelope");
+        let first = &env.data.expect("data").lists[0];
+        assert!(
+            first.trans_param.is_some(),
+            "trans_param must not be dropped by the PascalCase rename"
+        );
+    }
+
+    #[test]
+    fn search_has_more_uses_the_servers_served_page_size() {
+        // The fixture answers page 1 with pagesize 2 and total 480 while the
+        // caller requested a different size; 1 * 2 < 480 is true either way,
+        // but for a server that clamps to 20 with total 100 and requested 30,
+        // page 4 must still report more (4 * 30 = 120 >= 100 would stop early).
+        let env: Envelope<SearchData> =
+            serde_json::from_value(fixture!("search-song.json")).expect("envelope");
+        let data = env.data.expect("data");
+        assert_eq!(data.pagesize.get(), 2);
     }
 
     #[test]

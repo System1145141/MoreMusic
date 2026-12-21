@@ -35,7 +35,47 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     match tab {
         LibraryTab::Tracks => render_tracks(frame, body, state),
         LibraryTab::Favorites | LibraryTab::History => render_collection(frame, body, state, tab),
+        LibraryTab::Playlists if state.library.playlist_open.is_some() => {
+            render_playlist_open(frame, body, state)
+        }
         _ => render_grouped(frame, body, state),
+    }
+}
+
+/// The tracks of one open local playlist, with the same table + detail layout
+/// as favourites and history.
+fn render_playlist_open(frame: &mut Frame, area: Rect, state: &mut AppState) {
+    let theme = state.theme;
+    let (list_area, detail_area) = if area.width >= 108 {
+        let (left, right) = hsplit_pct(area, 70);
+        (left, Some(right))
+    } else {
+        (area, None)
+    };
+    let Some(open) = state.library.playlist_open.as_ref() else {
+        return;
+    };
+    let cols = track_list::Columns::for_width(list_area.width);
+    let playing = state.now.track.as_ref().map(|track| track.id.0);
+    let title = format!("{} ({})", open.name, open.tracks.len());
+    let offset = track_list::render_with_empty(
+        frame,
+        list_area,
+        &open.tracks,
+        state.library.selection,
+        state.library.offset,
+        &theme,
+        &cols,
+        mm_core::SortKey::Title,
+        false,
+        playing,
+        &title,
+        true,
+        "歌单还没有曲目 · 在曲目上按 p 加入歌单",
+    );
+    state.library.offset = offset;
+    if let Some(detail) = detail_area {
+        render_detail(frame, detail, state);
     }
 }
 
@@ -153,7 +193,9 @@ fn render_detail(frame: &mut Frame, area: Rect, state: &AppState) {
         );
         return;
     };
-    let room = usize::from(inner.width.saturating_sub(9));
+    // Label column is 10 display cells (pad_right counts terminal width, not
+    // Rust chars); CJK labels used to overflow by several cells and clip values.
+    let room = usize::from(inner.width.saturating_sub(10));
     let stars = format!(
         "{}{}",
         "★".repeat(usize::from(track.rating)),
@@ -201,7 +243,7 @@ fn render_detail(frame: &mut Frame, area: Rect, state: &AppState) {
             break;
         }
         lines.push(Line::from(vec![
-            Span::styled(format!("{label:<10}"), theme.dim_style()),
+            Span::styled(text::pad_right(label, 10), theme.dim_style()),
             Span::styled(value, Style::default().fg(theme.fg)),
         ]));
     }

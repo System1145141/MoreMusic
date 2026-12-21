@@ -307,14 +307,24 @@ pub fn tape_shape(k: f32, x: f32) -> f32 {
 
 /// Stereo widener matrix (positive diagonal, negative cross term).
 pub fn widener_matrix(value: f32) -> (f32, f32) {
-    let v = value.clamp(0.0, 100.0) / 100.0;
+    let value = if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let v = value / 100.0;
     let w = 1.0 + 0.5 * v;
     ((1.0 + w) / 2.0, (1.0 - w) / 2.0)
 }
 
 /// dynamicEnhance mapping: (input gain, ratio, threshold dB).
 pub fn dynamic_enhance_params(value: f32) -> (f32, f32, f32) {
-    let v = value.clamp(0.0, 100.0) / 100.0;
+    let value = if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let v = value / 100.0;
     let input = 1.0 + 0.5 * v;
     if value <= 0.0 {
         (input, 1.0, 0.0)
@@ -325,7 +335,12 @@ pub fn dynamic_enhance_params(value: f32) -> (f32, f32, f32) {
 
 /// multibandComp mapping: (threshold dB, ratio, linear makeup per band).
 pub fn multiband_params(value: f32) -> (f32, f32, f32) {
-    let c = value.clamp(0.0, 100.0) / 100.0;
+    let value = if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let c = value / 100.0;
     (-20.0 + 10.0 * c, 1.0 + 4.0 * c, 0.5 * c)
 }
 
@@ -333,7 +348,11 @@ pub fn multiband_params(value: f32) -> (f32, f32, f32) {
 ///
 /// The makeup gain is applied even at value 0 (10^0 = 1), matching setEffect.
 pub fn loudness_maximizer_params(value: f32) -> (f32, f32, f32) {
-    let v = value.clamp(0.0, 100.0);
+    let v = if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     let f = v / 100.0;
     let (threshold, ratio) = if v <= 0.0 {
         (0.0, 1.0)
@@ -481,7 +500,7 @@ pub struct EffectsBus {
     ambiance: [DelayLine; 2],
     ambiance_samples: f32,
     ambiance_gain: f32,
-    surround_delay: [[DelayLine; 2]; 2],
+    surround_delay: [DelayLine; 2],
     surround_samples: [f32; 2],
     surround_hp: [Biquad; 2],
     surround_gain: f32,
@@ -560,14 +579,11 @@ impl EffectsBus {
             ambiance: [DelayLine::new(0.15, sr), DelayLine::new(0.15, sr)],
             ambiance_samples: 0.035 * sr,
             ambiance_gain: 0.0,
-            surround_delay: [
-                [DelayLine::new(0.1, sr), DelayLine::new(0.1, sr)],
-                [DelayLine::new(0.1, sr), DelayLine::new(0.1, sr)],
-            ],
+            surround_delay: [DelayLine::new(0.1, sr), DelayLine::new(0.1, sr)],
             surround_samples: [0.025 * sr, 0.045 * sr],
             surround_hp: [
-                Biquad::new(BiquadKind::HighPass, 200.0, 1.0, 0.0, sr),
-                Biquad::new(BiquadKind::HighPass, 200.0, 1.0, 0.0, sr),
+                Biquad::new_webaudio(BiquadKind::HighPass, 200.0, 1.0, 0.0, sr),
+                Biquad::new_webaudio(BiquadKind::HighPass, 200.0, 1.0, 0.0, sr),
             ],
             surround_gain: 0.0,
             reverb_l: PartitionedConvolver::new(&impulse, REVERB_BLOCK),
@@ -579,20 +595,20 @@ impl EffectsBus {
             reverb_fill: 0,
             reverb_pos: 0,
             reverb_gain: 0.0,
-            exciter_hp: Biquad::new(BiquadKind::HighPass, 4000.0, 1.0, 0.0, sr),
+            exciter_hp: Biquad::new_webaudio(BiquadKind::HighPass, 4000.0, 1.0, 0.0, sr),
             exciter_k: 0.0,
             exciter_mix: 0.0,
             exciter_shaper: [Oversampler4::new(), Oversampler4::new()],
-            sub_lp: Biquad::new(BiquadKind::LowPass, 120.0, 1.0, 0.0, sr),
+            sub_lp: Biquad::new_webaudio(BiquadKind::LowPass, 120.0, 1.0, 0.0, sr),
             sub_k: 0.0,
             sub_mix: 0.0,
             sub_shaper: [Oversampler4::new(), Oversampler4::new()],
             tube_k: 0.0,
             tube_mix: 0.0,
             tube_shaper: [Oversampler4::new(), Oversampler4::new()],
-            mb_low: Biquad::new(BiquadKind::LowPass, 300.0, 0.7, 0.0, sr),
+            mb_low: Biquad::new_webaudio(BiquadKind::LowPass, 300.0, 0.7, 0.0, sr),
             mb_mid: Biquad::new(BiquadKind::BandPass, 1000.0, 0.5, 0.0, sr),
-            mb_high: Biquad::new(BiquadKind::HighPass, 3000.0, 0.7, 0.0, sr),
+            mb_high: Biquad::new_webaudio(BiquadKind::HighPass, 3000.0, 0.7, 0.0, sr),
             mb_comps: [
                 Compressor::new(-20.0, 30.0, 1.0, 0.01, 0.1, sr),
                 Compressor::new(-20.0, 30.0, 1.0, 0.005, 0.05, sr),
@@ -607,8 +623,8 @@ impl EffectsBus {
             xf_delay: [DelayLine::new(0.01, sr), DelayLine::new(0.01, sr)],
             xf_samples: 0.00025 * sr,
             xf_lp: [
-                Biquad::new(BiquadKind::LowPass, 2000.0, 0.7, 0.0, sr),
-                Biquad::new(BiquadKind::LowPass, 2000.0, 0.7, 0.0, sr),
+                Biquad::new_webaudio(BiquadKind::LowPass, 2000.0, 0.7, 0.0, sr),
+                Biquad::new_webaudio(BiquadKind::LowPass, 2000.0, 0.7, 0.0, sr),
             ],
             xf_gain: 0.0,
             wid_pos: 0.5,
@@ -671,7 +687,14 @@ impl EffectsBus {
         self.ambiance_gain = 0.8 * v(p.ambiance);
         self.surround_samples = [0.025 * sr, 0.045 * sr];
         self.surround_gain = 0.85 * v(p.surround);
-        self.reverb_gain = 0.5 * v(p.reverb);
+        let reverb_gain = 0.5 * v(p.reverb);
+        if reverb_gain <= 0.0 && self.reverb_gain > 0.0 {
+            // Turning the reverb off drops its buffered wet block and convolver
+            // history; keeping them frozen replayed stale audio when it came
+            // back on later.
+            self.clear_reverb();
+        }
+        self.reverb_gain = reverb_gain;
         self.exciter_k = 2.0 * v(p.harmonic_exciter);
         self.exciter_mix = 0.5 * v(p.harmonic_exciter);
         self.sub_k = v(p.sub_harmonic);
@@ -701,8 +724,8 @@ impl EffectsBus {
         );
         self.xf_samples = 0.00025 * sr;
         self.xf_gain = 0.35 * v(p.crossfeed);
-        self.xf_lp[0].set_params(BiquadKind::LowPass, 2000.0, 0.7, 0.0, sr);
-        self.xf_lp[1].set_params(BiquadKind::LowPass, 2000.0, 0.7, 0.0, sr);
+        self.xf_lp[0].set_params_webaudio(BiquadKind::LowPass, 2000.0, 0.7, 0.0, sr);
+        self.xf_lp[1].set_params_webaudio(BiquadKind::LowPass, 2000.0, 0.7, 0.0, sr);
         let (pos, neg) = widener_matrix(p.stereo_widener);
         self.wid_pos = pos;
         self.wid_neg = neg;
@@ -854,20 +877,18 @@ impl EffectsBus {
             mix_l += self.ambiance[0].read(self.ambiance_samples) * self.ambiance_gain;
             mix_r += self.ambiance[1].read(self.ambiance_samples) * self.ambiance_gain;
         }
-        for delay in &mut self.surround_delay {
-            delay[0].push(dry.0);
-            delay[1].push(dry.1);
-        }
+        // Two delay branches: left gets 25 ms, right gets 45 ms (spec §5).
+        // Feeding both channels into both branches summed two echoes into each
+        // output and destroyed the inter-channel delay difference.
+        self.surround_delay[0].push(dry.0);
+        self.surround_delay[1].push(dry.1);
         if self.surround_gain > 0.0 {
-            for branch in 0..2 {
-                let d = self.surround_samples[branch];
-                let sl = self.surround_delay[branch][0].read(d);
-                let sr = self.surround_delay[branch][1].read(d);
-                let hl = self.surround_hp[branch].process(0, sl);
-                let hr = self.surround_hp[branch].process(1, sr);
-                mix_l += hl * self.surround_gain;
-                mix_r += hr * self.surround_gain;
-            }
+            let sl = self.surround_delay[0].read(self.surround_samples[0]);
+            let sr = self.surround_delay[1].read(self.surround_samples[1]);
+            let hl = self.surround_hp[0].process(0, sl);
+            let hr = self.surround_hp[1].process(1, sr);
+            mix_l += hl * self.surround_gain;
+            mix_r += hr * self.surround_gain;
         }
         if self.exciter_mix > 0.0 {
             let hl = self.exciter_hp.process(0, dry.0);
@@ -1000,6 +1021,9 @@ impl EffectsBus {
             &mut self.loud_ls,
             &mut self.loud_hs,
             &mut self.de_esser,
+            &mut self.mb_low,
+            &mut self.mb_mid,
+            &mut self.mb_high,
         ] {
             f.reset();
         }
@@ -1009,10 +1033,8 @@ impl EffectsBus {
         for d in self.ambiance.iter_mut() {
             d.reset();
         }
-        for branch in self.surround_delay.iter_mut() {
-            for d in branch.iter_mut() {
-                d.reset();
-            }
+        for d in self.surround_delay.iter_mut() {
+            d.reset();
         }
         for d in self.xf_delay.iter_mut() {
             d.reset();
@@ -1033,22 +1055,19 @@ impl EffectsBus {
         for s in self.tape_shaper.iter_mut() {
             s.reset();
         }
+        self.clear_reverb();
+    }
+
+    /// Drop the reverb's convolver history and buffered dry/wet blocks.
+    fn clear_reverb(&mut self) {
         self.reverb_l.reset();
         self.reverb_r.reset();
         self.reverb_fill = 0;
         self.reverb_pos = 0;
-        for v in self.reverb_in_l.iter_mut() {
-            *v = 0.0;
-        }
-        for v in self.reverb_in_r.iter_mut() {
-            *v = 0.0;
-        }
-        for v in self.reverb_out_l.iter_mut() {
-            *v = 0.0;
-        }
-        for v in self.reverb_out_r.iter_mut() {
-            *v = 0.0;
-        }
+        self.reverb_in_l.fill(0.0);
+        self.reverb_in_r.fill(0.0);
+        self.reverb_out_l.fill(0.0);
+        self.reverb_out_r.fill(0.0);
     }
 
     /// Rebuild sample-rate dependent state (cold path; allocates).
@@ -1300,6 +1319,94 @@ mod tests {
             (0.15..=0.21).contains(&ratio),
             "normalised reverb 100 should return about 0.18x the dry level, got {ratio}"
         );
+    }
+
+    #[test]
+    fn turning_reverb_off_clears_its_buffered_tail() {
+        let mut bus = EffectsBus::new(48_000.0);
+        let mut params = EffectsParams {
+            reverb: 80.0,
+            ..Default::default()
+        };
+        bus.set_params(&params);
+        // Fill the convolver history and the 1024-frame priming buffers.
+        for _ in 0..3_000 {
+            let _ = bus.process_frame(0.7, -0.7);
+        }
+        params.reverb = 0.0;
+        bus.set_params(&params);
+        for _ in 0..128 {
+            let _ = bus.process_frame(0.0, 0.0);
+        }
+        params.reverb = 80.0;
+        bus.set_params(&params);
+        for frame in 0..1024 {
+            let (l, r) = bus.process_frame(0.0, 0.0);
+            assert!(
+                l.abs() < 1e-6 && r.abs() < 1e-6,
+                "re-enabling reverb replayed stale audio at frame {frame}: {l}, {r}"
+            );
+        }
+    }
+
+    #[test]
+    fn surround_delays_left_and_right_by_their_own_times() {
+        let mut bus = EffectsBus::new(48_000.0);
+        let params = EffectsParams {
+            surround: 100.0,
+            ..Default::default()
+        };
+        bus.set_params(&params);
+        let sr = 48_000.0_f32;
+        let left_at = (0.025 * sr) as usize;
+        let right_at = (0.045 * sr) as usize;
+        let mut left = vec![0.0_f32; right_at + 512];
+        let mut right = left.clone();
+        for frame in 0..left.len() {
+            let impulse = if frame == 0 { 1.0 } else { 0.0 };
+            let (l, r) = bus.process_frame(impulse, impulse);
+            left[frame] = l;
+            right[frame] = r;
+        }
+        let energy = |buf: &[f32], center: usize| -> f32 {
+            let lo = center.saturating_sub(160);
+            let hi = (center + 160).min(buf.len());
+            buf[lo..hi].iter().map(|v| v * v).sum()
+        };
+        assert!(
+            energy(&left, left_at) > 0.05,
+            "left must keep its 25 ms surround echo"
+        );
+        assert!(
+            energy(&right, right_at) > 0.05,
+            "right must keep its 45 ms surround echo"
+        );
+        assert!(
+            energy(&left, right_at) < 1e-6,
+            "left must not receive the right delay branch"
+        );
+        assert!(
+            energy(&right, left_at) < 1e-6,
+            "right must not receive the left delay branch"
+        );
+    }
+
+    #[test]
+    fn non_finite_slider_mappings_do_not_poison_the_bus() {
+        let mut bus = EffectsBus::new(48_000.0);
+        let params = EffectsParams {
+            dynamic_enhance: f32::NAN,
+            multiband_comp: f32::NAN,
+            loudness_maximizer: f32::NAN,
+            stereo_widener: f32::NAN,
+            output_gain: 50.0,
+            stereo_balance: 50.0,
+            ..Default::default()
+        };
+        bus.set_params(&params);
+        assert!(bus.dynamic_in_gain.is_finite());
+        let (l, r) = bus.process_frame(0.25, -0.25);
+        assert!(l.is_finite() && r.is_finite(), "{l}, {r}");
     }
 
     #[test]

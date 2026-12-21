@@ -78,7 +78,8 @@ impl KugouClient {
         {
             match ureq::Proxy::new(proxy) {
                 Ok(parsed) => builder = builder.proxy(Some(parsed)),
-                Err(err) => tracing::warn!(proxy, %err, "ignoring invalid proxy"),
+                // Do not log the proxy URL itself: it may embed user:password.
+                Err(err) => tracing::warn!(%err, "ignoring invalid proxy"),
             }
         }
         Self {
