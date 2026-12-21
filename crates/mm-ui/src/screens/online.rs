@@ -1,15 +1,22 @@
 //! Online screen: ranks, playlists, albums, account and detail panes.
 
+use mm_core::{SortKey, Track};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::state::{AppState, OnlineTab, scroll_window};
-use crate::widgets::{self, text};
+use crate::state::{AppState, OnlineTab, clamp_index, scroll_window};
+use crate::widgets::{self, text, track_list};
 
-use super::{hsplit_pct, pane, vsplit, vsplit_bottom};
+use super::{hsplit, pane, vsplit, vsplit_bottom};
+
+/// Split the online body into its list and detail panes using the saved drag
+/// position. Both the renderer and the mouse hit map call this.
+pub(crate) fn split_panes(area: Rect, saved: Option<u16>) -> (Rect, Rect) {
+    hsplit(area, crate::state::online_split_left(area.width, saved))
+}
 
 /// Draw the online screen.
 pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
@@ -57,7 +64,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         .unwrap_or(0);
     let _ = widgets::tabs::render(frame, tab_row, &titles, active, &theme);
     if let Some(detail) = state.online.detail.as_ref() {
-        let (list_area, detail_area) = hsplit_pct(body, 46);
+        let (list_area, detail_area) = split_panes(body, state.online.split_left);
         render_tab(frame, list_area, state);
         render_detail(frame, detail_area, state, detail);
     } else {
@@ -214,40 +221,90 @@ fn render_detail(
         )),
     ];
     frame.render_widget(Paragraph::new(lines), head);
-    if rest.height == 0 || detail.tracks.is_empty() {
+    if rest.height == 0 {
         return;
     }
-    let visible = usize::from(rest.height);
-    let selection = detail.selection.min(detail.tracks.len() - 1);
+    if detail.tracks.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled("暂无歌曲", theme.dim_style())))
+                .alignment(ratatui::layout::Alignment::Center),
+            rest,
+        );
+        return;
+    }
+    // Use the same table as the 我喜欢 screen. Keep both metadata columns on
+    // ordinary terminal widths instead of dropping the album when the detail
+    // pane is narrower than a full library list.
+    let cols = if rest.width >= 30 {
+        track_list::Columns::default()
+    } else {
+        track_list::Columns::minimal()
+    };
+    let header_area = Rect {
+        height: 1.min(rest.height),
+        ..rest
+    };
+    frame.render_widget(
+        Paragraph::new(track_list::header(
+            rest.width,
+            &cols,
+            SortKey::Title,
+            false,
+            &theme,
+        )),
+        header_area,
+    );
+    let rows = Rect {
+        y: rest.y.saturating_add(1),
+        height: rest.height.saturating_sub(1),
+        ..rest
+    };
+    if rows.height == 0 {
+        return;
+    }
+    let visible = usize::from(rows.height);
+    let selection = clamp_index(detail.selection, detail.tracks.len());
     let offset = scroll_window(detail.offset, selection, visible, detail.tracks.len());
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let playing_remote = state
+        .now
+        .track
+        .as_ref()
+        .filter(|track| track.source == mm_core::SourceKind::Remote)
+        .and_then(|track| track.remote_id.as_deref());
     for (index, remote) in detail.tracks.iter().enumerate().skip(offset).take(visible) {
         let selected = index == selection;
-        let room = usize::from(rest.width.saturating_sub(10));
-        lines.push(
-            Line::from(vec![
-                Span::styled(format!("{:>3} ", index + 1), theme.dim_style()),
-                Span::styled(
-                    text::truncate(&remote.title, room),
-                    Style::default().fg(if selected {
-                        theme.highlight_fg
-                    } else {
-                        theme.fg
-                    }),
-                ),
-                Span::styled(
-                    format!("  {}", text::duration(remote.duration_ms)),
-                    theme.dim_style(),
-                ),
-            ])
-            .style(if selected {
+        let track = Track {
+            source: mm_core::SourceKind::Remote,
+            remote_id: Some(remote.id.clone()),
+            title: remote.title.clone(),
+            artist: remote.artist.clone(),
+            album: remote.album.clone(),
+            duration_ms: remote.duration_ms,
+            ..Track::default()
+        };
+        let line = track_list::row(
+            index + 1,
+            &track,
+            rows.width,
+            &cols,
+            &theme,
+            playing_remote == Some(remote.id.as_str()),
+            selected,
+        );
+        let rect = Rect {
+            y: rows.y + (index - offset) as u16,
+            height: 1,
+            ..rows
+        };
+        frame.render_widget(
+            Paragraph::new(line).style(if selected {
                 theme.row_style(true)
             } else {
-                Style::default()
+                theme.base()
             }),
+            rect,
         );
     }
-    frame.render_widget(Paragraph::new(lines), rest);
 }
 
 fn render_account(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -295,4 +352,76 @@ fn render_account(frame: &mut Frame, area: Rect, state: &AppState) {
         theme.dim_style(),
     )));
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::field_reassign_with_default)]
+
+    use super::*;
+    use crate::state::{DetailKind, OnlineDetail, Screen};
+    use mm_core::RemoteTrack;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn playlist_detail() -> OnlineDetail {
+        let mut detail = OnlineDetail::new(DetailKind::Playlist, "华语精选", "System114514 · 2 首");
+        detail.tracks = vec![
+            RemoteTrack {
+                id: "hash-1".to_string(),
+                title: "晴天".to_string(),
+                artist: "周杰伦".to_string(),
+                album: "叶惠美".to_string(),
+                duration_ms: 269_000,
+                ..RemoteTrack::default()
+            },
+            RemoteTrack {
+                id: "hash-2".to_string(),
+                title: "富士山下".to_string(),
+                artist: "陈奕迅".to_string(),
+                album: "What's Going On...?".to_string(),
+                duration_ms: 259_000,
+                ..RemoteTrack::default()
+            },
+        ];
+        detail
+    }
+
+    fn draw(state: &mut AppState, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| crate::render(frame, state))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                let symbol = buffer[(x, y)].symbol();
+                if symbol != " " {
+                    out.push_str(symbol);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn playlist_detail_uses_the_track_table_with_artist_and_album() {
+        let mut state = AppState::demo();
+        state.show_sidebar = true;
+        state.screen = Screen::Online;
+        state.online.tab = OnlineTab::Playlists;
+        state.online.detail = Some(playlist_detail());
+
+        for (width, height) in [(120u16, 40u16), (160, 48)] {
+            let text = draw(&mut state, width, height);
+            for expected in ["艺术家", "专辑", "周杰伦", "叶惠美", "陈奕迅"] {
+                assert!(
+                    text.contains(expected),
+                    "missing {expected} at {width}x{height}"
+                );
+            }
+        }
+    }
 }

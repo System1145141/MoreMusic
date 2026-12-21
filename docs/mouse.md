@@ -16,6 +16,7 @@ the terminal keeps its native text selection. Keys keep working in both modes.
    `Sidebar(Screen)`, `TabStrip { kind, index }` (`TabKind::Library | Eq | Online | Search | Account`),
    `ListRow { pane, index }` (`Pane::Library | Favorites | History | LibraryGrouped | Queue | Online |
    OnlineDetail | Search | SearchOnline | Home | Lyrics | Settings | SettingsSection`),
+   `OnlineDivider` (the draggable divider between the online list and detail panes),
    `EqSlider { band }`, `EqEffect { index }`, `AdvancedRow(AdvancedKey)`, `Progress`,
    `NowPlaying`, `SidebarPlaylist(index)`, `QuickAction(index)`, `DialogButton(index)`,
    `DialogOption(index)`, `DialogInput`, `Dialog`, `HelpPanel`, `Status`, `Transport`,
@@ -51,6 +52,7 @@ the blocker and is ignored — it can never reach the screen underneath.
 | click / drag EQ effect bar | set that effect slider (0-100) from the horizontal position of its bar; dragging keeps updating |
 | click an advanced row / double-click (within 400 ms) | select the row / activate it like Enter (toggle, open, reset) |
 | click / drag the progress bar in the player bar | seek; updates are throttled to ~30 ms so a drag does not flood the player. A stream with no known duration (`duration_ms == 0`) ignores the click instead of jumping to 0:00 |
+| click / drag the divider between the 探索发现 list and detail panes | move the split live. Both panes keep at least a quarter of the body width, so dragging cannot collapse either pane; the chosen position lasts until the app exits |
 | click the transport glyphs in the player bar | play / pause (`PlayerCommand::Toggle`) |
 | click the loop button in the player bar | cycle the repeat mode exactly like `r` (顺序 → 列表循环 → 单曲循环 → 随机), show the new mode as a toast and persist it to `playback.repeat`; the button is painted with the current glyph (dim when looping is off) and keeps the same rect for every mode |
 | click / drag the volume readout in the player bar | set the volume from the horizontal position; dragging keeps updating |
@@ -83,5 +85,6 @@ actions for: sidebar section/playlist/tool navigation, content tab switching, ro
 double-click play, EQ band click and drag, EQ effect bar click and drag, EQ advanced row select
 and activate, player-bar progress seek (and the no-duration guard plus a stable bar rect while
 the position label grows), the bar split into cover / transport / loop / progress / volume targets
-with volume click, drag and wheel, the loop button cycling every repeat mode with a fixed rect, Home quick-action clicks, playlist-chooser option selection + confirm, dialog buttons, modal dialog and help swallowing outside clicks and
+with volume click, drag and wheel, the loop button cycling every repeat mode with a fixed rect, the online divider
+dragging with minimum/maximum clamping and updated detail-row hit targets, Home quick-action clicks, playlist-chooser option selection + confirm, dialog buttons, modal dialog and help swallowing outside clicks and
 wheel events, now-playing lyric click-to-seek with follow/unfollow and footer-row exclusion.

@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `J` / `K` move the selected track down / up through `move_playlist_item`; the view
   updates immediately and reloads the persisted order from SQLite (or rolls back on
   failure), matching the queue's `J` / `K` reorder keys.
+- **我最喜爱歌单** — the 我最喜爱 section now loads the signed-in Kugou account's
+  「我喜欢」 playlist, shows its songs in the title / artist / album table, streams
+  the selected track on Enter or double-click, and reloads the playlist with `r`.
+- **探索发现分屏与歌单表格** — the divider between the 我的歌单 list and 详情 pane
+  can be dragged with the mouse while keeping both panes usable, and playlist
+  detail songs use the same title / artist / album table as 我喜欢.
 
 ### Changed
 

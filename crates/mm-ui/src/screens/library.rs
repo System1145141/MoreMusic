@@ -88,17 +88,26 @@ fn render_collection(frame: &mut Frame, area: Rect, state: &mut AppState, tab: L
     } else {
         (area, None)
     };
-    let (tracks, title, empty) = match tab {
+    let (tracks, title, empty): (&[Track], String, String) = match tab {
         LibraryTab::History => (
             state.library.history.as_slice(),
             format!("历史 ({})", state.library.history.len()),
-            "还没有播放记录 · 播放过的歌曲会出现在这里",
+            "还没有播放记录 · 播放过的歌曲会出现在这里".to_string(),
         ),
-        _ => (
-            state.library.favorites.as_slice(),
-            format!("收藏 ({})", state.library.favorites.len()),
-            "还没有收藏 · 在曲目上按 f 收藏",
-        ),
+        _ => {
+            let empty = if state.library.liked_loading {
+                "正在加载「我喜欢」歌单…".to_string()
+            } else if let Some(message) = state.library.liked_message.as_ref() {
+                message.clone()
+            } else {
+                "「我喜欢」歌单还没有歌曲".to_string()
+            };
+            (
+                state.library.liked_tracks.as_slice(),
+                format!("我喜欢 ({})", state.library.liked_tracks.len()),
+                empty,
+            )
+        }
     };
     let cols = track_list::Columns::for_width(list_area.width);
     let playing = state.now.track.as_ref().map(|track| track.id.0);
@@ -115,7 +124,7 @@ fn render_collection(frame: &mut Frame, area: Rect, state: &mut AppState, tab: L
         playing,
         &title,
         true,
-        empty,
+        &empty,
     );
     state.library.offset = offset;
     if let Some(detail) = detail_area {
@@ -403,25 +412,26 @@ mod tests {
     }
 
     #[test]
-    fn favorites_tab_lists_favourites_and_empty_hint() {
+    fn favorites_tab_lists_liked_playlist_and_empty_hint() {
         let mut state = AppState::demo();
         state.library.tab = LibraryTab::Favorites;
-        state.library.favorites = state.library.tracks.iter().take(2).cloned().collect();
-        let first = state.library.favorites[0].title.replace(' ', "");
+        state.library.liked_tracks = state.library.tracks.iter().take(2).cloned().collect();
+        let first = state.library.liked_tracks[0].title.replace(' ', "");
         for (width, height) in [(80u16, 24u16), (160, 48)] {
             let text = draw(&mut state, width, height);
             assert!(
-                text.contains("收藏"),
+                text.contains("我喜欢"),
                 "missing tab title at {width}x{height}"
             );
             assert!(
                 text.contains(&first),
-                "missing favourite {first} at {width}x{height}"
+                "missing liked track {first} at {width}x{height}"
             );
         }
-        state.library.favorites.clear();
+        state.library.liked_tracks.clear();
+        state.library.liked_message = Some("登录酷狗账号后显示「我喜欢」歌单".to_string());
         let text = draw(&mut state, 80, 24);
-        assert!(text.contains("还没有收藏"));
+        assert!(text.contains("登录酷狗账号后显示"));
     }
 
     #[test]

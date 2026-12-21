@@ -235,6 +235,22 @@ pub fn sort_glyph(active: bool, desc: bool) -> &'static str {
     }
 }
 
+/// Rebuild the provider row for a streamed track so the keyboard/mouse paths can
+/// resolve it through `ProviderAction::PlayTrack` from a shared table row.
+pub fn remote_track_of(track: &Track) -> Option<RemoteTrack> {
+    if track.source != mm_core::SourceKind::Remote {
+        return None;
+    }
+    Some(RemoteTrack {
+        id: track.remote_id.clone()?,
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        duration_ms: track.duration_ms,
+        ..RemoteTrack::default()
+    })
+}
+
 /// Library tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LibraryTab {
@@ -376,8 +392,16 @@ pub struct LibraryView {
     /// A local playlist whose tracks are being browsed (set when Enter opens a
     /// playlist on the 播放列表 tab). `selection`/`offset` then index its tracks.
     pub playlist_open: Option<PlaylistOpen>,
-    /// Favourite tracks for the 收藏 tab (loaded by mm-app).
+    /// Favourite tracks from the local library (loaded by mm-app; feeds the
+    /// home shelf).
     pub favorites: Vec<Track>,
+    /// Tracks of the signed-in account's 「我喜欢」 playlist shown on the
+    /// 我最喜爱 screen (loaded by mm-app, remote source).
+    pub liked_tracks: Vec<Track>,
+    /// True while the 「我喜欢」 playlist request is in flight.
+    pub liked_loading: bool,
+    /// Loading / failure hint shown when the 「我喜欢」 list has no rows.
+    pub liked_message: Option<String>,
     /// Recently played tracks for the 历史 tab, newest first (loaded by mm-app).
     pub history: Vec<Track>,
 }
@@ -432,7 +456,7 @@ impl LibraryView {
                 .map(|open| open.tracks.len())
                 .unwrap_or(self.playlists.len()),
             LibraryTab::Folders => self.folders().len(),
-            LibraryTab::Favorites => self.favorites.len(),
+            LibraryTab::Favorites => self.liked_tracks.len(),
             LibraryTab::History => self.history.len(),
         }
     }
@@ -442,7 +466,7 @@ impl LibraryView {
         let selection = clamp_index(self.selection, self.visible_len());
         match self.tab {
             LibraryTab::Tracks => self.filtered().nth(selection),
-            LibraryTab::Favorites => self.favorites.get(selection),
+            LibraryTab::Favorites => self.liked_tracks.get(selection),
             LibraryTab::History => self.history.get(selection),
             LibraryTab::Playlists => self
                 .playlist_open
@@ -964,6 +988,24 @@ pub struct OnlineView {
     pub account: ProviderAccount,
     /// Player-facing message ("解析中…", "该曲目无版权").
     pub message: Option<String>,
+    /// Width of the left pane in terminal cells after the user dragged the
+    /// divider; `None` keeps the default 46% split.
+    pub split_left: Option<u16>,
+}
+
+/// Default percentage of the online screen body given to the left pane.
+pub const ONLINE_SPLIT_DEFAULT_PCT: u16 = 46;
+
+/// Resolve the left pane width for the online screen split.
+///
+/// `saved` is the column count stored while dragging. Both panes keep at least
+/// a quarter of the body (and never less than 12 cells when there is room), so
+/// dragging can never collapse either pane beyond use.
+pub fn online_split_left(width: u16, saved: Option<u16>) -> u16 {
+    let min = (width / 4).max(12).min(width / 2);
+    let max = width.saturating_sub(min);
+    let default = width.saturating_mul(ONLINE_SPLIT_DEFAULT_PCT) / 100;
+    saved.unwrap_or(default).clamp(min, max.max(min))
 }
 
 impl OnlineView {
@@ -4281,6 +4323,35 @@ impl AppState {
         self.online.clamp();
     }
 
+    /// Replace the 我最喜爱 screen with the account's 「我喜欢」 playlist tracks.
+    pub fn set_liked_tracks(&mut self, tracks: Vec<Track>) {
+        self.library.liked_tracks = tracks;
+        self.library.liked_loading = false;
+        self.library.liked_message = None;
+        self.library.clamp();
+    }
+
+    /// Mark the 「我喜欢」 playlist request as in flight.
+    pub fn set_liked_loading(&mut self) {
+        self.library.liked_loading = true;
+        self.library.liked_message = None;
+    }
+
+    /// Record why the 我最喜爱 screen has nothing to show (not signed in,
+    /// online music disabled, request failed, ...).
+    pub fn set_liked_error(&mut self, message: impl Into<String>) {
+        self.library.liked_loading = false;
+        self.library.liked_message = Some(message.into());
+    }
+
+    /// Drop the 我最喜爱 screen's online playlist (logout / account change).
+    pub fn clear_liked_tracks(&mut self) {
+        self.library.liked_tracks.clear();
+        self.library.liked_loading = false;
+        self.library.liked_message = None;
+        self.library.clamp();
+    }
+
     /// Replace the provider account.
     pub fn set_account(&mut self, account: ProviderAccount) {
         self.online.account = account;
@@ -4307,6 +4378,7 @@ impl AppState {
         self.online.account = ProviderAccount::anonymous();
         // The playlists belong to the account that just left.
         self.online.playlists.clear();
+        self.clear_liked_tracks();
     }
 
     /// Replace the local search results.
@@ -4570,7 +4642,7 @@ mod tests {
         let tracks = demo_tracks();
         let mut view = LibraryView::default();
         view.tracks = tracks.clone();
-        view.favorites = vec![tracks[0].clone()];
+        view.liked_tracks = vec![tracks[0].clone()];
         view.history = vec![tracks[2].clone(), tracks[1].clone()];
 
         view.tab = LibraryTab::Favorites;
@@ -4597,6 +4669,32 @@ mod tests {
         assert_eq!(view.visible_len(), 2);
         view.tab = LibraryTab::Tracks;
         assert_eq!(view.visible_len(), 1);
+    }
+
+    #[test]
+    fn liked_tracks_fill_the_favorites_screen_without_touching_local_favorites() {
+        let mut state = AppState::demo();
+        state.library.tab = LibraryTab::Favorites;
+        let local = state.library.favorites.clone();
+        let track = demo_tracks()[0].clone();
+        state.set_liked_tracks(vec![track.clone()]);
+        assert_eq!(state.library.visible_len(), 1);
+        assert_eq!(
+            state.selected_track().map(|item| item.title.clone()),
+            Some(track.title)
+        );
+        assert_eq!(state.library.favorites, local);
+        assert!(!state.library.liked_loading);
+        assert!(state.library.liked_message.is_none());
+
+        state.set_liked_error("账号歌单中没有找到「我喜欢」歌单");
+        assert_eq!(
+            state.library.liked_message.as_deref(),
+            Some("账号歌单中没有找到「我喜欢」歌单")
+        );
+        state.clear_liked_tracks();
+        assert!(state.library.liked_tracks.is_empty());
+        assert!(state.library.liked_message.is_none());
     }
 
     #[test]
@@ -5013,6 +5111,24 @@ mod tests {
     }
 
     #[test]
+    fn online_split_keeps_both_panes_usable() {
+        assert_eq!(online_split_left(0, None), 0);
+        assert_eq!(online_split_left(100, None), 46);
+        assert_eq!(online_split_left(80, None), 36);
+        assert_eq!(online_split_left(100, Some(1)), 25);
+        assert_eq!(online_split_left(100, Some(u16::MAX)), 75);
+        for width in [30u16, 80, 100, 160, 300] {
+            let min = online_split_left(width, Some(0));
+            let max = online_split_left(width, Some(u16::MAX));
+            assert!(min >= 12.min(width / 2), "width {width} min {min}");
+            assert!(max <= width.saturating_sub(12.min(width / 2)));
+            assert!(min <= max, "width {width}: {min} > {max}");
+            let default = online_split_left(width, None);
+            assert!(default >= min && default <= max);
+        }
+    }
+
+    #[test]
     fn cover_bytes_roundtrip_and_invalid_input() {
         let mut state = AppState::default();
         assert!(!state.set_cover_bytes(b"not an image"));
@@ -5370,13 +5486,13 @@ mod tests {
     fn library_selection_clamps_when_collections_shrink() {
         let mut state = AppState::demo();
         state.library.tab = LibraryTab::Favorites;
-        state.library.favorites = state.library.tracks.iter().take(2).cloned().collect();
+        state.library.liked_tracks = state.library.tracks.iter().take(2).cloned().collect();
         state.library.selection = 1;
-        let second = state.library.favorites[1].id;
-        state.library.favorites.truncate(1);
+        let second = state.library.liked_tracks[1].id;
+        state.library.liked_tracks.truncate(1);
         assert_eq!(
             state.selected_track().map(|track| track.id),
-            Some(state.library.favorites[0].id),
+            Some(state.library.liked_tracks[0].id),
             "lookups clamp to the last survivor instead of returning None"
         );
         state.library.clamp();

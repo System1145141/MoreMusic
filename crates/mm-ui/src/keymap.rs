@@ -16,7 +16,8 @@ use crate::action::{
 };
 use crate::state::{
     AccountField, AccountTab, AccountView, AdvancedKey, AppState, DialogKind, EqTab, LibraryTab,
-    LibraryView, OnlineTab, Screen, SearchTab, SettingsSection, clamp_index, now_ms, scroll_window,
+    LibraryView, OnlineTab, Screen, SearchTab, SettingsSection, clamp_index, now_ms,
+    remote_track_of, scroll_window,
 };
 
 /// Action ids that may be rebound, with their default keys.
@@ -588,6 +589,10 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
         }
         "favorite" => {
             let track = state.selected_track()?;
+            if track.source == mm_core::SourceKind::Remote {
+                state.set_toast("在线曲目请在酷狗客户端收藏");
+                return Some(vec![Action::None]);
+            }
             vec![Action::Library(LibraryAction::ToggleFavorite(track.id))]
         }
         "search" => {
@@ -979,6 +984,14 @@ fn move_selection(selection: &mut usize, offset: &mut usize, delta: i32, len: us
 fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     let len = state.library.visible_len();
     let page = 10u32;
+    let remote_selected = state
+        .library
+        .selected_track()
+        .is_some_and(|track| track.source == mm_core::SourceKind::Remote);
+    if remote_selected && matches!(key.code, KeyCode::Char('d' | 'p' | 'a' | 'A' | 'z' | 'Z')) {
+        state.set_toast("在线曲目请在酷狗客户端操作");
+        return vec![Action::None];
+    }
     match key.code {
         KeyCode::Char('j') | KeyCode::Down => {
             state.library.selection = clamp_index(state.library.selection.saturating_add(1), len);
@@ -1018,6 +1031,12 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             }
             match state.library.selected_track_or_first().cloned() {
                 Some(track) => {
+                    // The 我最喜爱 screen lists the account's online 「我喜欢」
+                    // playlist: those rows resolve through the provider instead
+                    // of entering the local file queue.
+                    if let Some(remote) = remote_track_of(&track) {
+                        return vec![Action::Provider(ProviderAction::PlayTrack(remote))];
+                    }
                     // Keep the queue: jump to the entry if it is already there,
                     // otherwise append it and jump to the appended slot. Enqueue
                     // must come first so the index is valid when JumpTo runs.
@@ -1168,7 +1187,13 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             vec![Action::None]
         }
         KeyCode::Char('y') => vec![Action::Library(LibraryAction::ExportBackup)],
-        KeyCode::Char('r') => vec![Action::Library(LibraryAction::LoadPlaylists)],
+        KeyCode::Char('r') => {
+            if state.screen == Screen::Favorites {
+                vec![Action::Provider(ProviderAction::LoadLikedPlaylist)]
+            } else {
+                vec![Action::Library(LibraryAction::LoadPlaylists)]
+            }
+        }
         KeyCode::Char('h') | KeyCode::BackTab if state.screen == Screen::Library => {
             let index = LibraryTab::LOCAL
                 .iter()
@@ -2708,6 +2733,42 @@ mod tests {
         handle_key(&mut state, key(KeyCode::Char('5')), &keymap);
         assert_eq!(state.screen, Screen::History);
         assert_eq!(state.library.tab, LibraryTab::History);
+    }
+
+    #[test]
+    fn favorites_enter_plays_a_liked_playlist_track_through_the_provider() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Favorites);
+        state.library.liked_tracks = vec![mm_core::Track {
+            source: mm_core::SourceKind::Remote,
+            remote_id: Some("hash|album|sku".to_string()),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            duration_ms: 269_000,
+            ..mm_core::Track::default()
+        }];
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        match actions.as_slice() {
+            [Action::Provider(ProviderAction::PlayTrack(remote))] => {
+                assert_eq!(remote.id, "hash|album|sku");
+                assert_eq!(remote.title, "晴天");
+                assert_eq!(remote.duration_ms, 269_000);
+            }
+            other => panic!("expected a provider play action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn favorites_r_reloads_the_liked_playlist() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Favorites);
+        let actions = handle_key(&mut state, key(KeyCode::Char('r')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadLikedPlaylist)]
+        ));
     }
 
     // ---- README keys, dialog wiring, cover mode and settings rows ----

@@ -95,6 +95,8 @@ with `U` (or the sidebar), then choose:
   `POST /v4/get_list_all_file_v3` with the account-scoped `listid`, 300 at a time. A collected
   playlist whose account copy is an empty shell falls back to the original public playlist named by
   `list_create_gid`, and the detail merges the two so a copy-only song is not lost.
+  The detail pane uses the same title / artist / album table as 我喜欢, and its divider can be
+  dragged with the mouse to change the split width.
 
 Credentials (token, userid, t1, vip fields) are encrypted with Windows DPAPI under the current user
 in `%APPDATA%\MoreMusic\account.json`; the previous file is kept as `account.json.bak`, and a

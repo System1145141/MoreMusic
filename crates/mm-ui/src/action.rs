@@ -150,6 +150,8 @@ pub enum ProviderAction {
     LoadRank(String),
     /// Load the signed-in account's playlists (云歌单).
     LoadUserPlaylists,
+    /// Load the signed-in account's 「我喜欢」 playlist for the 我最喜爱 screen.
+    LoadLikedPlaylist,
     /// Request the next result page of the current query.
     NextPage,
     /// Request the previous result page of the current query.

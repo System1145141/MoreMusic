@@ -266,6 +266,10 @@ enum ProviderEvent {
     Ranks(Vec<RankList>),
     /// The signed-in account's playlists (云歌单).
     UserPlaylists(Vec<PlaylistDetail>),
+    /// The signed-in account's 「我喜欢」 playlist for the 我最喜爱 screen.
+    LikedPlaylist(Box<PlaylistDetail>),
+    /// Loading 「我喜欢」 failed or the account has no such playlist.
+    LikedPlaylistFailed(String),
     Account(Box<ProviderAccount>),
     /// An online lyric lookup finished (see [`LyricsResult`]).
     Lyrics(Box<LyricsResult>),
@@ -331,6 +335,8 @@ pub struct App {
     /// Sequence of the latest album/playlist/rank detail request; a slower
     /// answer for an earlier row cannot replace the detail the user picked last.
     detail_seq: u64,
+    /// True once the 「我喜欢」 playlist request has been issued for this login.
+    likes_requested: bool,
     /// Key of the remote track that currently plays from a growing `.part` file.
     stream_key: Option<String>,
     /// Attempt number of the stream currently playing.
@@ -471,6 +477,7 @@ impl App {
             pending_remote: None,
             next_fetch: 0,
             detail_seq: 0,
+            likes_requested: false,
             stream_key: None,
             stream_attempt: None,
             stream_progress: None,
@@ -600,6 +607,7 @@ impl App {
     /// nothing until the user left and came back.
     fn load_screen_data(&mut self, screen: mm_ui::Screen) {
         match screen {
+            mm_ui::Screen::Favorites => self.ensure_liked_playlist(),
             mm_ui::Screen::Online => {
                 if self.state.online.ranks.is_empty() {
                     self.load_ranks();
@@ -705,6 +713,7 @@ impl App {
         for event in events {
             self.on_login_event(event);
         }
+        self.ensure_liked_playlist();
         self.enforce_sleep_timer();
     }
 
@@ -1272,6 +1281,36 @@ impl App {
             ProviderEvent::UserPlaylists(playlists) => {
                 self.state.online.message = None;
                 self.state.set_user_playlists(playlists);
+            }
+            ProviderEvent::LikedPlaylist(detail) => {
+                // A logout while the request was in flight must not repopulate
+                // the 我最喜爱 screen with the previous account's songs.
+                if !self.state.account.is_logged_in() && !self.state.online.account.logged_in {
+                    return;
+                }
+                let tracks: Vec<Track> = self
+                    .provider
+                    .as_ref()
+                    .map(|provider| {
+                        detail
+                            .tracks
+                            .iter()
+                            .map(|remote| provider.to_track(remote))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if tracks.is_empty() {
+                    self.state.set_liked_error("「我喜欢」歌单暂无可用歌曲");
+                } else {
+                    self.state.set_liked_tracks(tracks);
+                }
+            }
+            ProviderEvent::LikedPlaylistFailed(message) => {
+                if !self.state.account.is_logged_in() && !self.state.online.account.logged_in {
+                    return;
+                }
+                self.state.set_liked_error(message.clone());
+                self.toast(message);
             }
             ProviderEvent::Account(account) => {
                 let was_signed_in = self.state.online.account.logged_in;
@@ -2022,6 +2061,7 @@ impl App {
             ProviderAction::LoadRank(id) => self.load_rank(id),
             ProviderAction::LoadRanks => self.load_ranks(),
             ProviderAction::LoadUserPlaylists => self.load_user_playlists(),
+            ProviderAction::LoadLikedPlaylist => self.load_liked_playlist(),
             ProviderAction::NextPage => {
                 if !self.state.search.loading
                     && self.state.search.has_more
@@ -2933,6 +2973,81 @@ impl App {
         });
     }
 
+    /// Lazily fill the 我最喜爱 screen with the account's 「我喜欢」 playlist.
+    ///
+    /// Keyboard navigation changes `state.screen` inside `mm-ui` without an
+    /// `Action::Navigate`, so this runs from the frame pump instead of relying
+    /// on `on_navigate` alone.
+    fn ensure_liked_playlist(&mut self) {
+        if self.state.screen != mm_ui::Screen::Favorites || self.likes_requested {
+            return;
+        }
+        if self.provider.is_none() {
+            let message = "在线音乐未启用";
+            if self.state.library.liked_message.as_deref() != Some(message) {
+                self.state.set_liked_error(message);
+            }
+            return;
+        }
+        if !self.state.account.is_logged_in() && !self.state.online.account.logged_in {
+            let message = "登录酷狗账号后显示「我喜欢」歌单 · U 打开账号页";
+            if self.state.library.liked_message.as_deref() != Some(message) {
+                self.state.set_liked_error(message);
+            }
+            return;
+        }
+        self.load_liked_playlist();
+    }
+
+    /// Fetch the account's 「我喜欢」 playlist (list entry, then its songs).
+    ///
+    /// The playlist list endpoint carries no stable id for the default likes
+    /// list, so the entry is matched by its display name.
+    fn load_liked_playlist(&mut self) {
+        if self.state.library.liked_loading {
+            return;
+        }
+        let Some(provider) = self.provider.clone() else {
+            self.state.set_liked_error("在线音乐未启用");
+            return;
+        };
+        if !self.state.account.is_logged_in() && !self.state.online.account.logged_in {
+            self.state
+                .set_liked_error("登录酷狗账号后显示「我喜欢」歌单 · U 打开账号页");
+            return;
+        }
+        self.likes_requested = true;
+        self.state.set_liked_loading();
+        let tx = self.provider_tx.clone();
+        std::thread::spawn(move || {
+            let lists = match authed_call(&provider, &tx, || provider.user_playlists()) {
+                Ok(lists) => lists,
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::LikedPlaylistFailed(format!(
+                        "「我喜欢」歌单加载失败：{err}"
+                    )));
+                    return;
+                }
+            };
+            let Some(likes) = lists.iter().find(|list| is_liked_playlist(list)) else {
+                let _ = tx.send(ProviderEvent::LikedPlaylistFailed(
+                    "账号歌单中没有找到「我喜欢」歌单".to_string(),
+                ));
+                return;
+            };
+            match authed_call(&provider, &tx, || provider.playlist(&likes.id)) {
+                Ok(detail) => {
+                    let _ = tx.send(ProviderEvent::LikedPlaylist(Box::new(detail)));
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::LikedPlaylistFailed(format!(
+                        "「我喜欢」歌单加载失败：{err}"
+                    )));
+                }
+            }
+        });
+    }
+
     fn enqueue_paths(&mut self, paths: Vec<PathBuf>, play: bool) {
         let covers = self.paths.covers_dir();
         let mut tracks = Vec::new();
@@ -3043,6 +3158,7 @@ impl App {
                 }
                 self.state.clear_auth_material();
                 self.state.set_account(ProviderAccount::anonymous());
+                self.likes_requested = false;
                 self.toast("已退出登录");
             }
             LoginAction::RefreshToken => match self.state.account.account.clone() {
@@ -3170,6 +3286,7 @@ impl App {
             .unwrap_or_else(|| format!("酷狗用户 {}", auth.userid));
         self.toast(format!("已登录：{name}"));
         // Logging in is exactly the moment the account tab can be filled.
+        self.likes_requested = false;
         self.load_user_playlists();
         self.login.profile(auth);
     }
@@ -3382,6 +3499,11 @@ fn restored_queue_index(queue: &[i64], requested: usize, tracks: &[Track]) -> us
 
 /// True when a provider answer for `(key, attempt)` still belongs to the online
 /// track the user is waiting for or hearing.
+/// True for the account playlist shown on the 我最喜爱 screen.
+fn is_liked_playlist(list: &PlaylistDetail) -> bool {
+    list.name.trim() == "我喜欢"
+}
+
 fn online_key_current(
     pending: &Option<(String, Track, u64)>,
     stream_key: Option<&str>,
@@ -4352,6 +4474,18 @@ mod tests {
         // A guest provider stays anonymous.
         let guest = build_provider(&enabled, None).expect("guest provider");
         assert!(guest.auth().is_none());
+    }
+
+    #[test]
+    fn liked_playlist_matches_the_account_entry_by_name() {
+        let list = |name: &str| PlaylistDetail {
+            name: name.to_string(),
+            ..PlaylistDetail::default()
+        };
+        assert!(is_liked_playlist(&list("我喜欢")));
+        assert!(is_liked_playlist(&list(" 我喜欢 ")));
+        assert!(!is_liked_playlist(&list("我的收藏")));
+        assert!(!is_liked_playlist(&list("我喜欢的东西")));
     }
 
     #[test]

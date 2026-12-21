@@ -16,9 +16,10 @@ use mm_core::presets::EFFECT_DEFS;
 use crate::action::{Action, LibraryAction, ProviderAction};
 use crate::screens::lyrics as lyrics_screen;
 use crate::screens::now_playing as now_playing_screen;
+use crate::screens::online as online_screen;
 use crate::state::{
     AccountTab, AdvancedKey, AppState, EqTab, LibraryTab, OnlineTab, QUICK_ACTIONS, Screen,
-    SearchTab, clamp_index, now_ms, scroll_window,
+    SearchTab, clamp_index, now_ms, online_split_left, scroll_window,
 };
 use crate::widgets;
 use crate::widgets::{dialog, eq_panel, help, player_bar, sidebar, tabs, track_list};
@@ -92,6 +93,8 @@ pub enum Target {
         /// Zero-based item index (not the visible row number).
         index: usize,
     },
+    /// The draggable divider between the online list and detail panes.
+    OnlineDivider,
     /// One equalizer band slider.
     EqSlider {
         /// Band index.
@@ -165,6 +168,7 @@ pub(crate) enum Drag {
     Effect { index: usize, rect: Rect },
     Progress { rect: Rect },
     Volume { rect: Rect },
+    OnlineSplit { area: Rect, grab_offset: i32 },
 }
 
 /// Build every clickable region for one frame.
@@ -406,6 +410,18 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             state.mouse.drag = Some(Drag::Progress { rect });
             vec![Action::None]
         }
+        Target::OnlineDivider => {
+            let area = online_split_body(state);
+            if area.width == 0 {
+                return vec![Action::None];
+            }
+            let left = online_split_left(area.width, state.online.split_left);
+            // Remember where inside the divider the pointer grabbed it, so the
+            // boundary follows the pointer instead of jumping a cell.
+            let grab_offset = i32::from(event.column) - i32::from(area.x.saturating_add(left));
+            state.mouse.drag = Some(Drag::OnlineSplit { area, grab_offset });
+            vec![Action::None]
+        }
         Target::DialogButton(index) => dialog_button(state, index),
         Target::DialogOption(index) => {
             if let Some(dialog) = state.dialog.as_mut()
@@ -459,9 +475,11 @@ fn release(state: &mut AppState, event: MouseEvent) -> Vec<Action> {
     }
     match state.mouse.drag.take() {
         Some(Drag::Progress { rect }) => seek(state, rect, event.column, false),
-        Some(Drag::Effect { .. }) | Some(Drag::Volume { .. }) | Some(Drag::Eq { .. }) | None => {
-            vec![Action::None]
-        }
+        Some(Drag::Effect { .. })
+        | Some(Drag::Volume { .. })
+        | Some(Drag::Eq { .. })
+        | Some(Drag::OnlineSplit { .. })
+        | None => vec![Action::None],
     }
 }
 
@@ -477,6 +495,12 @@ fn drag(state: &mut AppState, event: MouseEvent) -> Vec<Action> {
         Some(Drag::Effect { index, rect }) => set_effect(state, index, rect, event.column),
         Some(Drag::Progress { rect }) => seek(state, rect, event.column, true),
         Some(Drag::Volume { rect }) => set_volume(state, rect, event.column),
+        Some(Drag::OnlineSplit { area, grab_offset }) => {
+            let boundary = i32::from(event.column) - grab_offset;
+            let left = (boundary - i32::from(area.x)).clamp(0, i32::from(area.width)) as u16;
+            state.online.split_left = Some(online_split_left(area.width, Some(left)));
+            vec![Action::None]
+        }
         None => vec![Action::None],
     }
 }
@@ -728,6 +752,9 @@ fn quick_action(state: &mut AppState, index: usize) -> Vec<Action> {
 }
 
 fn play_track(track: mm_core::Track) -> Vec<Action> {
+    if let Some(remote) = crate::state::remote_track_of(&track) {
+        return vec![Action::Provider(ProviderAction::PlayTrack(remote))];
+    }
     vec![
         Action::Player(PlayerCommand::PlayQueue {
             tracks: vec![track],
@@ -1169,13 +1196,14 @@ fn push_online(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
         return;
     }
     if let Some(detail) = &state.online.detail {
-        let (list, detail_area) = split_pct(body, 46);
+        let (list, detail_area) = online_screen::split_panes(body, state.online.split_left);
         push_online_list(map, state, list);
         let inner = widgets::inner(detail_area);
         let head = 3.min(inner.height);
+        let table_y = inner.y.saturating_add(head).saturating_add(1);
         let tracks = Rect {
-            y: inner.y + head,
-            height: inner.height.saturating_sub(head),
+            y: table_y,
+            height: inner.bottom().saturating_sub(table_y),
             ..inner
         };
         push_plain_rows(
@@ -1186,8 +1214,45 @@ fn push_online(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
             detail.tracks.len(),
             Pane::OnlineDetail,
         );
+        // The two adjacent pane borders form the draggable divider. Keep it
+        // above the rows in the hit map so grabbing the border never selects a
+        // row that happens to end there.
+        let x = list.x.saturating_add(list.width.saturating_sub(1));
+        let width = 2.min(body.right().saturating_sub(x));
+        if width > 0 {
+            map.push((
+                Rect::new(x, body.y, width, body.height),
+                Target::OnlineDivider,
+            ));
+        }
     } else {
         push_online_list(map, state, body);
+    }
+}
+
+/// The body rectangle below the online header/tabs and above its hint row.
+/// Used while dragging the divider to convert a pointer column into a pane
+/// width using the same geometry as the renderer and hit map.
+fn online_split_body(state: &AppState) -> Rect {
+    let area = state.viewport;
+    let bar_rows = player_bar::bar_height(area.height);
+    let (body, _) = split_bottom(area, bar_rows.min(area.height));
+    let mut shell = body;
+    if state.show_sidebar && body.width >= 80 {
+        let width = if body.width >= 100 {
+            sidebar::WIDTH
+        } else {
+            sidebar::COMPACT_WIDTH
+        };
+        shell = split_left(body, width).1;
+    }
+    if state.show_sidebar && body.width < 80 {
+        shell = split_top(body, 1.min(body.height)).1;
+    }
+    Rect {
+        y: shell.y.saturating_add(2),
+        height: shell.height.saturating_sub(3),
+        ..shell
     }
 }
 
@@ -2447,5 +2512,137 @@ mod tests {
                 .iter()
                 .any(|(_, target)| matches!(target, Target::AdvancedRow(_)))
         );
+    }
+
+    fn online_playlist_state() -> AppState {
+        let mut state = AppState::demo();
+        state.screen = Screen::Online;
+        state.online.tab = OnlineTab::Playlists;
+        let mut detail = crate::state::OnlineDetail::new(
+            crate::state::DetailKind::Playlist,
+            "华语精选",
+            "System114514 · 2 首",
+        );
+        detail.tracks = vec![
+            mm_core::RemoteTrack {
+                id: "hash-1".to_string(),
+                title: "晴天".to_string(),
+                artist: "周杰伦".to_string(),
+                album: "叶惠美".to_string(),
+                duration_ms: 269_000,
+                ..mm_core::RemoteTrack::default()
+            },
+            mm_core::RemoteTrack {
+                id: "hash-2".to_string(),
+                title: "富士山下".to_string(),
+                artist: "陈奕迅".to_string(),
+                album: "What's Going On...?".to_string(),
+                duration_ms: 259_000,
+                ..mm_core::RemoteTrack::default()
+            },
+        ];
+        state.online.detail = Some(detail);
+        state
+    }
+
+    #[test]
+    fn online_divider_drag_moves_the_split_and_clamps_both_panes() {
+        let mut state = online_playlist_state();
+        state.show_sidebar = true;
+        draw(&mut state, 160, 48);
+        let handle = rect_of(&state, Target::OnlineDivider);
+        let row = handle.y + 2;
+        let grab = handle.x;
+        let (body_x, body_width) = {
+            // 160 columns: a 24-column sidebar and a 136-column online body.
+            (sidebar::WIDTH, 160 - sidebar::WIDTH)
+        };
+        let initial = online_split_left(body_width, None);
+
+        handle_mouse(&mut state, down(grab, row));
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Drag(MouseButton::Left), grab + 12, row),
+        );
+        assert_eq!(
+            state.online.split_left,
+            Some(initial + 12),
+            "the divider should follow the pointer without a jump"
+        );
+        let moved = rect_of(&state, Target::OnlineDivider);
+        assert_eq!(moved.x, handle.x + 12);
+
+        // Dragging beyond either edge stops at the usable minimum/maximum.
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 0, row),
+        );
+        assert_eq!(
+            state.online.split_left,
+            Some(online_split_left(body_width, Some(0)))
+        );
+        let at_left = rect_of(&state, Target::OnlineDivider);
+        let min_left = online_split_left(body_width, Some(0));
+        assert_eq!(at_left.x, body_x + min_left - 1);
+
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 159, row),
+        );
+        assert_eq!(
+            state.online.split_left,
+            Some(online_split_left(body_width, Some(body_width)))
+        );
+
+        let actions = handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Up(MouseButton::Left), 159, row),
+        );
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert!(state.mouse.drag.is_none(), "release ends the divider drag");
+    }
+
+    #[test]
+    fn online_detail_table_rows_select_and_double_click_plays() {
+        let mut state = online_playlist_state();
+        state.show_sidebar = true;
+        draw(&mut state, 160, 48);
+        let first = rect_of(
+            &state,
+            Target::ListRow {
+                pane: Pane::OnlineDetail,
+                index: 0,
+            },
+        );
+        let second = rect_of(
+            &state,
+            Target::ListRow {
+                pane: Pane::OnlineDetail,
+                index: 1,
+            },
+        );
+        assert_eq!(second.y, first.y + 1, "table rows sit under the header");
+        assert!(
+            first.x >= sidebar::WIDTH,
+            "detail rows sit inside the right pane"
+        );
+
+        let event = down(second.x + 1, second.y);
+        let actions = handle_mouse(&mut state, event);
+        assert!(actions.iter().all(Action::is_none));
+        assert_eq!(
+            state.online.detail.as_ref().map(|detail| detail.selection),
+            Some(1)
+        );
+
+        let actions = handle_mouse(&mut state, event);
+        match actions.as_slice() {
+            [Action::Provider(ProviderAction::PlayTrack(track))] => {
+                assert_eq!(track.id, "hash-2");
+                assert_eq!(track.artist, "陈奕迅");
+                assert_eq!(track.album, "What's Going On...?");
+            }
+            other => panic!("expected the second detail row to play, got {other:?}"),
+        }
     }
 }
