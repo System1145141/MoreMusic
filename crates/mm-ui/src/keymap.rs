@@ -310,7 +310,7 @@ fn next_theme_key(current: &str) -> String {
 /// True when the active screen claims this key, so global bindings must not
 /// steal it (for example r is repeat globally but reload in the library).
 fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
-    let screen = state.screen;
+    let screen = state.active_screen();
     // A shifted letter is its own key (`G` jumps to the end, `R` rescans);
     // folding it to lowercase would let the screen swallow `R` as `r`.
     let shifted = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -445,12 +445,13 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
     }
     // The EQ share-code modal is an overlay owned by the panel, not a
     // DialogState: Enter applies, Esc closes and typing edits the code.
-    if state.screen == Screen::Eq && state.eq.share_buffer.is_some() {
+    let active = state.active_screen();
+    if active == Screen::Eq && state.eq.share_buffer.is_some() {
         return share_key(state, key);
     }
     let editing = state.search.editing
         || state.settings.is_editing()
-        || (state.screen == Screen::Account && state.account.editing != AccountField::None);
+        || (active == Screen::Account && state.account.editing != AccountField::None);
     if !editing && matches!(key.code, KeyCode::Char('[' | ']')) {
         return vec![Action::Player(match key.code {
             KeyCode::Char('[') => PlayerCommand::Prev,
@@ -460,7 +461,7 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
     // n/p page the online results, but on the local tab they stay the global
     // next/prev-track bindings (so rebinding them keeps working).
     let owns_key = screen_owns(state, &key)
-        || (state.screen == Screen::Search
+        || (active == Screen::Search
             && state.search.tab == SearchTab::Online
             && matches!(key.code, KeyCode::Char('n' | 'p')));
     if !editing
@@ -476,10 +477,10 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
     if state.settings.is_editing() {
         return settings_text_key(state, key);
     }
-    if state.screen == Screen::Account && state.account.editing != AccountField::None {
+    if active == Screen::Account && state.account.editing != AccountField::None {
         return account_text_key(state, key);
     }
-    let actions = match state.screen {
+    let actions = match active {
         Screen::Home => home_key(state, key),
         Screen::Library | Screen::Favorites | Screen::History | Screen::Playlists => {
             library_key(state, key)
@@ -513,14 +514,18 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
         return handle_global_navigation(state, key);
     }
     if matches!(actions.as_slice(), [Action::None])
-        && state.screen != Screen::Account
+        && active != Screen::Account
         && !editing
         && !key.modifiers.contains(KeyModifiers::CONTROL)
         && !key.modifiers.contains(KeyModifiers::ALT)
         && matches!(key.code, KeyCode::Char('U'))
     {
-        state.navigate(Screen::Account);
-        return vec![Action::None];
+        let opened = state.toggle_tool_window(Screen::Account);
+        return vec![if opened {
+            Action::Navigate(Screen::Account)
+        } else {
+            Action::None
+        }];
     }
     actions
 }
@@ -596,23 +601,35 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
             vec![Action::Library(LibraryAction::ToggleFavorite(track.id))]
         }
         "search" => {
-            state.navigate(Screen::Search);
+            let opened = state.ensure_tool_window(Screen::Search);
             state.search.editing = true;
-            vec![Action::None]
+            vec![if opened {
+                Action::Navigate(Screen::Search)
+            } else {
+                Action::None
+            }]
         }
         "lyrics" => {
             state.navigate(Screen::NowPlaying);
             vec![Action::None]
         }
         "eq" => {
-            state.navigate(Screen::Eq);
-            vec![Action::None]
+            let opened = state.toggle_tool_window(Screen::Eq);
+            vec![if opened {
+                Action::Navigate(Screen::Eq)
+            } else {
+                Action::None
+            }]
         }
         "help" => {
-            // `0` and `?` both open the Help screen (README). The compact
-            // overlay stays available to `mm-app` through `Action::ToggleHelp`.
-            state.navigate(Screen::Help);
-            vec![Action::None]
+            // `0` and `?` both toggle the Help window. The compact overlay
+            // stays available to `mm-app` through `Action::ToggleHelp`.
+            let opened = state.toggle_tool_window(Screen::Help);
+            vec![if opened {
+                Action::Navigate(Screen::Help)
+            } else {
+                Action::None
+            }]
         }
         "quit" => {
             state.open_dialog(crate::state::DialogState::quit());
@@ -1400,8 +1417,12 @@ fn player_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             vec![Action::None]
         }
         KeyCode::Char('c') => {
-            state.navigate(Screen::Queue);
-            vec![Action::None]
+            let opened = state.toggle_tool_window(Screen::Queue);
+            vec![if opened {
+                Action::Navigate(Screen::Queue)
+            } else {
+                Action::None
+            }]
         }
         KeyCode::Esc => {
             state.back();
@@ -2000,14 +2021,18 @@ fn online_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             vec![Action::None]
         }
         KeyCode::Char('s') | KeyCode::Char('/') => {
-            // Online search is the Search screen's online tab; the Online
+            // Online search is the Search window's online tab; the Online
             // screen itself has no input field, so a hidden editor would be a
             // dead end. Prefill the online tab and focus the query box.
-            state.navigate(Screen::Search);
+            let opened = state.ensure_tool_window(Screen::Search);
             state.search.tab = SearchTab::Online;
             state.search.editing = true;
             state.search.selection = 0;
-            vec![Action::None]
+            vec![if opened {
+                Action::Navigate(Screen::Search)
+            } else {
+                Action::None
+            }]
         }
         KeyCode::Char('n') => vec![Action::Provider(ProviderAction::NextPage)],
         KeyCode::Enter => online_open(state),
@@ -2171,6 +2196,14 @@ fn settings_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
 
 fn screen_switch_key(state: &mut AppState, digit: u8) -> Vec<Action> {
     match Screen::from_digit(digit) {
+        Some(screen) if screen.is_tool() => {
+            let opened = state.toggle_tool_window(screen);
+            vec![if opened {
+                Action::Navigate(screen)
+            } else {
+                Action::None
+            }]
+        }
         Some(screen) => {
             state.navigate(screen);
             vec![Action::None]
@@ -2184,14 +2217,14 @@ pub fn handle_global_navigation(state: &mut AppState, key: KeyEvent) -> Vec<Acti
     match key.code {
         KeyCode::Char(c @ '1'..='9') if c <= '9' => screen_switch_key(state, c as u8 - b'0'),
         KeyCode::Char('0') => {
-            // `0` opens the Help screen, and closes it again when it is already
-            // the active screen (`?` does the same through the key binding).
-            if state.screen == Screen::Help {
-                state.back();
+            // `0` toggles the Help window (`?` does the same through the key
+            // binding).
+            let opened = state.toggle_tool_window(Screen::Help);
+            vec![if opened {
+                Action::Navigate(Screen::Help)
             } else {
-                state.navigate(Screen::Help);
-            }
-            vec![Action::None]
+                Action::None
+            }]
         }
 
         _ => vec![Action::None],
@@ -2244,8 +2277,10 @@ mod tests {
         let keymap = Keymap::default();
         let mut state = state();
         let actions = handle_key(&mut state, key(KeyCode::Char('8')), &keymap);
-        assert!(matches!(actions.as_slice(), [Action::None]));
-        assert_eq!(state.screen, Screen::Eq);
+        assert!(matches!(actions.as_slice(), [Action::Navigate(Screen::Eq)]));
+        assert_eq!(state.screen, Screen::Home, "Eq no longer replaces the page");
+        assert!(state.window_focused(Screen::Eq));
+        assert_eq!(state.active_screen(), Screen::Eq);
     }
 
     #[test]
@@ -2253,8 +2288,13 @@ mod tests {
         let keymap = Keymap::default();
         let mut state = state();
         let actions = handle_key(&mut state, key(KeyCode::Char('U')), &keymap);
-        assert!(matches!(actions.as_slice(), [Action::None]));
-        assert_eq!(state.screen, Screen::Account);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Navigate(Screen::Account)]
+        ));
+        assert_eq!(state.screen, Screen::Home);
+        assert!(state.window_focused(Screen::Account));
+        assert_eq!(state.active_screen(), Screen::Account);
     }
 
     #[test]
@@ -2358,13 +2398,40 @@ mod tests {
     fn slash_enters_search_editing() {
         let keymap = Keymap::default();
         let mut state = state();
-        handle_key(&mut state, key(KeyCode::Char('/')), &keymap);
-        assert_eq!(state.screen, Screen::Search);
+        let actions = handle_key(&mut state, key(KeyCode::Char('/')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Navigate(Screen::Search)]
+        ));
+        assert_eq!(state.screen, Screen::Home);
+        assert!(state.window_focused(Screen::Search));
+        assert_eq!(state.active_screen(), Screen::Search);
         assert!(state.search.editing);
         handle_key(&mut state, key(KeyCode::Char('晴')), &keymap);
         assert!(state.search.query.contains('晴'));
         handle_key(&mut state, key(KeyCode::Esc), &keymap);
         assert!(!state.search.editing);
+        assert!(
+            state.is_window_open(Screen::Search),
+            "the first Esc only leaves the text field"
+        );
+        handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert!(
+            !state.is_window_open(Screen::Search),
+            "the second Esc closes the Search window"
+        );
+        assert_eq!(state.active_screen(), Screen::Home);
+    }
+
+    #[test]
+    fn esc_closes_the_focused_settings_window() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Library);
+        state.open_tool_window(Screen::Settings);
+        handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert!(!state.is_window_open(Screen::Settings));
+        assert_eq!(state.active_screen(), Screen::Library);
     }
 
     #[test]
@@ -2822,7 +2889,8 @@ mod tests {
         let keymap = Keymap::default();
         let mut state = state();
         handle_key(&mut state, key(KeyCode::Char('0')), &keymap);
-        assert_eq!(state.screen, Screen::Help);
+        assert!(state.window_focused(Screen::Help));
+        assert_eq!(state.active_screen(), Screen::Help);
     }
 
     #[test]
@@ -2831,34 +2899,47 @@ mod tests {
         let mut state = state();
         state.navigate(Screen::Library);
         let actions = handle_key(&mut state, key(KeyCode::Char('?')), &keymap);
-        assert!(matches!(actions.as_slice(), [Action::None]));
-        assert_eq!(state.screen, Screen::Help, "? should open the Help screen");
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Navigate(Screen::Help)]
+        ));
+        assert!(
+            state.window_focused(Screen::Help),
+            "? should open the Help window"
+        );
+        assert_eq!(state.screen, Screen::Library, "the main page stays put");
         handle_key(&mut state, key(KeyCode::Char('?')), &keymap);
-        assert_eq!(state.screen, Screen::Library, "? again should go back");
+        assert!(!state.is_window_open(Screen::Help), "? again closes it");
         assert!(!state.help_visible);
+        assert_eq!(state.screen, Screen::Library);
 
         handle_key(&mut state, key(KeyCode::Char('0')), &keymap);
-        assert_eq!(state.screen, Screen::Help);
+        assert!(state.window_focused(Screen::Help));
         handle_key(&mut state, key(KeyCode::Char('0')), &keymap);
-        assert_eq!(state.screen, Screen::Library, "0 again should go back");
+        assert!(!state.is_window_open(Screen::Help), "0 again closes it");
+        assert_eq!(state.screen, Screen::Library);
     }
 
     #[test]
     fn digits_still_switch_screens_and_zero_is_not_one_of_them() {
         let keymap = Keymap::default();
         let mut state = state();
-        for (digit, screen) in [
-            ('1', Screen::Home),
-            ('5', Screen::History),
-            ('9', Screen::Settings),
-        ] {
+        for (digit, screen) in [('1', Screen::Home), ('5', Screen::History)] {
             state.navigate(Screen::Player);
             handle_key(&mut state, key(KeyCode::Char(digit)), &keymap);
             assert_eq!(state.screen, screen, "digit {digit}");
             assert_ne!(state.screen, Screen::Help);
         }
+        // Digit 9 is the Settings window now, not a full-page destination.
+        state.navigate(Screen::Player);
+        handle_key(&mut state, key(KeyCode::Char('9')), &keymap);
+        assert!(state.window_focused(Screen::Settings));
+        assert_eq!(state.screen, Screen::Player);
         handle_key(&mut state, key(KeyCode::Char('0')), &keymap);
-        assert_eq!(state.screen, Screen::Help, "0 maps to Help, not a screen");
+        assert!(
+            state.window_focused(Screen::Help),
+            "0 opens the Help window, not a full page"
+        );
     }
 
     #[test]
@@ -2905,10 +2986,13 @@ mod tests {
         let mut state = state();
         state.navigate(Screen::Library);
         handle_key(&mut state, key(KeyCode::Char('8')), &keymap);
-        assert_eq!(state.screen, Screen::Eq);
+        assert!(state.window_focused(Screen::Eq));
+        assert_eq!(state.active_screen(), Screen::Eq);
         state.navigate(Screen::Library);
         handle_key(&mut state, key(KeyCode::Char('9')), &keymap);
-        assert_eq!(state.screen, Screen::Settings);
+        assert!(state.window_focused(Screen::Settings));
+        assert_eq!(state.active_screen(), Screen::Settings);
+        assert_eq!(state.screen, Screen::Library);
     }
 
     #[test]
@@ -2977,15 +3061,22 @@ mod tests {
     fn eq_digits_four_to_nine_still_switch_screens() {
         let keymap = Keymap::default();
         let mut state = state();
-        for (digit, screen) in [
-            ('4', Screen::Library),
-            ('5', Screen::History),
-            ('9', Screen::Settings),
-        ] {
-            state.navigate(Screen::Eq);
-            handle_key(&mut state, key(KeyCode::Char(digit)), &keymap);
-            assert_eq!(state.screen, screen, "digit {digit}");
-        }
+        state.open_tool_window(Screen::Eq);
+        handle_key(&mut state, key(KeyCode::Char('4')), &keymap);
+        assert_eq!(state.screen, Screen::Library);
+        assert!(
+            state.focused_window().is_none(),
+            "switching the main page drops window focus"
+        );
+        state.focus_tool_window(Screen::Eq);
+        handle_key(&mut state, key(KeyCode::Char('5')), &keymap);
+        assert_eq!(state.screen, Screen::History);
+        state.focus_tool_window(Screen::Eq);
+        handle_key(&mut state, key(KeyCode::Char('9')), &keymap);
+        assert!(
+            state.window_focused(Screen::Settings),
+            "9 opens the Settings window"
+        );
     }
 
     #[test]
@@ -3405,8 +3496,13 @@ mod tests {
         state.navigate(Screen::Online);
         state.search.query.clear();
         let actions = handle_key(&mut state, key(KeyCode::Char('s')), &keymap);
-        assert!(matches!(actions.as_slice(), [Action::None]));
-        assert_eq!(state.screen, Screen::Search);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Navigate(Screen::Search)]
+        ));
+        assert_eq!(state.screen, Screen::Online, "Search opens as a window");
+        assert!(state.window_focused(Screen::Search));
+        assert_eq!(state.active_screen(), Screen::Search);
         assert_eq!(state.search.tab, SearchTab::Online);
         assert!(state.search.editing, "the query box must own the keyboard");
         for ch in "lemon".chars() {
@@ -4250,19 +4346,26 @@ mod tests {
     fn account_digits_switch_screens_outside_the_phone_tab() {
         let keymap = Keymap::default();
         let mut state = state();
-        state.navigate(Screen::Account);
+        state.open_tool_window(Screen::Account);
         state.account.tab = AccountTab::Qr;
         handle_key(&mut state, key(KeyCode::Char('9')), &keymap);
-        assert_eq!(state.screen, Screen::Settings);
-        state.navigate(Screen::Account);
+        assert!(
+            state.window_focused(Screen::Settings),
+            "9 opens the Settings window"
+        );
+        state.focus_tool_window(Screen::Account);
         state.account.tab = AccountTab::Info;
         handle_key(&mut state, key(KeyCode::Char('4')), &keymap);
         assert_eq!(state.screen, Screen::Library);
 
-        state.navigate(Screen::Account);
+        state.open_tool_window(Screen::Account);
         state.account.tab = AccountTab::Phone;
         handle_key(&mut state, key(KeyCode::Char('1')), &keymap);
-        assert_eq!(state.screen, Screen::Account, "phone tab types digits");
+        assert_eq!(
+            state.active_screen(),
+            Screen::Account,
+            "phone tab types digits"
+        );
         assert_eq!(state.account.mobile, "1");
     }
 }

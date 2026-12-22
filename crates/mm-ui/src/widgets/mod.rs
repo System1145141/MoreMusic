@@ -15,6 +15,7 @@ pub mod status_bar;
 pub mod tabs;
 pub mod text;
 pub mod track_list;
+pub mod window;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};

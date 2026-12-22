@@ -238,7 +238,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         frame.render_widget(Paragraph::new("").style(theme.base()), area);
         for row in compact_rows(area) {
             let active = match row.kind {
-                RowKind::Section(screen) | RowKind::Tool(screen) => state.screen == screen,
+                RowKind::Section(screen) => state.screen == screen,
+                RowKind::Tool(screen) => state.window_focused(screen),
                 _ => false,
             };
             let icon = match row.kind {
@@ -267,7 +268,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new("").block(block).style(theme.base()), area);
     for row in layout(area, state) {
         let active = match row.kind {
-            RowKind::Section(screen) | RowKind::Tool(screen) => state.screen == screen,
+            RowKind::Section(screen) => state.screen == screen,
+            RowKind::Tool(screen) => state.window_focused(screen),
             RowKind::Playlist(index) => {
                 state.screen == Screen::Playlists && state.library.selection == index
             }

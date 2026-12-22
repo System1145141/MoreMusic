@@ -59,6 +59,9 @@ pub struct Track {
     pub genre: Option<String>,
     /// Cached cover-art path (local file or downloaded image).
     pub cover: Option<PathBuf>,
+    /// Provider image URL for remote tracks, used to download the cover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u8>,
     pub bitrate_kbps: Option<u32>,

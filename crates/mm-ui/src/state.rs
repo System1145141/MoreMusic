@@ -181,6 +181,19 @@ impl Screen {
         matches!(self, Screen::Help | Screen::Scan)
     }
 
+    /// True for the six sidebar tools that open as floating windows.
+    pub const fn is_tool(self) -> bool {
+        matches!(
+            self,
+            Screen::Search
+                | Screen::Queue
+                | Screen::Eq
+                | Screen::Settings
+                | Screen::Account
+                | Screen::Help
+        )
+    }
+
     /// Next screen in sidebar order (wraps).
     pub fn next(self) -> Screen {
         let list = Self::ALL;
@@ -247,6 +260,7 @@ pub fn remote_track_of(track: &Track) -> Option<RemoteTrack> {
         artist: track.artist.clone(),
         album: track.album.clone(),
         duration_ms: track.duration_ms,
+        cover_url: track.cover_url.clone(),
         ..RemoteTrack::default()
     })
 }
@@ -3649,6 +3663,14 @@ pub struct AppState {
     pub key_bindings: Vec<(String, String)>,
     /// Terminal area of the frame drawn last (set by [`crate::render`]).
     pub viewport: Rect,
+    /// Open tool windows, bottom-to-top; the order is the stacking order.
+    pub windows: Vec<Screen>,
+    /// Tool window that currently owns the keyboard, if any.
+    ///
+    /// `None` means the main page has focus; windows may still be open.
+    pub window_focus: Option<Screen>,
+    /// Preferred outer geometry per tool, indexed like [`crate::window::TOOLS`].
+    pub window_rects: [Option<Rect>; 6],
     /// Transient mouse gesture state (press target, drag mode, throttling).
     #[doc(hidden)]
     pub mouse: MouseRuntime,
@@ -3706,6 +3728,9 @@ impl Default for AppState {
             stream_quality: None,
             key_bindings: Vec::new(),
             viewport: Rect::default(),
+            windows: Vec::new(),
+            window_focus: None,
+            window_rects: [None; 6],
             mouse: MouseRuntime::default(),
         }
     }
@@ -3913,8 +3938,258 @@ impl AppState {
         self.refresh_settings_rows();
     }
 
+    /// The content rectangle (right of the sidebar, above the player bar) for
+    /// the current viewport: where tool windows live.
+    pub fn content_area(&self) -> Rect {
+        let area = self.viewport;
+        if area.width == 0 || area.height == 0 {
+            return Rect::default();
+        }
+        let bar_rows = crate::widgets::player_bar::bar_height(area.height).min(area.height);
+        let body = Rect::new(area.x, area.y, area.width, area.height - bar_rows);
+        if self.show_sidebar && body.width >= 80 {
+            let width = if body.width >= 100 {
+                crate::widgets::sidebar::WIDTH
+            } else {
+                crate::widgets::sidebar::COMPACT_WIDTH
+            }
+            .min(body.width);
+            Rect::new(body.x + width, body.y, body.width - width, body.height)
+        } else if self.show_sidebar && body.width < 80 {
+            let top = 1.min(body.height);
+            Rect::new(body.x, body.y + top, body.width, body.height - top)
+        } else {
+            body
+        }
+    }
+
+    /// Screen that owns the keyboard: the focused window, or the main screen.
+    pub fn active_screen(&self) -> Screen {
+        self.window_focus.unwrap_or(self.screen)
+    }
+
+    /// The focused tool window, if any.
+    pub fn focused_window(&self) -> Option<Screen> {
+        self.window_focus
+    }
+
+    /// True when `screen` is the open window holding keyboard focus.
+    pub fn window_focused(&self, screen: Screen) -> bool {
+        self.window_focus == Some(screen)
+    }
+
+    /// True when the tool window for `screen` is open (focused or behind).
+    pub fn is_window_open(&self, screen: Screen) -> bool {
+        self.windows.contains(&screen)
+    }
+
+    /// Effective rectangle of a tool window in frame cells, clamped to the
+    /// content area. A tool without a stored rectangle gets its default,
+    /// centred/cascaded placement.
+    pub fn window_rect(&self, screen: Screen) -> Rect {
+        let bounds = self.content_area();
+        if bounds.width == 0 || bounds.height == 0 {
+            return Rect::default();
+        }
+        if let Some(rect) =
+            crate::window::tool_index(screen).and_then(|index| self.window_rects[index])
+        {
+            return crate::window::fit(rect, bounds);
+        }
+        let occupied: Vec<Rect> = self
+            .windows
+            .iter()
+            .filter(|other| **other != screen)
+            .filter_map(|other| {
+                let index = crate::window::tool_index(*other)?;
+                self.window_rects[index].map(|rect| crate::window::fit(rect, bounds))
+            })
+            .collect();
+        crate::window::default_rect(screen, bounds, &occupied)
+    }
+
+    /// Topmost open window containing a frame cell.
+    pub fn window_at(&self, column: u16, row: u16) -> Option<Screen> {
+        self.windows.iter().rev().copied().find(|screen| {
+            let rect = self.window_rect(*screen);
+            rect.width > 0
+                && rect.height > 0
+                && column >= rect.x
+                && column < rect.right()
+                && row >= rect.y
+                && row < rect.bottom()
+        })
+    }
+
+    /// Remember a geometry for a tool window (restored from the session or
+    /// written by a title-bar drag).
+    pub fn save_window_rect(&mut self, screen: Screen, rect: Rect) {
+        if let Some(index) = crate::window::tool_index(screen) {
+            self.window_rects[index] = Some(rect);
+        }
+    }
+
+    /// Move an open window to `(x, y)`, keeping it inside the content area.
+    pub fn move_window(&mut self, screen: Screen, x: u16, y: u16) {
+        let Some(index) = crate::window::tool_index(screen) else {
+            return;
+        };
+        let rect = self.window_rect(screen);
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        let bounds = self.content_area();
+        let max_x = bounds.right().saturating_sub(rect.width).max(bounds.x);
+        let max_y = bounds.bottom().saturating_sub(rect.height).max(bounds.y);
+        let x = x.clamp(bounds.x, max_x);
+        let y = y.clamp(bounds.y, max_y);
+        self.window_rects[index] = Some(Rect::new(x, y, rect.width, rect.height));
+    }
+
+    /// Drop inline editors that belong to a window which is not focused.
+    fn blur_tool_edits(&mut self, keep: Option<Screen>) {
+        if keep != Some(Screen::Search) {
+            self.search.editing = false;
+        }
+        if keep != Some(Screen::Settings) {
+            self.settings.cancel_edit();
+        }
+        if keep != Some(Screen::Account) {
+            self.account.stop_edit();
+        }
+        if keep != Some(Screen::Eq) {
+            self.eq.close_share();
+        }
+    }
+
+    /// Give the main page keyboard focus while keeping every window open.
+    pub fn blur_windows(&mut self) {
+        if self.window_focus.is_none() {
+            return;
+        }
+        self.window_focus = None;
+        self.blur_tool_edits(None);
+    }
+
+    /// Open a tool window (if closed) and focus it on top of the stack.
+    pub fn open_tool_window(&mut self, screen: Screen) {
+        if !screen.is_tool() {
+            self.navigate(screen);
+            return;
+        }
+        if !self.windows.contains(&screen) {
+            self.ensure_window_geometry(screen);
+            self.windows.push(screen);
+        }
+        self.focus_tool_window(screen);
+    }
+
+    /// Freeze the default placement of a tool at open time so a window opened
+    /// later cascades against it instead of covering it exactly.
+    fn ensure_window_geometry(&mut self, screen: Screen) {
+        let Some(index) = crate::window::tool_index(screen) else {
+            return;
+        };
+        if self.window_rects[index].is_some() {
+            return;
+        }
+        let bounds = self.content_area();
+        if bounds.width == 0 || bounds.height == 0 {
+            return;
+        }
+        let occupied: Vec<Rect> = self
+            .windows
+            .iter()
+            .filter(|other| **other != screen)
+            .filter_map(|other| {
+                let index = crate::window::tool_index(*other)?;
+                self.window_rects[index].map(|rect| crate::window::fit(rect, bounds))
+            })
+            .collect();
+        self.window_rects[index] = Some(crate::window::default_rect(screen, bounds, &occupied));
+    }
+
+    /// Raise `screen`'s window to the top and give it keyboard focus.
+    pub fn focus_tool_window(&mut self, screen: Screen) {
+        if !self.windows.contains(&screen) {
+            return;
+        }
+        self.windows.retain(|open| *open != screen);
+        self.windows.push(screen);
+        self.window_focus = Some(screen);
+        self.blur_tool_edits(Some(screen));
+        if screen == Screen::Settings {
+            self.refresh_settings_rows();
+        }
+    }
+
+    /// Open/focus/close a tool window from its entry point.
+    ///
+    /// A focused window toggles closed; a window that is open but unfocused is
+    /// raised and focused instead. Returns true when a new window was opened.
+    pub fn toggle_tool_window(&mut self, screen: Screen) -> bool {
+        if !screen.is_tool() {
+            self.navigate(screen);
+            return false;
+        }
+        if self.windows.contains(&screen) {
+            if self.window_focus == Some(screen) {
+                self.close_tool_window(screen);
+            } else {
+                self.focus_tool_window(screen);
+            }
+            false
+        } else {
+            self.open_tool_window(screen);
+            true
+        }
+    }
+
+    /// Open a tool window, or raise it when it is already open. Returns true
+    /// when a new window was opened.
+    pub fn ensure_tool_window(&mut self, screen: Screen) -> bool {
+        if !screen.is_tool() {
+            self.navigate(screen);
+            return false;
+        }
+        if self.windows.contains(&screen) {
+            self.focus_tool_window(screen);
+            false
+        } else {
+            self.open_tool_window(screen);
+            true
+        }
+    }
+
+    /// Close a tool window. Focus falls to the window below it, or back to the
+    /// main page when none is left.
+    pub fn close_tool_window(&mut self, screen: Screen) {
+        if !self.windows.contains(&screen) {
+            return;
+        }
+        self.windows.retain(|open| *open != screen);
+        match screen {
+            Screen::Search => self.search.editing = false,
+            Screen::Settings => self.settings.cancel_edit(),
+            Screen::Account => self.account.stop_edit(),
+            Screen::Eq => self.eq.close_share(),
+            Screen::Help => self.help_offset = 0,
+            _ => {}
+        }
+        if self.window_focus == Some(screen) {
+            self.window_focus = self.windows.last().copied();
+            let next = self.window_focus;
+            self.blur_tool_edits(next);
+        }
+    }
+
     /// Go to a screen, remembering where we came from.
     pub fn navigate(&mut self, screen: Screen) {
+        // Moving to a full-page destination hands focus back to the main page;
+        // open tool windows stay where they are.
+        if !screen.is_tool() && self.window_focus.is_some() {
+            self.blur_windows();
+        }
         // Entering the 自建歌单 destination always shows the playlist list;
         // an open playlist is closed by Esc or by clicking another one.
         if screen == Screen::Playlists {
@@ -3975,7 +4250,13 @@ impl AppState {
     }
 
     /// Go back one screen; returns false when already at the root.
+    ///
+    /// A focused tool window is the innermost layer: `Esc` closes it first.
     pub fn back(&mut self) -> bool {
+        if let Some(screen) = self.window_focus {
+            self.close_tool_window(screen);
+            return true;
+        }
         let changed = if let Some(previous) = self.screen_stack.pop() {
             self.screen = previous;
             true
@@ -5137,6 +5418,22 @@ mod tests {
     }
 
     #[test]
+    fn remote_track_of_keeps_the_cover_url() {
+        let track = Track {
+            source: mm_core::SourceKind::Remote,
+            remote_id: Some("1|hash|".to_string()),
+            title: "晴天".to_string(),
+            cover_url: Some("http://img.test/cover.jpg".to_string()),
+            ..Track::default()
+        };
+        let remote = remote_track_of(&track).expect("remote track");
+        assert_eq!(
+            remote.cover_url.as_deref(),
+            Some("http://img.test/cover.jpg")
+        );
+    }
+
+    #[test]
     fn demo_is_populated() {
         let state = AppState::demo();
         assert_eq!(state.library.tracks.len(), 10);
@@ -5561,5 +5858,102 @@ mod tests {
         state.set_lyrics_status(LyricsStatus::Failed("网络超时".to_string()));
         state.set_lyrics(sample_lyrics());
         assert_eq!(state.lyrics_status, LyricsStatus::Idle);
+    }
+
+    #[test]
+    fn tool_windows_toggle_focus_and_close() {
+        let mut state = AppState::demo();
+        state.viewport = Rect::new(0, 0, 140, 44);
+        assert!(state.toggle_tool_window(Screen::Queue));
+        assert!(state.window_focused(Screen::Queue));
+        assert_eq!(state.active_screen(), Screen::Queue);
+        assert_eq!(state.screen, Screen::Home, "the main page stays put");
+
+        // A second tool opens alongside the first and takes focus.
+        assert!(state.toggle_tool_window(Screen::Settings));
+        assert_eq!(state.windows, vec![Screen::Queue, Screen::Settings]);
+        assert!(state.window_focused(Screen::Settings));
+
+        // Triggering the unfocused window raises it instead of closing it.
+        assert!(!state.toggle_tool_window(Screen::Queue));
+        assert!(state.is_window_open(Screen::Settings));
+        assert_eq!(state.windows, vec![Screen::Settings, Screen::Queue]);
+        assert!(state.window_focused(Screen::Queue));
+
+        // Triggering the focused window closes it and focus falls back.
+        assert!(!state.toggle_tool_window(Screen::Queue));
+        assert!(!state.is_window_open(Screen::Queue));
+        assert!(state.window_focused(Screen::Settings));
+        assert!(!state.toggle_tool_window(Screen::Settings));
+        assert!(state.windows.is_empty());
+        assert_eq!(state.active_screen(), Screen::Home);
+    }
+
+    #[test]
+    fn closing_or_blurring_a_window_drops_its_inline_editor() {
+        let mut state = AppState::demo();
+        state.open_tool_window(Screen::Search);
+        state.search.editing = true;
+        // Focusing another window hides the search box and ends its edit.
+        state.open_tool_window(Screen::Settings);
+        assert!(!state.search.editing);
+        assert!(state.window_focused(Screen::Settings));
+        // Blurring keeps windows open but returns the keyboard to the main page.
+        state.blur_windows();
+        assert_eq!(state.active_screen(), state.screen);
+        assert!(state.is_window_open(Screen::Settings));
+        state.focus_tool_window(Screen::Search);
+        state.search.editing = true;
+        state.close_tool_window(Screen::Search);
+        assert!(!state.search.editing);
+        assert_eq!(state.focused_window(), Some(Screen::Settings));
+    }
+
+    #[test]
+    fn escape_closes_the_focused_window_before_the_page_under_it() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Library);
+        state.open_tool_window(Screen::Queue);
+        assert!(state.back());
+        assert!(!state.is_window_open(Screen::Queue));
+        assert_eq!(state.screen, Screen::Library, "the page stays put");
+        assert!(state.back());
+        assert_eq!(state.screen, Screen::Home);
+    }
+
+    #[test]
+    fn window_geometry_defaults_cascade_clamp_and_fill_the_content_area() {
+        let mut state = AppState::demo();
+        state.show_sidebar = true;
+        state.viewport = Rect::new(0, 0, 160, 48);
+        let content = state.content_area();
+        assert_eq!(content.x, 24);
+        state.open_tool_window(Screen::Queue);
+        let queue = state.window_rect(Screen::Queue);
+        assert_eq!(queue.width, content.width * 45 / 100);
+        assert_eq!(queue.height, content.height * 75 / 100);
+        assert!(queue.x >= content.x && queue.right() <= content.right());
+
+        state.open_tool_window(Screen::Help);
+        let help = state.window_rect(Screen::Help);
+        assert!(
+            help.x != queue.x || help.y != queue.y,
+            "a second window cascades off the first"
+        );
+        assert!(help.right() <= content.right());
+        assert!(help.bottom() <= content.bottom());
+
+        // Drags are clamped inside the content area and remembered.
+        state.move_window(Screen::Queue, 500, 900);
+        let moved = state.window_rect(Screen::Queue);
+        assert_eq!(moved.right(), content.right());
+        assert_eq!(moved.bottom(), content.bottom());
+        assert_eq!(moved.width, queue.width);
+
+        // A stored rectangle larger than a small terminal fills its content.
+        state.viewport = Rect::new(0, 0, 60, 14);
+        let tiny = state.content_area();
+        let forced = state.window_rect(Screen::Queue);
+        assert_eq!(forced, tiny);
     }
 }

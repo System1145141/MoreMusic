@@ -337,6 +337,20 @@ impl Default for ProviderSettings {
     }
 }
 
+/// Saved geometry of one floating tool window, in frame cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowLayout {
+    /// Column of the window's left border.
+    pub x: u16,
+    /// Row of the window's top border.
+    pub y: u16,
+    /// Outer width including borders.
+    pub width: u16,
+    /// Outer height including borders.
+    pub height: u16,
+}
+
 /// Last session, restored on start.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -351,6 +365,8 @@ pub struct SessionState {
     pub screen: Option<String>,
     /// Volume at exit.
     pub volume: Option<f32>,
+    /// Saved geometry of the floating tool windows, keyed by screen key.
+    pub windows: BTreeMap<String, WindowLayout>,
 }
 
 /// The whole `config.toml`.

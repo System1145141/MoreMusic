@@ -1,5 +1,6 @@
 //! HTTP plumbing for the Kugou endpoints: signed queries, retries, error mapping.
 
+use std::io::Read;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -293,6 +294,33 @@ impl KugouClient {
     /// GET a URL and parse the body as JSON.
     pub fn get_json(&self, url: &str, router: Option<&str>) -> Result<Value, ProviderError> {
         parse_json(&self.get_text(url, router)?)
+    }
+
+    /// GET a binary URL (cover images) and return the raw bytes.
+    pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>, ProviderError> {
+        let mut response = self
+            .agent
+            .get(url)
+            .header("Referer", REFERER)
+            .call()
+            .map_err(|e| map_transport(&e))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(map_http_status(status, ""));
+        }
+        // A cover is a small image; refuse an endless body instead of buffering it.
+        const MAX_BYTES: u64 = 8 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| ProviderError::Network(format!("读取响应失败: {e}")))?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(ProviderError::Network("封面图片过大".to_string()));
+        }
+        Ok(bytes)
     }
 
     /// GET a URL with extra headers and parse the body as JSON.

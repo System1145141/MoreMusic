@@ -132,19 +132,20 @@ to (this path is not verified against a real member account). The player reports
 | d / J / K / o | remove (confirm; the queue asks too) / reorder the queue or an open playlist / cycle sort |
 | z / Z | rating +1 / −1 (both wrap around 0–5) |
 | / | search (online results: `n` / `p` page forward / back) |
-| 1-9 | 推荐 / 探索发现 / 我最喜爱 / 本地音乐 / 播放历史 / 自建歌单 / 播放队列 / 均衡器 / 设置 |
-| 0 / ? | help (either key opens it; on it, `0` / `?` / `q` / esc return; `j`/`k`, `PgUp`/`PgDn`, `g`/`G`, Home/End scroll) |
-| e / l | equalizer / merged now-playing page |
-| U | account (login / profile) |
+| 1-9 | 推荐 / 探索发现 / 我最喜爱 / 本地音乐 / 播放历史 / 自建歌单 / 播放队列（浮窗） / 均衡器（浮窗） / 设置（浮窗） |
+| 0 / ? | help window (either key toggles it; `j`/`k`, `PgUp`/`PgDn`, `g`/`G`, Home/End scroll) |
+| e / l | equalizer window / merged now-playing page |
+| U | account window (login / profile) |
+| floating windows | 六个工具入口（搜索 / 队列 / 均衡 / 设置 / 账号 / 帮助）开在内容区浮窗里，不遮挡侧栏和播放栏；再次触发已聚焦的浮窗会关闭它，已开但失焦则置顶聚焦；拖标题栏移动，点 `✕` 或按 `esc` 关闭（输入框里的 `esc` 先退出编辑）；窗口位置和大小会记住 |
 | tab / shift-tab | inner tabs of the active section: 本地音乐 (曲目/专辑/艺术家/文件夹), 探索发现 (排行榜/我的歌单), 搜索 (本地/在线), EQ (频段/效果/高级), Settings sections, Account tabs |
 | esc | back |
 | q | quit (confirm) |
-| sidebar | click a section or a local playlist; the tool row opens search / queue / EQ / settings / account / help |
+| sidebar | click a section or a local playlist; the tool row toggles the search / queue / EQ / settings / account / help floating windows |
 | EQ keys | `tab` tabs; `h l` band, `H L` +-5 bands, `u d` gain +-0.5 dB, `y t` Q, `p P` preset, `x X` reset band / all, `b` bypass (Effects: effects bypass), `o` / `s` export share code, `i` import, `c` capture reference, `v` / `M` match, `m` channel mode, `C` edit channel, `F2`-`F5` custom presets |
 | account keys | `tab` / `shift-tab` tabs; `r` new QR or send SMS; `i` / `enter` fetch QR; `l` logout (confirm); digits type on the phone tab |
 | settings keys | `j`/`k` row, `h`/`l` or arrows cycle value, `enter` edit / toggle / run, `1`-`8` jump to a section, `s` save, `r` reset section (confirm), `shift-R` reset all (confirm), `tab`/`shift-tab` section |
 | queue / now playing keys | `j`/`k` move, `enter` jump to the queue entry / seek to a lyric line, `d` remove the queue entry (confirm), `J`/`K` reorder, `c` clear queue (queue), `t` translation, `r` re-fetch lyrics, `esc` back |
-| mouse | click sidebar sections / playlists / tools, Home quick actions, content tabs and rows, dialog buttons and chooser options; double-click to play; the player-bar cover/title opens the now-playing page; drag progress / volume / EQ sliders; wheel scrolls (see [docs/mouse.md](docs/mouse.md)) |
+| mouse | click sidebar sections / playlists / tools, Home quick actions, content tabs and rows, floating windows and their title-bar drag / `✕` close button, dialog buttons and chooser options; double-click to play; clicking outside a window blurs it without closing; the player-bar cover/title opens the now-playing page; drag progress / volume / EQ sliders; wheel scrolls (see [docs/mouse.md](docs/mouse.md)) |
 
 ## Equalizer parity
 

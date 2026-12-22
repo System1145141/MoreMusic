@@ -73,6 +73,20 @@ pub(crate) fn pane(
     inner
 }
 
+/// Draw one floating tool window's content with the same renderer the tool has
+/// as a full screen, laid out inside `area`.
+pub fn render_window(frame: &mut Frame, area: Rect, screen: Screen, state: &mut AppState) {
+    match screen {
+        Screen::Search => search::render(frame, area, state),
+        Screen::Queue => queue::render(frame, area, state),
+        Screen::Eq => eq::render(frame, area, state),
+        Screen::Settings => settings::render(frame, area, state),
+        Screen::Account => account::render(frame, area, state),
+        Screen::Help => help::render(frame, area, state),
+        _ => {}
+    }
+}
+
 /// Draw the screen currently selected in the state.
 pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     if area.width == 0 || area.height == 0 {

@@ -22,7 +22,7 @@ use crate::models::{
     AlbumItem, AlbumSong, AlbumSongsData, CloudPlaylistRef, CloudSong, CloudSongsData, Envelope,
     LyricCandidate, LyricDownload, LyricSearch, PlaylistItem, PlaylistSong, PlaylistSongsData,
     QualityCandidate, RankAudioData, RankListData, SearchData, TrackId, UrlItem, UserPlaylistsData,
-    quality_rank,
+    quality_rank, resolve_cover_url,
 };
 use crate::signing;
 
@@ -796,6 +796,10 @@ impl MusicProvider for KugouProvider {
         })
     }
 
+    fn cover(&self, url: &str) -> Result<Vec<u8>, ProviderError> {
+        self.client.get_bytes(&resolve_cover_url(url))
+    }
+
     fn stream(&self, id: &str, quality: AudioQuality) -> Result<StreamInfo, ProviderError> {
         let key = cache_key(id, quality);
         let now = now_secs();
@@ -1484,7 +1488,14 @@ mod tests {
         assert_eq!(track.album, "十一月的萧邦");
         assert_eq!(track.album_id.as_deref(), Some("958909"));
         assert_eq!(track.duration_ms, 299_000);
-        assert!(track.cover_url.is_some());
+        assert!(
+            track
+                .cover_url
+                .as_deref()
+                .is_some_and(|url| url.contains("/400/") && !url.contains("{size}")),
+            "cover template must be resolved: {:?}",
+            track.cover_url
+        );
         assert!(track.qualities.contains(&AudioQuality::Standard));
         assert!(track.qualities.contains(&AudioQuality::High));
         assert!(track.qualities.contains(&AudioQuality::Lossless));
@@ -1516,6 +1527,43 @@ mod tests {
         assert!(item.url.as_str().starts_with("http://"));
         assert_eq!(item.backup_url.len(), 1);
         assert_eq!(item.expires_at(), Some(1_795_883_460));
+    }
+
+    #[test]
+    fn cover_downloads_bytes_and_resolves_the_size_template() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        assert_eq!(
+            resolve_cover_url("http://imge.kugou.com/stdmusic/{size}/a.jpg"),
+            "http://imge.kugou.com/stdmusic/400/a.jpg"
+        );
+        assert_eq!(
+            resolve_cover_url("https://img.test/cover.jpg"),
+            "https://img.test/cover.jpg"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body = b"\xFF\xD8\xFF\xE0fake-cover".to_vec();
+        let served = body.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: image/jpeg\r\n\r\n",
+                served.len()
+            );
+            stream.write_all(header.as_bytes()).expect("header");
+            stream.write_all(&served).expect("body");
+        });
+
+        let bytes = provider()
+            .cover(&format!("http://{addr}/stdmusic/{{size}}/cover.jpg"))
+            .expect("cover bytes");
+        assert_eq!(bytes, body);
+        server.join().expect("server thread");
     }
 
     #[test]

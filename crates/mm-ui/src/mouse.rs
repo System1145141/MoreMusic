@@ -129,6 +129,12 @@ pub enum Target {
     Repeat,
     /// The status bar's volume readout (click / drag to set it).
     Volume,
+    /// A floating tool window's body or border: focuses it.
+    Window(Screen),
+    /// A floating tool window's title bar: focuses it and starts a move drag.
+    WindowTitle(Screen),
+    /// The close button on a floating tool window's title bar.
+    WindowClose(Screen),
     /// A body-wide blocker under a modal: swallows everything the modal does
     /// not itself claim, so the screen below never sees the click.
     Blocked,
@@ -164,11 +170,29 @@ pub(crate) struct Click {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Drag {
-    Eq { band: usize, rect: Rect },
-    Effect { index: usize, rect: Rect },
-    Progress { rect: Rect },
-    Volume { rect: Rect },
-    OnlineSplit { area: Rect, grab_offset: i32 },
+    Eq {
+        band: usize,
+        rect: Rect,
+    },
+    Effect {
+        index: usize,
+        rect: Rect,
+    },
+    Progress {
+        rect: Rect,
+    },
+    Volume {
+        rect: Rect,
+    },
+    OnlineSplit {
+        area: Rect,
+        grab_offset: i32,
+    },
+    WindowMove {
+        screen: Screen,
+        grab_dx: i32,
+        grab_dy: i32,
+    },
 }
 
 /// Build every clickable region for one frame.
@@ -251,11 +275,41 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
         Screen::Scan => {}
     }
 
+    // Floating tool windows sit above the main screen, stacked in open order.
+    for &screen in &state.windows {
+        let rect = state.window_rect(screen);
+        if rect.width < 2 || rect.height < 2 {
+            continue;
+        }
+        let content = widgets::inner(rect);
+        map.push((rect, Target::Window(screen)));
+        match screen {
+            Screen::Search => push_search(&mut map, state, content),
+            Screen::Queue => push_queue(&mut map, state, content),
+            Screen::Eq => push_eq(&mut map, state, content),
+            Screen::Settings => push_settings(&mut map, state, content),
+            Screen::Account => push_account(&mut map, state, content),
+            _ => {}
+        }
+        let title = crate::window::title_rect(rect);
+        if title.width > 0 {
+            map.push((title, Target::WindowTitle(screen)));
+        }
+        let close = crate::window::close_rect(rect);
+        if close.width > 0 {
+            map.push((close, Target::WindowClose(screen)));
+        }
+    }
+
     // The EQ share-code overlay is a modal too: without a blocker its clicks
     // fell through to the sliders and sidebar behind it.
-    if state.screen == Screen::Eq && state.eq.share_buffer.is_some() {
+    if state.active_screen() == Screen::Eq && state.eq.share_buffer.is_some() {
+        let eq_area = match state.focused_window() {
+            Some(Screen::Eq) => widgets::inner(state.window_rect(Screen::Eq)),
+            _ => area,
+        };
         map.push((area, Target::Blocked));
-        map.push((eq_panel::share_rect(area), Target::Dialog));
+        map.push((eq_panel::share_rect(eq_area), Target::Dialog));
     }
     // A modal owns the whole frame. Everything the modal does not claim lands on
     // this blocker instead of the screen (or status bar) underneath.
@@ -298,6 +352,17 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
     let Some((rect, target)) = hit else {
         return vec![Action::None];
     };
+    // Clicking any window raises and focuses it; clicking anywhere outside a
+    // window drops window focus (windows stay open) so the main page responds.
+    if let Some(screen) = state.window_at(event.column, event.row) {
+        if !state.window_focused(screen) {
+            state.focus_tool_window(screen);
+        }
+    } else if !matches!(target, Target::Sidebar(screen) if screen.is_tool())
+        && state.focused_window().is_some()
+    {
+        state.blur_windows();
+    }
     state.mouse.press = Some(Press {
         target,
         column: event.column,
@@ -306,8 +371,30 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
 
     match target {
         Target::Sidebar(screen) => {
+            if screen.is_tool() {
+                let opened = state.toggle_tool_window(screen);
+                return vec![if opened {
+                    Action::Navigate(screen)
+                } else {
+                    Action::None
+                }];
+            }
             state.navigate(screen);
             vec![Action::Navigate(screen)]
+        }
+        Target::Window(_) => vec![Action::None],
+        Target::WindowTitle(screen) => {
+            let window = state.window_rect(screen);
+            state.mouse.drag = Some(Drag::WindowMove {
+                screen,
+                grab_dx: i32::from(event.column) - i32::from(window.x),
+                grab_dy: i32::from(event.row) - i32::from(window.y),
+            });
+            vec![Action::None]
+        }
+        Target::WindowClose(screen) => {
+            state.close_tool_window(screen);
+            vec![Action::None]
         }
         Target::SidebarPlaylist(index) => {
             state.library.selection = index;
@@ -479,6 +566,7 @@ fn release(state: &mut AppState, event: MouseEvent) -> Vec<Action> {
         | Some(Drag::Volume { .. })
         | Some(Drag::Eq { .. })
         | Some(Drag::OnlineSplit { .. })
+        | Some(Drag::WindowMove { .. })
         | None => vec![Action::None],
     }
 }
@@ -499,6 +587,16 @@ fn drag(state: &mut AppState, event: MouseEvent) -> Vec<Action> {
             let boundary = i32::from(event.column) - grab_offset;
             let left = (boundary - i32::from(area.x)).clamp(0, i32::from(area.width)) as u16;
             state.online.split_left = Some(online_split_left(area.width, Some(left)));
+            vec![Action::None]
+        }
+        Some(Drag::WindowMove {
+            screen,
+            grab_dx,
+            grab_dy,
+        }) => {
+            let x = (i32::from(event.column) - grab_dx).max(0) as u16;
+            let y = (i32::from(event.row) - grab_dy).max(0) as u16;
+            state.move_window(screen, x, y);
             vec![Action::None]
         }
         None => vec![Action::None],
@@ -554,6 +652,14 @@ fn scroll(
             vec![Action::Player(PlayerCommand::SetVolume(volume))]
         }
         Target::HelpPanel => {
+            state.help_offset = if down {
+                state.help_offset.saturating_add(3)
+            } else {
+                state.help_offset.saturating_sub(3)
+            };
+            vec![Action::None]
+        }
+        Target::Window(Screen::Help) => {
             state.help_offset = if down {
                 state.help_offset.saturating_add(3)
             } else {
@@ -735,17 +841,29 @@ fn quick_action(state: &mut AppState, index: usize) -> Vec<Action> {
             vec![Action::None]
         }
         Some("eq") => {
-            state.navigate(Screen::Eq);
-            vec![Action::Navigate(Screen::Eq)]
+            let opened = state.toggle_tool_window(Screen::Eq);
+            vec![if opened {
+                Action::Navigate(Screen::Eq)
+            } else {
+                Action::None
+            }]
         }
         Some("search") => {
-            state.navigate(Screen::Search);
+            let opened = state.ensure_tool_window(Screen::Search);
             state.search.editing = true;
-            vec![Action::Navigate(Screen::Search)]
+            vec![if opened {
+                Action::Navigate(Screen::Search)
+            } else {
+                Action::None
+            }]
         }
         Some("help") => {
-            state.navigate(Screen::Help);
-            vec![Action::None]
+            let opened = state.toggle_tool_window(Screen::Help);
+            vec![if opened {
+                Action::Navigate(Screen::Help)
+            } else {
+                Action::None
+            }]
         }
         _ => vec![Action::None],
     }
@@ -1600,7 +1718,9 @@ mod tests {
         let rect = rect_of(&state, target);
         let actions = handle_mouse(&mut state, down(rect.x + 2, rect.y));
 
-        assert_eq!(state.screen, Screen::Search);
+        assert_eq!(state.screen, Screen::Home, "Search opens as a window");
+        assert!(state.window_focused(Screen::Search));
+        assert_eq!(state.active_screen(), Screen::Search);
         assert!(matches!(
             actions.as_slice(),
             [Action::Navigate(Screen::Search)]
@@ -2064,13 +2184,21 @@ mod tests {
 
         draw(&mut state, 120, 40);
         let actions = click(&mut state, Target::QuickAction(1));
-        assert_eq!(state.screen, Screen::Eq);
+        assert!(state.window_focused(Screen::Eq));
+        assert_eq!(state.active_screen(), Screen::Eq);
         assert!(matches!(actions.as_slice(), [Action::Navigate(Screen::Eq)]));
 
-        state.screen = Screen::Home;
+        // The Eq window covers the quick actions while it is open; close it
+        // (what the ✕ does) before reaching the Home page again.
+        assert!(
+            state.is_window_open(Screen::Eq),
+            "the quick action opened an Eq window"
+        );
+        state.close_tool_window(Screen::Eq);
         draw(&mut state, 120, 40);
         let actions = click(&mut state, Target::QuickAction(2));
-        assert_eq!(state.screen, Screen::Search);
+        assert!(state.window_focused(Screen::Search));
+        assert_eq!(state.active_screen(), Screen::Search);
         assert!(state.search.editing);
         assert!(matches!(
             actions.as_slice(),
@@ -2644,5 +2772,96 @@ mod tests {
             }
             other => panic!("expected the second detail row to play, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tool_window_title_focuses_and_drags_inside_the_content_area() {
+        let mut state = AppState::demo();
+        state.show_sidebar = true;
+        state.screen = Screen::Home;
+        draw(&mut state, 160, 48);
+        state.open_tool_window(Screen::Queue);
+        state.open_tool_window(Screen::Settings);
+        draw(&mut state, 160, 48);
+
+        let queue_title = crate::window::title_rect(state.window_rect(Screen::Queue));
+        let grab_x = queue_title.x + 3;
+        let grab_y = queue_title.y;
+        assert_eq!(state.window_at(grab_x, grab_y), Some(Screen::Queue));
+
+        // Pressing the unfocused window's title bar raises and focuses it.
+        handle_mouse(&mut state, down(grab_x, grab_y));
+        assert!(state.window_focused(Screen::Queue));
+        assert_eq!(state.windows, vec![Screen::Settings, Screen::Queue]);
+
+        // Dragging left 8 columns and down 2 rows makes the window follow.
+        let before = state.window_rect(Screen::Queue);
+        handle_mouse(
+            &mut state,
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                grab_x - 8,
+                grab_y + 2,
+            ),
+        );
+        let after = state.window_rect(Screen::Queue);
+        assert_eq!(after.x, before.x - 8);
+        assert_eq!(after.y, before.y + 2);
+        handle_mouse(
+            &mut state,
+            mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                grab_x - 8,
+                grab_y + 2,
+            ),
+        );
+
+        // A drag can never push the window out of the content area.
+        let content = state.content_area();
+        handle_mouse(&mut state, down(after.x + 1, after.y));
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 0, 0),
+        );
+        let clamped = state.window_rect(Screen::Queue);
+        assert_eq!(clamped.x, content.x);
+        assert_eq!(clamped.y, content.y);
+    }
+
+    #[test]
+    fn window_close_button_and_outside_clicks_follow_the_focus_rules() {
+        let mut state = AppState::demo();
+        state.show_sidebar = true;
+        state.screen = Screen::Home;
+        draw(&mut state, 160, 48);
+        state.open_tool_window(Screen::Queue);
+        draw(&mut state, 160, 48);
+        assert!(state.window_focused(Screen::Queue));
+
+        // Clicking a main-page area outside the window blurs it, keeps it open.
+        let sidebar = rect_of(&state, Target::Sidebar(Screen::Library));
+        handle_mouse(&mut state, down(sidebar.x + 1, sidebar.y));
+        assert_eq!(state.screen, Screen::Library);
+        assert!(state.is_window_open(Screen::Queue));
+        assert!(state.focused_window().is_none());
+
+        // Clicking the window body focuses it again.
+        let rect = state.window_rect(Screen::Queue);
+        handle_mouse(&mut state, down(rect.x + 2, rect.y + 2));
+        assert!(state.window_focused(Screen::Queue));
+
+        // The title-bar ✕ closes it.
+        let close = rect_of(&state, Target::WindowClose(Screen::Queue));
+        handle_mouse(&mut state, down(close.x, close.y));
+        assert!(!state.is_window_open(Screen::Queue));
+        assert!(state.focused_window().is_none());
+
+        // Sidebar tool entries toggle: open, then close on the second click.
+        let tool = rect_of(&state, Target::Sidebar(Screen::Help));
+        handle_mouse(&mut state, down(tool.x + 2, tool.y));
+        assert!(state.window_focused(Screen::Help));
+        let tool = rect_of(&state, Target::Sidebar(Screen::Help));
+        handle_mouse(&mut state, down(tool.x + 2, tool.y));
+        assert!(!state.is_window_open(Screen::Help));
     }
 }

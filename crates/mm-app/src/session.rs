@@ -117,12 +117,27 @@ mod tests {
             queue: vec![1, 2, 3],
             index: 1,
             position_ms: 4200,
+            windows: [(
+                "queue".to_string(),
+                mm_core::WindowLayout {
+                    x: 4,
+                    y: 2,
+                    width: 40,
+                    height: 20,
+                },
+            )]
+            .into_iter()
+            .collect(),
             ..Default::default()
         };
         save(&paths, &s).unwrap();
         let back = load(&paths);
         assert_eq!(back.queue, vec![1, 2, 3]);
         assert_eq!(back.position_ms, 4200);
+        assert_eq!(
+            back.windows.get("queue").map(|l| (l.x, l.width)),
+            Some((4, 40))
+        );
         clear(&paths).unwrap();
         assert!(load(&paths).queue.is_empty());
     }

@@ -327,6 +327,11 @@ pub trait MusicProvider: Send + Sync {
         Ok(ProviderAccount::default())
     }
 
+    /// Download the image behind a track's `cover_url`.
+    fn cover(&self, _url: &str) -> Result<Vec<u8>, ProviderError> {
+        Err(ProviderError::Unsupported("cover".to_string()))
+    }
+
     /// Convert a provider track into the shared track model (remote source).
     fn to_track(&self, remote: &RemoteTrack) -> Track {
         Track {
@@ -337,6 +342,7 @@ pub trait MusicProvider: Send + Sync {
             artist: remote.artist.clone(),
             album: remote.album.clone(),
             duration_ms: remote.duration_ms,
+            cover_url: remote.cover_url.clone(),
             ..Track::default()
         }
     }
@@ -406,5 +412,26 @@ mod tests {
         assert!(lyric.matched_title.is_none());
         assert!(lyric.matched_artist.is_none());
         assert!(lyric.matched_duration_ms.is_none());
+    }
+
+    #[test]
+    fn to_track_keeps_the_cover_url_and_cover_defaults_unsupported() {
+        let remote = RemoteTrack {
+            id: "1|hash|".to_string(),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            cover_url: Some("https://img.test/cover.jpg".to_string()),
+            ..RemoteTrack::default()
+        };
+        let track = StubProvider.to_track(&remote);
+        assert_eq!(track.source, SourceKind::Remote);
+        assert_eq!(
+            track.cover_url.as_deref(),
+            Some("https://img.test/cover.jpg")
+        );
+        assert!(matches!(
+            StubProvider.cover("https://img.test/cover.jpg"),
+            Err(ProviderError::Unsupported(method)) if method == "cover"
+        ));
     }
 }

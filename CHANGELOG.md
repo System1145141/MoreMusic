@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
 ### Added
 
 - **First-run folder setup** — with no library folders configured, `R` (or the Home
@@ -35,6 +37,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **探索发现分屏与歌单表格** — the divider between the 我的歌单 list and 详情 pane
   can be dragged with the mouse while keeping both panes usable, and playlist
   detail songs use the same title / artist / album table as 我喜欢.
+- **浮动工具窗口** — the six sidebar tools (搜索 / 队列 / 均衡 / 设置 / 账号 / 帮助)
+  now open as floating windows over the content area instead of replacing the page:
+  they never cover the sidebar or player bar and several can stay open at once, the
+  focused window owns the keyboard, triggering the focused tool again closes it, an
+  open-but-unfocused one is raised and focused, the title bar drags the window, `✕`
+  or `Esc` closes it, clicking elsewhere only blurs it, and each tool's last
+  `{x, y, width, height}` is saved in `session.windows` and restored on launch (tool
+  screens are no longer start-up pages).
+- **在线封面下载** — playing a Kugou track now downloads its `cover_url` in the
+  background (the `{size}` template is resolved to 400 px), normalises it to JPEG and
+  caches it as `covers/online-<sha1(url)>.jpg` under `covers/`, then paints it in the
+  big now-playing cover and the player-bar thumbnail; replays and later launches read
+  the disk cache, and a late download for a track the user already left is discarded
+  instead of replacing the current art.
 
 ### Changed
 
@@ -515,5 +531,6 @@ First public release: milestones M0–M5 are complete.
   tag-triggered release workflow with prebuilt Windows/Linux binaries, changelog-driven
   release notes, and architecture, contract, parity, mouse and login documentation.
 
-[Unreleased]: https://github.com/System1145141/MoreMusic/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/System1145141/MoreMusic/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.2.0
 [0.1.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.1.0

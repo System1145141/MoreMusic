@@ -288,6 +288,12 @@ enum ProviderEvent {
         attempt: u64,
         secs: u64,
     },
+    /// A remote cover was downloaded and cached on disk (or failed).
+    Cover {
+        key: String,
+        url: String,
+        result: Result<(Vec<u8>, PathBuf), String>,
+    },
     /// Resolving one online track failed before any download started; releases
     /// the pending guard for `(key, attempt)`.
     ResolveFailed {
@@ -345,6 +351,9 @@ pub struct App {
     /// is what re-enables seeking.
     stream_progress: Option<Arc<StreamProgress>>,
     remote_now: Option<Track>,
+    /// URL of the remote cover currently downloading, so replaying the track
+    /// before it finishes does not start a second request.
+    cover_pending: Option<String>,
     search_page: u32,
     search_query: String,
     /// Generation of the latest online search request, so a slower answer to
@@ -410,6 +419,18 @@ impl App {
             .map(|p| (p.id.clone(), p.name.clone()))
             .collect();
         let session = session_for_start(&paths, cli);
+        // Restore each tool window's last geometry; which windows were open is
+        // deliberately not restored.
+        for (key, layout) in &session.windows {
+            if let Some(screen) = mm_ui::Screen::from_key(key)
+                && screen.is_tool()
+            {
+                state.save_window_rect(
+                    screen,
+                    ratatui::layout::Rect::new(layout.x, layout.y, layout.width, layout.height),
+                );
+            }
+        }
         let (library, lib_events) = LibraryWorker::spawn(&paths, config.library.clone())
             .context("cannot start the library worker")?;
         let (player, player_events) = mm_audio::spawn_with_chain(
@@ -482,6 +503,7 @@ impl App {
             stream_attempt: None,
             stream_progress: None,
             remote_now: None,
+            cover_pending: None,
             search_page: 1,
             search_query: String::new(),
             search_seq: 0,
@@ -947,8 +969,60 @@ impl App {
                 self.lyrics_pending = None;
             }
         }
+        if track.source == mm_core::SourceKind::Remote {
+            self.load_remote_cover(track);
+        }
         self.maybe_fetch_online_lyrics(track, false);
         self.persist_session();
+    }
+
+    /// Show the art of an online track: read a cached copy when there is one,
+    /// otherwise download it in the background and report back as
+    /// [`ProviderEvent::Cover`].
+    fn load_remote_cover(&mut self, track: &Track) {
+        if let Some(cover) = track.cover.as_ref()
+            && let Ok(bytes) = std::fs::read(cover)
+            && self.state.set_cover_bytes(&bytes)
+        {
+            return;
+        }
+        let Some(url) = track
+            .cover_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let covers_dir = self.paths.covers_dir();
+        let cached = online_cover_cache_path(&covers_dir, &url);
+        if let Ok(bytes) = std::fs::read(&cached) {
+            if self.state.set_cover_bytes(&bytes) {
+                if let Some(now) = self.state.now.track.as_mut() {
+                    now.cover = Some(cached.clone());
+                }
+                if let Some(remote) = self.remote_now.as_mut() {
+                    remote.cover = Some(cached);
+                }
+                return;
+            }
+            // Corrupt cache entry: drop it and fetch the image again.
+            let _ = std::fs::remove_file(&cached);
+        }
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        if self.cover_pending.as_deref() == Some(url.as_str()) {
+            return;
+        }
+        self.cover_pending = Some(url.clone());
+        let tx = self.provider_tx.clone();
+        let key = track_lyric_key(track);
+        std::thread::spawn(move || {
+            let result = download_online_cover(&provider, &url, &covers_dir);
+            let _ = tx.send(ProviderEvent::Cover { key, url, result });
+        });
     }
 
     /// Keep the document a lookup just resolved so a repeat can show it again.
@@ -1372,6 +1446,32 @@ impl App {
                 self.state.online.message = Some(message.clone());
                 self.toast(message);
             }
+            ProviderEvent::Cover { key, url, result } => {
+                if self.cover_pending.as_deref() == Some(url.as_str()) {
+                    self.cover_pending = None;
+                }
+                // A slow download for a track the user already left must not
+                // paint its art over the one that is playing now.
+                let current = self.state.now.track.as_ref().is_some_and(|track| {
+                    track.source == mm_core::SourceKind::Remote && track_lyric_key(track) == key
+                });
+                if !current {
+                    return;
+                }
+                match result {
+                    Ok((bytes, path)) => {
+                        if self.state.set_cover_bytes(&bytes) {
+                            if let Some(track) = self.state.now.track.as_mut() {
+                                track.cover = Some(path.clone());
+                            }
+                            if let Some(remote) = self.remote_now.as_mut() {
+                                remote.cover = Some(path);
+                            }
+                        }
+                    }
+                    Err(err) => tracing::warn!(%url, %err, "online cover download failed"),
+                }
+            }
             ProviderEvent::ResolveFailed {
                 key,
                 attempt,
@@ -1665,7 +1765,7 @@ impl App {
                 // The search box's `Enter` on the local tab emits this action
                 // (`mm-ui::keymap`), so the query has to reach the FTS index
                 // instead of a plain redraw.
-                if self.state.screen == mm_ui::Screen::Search {
+                if self.state.active_screen() == mm_ui::Screen::Search {
                     let query = self.state.search.query.clone();
                     self.search_local(&query);
                 } else if shows_lyrics_page(self.state.screen) {
@@ -2512,11 +2612,33 @@ impl App {
             position_ms: self.state.now.position_ms,
             screen: Some(self.state.screen.key().to_string()),
             volume: Some(self.state.now.volume),
+            windows: self.window_layouts(),
         };
         self.session = session.clone();
         if let Err(err) = session::save(&self.paths, &session) {
             tracing::warn!("cannot save session: {err}");
         }
+    }
+
+    /// Snapshot every tool window's geometry for the session file.
+    fn window_layouts(&self) -> std::collections::BTreeMap<String, mm_core::WindowLayout> {
+        let mut layouts = std::collections::BTreeMap::new();
+        for screen in mm_ui::window::TOOLS {
+            let rect = self.state.window_rect(screen);
+            if rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            layouts.insert(
+                screen.key().to_string(),
+                mm_core::WindowLayout {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                },
+            );
+        }
+        layouts
     }
 
     fn refresh(&mut self) {
@@ -3547,14 +3669,28 @@ fn fail_pending_remote(
 /// `--no-restore`) — the start-up screen is `ui.startScreen` (the Settings row
 /// 启动界面); it must not stay dead config. An unknown key falls back to Home.
 fn restore_plan(session: &SessionState, config: &Config) -> RestorePlan {
+    // The six sidebar tools are floating windows now, never start-up pages: an
+    // old session or `ui.startScreen` pointing at one falls back to Home
+    // instead of popping a window on launch.
+    let sanitize = |screen: mm_ui::Screen| {
+        if screen.is_tool() {
+            mm_ui::Screen::Home
+        } else {
+            screen
+        }
+    };
     let restored = if config.ui.restore_screen {
-        session.screen.as_deref().and_then(mm_ui::Screen::from_key)
+        session
+            .screen
+            .as_deref()
+            .and_then(mm_ui::Screen::from_key)
+            .map(sanitize)
     } else {
         None
     };
     let screen = Some(
         restored
-            .or_else(|| mm_ui::Screen::from_key(&config.ui.start_screen))
+            .or_else(|| mm_ui::Screen::from_key(&config.ui.start_screen).map(sanitize))
             .unwrap_or(mm_ui::Screen::Home),
     );
     if !config.playback.resume_on_start {
@@ -3909,6 +4045,38 @@ fn num_f32(value: &str, fallback: f32) -> f32 {
     value.trim().parse().unwrap_or(fallback)
 }
 
+/// Disk cache path of an online cover: stable per URL, under `covers/`.
+fn online_cover_cache_path(covers_dir: &Path, url: &str) -> PathBuf {
+    covers_dir.join(format!(
+        "online-{}.jpg",
+        mm_library::sha1_hex(url.as_bytes())
+    ))
+}
+
+/// Download a remote cover, normalise it to JPEG and write it to the cache.
+fn download_online_cover(
+    provider: &KugouProvider,
+    url: &str,
+    covers_dir: &Path,
+) -> Result<(Vec<u8>, PathBuf), String> {
+    let bytes = provider.cover(url).map_err(|err| err.to_string())?;
+    let jpeg =
+        mm_library::scanner::encode_cover(&bytes).ok_or_else(|| "封面图片无法解码".to_string())?;
+    std::fs::create_dir_all(covers_dir).map_err(|err| err.to_string())?;
+    let dest = online_cover_cache_path(covers_dir, url);
+    let seq = ONLINE_COVER_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("jpg.{}.{seq}.part", std::process::id()));
+    std::fs::write(&tmp, &jpeg).map_err(|err| err.to_string())?;
+    if let Err(err) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok((jpeg, dest))
+}
+
+/// Unique suffix for the temporary file of one cover download.
+static ONLINE_COVER_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Entry point shared by main: build the config, then run the TUI.
 pub fn run(cli: Cli) -> anyhow::Result<()> {
     let paths = match &cli.config_dir {
@@ -4160,6 +4328,7 @@ mod tests {
             position_ms: 9_500,
             screen: Some("eq".to_string()),
             volume: Some(0.4),
+            windows: Default::default(),
         };
         session::save(&paths, &saved).expect("save session");
 
@@ -4269,6 +4438,7 @@ mod tests {
             position_ms: 4_200,
             screen: Some("queue".to_string()),
             volume: Some(0.5),
+            windows: Default::default(),
         };
         let mut config = Config::default();
         config.playback.resume_on_start = true;
@@ -4280,7 +4450,11 @@ mod tests {
         assert_eq!(plan.index, 1);
         assert_eq!(plan.position_ms, 4_200);
         assert_eq!(plan.volume, Some(0.5));
-        assert_eq!(plan.screen, Some(Screen::Queue));
+        assert_eq!(
+            plan.screen,
+            Some(Screen::Home),
+            "a tool saved by an older session is a window now and falls back to Home"
+        );
 
         config.playback.remember_position = false;
         assert_eq!(restore_plan(&session, &config).position_ms, 0);
@@ -4291,11 +4465,17 @@ mod tests {
             Some(Screen::Home),
             "restoreScreen off falls back to the default start screen"
         );
+        config.ui.start_screen = "library".to_string();
+        assert_eq!(
+            restore_plan(&session, &config).screen,
+            Some(Screen::Library),
+            "a full-page ui.startScreen is honoured when no screen is restored"
+        );
         config.ui.start_screen = "eq".to_string();
         assert_eq!(
             restore_plan(&session, &config).screen,
-            Some(Screen::Eq),
-            "ui.startScreen must be honoured when no screen is restored"
+            Some(Screen::Home),
+            "a tool ui.startScreen must not open a window on launch"
         );
         config.ui.start_screen = "nonsense".to_string();
         assert_eq!(
@@ -4303,15 +4483,29 @@ mod tests {
             Some(Screen::Home),
             "an unknown start screen falls back to Home"
         );
-        // With restoreScreen on the saved screen still wins over startScreen.
+        // With restoreScreen on a saved full page still wins over startScreen.
         config.ui.restore_screen = true;
-        config.ui.start_screen = "eq".to_string();
-        assert_eq!(restore_plan(&session, &config).screen, Some(Screen::Queue));
+        config.ui.start_screen = "library".to_string();
+        assert_eq!(
+            restore_plan(&session, &config).screen,
+            Some(Screen::Home),
+            "a saved tool screen falls back to Home even when startScreen is set"
+        );
+        let saved_library = SessionState {
+            screen: Some("library".to_string()),
+            ..SessionState::default()
+        };
+        assert_eq!(
+            restore_plan(&saved_library, &config).screen,
+            Some(Screen::Library),
+            "a saved full-page screen wins over startScreen"
+        );
         // A first run (no saved screen) uses startScreen even with restoreScreen on.
         let fresh = SessionState::default();
+        config.ui.start_screen = "library".to_string();
         assert_eq!(
             restore_plan(&fresh, &config).screen,
-            Some(Screen::Eq),
+            Some(Screen::Library),
             "first run opens ui.startScreen"
         );
 
@@ -4879,5 +5073,75 @@ mod tests {
         toast = None;
         adopt_toast(&mut toast, &mut deadline, 100);
         assert!(deadline.is_none());
+    }
+
+    /// Serve one HTTP response on a loopback port and return its base URL.
+    fn serve_once(body: &[u8], content_type: &str) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body = body.to_vec();
+        let content_type = content_type.to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        format!("http://{addr}")
+    }
+
+    /// A 1x1 PNG, enough to exercise the decode/encode path.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn online_cover_is_cached_under_a_url_addressed_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let covers = dir.path().join("covers");
+        let url = "http://img.test/stdmusic/400/cover.jpg";
+        let path = online_cover_cache_path(&covers, url);
+        assert_eq!(path, online_cover_cache_path(&covers, url));
+        assert_ne!(
+            path,
+            online_cover_cache_path(&covers, "http://img.test/stdmusic/400/other.jpg")
+        );
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("jpg"));
+
+        let base = serve_once(PNG_1X1, "image/png");
+        let fetch_url = format!("{base}/cover.png");
+        let provider = KugouProvider::new(&mm_core::config::ProviderSettings::default());
+        let (bytes, cached) =
+            download_online_cover(&provider, &fetch_url, &covers).expect("cover download");
+        assert_eq!(cached, online_cover_cache_path(&covers, &fetch_url));
+        assert_eq!(std::fs::read(&cached).expect("read cached cover"), bytes);
+        assert!(
+            bytes.starts_with(&[0xFF, 0xD8]),
+            "the cached cover must be re-encoded as JPEG"
+        );
+    }
+
+    #[test]
+    fn online_cover_download_rejects_non_images() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let covers = dir.path().join("covers");
+        let base = serve_once(b"<html>not an image</html>", "text/html");
+        let url = format!("{base}/cover.jpg");
+        let provider = KugouProvider::new(&mm_core::config::ProviderSettings::default());
+        let err = download_online_cover(&provider, &url, &covers).unwrap_err();
+        assert!(err.contains("无法解码"), "unexpected error: {err}");
+        assert!(!online_cover_cache_path(&covers, &url).exists());
     }
 }

@@ -58,12 +58,12 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
 | `4` | 本地音乐 (Library) | tabs: 曲目 / 专辑 / 艺术家 / 文件夹 |
 | `5` | 播放历史 (History) | recently played |
 | `6` | 自建歌单 (Playlists) | local playlists and their tracks |
-| `7` | 播放队列 (Queue) | current queue, reorder, remove, jump |
-| `8` | 均衡器 (EQ) | tabs: 31-band / effects / advanced (mirrors the plugin panel) |
-| `9` | 设置 (Settings) | all config sections, keymap editor, backup/restore |
+| `7` | 播放队列 (Queue, floating window) | current queue, reorder, remove, jump |
+| `8` | 均衡器 (EQ, floating window) | tabs: 31-band / effects / advanced (mirrors the plugin panel) |
+| `9` | 设置 (Settings, floating window) | all config sections, keymap editor, backup/restore |
 | `l` / bar | 正在播放 (NowPlaying) | square cover, lyrics, full-width spectrum |
-| `U` | 账号 (Account) | concept-version QR / phone login, profile and VIP panel |
-| `?` / `0` | 帮助 (Help) | keymap cheatsheet, about, licences |
+| `U` | 账号 (Account, floating window) | concept-version QR / phone login, profile and VIP panel |
+| `?` / `0` | 帮助 (Help, floating window) | keymap cheatsheet, about, licences |
 
 The shell is EchoMusic-style: a left sidebar (24 columns at ≥100 columns, a 4-column
 icon rail at 80-99, and a one-row section strip below 80), a full-width content area,
@@ -81,10 +81,28 @@ at least half the width; a pane narrower than 76 cells omits the cover. `Screen:
 `Screen::Lyrics` stay as legacy render aliases of this page and are no longer
 navigation targets; `Screen::Scan` is still unused.
 
+The six sidebar tools (search, queue, EQ, settings, account, help) open as floating
+windows over the content area instead of replacing the page: they never cover the
+sidebar or player bar, one instance per tool can be open at once alongside others,
+and the focused window owns the keyboard while unconsumed global playback keys keep
+working. A second trigger of the focused tool closes it; a trigger of a window that
+is open but unfocused raises and focuses it; `Esc` closes the focused window first
+(leaving an inline text edit first), then falls through to the normal back stack.
+Clicking a window raises/focuses it, clicking elsewhere blurs it without closing.
+The title bar drags a window inside the content area and its `✕` closes it. Default
+sizes are percentages of the content area (search 70%×70%, queue 45%×75%, EQ
+85%×85%, settings 80%×80%, account 65%×75%, help 70%×80%), centred and cascaded by
+two columns / one row when they overlap; a rect that no longer fits is clamped or
+filled to the content area. Only each tool's last `{x, y, width, height}` is saved
+in `session.windows`; which windows were open is not restored, and an old saved
+screen or `ui.startScreen` naming a tool falls back to Home. Stacking order, focus
+and geometry live in `AppState::{windows, window_focus, window_rects}` with the
+math in `mm_ui::window`.
+
 Every screen renders into the shared frame: sidebar, content, player bar. The same
 geometry feeds `mm_ui::mouse`, so clicks hit exactly what is drawn (sidebar sections
-and playlists, content tabs and rows, the bar's cover/transport/progress/volume,
-dialog buttons; wheel scrolls).
+and playlists, content tabs and rows, floating window chrome and content, the bar's
+cover/transport/progress/volume, dialog buttons; wheel scrolls).
 
 ## Keymap (defaults)
 
@@ -92,7 +110,8 @@ Global (outside a text field or dialog): `space` play/pause, `[`/`]` prev/next
 (`n`/`p` are the rebindable defaults; screen-local actions still take precedence),
 `+`/`-` volume, `m` mute, `s` shuffle, `r` repeat, `t` theme, `f` favourite,
 `l` now-playing page, `e` EQ, `U` account, `/` search, `1`-`9` the nine
-destinations above, `0`/`?` Help, `R` rescan, `Esc` back, `q` quit (confirm).
+destinations above (`7`/`8`/`9` toggle their windows), `0`/`?` Help, `R` rescan,
+`Esc` closes the focused window or goes back, `q` quit (confirm).
 `Tab`/`Shift-Tab` switch the active section's inner tabs; they no longer cycle
 screens. Screen-local actions that still own a global letter keep precedence
 (pending consolidation).

@@ -227,6 +227,7 @@ pub(crate) fn map_track(row: &Row<'_>) -> rusqlite::Result<Track> {
             .and_then(|v| u32::try_from(v).ok()),
         format: row.get(14)?,
         cover: row.get::<_, Option<String>>(15)?.map(PathBuf::from),
+        cover_url: None,
         added_at: row.get(18)?,
         play_count: u32::try_from(unsigned(row.get(20)?)).unwrap_or(u32::MAX),
         rating: row.get::<_, i64>(21)?.clamp(0, 5) as u8,

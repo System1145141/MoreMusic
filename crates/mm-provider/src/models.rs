@@ -51,6 +51,14 @@ impl std::fmt::Display for Text {
     }
 }
 
+/// Pixel size substituted into Kugou's `{size}` cover templates.
+const COVER_SIZE: &str = "400";
+
+/// Resolve a Kugou cover template (`.../{size}/...`) into a fetchable image URL.
+pub fn resolve_cover_url(url: &str) -> String {
+    url.replace("{size}", COVER_SIZE)
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Loose {
@@ -658,7 +666,8 @@ impl SearchItem {
                 .trans_param
                 .as_ref()
                 .and_then(|param| param.union_cover.option())
-                .or_else(|| self.image.option()),
+                .or_else(|| self.image.option())
+                .map(|url| resolve_cover_url(&url)),
             qualities,
         }
     }
@@ -699,7 +708,11 @@ impl AlbumSong {
             album_id: self.base.album_id.option(),
             // audio_info.duration is already milliseconds on this endpoint.
             duration_ms: self.audio_info.duration.get(),
-            cover_url: self.album_info.cover.option(),
+            cover_url: self
+                .album_info
+                .cover
+                .option()
+                .map(|url| resolve_cover_url(&url)),
             qualities,
         }
     }
@@ -776,7 +789,8 @@ impl PlaylistSong {
                     self.trans_param
                         .as_ref()
                         .and_then(|t| t.union_cover.option())
-                }),
+                })
+                .map(|url| resolve_cover_url(&url)),
             qualities,
         }
     }
@@ -928,7 +942,8 @@ impl CloudSong {
                 .cover
                 .option()
                 .or_else(|| self.albuminfo.as_ref().and_then(|a| a.cover.option()))
-                .or_else(|| param.and_then(|p| p.union_cover.option())),
+                .or_else(|| param.and_then(|p| p.union_cover.option()))
+                .map(|url| resolve_cover_url(&url)),
             qualities,
         }
     }
@@ -988,7 +1003,11 @@ impl RankSong {
             album_id: self.album_id.option(),
             // audio_info.duration is already milliseconds on this endpoint.
             duration_ms: self.audio_info.duration.get(),
-            cover_url: self.album_info.cover.option(),
+            cover_url: self
+                .album_info
+                .cover
+                .option()
+                .map(|url| resolve_cover_url(&url)),
             qualities,
         }
     }

@@ -21,7 +21,7 @@ pub use account::{AccountFile, AuthMaterial, DeviceIdentity, mid_from_guid};
 pub use command::{CommandAck, PlayerCommand, QueueEntryId};
 pub use config::{
     AudioSettings, Config, LibrarySettings, LyricsSettings, Platform, PlaybackSettings,
-    ProviderSettings, SessionState, UiSettings,
+    ProviderSettings, SessionState, UiSettings, WindowLayout,
 };
 pub use eq::{
     ChannelMode, DcFilterSettings, DitherSettings, DynamicEqSettings, EQ_BAND_COUNT,

@@ -524,8 +524,8 @@ pub fn write_cover(bytes: &[u8], album: &str, artist: &str, covers_dir: &Path) -
     Some(dest)
 }
 
-/// Re-encode embedded art to JPEG q85 (undecodable JPEGs pass through untouched).
-fn encode_cover(bytes: &[u8]) -> Option<Vec<u8>> {
+/// Re-encode cover art to JPEG q85 (undecodable JPEGs pass through untouched).
+pub fn encode_cover(bytes: &[u8]) -> Option<Vec<u8>> {
     match image::load_from_memory(bytes) {
         Ok(dynamic) => {
             let rgb = dynamic.to_rgb8();

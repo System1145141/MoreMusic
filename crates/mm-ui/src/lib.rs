@@ -11,6 +11,7 @@ pub mod screens;
 pub mod state;
 pub mod theme;
 pub mod widgets;
+pub mod window;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -84,6 +85,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         body = rest;
     }
     screens::render(frame, body, state);
+    widgets::window::render(frame, body, state);
     if let Some((message, _)) = state.toast.clone() {
         render_toast(frame, body_area, &message, &theme);
     }
@@ -234,6 +236,124 @@ mod tests {
         assert_renders(&mut state, 80, 24, "share modal");
         state.set_toast("已加入播放队列");
         assert_renders(&mut state, 80, 24, "toast");
+    }
+
+    #[test]
+    fn tool_windows_render_above_the_page_with_title_and_close_button() {
+        let mut state = AppState::demo();
+        state.show_sidebar = true;
+        state.navigate(Screen::Library);
+        let backend = TestBackend::new(160, 48);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        // The first frame sets the viewport the window placement is based on.
+        terminal
+            .draw(|frame| render(frame, &mut state))
+            .expect("draw frame");
+        state.open_tool_window(Screen::Queue);
+        state.open_tool_window(Screen::Settings);
+        terminal
+            .draw(|frame| render(frame, &mut state))
+            .expect("draw frame");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(compact.contains("设置"), "Settings window title missing");
+        assert!(compact.contains("播放队列"), "Queue window title missing");
+        assert!(text.contains('✕'), "window close button missing");
+        let content = state.content_area();
+        for screen in [Screen::Queue, Screen::Settings] {
+            let rect = state.window_rect(screen);
+            assert!(
+                rect.x >= content.x && rect.right() <= content.right(),
+                "{screen:?} escaped the content area horizontally"
+            );
+            assert!(
+                rect.y >= content.y && rect.bottom() <= content.bottom(),
+                "{screen:?} escaped the content area vertically"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_window_larger_than_a_narrow_terminal_fills_the_content_area() {
+        let mut state = AppState::demo();
+        state.show_sidebar = true;
+        state.save_window_rect(Screen::Settings, ratatui::layout::Rect::new(0, 0, 120, 40));
+        state.navigate(Screen::Home);
+        state.open_tool_window(Screen::Settings);
+        let backend = TestBackend::new(60, 14);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, &mut state))
+            .expect("draw frame");
+        assert_eq!(state.window_rect(Screen::Settings), state.content_area());
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("设置"),
+            "the title bar must survive on a cramped terminal"
+        );
+    }
+
+    #[test]
+    fn global_playback_keys_still_work_inside_a_focused_window() {
+        let mut state = AppState::demo();
+        state.open_tool_window(Screen::Queue);
+        let keymap = crate::Keymap::default();
+        let key = ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char(' '),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        );
+        let actions = handle_key(&mut state, key, &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Player(mm_core::PlayerCommand::Toggle)]
+        ));
+        let down = ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('j'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        );
+        let selection = state.queue_selection;
+        handle_key(&mut state, down, &keymap);
+        assert_eq!(
+            state.queue_selection,
+            selection + 1,
+            "j belongs to the focused Queue window"
+        );
+    }
+
+    #[test]
+    fn every_tool_renders_inside_its_window_without_panicking() {
+        for (width, height) in [(30u16, 8u16), (40, 10), (80, 24), (100, 30), (160, 48)] {
+            for screen in crate::window::TOOLS {
+                let mut state = AppState::demo();
+                state.show_sidebar = true;
+                let backend = TestBackend::new(width, height);
+                let mut terminal = Terminal::new(backend).expect("terminal");
+                terminal
+                    .draw(|frame| render(frame, &mut state))
+                    .expect("draw base frame");
+                state.open_tool_window(screen);
+                terminal
+                    .draw(|frame| render(frame, &mut state))
+                    .expect("draw tool window");
+                assert!(
+                    state.window_focused(screen),
+                    "{screen:?} at {width}x{height}"
+                );
+            }
+        }
     }
 
     #[test]
