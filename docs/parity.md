@@ -1,7 +1,14 @@
-# Feature parity: EchoMusic + MoeKoe 31-band EQ plugin
+# Feature parity: EchoMusic 2.3.4-beta.3 + MoeKoe 31-band EQ plugin
 
-Status legend: **done** = implemented and covered by tests, **partial** = implemented with a
-documented reduction, **out of scope** = intentionally not built (reason given).
+Status legend: **done** = implemented and covered by tests; **partial** = implemented with a
+documented reduction or limitation; **stored-but-unwired** = config field exists but no
+behaviour/UI (hidden in v0.2.1); **not done** = planned in a later milestone or out of scope
+(reason given).
+
+Baseline: **EchoMusic 2.3.4-beta.3** (the earlier research snapshot
+`docs/research/echomusic-features.md` was taken against 2.3.3-beta.4 and now carries a stale
+notice at the top). Milestone plan: `docs/feature-plan.md`. Settings ↔ consumer checklist:
+`docs/settings.md`.
 
 ## 1. MoeKoe Music "31段均衡器音效插件" v2.1.1
 
@@ -47,21 +54,22 @@ Every row is traceable to a constant table or a test. Full constant provenance l
    shelves ignore Q. That is what `mm-dsp` implements (`Biquad::set_params` vs
    `Biquad::set_params_webaudio`).
 
-## 2. EchoMusic
+## 2. EchoMusic (baseline 2.3.4-beta.3)
 
 ### 2.1 Transport and audio
 
 | EchoMusic | MoreMusic |
 | --- | --- |
 | Play/pause/seek/next/prev, volume, mute | done — `PlayerCommand` + `mm-audio` queue |
-| Speed 0.1–5.0x | done — `Resampler` pitch-following speed |
+| Speed 0.1–5.0x | done — `Resampler` pitch-following speed: speed is a resampling ratio, so **pitch changes with speed** (like HTML5 `playbackRate`). The Settings row exposes the full 0.1–5.0 range and warns 当前变速会改变音高（v0.3.0 改为保调）. Pitch-preserving time-stretch is not done (planned v0.3.0, M3-01). |
 | Repeat off/all/one/shuffle | done — `RepeatMode`, seeded Fisher–Yates |
 | Gapless + crossfade | done — preload next decoder, equal-power crossfade |
-| Fade on pause/resume | partial — short fade only on pause/stop (no per-mode fade settings) |
+| Fade on pause/resume/stop | not done — pause/stop pause or flush immediately; only track-to-track crossfade and volume smoothing exist. Short pause/resume/stop ramps are planned v0.3.0 (M3-04). |
 | ReplayGain-style normalisation | done — `SetNormalization` + `normalization_gain`, plus `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` tags |
 | Output device selection | done — cpal enumeration, `--list-devices`, settings row |
-| Exclusive/WASAPI mode | partial — cpal 0.18 exposes no exclusive flag; setting is accepted and warns |
-| Sleep timer, stop after queue | done — `SetSleepTimer`, `stop_after_queue`, `sleep_stop_after_current` |
+| Exclusive/WASAPI mode | partial — `audio.exclusive` is stored and shown, but cpal 0.18 exposes no exclusive flag: `mm-audio/src/device.rs` warns and runs **shared output only**. The row hint states 当前仅共享输出（真独占见 v0.3.0）; true Windows WASAPI exclusive is planned v0.3.0 (M3-02), Linux ALSA v0.6.0 (M6-09). |
+| Sleep timer, stop after queue | partial — sleep timer works (`SetSleepTimer`, `enforce_sleep_timer` pauses at deadline, status/player-bar label). `playback.stopAfterQueue` is implemented as a repeat-off guard plus a status-bar marker, not a separate engine stop. |
+| Stop after current track | done (v0.2.1) — Settings row 本首结束后停止 (`playback.sleepStopAfterCurrent`) → `PlayerCommand::SetStopAfterCurrent`: the player drops any preloaded next track/crossfade, ends the current track in every repeat mode, emits `Eof` once; the app clears the one-shot, toasts 已在曲末停止, saves config and shows 本首结束后停止 in the status bar. |
 | Resume last session/queue | done — `SessionState` + `--no-restore` |
 
 ### 2.2 Library and metadata
@@ -72,24 +80,26 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Playlists CRUD | done — SQLite create/rename/delete and add/remove; the TUI's 自建歌单 screen creates (`n`), adds through the picker (`p`), renames (`F2`), deletes (`d`) and opens a playlist's tracks (`Enter` / double-click) to play, enqueue, remove or reorder them (`J` / `K` move the selected row down / up through `move_playlist_item`) |
 | Favorites, play history (cap 1000), ratings | done — `favorites`, `history`, `set_rating`, tabs 收藏/历史 |
 | Album/artist grouping | done — library tabs and online detail views |
-| Cover art cache, embedded lyrics | done — JPEG q85 cache keyed by album+artist, `index_embedded_lyrics` |
-| Scan with progress, incremental rescan, folder watch | done — `--scan`, rescan dialog, progress in the player bar, `notify` watcher (the `Scan` screen variant is unused) |
-| Backup/restore settings + database | done — `--export-eq`/`--import-eq`, `LibraryAction::{ExportBackup,ImportBackup}` |
-| Tag editing | out of scope — `write_tags` is stored but no editor UI |
+| Cover art cache | done — content-addressed JPEG q85 cache (`sha1(jpeg)`) on disk plus online cover cache `covers/online-<sha1(url)>.jpg` |
+| Embedded lyrics | partial — embedded/sidecar lyrics are read **on demand** from the file through `mm-lyrics` (`find_lyrics`); the scanner does not index them. `library.indexEmbeddedLyrics` is stored-but-unwired and its Settings row is hidden in v0.2.1; scanner indexing is planned v0.3.0 (M3-08). |
+| Scan with progress, incremental rescan, folder watch | done — `--scan [DIR...]`, rescan dialog, progress in the player bar, `notify` watcher (the `Scan` screen variant is unused) |
+| Backup/restore | partial — `LibraryAction::{ExportBackup,ImportBackup}` (`y` on library lists / Music Library Settings actions) writes/merges a **user-data JSON** backup: playlists, favourites, history, ratings. It does **not** contain settings, library index, cover cache or EQ; `--export-eq` / `--import-eq` are the plugin's 21-key EQ JSON, not a backup. Settings + `library.roots` backup is planned v0.3.0 (M3-09). |
+| Tag editing | stored-but-unwired — `library.writeTags` has no consumer and no Settings row; single-file tag editing is planned v0.3.0 (M3-05) and will replace that flag. |
 
 ### 2.3 Online (Kugou, same backend as EchoMusic)
 
 | EchoMusic | MoreMusic |
 | --- | --- |
-| Song search with paging | done — `/v2/search/song` |
-| Account playlists (我的歌单) | done and verified against a live account — `MusicProvider::user_playlists` (`POST /v7/get_all_list`, router `cloudlist.service.kugou.com`, `total_ver` 979, `type` 2, token + userid in query and body) lists the rows; `playlist(id)` loads their songs from `POST /v4/get_list_all_file_v3` with the account-scoped `listid` (300 per page, every page walked), merging the original public playlist named by `list_create_gid` so an empty or shorter account copy does not hide songs. Shown in the online 我的歌单 tab; `--user-playlists` and `--playlist-songs N` are the headless counterparts |
+| Song search with paging | partial — single-song search with paging (`/v2/search/song`) is done; category search (综合/歌单/专辑/歌手/MV) is not done (v0.4.0, M4-03) |
+| Account playlists (我的歌单) | done and verified against a live account in an earlier build — `MusicProvider::user_playlists` (`POST /v7/get_all_list`, router `cloudlist.service.kugou.com`, `total_ver` 979, `type` 2, token + userid in query and body) lists the rows; `playlist(id)` loads their songs from `POST /v4/get_list_all_file_v3` with the account-scoped `listid` (300 per page, every page walked), merging the original public playlist named by `list_create_gid` so an empty or shorter account copy does not hide songs. Shown in the online 我的歌单 tab; `--user-playlists` and `--playlist-songs N` are the headless counterparts |
 | Playback URL resolution, quality tiers | done — `/v5/url` candidate walk, 128/320/flac/hires |
 | Progressive (start-before-complete) playback | done for mp3/flac/ogg/wav — the decoder reads the growing `.part` file (see [Progressive online playback](#progressive-online-playback)); m4a/mp4/aac stay whole-file |
-| Album / playlist / rank browsing | playlists and ranks in the online screen with detail views; album detail exists (`provider.album`, `LoadAlbum`) but there is no album listing source yet, so the 专辑 tab is hidden |
-| Lyrics LRC + KRC word timing, translation, 简繁 | done — `mm-lyrics`, offset, karaoke highlight; online loading fills in a track whose local copy has no timing (`lyric_for`: rendition hash for online tracks, artist + title + duration match for local ones, KRC preferred over LRC), `<stem>.krc`/`<stem>.lrc` written alongside when `lyrics.saveOnline` is on (never overwriting), `r` re-fetches |
-| Login (phone/QR/QQ/WeChat) | done for the concept version — QR + SMS with lite signing, DPAPI storage; QQ/WeChat login out of scope |
-| Personal FM, 一起听, 云盘, 已购, 评论, MV, 识曲 | out of scope — social/account surfaces, not core playback |
-| DLNA/AirPlay casting | out of scope — desktop cast stack |
+| Album / playlist / rank browsing | partial — playlists and ranks in the online screen with detail views; album detail exists (`provider.album`, `LoadAlbum`) but there is no album listing source yet, so the 专辑 tab is hidden. Artist pages/album listings are planned v0.4.0 (M4-04) |
+| Lyrics LRC + KRC word timing, translation, 简繁 | done — `mm-lyrics`, offset, karaoke highlight; online loading fills in a track whose local copy has no timing (`lyric_for`: rendition hash for online tracks, artist + title + duration match for local ones, KRC preferred over LRC), `<stem>.krc`/`<stem>.lrc` written alongside when `lyrics.saveOnline` is on (never overwriting), `r` re-fetches. Extra lyric features (KRC romanization, OpenCC 5 variants, manual search/multi-version, per-track offset, filter regex, copy/export) are not done (v0.5.0, M5-01…M5-05) |
+| Login (phone/QR/QQ/WeChat) | partial — concept-version QR + SMS with lite signing and DPAPI storage are done; QQ/WeChat login and multi-account are not done (v0.6.0, M6-01/M6-02) |
+| Personal FM, 评论, MV, 红心同步 | not done — planned v0.4.0 (M4-06/M4-07/M4-08) |
+| 一起听, 云盘, 已购, 识曲, 外部歌单导入, 听歌统计 | not done — 云盘/已购 are v0.7 stretch; 一起听/识曲 are backlog; 外部歌单导入 and 听歌统计 are v0.6.0 (M6-04/M6-03) |
+| DLNA/AirPlay casting | not done — DLNA cast planned v0.6.0 (M6-07); AirPlay out of scope |
 
 ### 2.4 Presentation
 
@@ -97,22 +107,85 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | --- | --- |
 | Themes (default/light/…, theme centre) | done — 4 themes + `SwitchTheme` (no marketplace) |
 | Desktop/taskbar/mini lyrics | out of scope — TUI has an inline lyrics screen |
-| AMLL word-by-word mode | done — karaoke highlight on the lyrics screen |
-| Global shortcuts | done — configurable keymap (`keys` table, settings section) |
-| SMTC / media keys | out of scope for the TUI milestone |
-| Mouse | done — click sidebar sections/playlists/tools, content tabs and rows (double-click plays), click the player-bar cover/title for the now-playing page, drag EQ sliders/progress/volume, wheel scrolls; see [docs/mouse.md](mouse.md) |
+| AMLL word-by-word mode | done — karaoke highlight on the lyrics screen (toggle: `lyrics.karaoke`) |
+| Global shortcuts | partial / out of scope — only an **in-app** rebindable keymap (`config.toml` `[keys]` + Settings 快捷键 section) exists; no OS-wide global hotkeys are registered (media keys via SMTC/MPRIS are planned v0.6.0) |
+| SMTC / media keys | not done — Windows SMTC + Linux MPRIS planned v0.6.0 (M6-05/M6-06) |
+| Mouse | done — click sidebar sections/playlists/tools, content tabs and rows (double-click plays), floating windows (focus/drag/close), click the player-bar cover/title for the now-playing page, drag EQ sliders/progress/volume, wheel scrolls; `--no-mouse` and Settings `ui.mouse` toggle capture; see [docs/mouse.md](mouse.md) |
 | Plugin market / plugin runtime | out of scope — no Electron plugin host |
 | Spectrum visualiser | done — 64 bars from the DSP post-EQ tap |
 
-## 3. Verification gates
+## 3. Known deviations (docs previously more optimistic than code)
 
-`scripts/check.sh` runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
-and `cargo test --workspace`: all crates green, 0 failing, 2 ignored (live-network and the 5 000-track
-perf gate) after the 2026-12-21 audit fixes: 819 passed. mm-ui alone has 260 unit tests, 31 of them
-mouse hit-testing; `cargo clippy --workspace --all-targets -- -D warnings` and
-`cargo fmt --all -- --check` both exit 0.
+Fixed in v0.2.1 documentation, or recorded here for later milestones:
 
-## Online playback: quality tiers and trial clip
+1. **Speed changes pitch.** The speed multiplier is applied to the resampling ratio
+   (`mm-audio/src/resample.rs`); it is not pitch-preserving. Any "不变调变速" wording was
+   removed from current docs; v0.3.0 M3-01 will replace it with time-stretching.
+2. **No pause/resume/stop fade.** Pause/stop act immediately; only track crossfade and
+   volume smoothing exist. Planned v0.3.0 M3-04.
+3. **Exclusive mode is shared-only.** `audio.exclusive` warns and falls back to shared
+   output (cpal 0.18 has no exclusive flag). Planned Windows WASAPI v0.3.0 M3-02, Linux ALSA
+   v0.6.0 M6-09.
+4. **Backup scope.** Backups contain user data only (playlists, favourites, history,
+   ratings) — not settings, library index, covers or EQ. The earlier Settings dialog text
+   ("播放列表与设置会合并") was corrected in v0.2.1; settings backup is v0.3.0 M3-09.
+5. **Embedded lyrics are read on demand, not indexed.** `library.indexEmbeddedLyrics` is
+   stored-but-unwired; its Settings row was removed in v0.2.1 and wiring is v0.3.0 M3-08.
+   `library.writeTags` is stored-but-unwired and has no row; v0.3.0 M3-05 replaces it.
+6. **Global shortcuts** in earlier parity meant the in-app keymap, not OS-wide hotkeys.
+   Only media keys through SMTC/MPRIS are planned (v0.6.0); arbitrary global chords are out
+   of scope.
+7. **Stop after queue** (`playback.stopAfterQueue`) is implemented by switching repeat to
+   Off plus a status-bar marker, not by a separate engine stop. "Stop after current track"
+   (`playback.sleepStopAfterCurrent`) is a real one-shot engine action since v0.2.1.
+8. **Settings gaps closed in v0.2.1:** `ui.sort`, `ui.mouse` and `library.extensions` gained
+   wired Settings rows; `playback.sleepStopAfterCurrent` gained its row and behaviour;
+   Settings now draws the focused row's hint; `ui.startScreen` offers only restorable
+   full-page choices (+ `nowplaying`) instead of tool windows; `ui.sort`'s `modified` key
+   uses file mtime in both DB and in-memory sorts; Settings Repeat / StopAfterQueue keep
+   their mutual exclusion on both edit paths; sleep timer restores/clears with config
+   startup and resets; mouse capture re-applies on reset; `audio.volume` remains
+   intentionally keys/player-bar controlled; `provider.platform` is a documented
+   config-only option; `Config::session` is a documented legacy placeholder (real sessions
+   live in `session.json`); the Keys section edits overrides present in `[keys]` (defaults
+   live in `DEFAULT_BINDINGS`). See `docs/settings.md`.
+9. **Format matrix mismatch.** Default `library.extensions` contains `ape`, `dsf`, `wv`,
+   `aiff` while symphonia decode coverage differs; unifying the source of truth is v0.3.0
+   M3-03.
+10. **Unused/hidden surfaces.** `Screen::Scan` is unused; the online 专辑 tab is hidden
+    until an album listing source exists; QQ/WeChat login, multi-account, FM, comments,
+    MV and 红心同步 are not implemented (scheduled v0.4.0/v0.6.0).
+11. **Live-network claims are historical.** The end-to-end online/login figures in the
+    sections below were measured on earlier builds; v0.2.1 Phase 0 did not re-run live
+    network checks. Tests marked `ignored` (live-network and 5 000-track perf gate) were
+    not run.
+12. **Test counts unified.** Earlier README (723 / 238) and parity (819 / 260) numbers
+    conflicted; both now report the measured v0.2.1 run below.
+
+## 4. Verification gates (v0.2.1, measured 2026-12-24)
+
+`scripts/check.sh` runs `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`:
+
+- `cargo test --workspace`: **865 passed, 0 failed, 2 ignored** (live-network and the
+  5 000-track perf gate); **mm-ui alone has 296 unit tests**, including 35 hit-testing tests
+  in `mm-ui/src/mouse.rs` (counted 2026-12-24 for v0.2.1).
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+  exit 0.
+- `scripts/smoke.sh` on this headless Linux/WSL host (no system ffmpeg/python and no working
+  audio output device): with temporary generation shims for the test media, **selftest, scan
+  (indexes 2 files) and the EQ JSON export/import round-trip pass**; the **reference-capture
+  step fails with `no reference captured` because there is no usable audio output device
+  here** (ffmpeg and a working audio output are required to complete this gate; re-run
+  `scripts/smoke.sh` on a machine with audio, Windows being the primary target). The
+  device-listing step was not reached. This is an environment limitation, not a claim that
+  the gate passed.
+- Python changelog check: `python3 scripts/changelog.py check` passes for workspace version
+  `0.2.1` (see `CHANGELOG.md`).
+
+## 5. Online playback: quality tiers and trial clip
+
+*Historical verification from an earlier build; not re-run in v0.2.1.*
 
 EchoMusic asks `/v5/url` with album ids and `IsFreePart: 0`, and falls back to `song_url_auth`
 (`/tracker/v5/url`) or `/v6/priv_url` for member renditions. MoreMusic signs every request with
@@ -133,13 +206,13 @@ The first response with `status=1` and a URL wins. Two consequences are surfaced
 - When the decoded stream is more than 5 s shorter than the track's advertised duration, the app
   toasts `试听片段（N 秒）· 完整版需要会员` once per track.
 
-Verified end-to-end with `moremusic --play-online 晴天 --seconds 5`
+Verified end-to-end on an earlier build with `moremusic --play-online 晴天 --seconds 5`
 (delivered Standard 128 kbps MP3, 960 116-byte trial clip, 0 underruns, spectrum peak 0.86) and
 `--play-online b529ac4852b0262f39e2a3332e3be436` (full 128 kbps rendition, 4 083 257 bytes).
 After the layer-profile fix the resolved URL itself carries the concept-version identity
 (`ap3116_mi…_pi411_…_pa967177915`), so server-side tier decisions match the official app.
 
-## Progressive online playback
+## 6. Progressive online playback
 
 The download thread writes into `<key>.part` and publishes each chunk through a
 `mm_audio::StreamProgress` slot; the decoder reads that file through
@@ -167,7 +240,7 @@ integration tests cover the threshold, the one-shot `Ready`, the rename, the
 `Done`-without-reload decision and the failure path, but the "sub-second start"
 claim needs a real run of `moremusic --play-online <song>` on the user's machine.
 
-## Trial clips (60 seconds)
+## 7. Trial clips (60 seconds)
 
 Some tracks are served as a 60-second excerpt. This is decided by the server from
 the account's entitlement, not by the player: a signed-in non-member account

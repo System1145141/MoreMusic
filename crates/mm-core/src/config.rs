@@ -108,7 +108,8 @@ pub struct AudioSettings {
     pub sample_rate: Option<u32>,
     /// Requested buffer size in milliseconds.
     pub buffer_ms: u32,
-    /// Request WASAPI/ALSA exclusive mode (falls back to shared).
+    /// Request WASAPI/ALSA exclusive mode. Currently shared-only: the request
+    /// warns and falls back to shared output; true exclusive lands in v0.3.0.
     pub exclusive: bool,
     /// Startup volume, 0.0..=1.0.
     pub volume: f32,
@@ -149,7 +150,8 @@ pub struct PlaybackSettings {
     pub resume_on_start: bool,
     /// Restore the previous queue and position.
     pub remember_position: bool,
-    /// Stop after the current track.
+    /// Stop after the current track ends (one-shot sleep-timer action: the
+    /// current track finishes, then playback stops instead of advancing).
     pub sleep_stop_after_current: bool,
     /// Sleep timer in minutes (0 = off).
     pub sleep_timer_min: u32,
@@ -188,9 +190,12 @@ pub struct LibrarySettings {
     pub min_duration_secs: u32,
     /// Delete library rows whose file disappeared from a scanned root.
     pub prune_missing: bool,
-    /// Read embedded lyrics into the database.
+    /// Reserved: index embedded lyrics into the database. Not wired in 0.2.1
+    /// (embedded lyrics are read on demand); the scanner integration lands in
+    /// v0.3.0 (M3-08), so this field is hidden from Settings for now.
     pub index_embedded_lyrics: bool,
-    /// Write scanned metadata back to files (opt-in).
+    /// Reserved: write scanned metadata back to files. Tag editing lands in
+    /// v0.3.0 (M3-05) and replaces this flag; unused and hidden in 0.2.1.
     pub write_tags: bool,
 }
 
@@ -216,6 +221,10 @@ impl Default for LibrarySettings {
     }
 }
 
+/// Every accepted `ui.coverMode` value; `auto` follows the terminal's
+/// detected image protocol.
+pub const COVER_MODES: [&str; 5] = ["auto", "halfblocks", "sixel", "kitty", "iterm2"];
+
 /// Visual/UI configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -226,7 +235,7 @@ pub struct UiSettings {
     pub tick_ms: u64,
     /// Spectrum visualiser on/off.
     pub spectrum: bool,
-    /// Cover-art rendering mode: "auto" | "halfblocks" | "none".
+    /// Cover-art rendering mode: "auto" | "halfblocks" | "sixel" | "kitty" | "iterm2".
     pub cover_mode: String,
     /// Show the key hints line.
     pub show_hints: bool,
@@ -238,7 +247,9 @@ pub struct UiSettings {
     pub restore_screen: bool,
     /// Show the 31-band curve in the EQ screen.
     pub eq_curve: bool,
-    /// Startup screen: "home" | "library" | "player" | "eq".
+    /// Startup screen: a full-page screen key ("home" | "library" | "online" |
+    /// "favorites" | "history" | "playlists") or "nowplaying"; tool screens are
+    /// rejected and fall back to Home.
     pub start_screen: String,
     /// Capture mouse events (click, drag, wheel). Keyboard always works.
     pub mouse: bool,
@@ -351,7 +362,10 @@ pub struct WindowLayout {
     pub height: u16,
 }
 
-/// Last session, restored on start.
+/// Legacy config placeholder kept for config.toml schema compatibility.
+///
+/// Runtime sessions live in session.json (see mm-app's session module);
+/// nothing reads Config::session to restore playback or the screen.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SessionState {
@@ -379,6 +393,7 @@ pub struct Config {
     pub ui: UiSettings,
     pub lyrics: LyricsSettings,
     pub provider: ProviderSettings,
+    /// Legacy placeholder (see SessionState); real sessions use session.json.
     pub session: SessionState,
     /// Action -> key binding overrides ("playPause" = "space").
     pub keys: BTreeMap<String, String>,
@@ -597,6 +612,36 @@ mod tests {
         assert!(ui.mouse);
         let cfg: Config = toml::from_str("[ui]\nmouse = false\n").unwrap();
         assert!(!cfg.ui.mouse);
+    }
+
+    #[test]
+    fn speed_bounds_roundtrip_through_toml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::at(dir.path());
+        for speed in [0.1_f32, 5.0_f32] {
+            let mut cfg = Config::default();
+            cfg.playback.speed = speed;
+            cfg.save(&paths).expect("save");
+            let back = Config::load(&paths).expect("load");
+            assert!(
+                (back.playback.speed - speed).abs() < 1e-6,
+                "speed {speed} must survive a save/load round-trip, got {}",
+                back.playback.speed
+            );
+        }
+    }
+
+    #[test]
+    fn every_cover_mode_roundtrips_through_toml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::at(dir.path());
+        for mode in COVER_MODES {
+            let mut cfg = Config::default();
+            cfg.ui.cover_mode = mode.to_string();
+            cfg.save(&paths).expect("save");
+            let back = Config::load(&paths).expect("load");
+            assert_eq!(back.ui.cover_mode, mode);
+        }
     }
 
     #[test]

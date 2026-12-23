@@ -204,7 +204,7 @@ OPTIONS:
         --list-devices      list audio output devices and exit
         --theme NAME        default|light|moekoe|mono
         --no-restore        ignore the saved queue/position
-        --scan              scan library roots, report, then exit
+        --scan [DIR...]     scan the given folders (default: library roots), report, then exit
         --export-eq FILE    write EQ settings (plugin-compatible JSON) to FILE
         --import-eq FILE    load EQ settings from FILE and save them
         --capture [FILE]    capture a reference spectrum, then exit;

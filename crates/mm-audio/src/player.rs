@@ -352,6 +352,11 @@ impl PlayerHandle {
         self.send(PlayerCommand::SetShuffle(shuffle))
     }
 
+    /// Arm or cancel the one-shot "stop after the current track" action.
+    pub fn set_stop_after_current(&self, enabled: bool) -> bool {
+        self.send(PlayerCommand::SetStopAfterCurrent(enabled))
+    }
+
     /// Set the normalization gain in dB.
     pub fn set_normalization(&self, gain_db: Option<f32>) -> bool {
         self.send(PlayerCommand::SetNormalization(gain_db))
@@ -688,6 +693,8 @@ struct Player {
     next_blocked: Option<usize>,
     crossfade: Option<Crossfade>,
     pending_eof: bool,
+    /// One-shot "stop after the current track" armed from the sleep-timer UI.
+    stop_after_current: bool,
     state: PlaybackState,
     speed: f32,
     base_ms: f64,
@@ -741,6 +748,7 @@ impl Player {
             next_blocked: None,
             crossfade: None,
             pending_eof: false,
+            stop_after_current: false,
             state: PlaybackState::Stopped,
             speed: 1.0,
             base_ms: 0.0,
@@ -1149,6 +1157,11 @@ impl Player {
         if self.next.is_some() {
             return Ok(());
         }
+        // Stop-after-current must not pre-open (or crossfade into) the next
+        // entry: the current track has to end on its own.
+        if self.stop_after_current {
+            return Ok(());
+        }
         let Some((duration, reached_end)) = self
             .src
             .as_ref()
@@ -1182,7 +1195,7 @@ impl Player {
 
     /// Open the next queue entry into `next` (used by gapless and crossfade).
     fn prepare_next(&mut self) -> MResult<()> {
-        if self.next.is_some() {
+        if self.next.is_some() || self.stop_after_current {
             return Ok(());
         }
         let Some(index) = self.queue.next_index() else {
@@ -1213,7 +1226,11 @@ impl Player {
     /// Begin the crossfade once the current track is `crossfade_ms` from its end.
     fn maybe_start_crossfade(&mut self) -> MResult<()> {
         let fade_ms = self.settings.crossfade_ms;
-        if fade_ms == 0 || self.crossfade.is_some() || self.next.is_none() {
+        if fade_ms == 0
+            || self.crossfade.is_some()
+            || self.next.is_none()
+            || self.stop_after_current
+        {
             return Ok(());
         }
         let Some(source) = self.src.as_ref() else {
@@ -1258,6 +1275,16 @@ impl Player {
             .map(|source| source.exhausted())
             .unwrap_or(false);
         if !exhausted || self.crossfade.is_some() {
+            return Ok(());
+        }
+        if self.stop_after_current {
+            // One-shot "stop after current track": no advance, no loop and no
+            // skipping to a following entry. Let the ring drain, then end.
+            if self.queued_frames() == 0 {
+                self.finish_queue();
+            } else {
+                self.pending_eof = true;
+            }
             return Ok(());
         }
         if self.advance_to_prepared() {
@@ -1307,6 +1334,7 @@ impl Player {
     /// No more audio in the queue: park at the end and tell the UI.
     fn finish_queue(&mut self) {
         self.pending_eof = false;
+        self.stop_after_current = false;
         let duration = self.duration_ms();
         self.base_ms = duration as f64;
         self.base_played = self.shared.played() + self.queued_frames() as u64;
@@ -1991,6 +2019,15 @@ impl Player {
                     shuffle: self.queue.shuffle(),
                 });
                 self.emit(PlayerEvent::Queue(self.queue.tracks().to_vec()));
+            }
+            PlayerCommand::SetStopAfterCurrent(enabled) => {
+                self.stop_after_current = enabled;
+                if enabled {
+                    // Cancel a preloaded next entry or an in-flight crossfade
+                    // so the current track ends cleanly without blending into
+                    // the next one.
+                    self.drop_prepared();
+                }
             }
             PlayerCommand::SetNormalization(gain_db) => {
                 self.settings.normalization_gain = gain_db.filter(|db| db.is_finite());
@@ -3034,6 +3071,95 @@ mod tests {
             fade.total > RING_FRAMES,
             "a 3 s fade at 48 kHz is 144 000 frames, got {}",
             fade.total
+        );
+    }
+
+    #[test]
+    fn stop_after_current_cancels_preload_and_stops_at_track_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("first.wav");
+        let second = dir.path().join("second.wav");
+        write_wav(&first, 0.2, 8_000, 440.0);
+        write_wav(&second, 0.2, 8_000, 660.0);
+        let (mut player, events) = player_for_test(dir.path());
+        player
+            .queue
+            .replace(vec![Track::local(first), Track::local(second)]);
+        player.queue.set_repeat(RepeatMode::All);
+        player.queue.jump(0);
+        player.start_current().expect("start");
+        player.settings.crossfade_ms = 1_000;
+        player.prepare_next().expect("prepare");
+        assert!(player.next.is_some(), "baseline preloads the next entry");
+
+        // Arming drops the preloaded next entry / any crossfade, and blocks a
+        // later preload or fade.
+        let _ = player.handle(Control::Command(PlayerCommand::SetStopAfterCurrent(true)));
+        assert!(player.stop_after_current);
+        assert!(player.next.is_none(), "preloaded next must be dropped");
+        player.prepare_next().expect("prepare after arming");
+        assert!(player.next.is_none(), "stop-after-current must not preload");
+        player.maybe_start_crossfade().expect("fade after arming");
+        assert!(
+            player.crossfade.is_none(),
+            "stop-after-current must not fade"
+        );
+
+        // Drain the current source: even in list-loop with a next entry, the
+        // queue ends on the current track and emits Eof.
+        let mut buffer = vec![0.0_f32; 512 * 2];
+        loop {
+            let got = player
+                .src
+                .as_mut()
+                .expect("source")
+                .read(512, &mut buffer)
+                .expect("read");
+            if got == 0 {
+                break;
+            }
+        }
+        player.check_end().expect("check end");
+        let mut saw_eof = false;
+        for event in events.try_iter() {
+            if matches!(event, PlayerEvent::Eof) {
+                saw_eof = true;
+            }
+        }
+        assert!(saw_eof, "Eof must announce the stop");
+        assert_eq!(player.state, PlaybackState::Stopped);
+        assert_eq!(
+            player.queue.current_index(),
+            Some(0),
+            "the queue must stay on the track that just ended"
+        );
+        assert!(!player.stop_after_current, "the flag is one-shot");
+    }
+
+    #[test]
+    fn stop_after_current_can_be_toggled_off_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("first.wav");
+        let second = dir.path().join("second.wav");
+        write_wav(&first, 0.2, 8_000, 440.0);
+        write_wav(&second, 0.2, 8_000, 660.0);
+        let (mut player, _events) = player_for_test(dir.path());
+        player
+            .queue
+            .replace(vec![Track::local(first), Track::local(second)]);
+        player.queue.jump(0);
+        player.start_current().expect("start");
+
+        let _ = player.handle(Control::Command(PlayerCommand::SetStopAfterCurrent(true)));
+        assert!(player.stop_after_current);
+        player.prepare_next().expect("prepare while armed");
+        assert!(player.next.is_none());
+        let _ = player.handle(Control::Command(PlayerCommand::SetStopAfterCurrent(false)));
+        assert!(!player.stop_after_current);
+        player.prepare_next().expect("prepare after disarming");
+        assert!(
+            player.next.is_some(),
+            "disarming restores normal preloading"
         );
     }
 

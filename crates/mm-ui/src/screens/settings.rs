@@ -92,8 +92,16 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    // Reserve the last inner line for the focused row's hint: several rows
+    // state important behaviour there (pitch-changing speed, shared-only
+    // exclusive mode, hidden/unwired switches). On tiny panes keep the rows.
+    let (list_area, hint_area) = if inner.height >= 3 {
+        vsplit_bottom(inner, 1)
+    } else {
+        (inner, Rect::default())
+    };
     let items = &state.settings.items;
-    let visible = usize::from(inner.height);
+    let visible = usize::from(list_area.height);
     let selection = clamp_index(state.settings.row, items.len());
     let offset = scroll_window(0, selection, visible, items.len());
     let label_w = 16u16.min(inner.width / 2).max(8);
@@ -146,7 +154,19 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             Style::default()
         }));
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines), list_area);
+    if hint_area.width > 0 && hint_area.height > 0 {
+        let hint = items
+            .get(selection)
+            .map(|item| item.hint.clone())
+            .unwrap_or_default();
+        let room = usize::from(hint_area.width).saturating_sub(2);
+        let line = Line::from(Span::styled(
+            format!(" {}", text::truncate(&hint, room)),
+            theme.dim_style(),
+        ));
+        frame.render_widget(Paragraph::new(line), hint_area);
+    }
     let hints = [
         widgets::Hint {
             key: "↑↓",
@@ -227,5 +247,98 @@ mod tests {
             "the reverse-video caret must sit on the character at the cursor"
         );
         assert_eq!(caret.symbol(), "b");
+    }
+
+    fn screen_text(terminal: &Terminal<TestBackend>, width: u16, height: u16) -> String {
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    out.push_str(cell.symbol());
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn focused_row_hint_is_drawn_in_the_settings_pane() {
+        let mut state = AppState::demo();
+        state.screen = crate::state::Screen::Settings;
+        state.settings.section = SettingsSection::Playback;
+        state
+            .settings
+            .rebuild(&state.config.clone(), &state.config.keys);
+        state.settings.row = state
+            .settings
+            .items
+            .iter()
+            .position(|item| item.key == crate::action::SettingsKey::Speed)
+            .expect("speed row");
+        let (width, height) = (120u16, 30u16);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &mut state))
+            .expect("draw");
+        let text = screen_text(&terminal, width, height);
+        // Wide characters occupy two cells (the second is a blank symbol), so
+        // compare after dropping whitespace.
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("当前变速会改变音高"),
+            "speed hint must be visible: {text}"
+        );
+
+        state.settings.section = SettingsSection::Audio;
+        state
+            .settings
+            .rebuild(&state.config.clone(), &state.config.keys);
+        state.settings.row = state
+            .settings
+            .items
+            .iter()
+            .position(|item| item.key == crate::action::SettingsKey::Exclusive)
+            .expect("exclusive row");
+        // Fresh terminal so no stale wide-char cells from the previous draw.
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &mut state))
+            .expect("draw");
+        let text = screen_text(&terminal, width, height);
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("仅共享输出")
+                && compact.contains("真独占见")
+                && compact.contains("v0.3.0"),
+            "exclusive hint must state the shared-only reality: {text}"
+        );
+    }
+
+    #[test]
+    fn every_cover_mode_renders_the_settings_screen() {
+        let (width, height) = (100u16, 26u16);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        for mode in mm_core::COVER_MODES {
+            let mut state = AppState::demo();
+            state.screen = crate::state::Screen::Settings;
+            state.apply_cover_mode(mode);
+            state.settings.section = SettingsSection::Ui;
+            state
+                .settings
+                .rebuild(&state.config.clone(), &state.config.keys);
+            state.settings.row = state
+                .settings
+                .items
+                .iter()
+                .position(|item| item.key == crate::action::SettingsKey::CoverMode)
+                .expect("cover-mode row");
+            terminal
+                .draw(|frame| render(frame, frame.area(), &mut state))
+                .expect("draw");
+            assert_eq!(state.cover_mode, mode);
+            assert_eq!(state.config.ui.cover_mode, mode);
+        }
     }
 }

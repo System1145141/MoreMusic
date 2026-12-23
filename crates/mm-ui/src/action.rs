@@ -189,6 +189,7 @@ pub enum SettingsKey {
     ResumeOnStart,
     RememberPosition,
     StopAfterQueue,
+    SleepStopAfterCurrent,
     SleepTimerMin,
     ScanRoots,
     Watch,
@@ -196,7 +197,8 @@ pub enum SettingsKey {
     FollowSymlinks,
     IgnoreHidden,
     MinDurationSecs,
-    IndexEmbeddedLyrics,
+    /// Editable scan extension list (normalised lowercase, no dots).
+    Extensions,
     /// Drop database rows whose file no longer exists after a scan.
     PruneMissing,
     Theme,
@@ -208,6 +210,10 @@ pub enum SettingsKey {
     ScrollLines,
     RestoreScreen,
     EqCurve,
+    /// Default library sort order (`ui.sort`).
+    Sort,
+    /// Capture mouse clicks / wheel (`ui.mouse`).
+    Mouse,
     StartScreen,
     LyricsOffsetMs,
     LyricsScript,
@@ -249,6 +255,7 @@ impl SettingsKey {
             SettingsKey::ResumeOnStart => "playback.resumeOnStart",
             SettingsKey::RememberPosition => "playback.rememberPosition",
             SettingsKey::StopAfterQueue => "playback.stopAfterQueue",
+            SettingsKey::SleepStopAfterCurrent => "playback.sleepStopAfterCurrent",
             SettingsKey::SleepTimerMin => "playback.sleepTimerMin",
             SettingsKey::ScanRoots => "library.roots",
             SettingsKey::Watch => "library.watch",
@@ -256,7 +263,7 @@ impl SettingsKey {
             SettingsKey::FollowSymlinks => "library.followSymlinks",
             SettingsKey::IgnoreHidden => "library.ignoreHidden",
             SettingsKey::MinDurationSecs => "library.minDurationSecs",
-            SettingsKey::IndexEmbeddedLyrics => "library.indexEmbeddedLyrics",
+            SettingsKey::Extensions => "library.extensions",
             SettingsKey::PruneMissing => "library.pruneMissing",
             SettingsKey::Theme => "ui.theme",
             SettingsKey::TickMs => "ui.tickMs",
@@ -267,6 +274,8 @@ impl SettingsKey {
             SettingsKey::ScrollLines => "ui.scrollLines",
             SettingsKey::RestoreScreen => "ui.restoreScreen",
             SettingsKey::EqCurve => "ui.eqCurve",
+            SettingsKey::Sort => "ui.sort",
+            SettingsKey::Mouse => "ui.mouse",
             SettingsKey::StartScreen => "ui.startScreen",
             SettingsKey::LyricsOffsetMs => "lyrics.offsetMs",
             SettingsKey::LyricsScript => "lyrics.script",
@@ -301,6 +310,13 @@ mod tests {
             "keys.playPause"
         );
         assert_eq!(SettingsKey::LyricsOffsetMs.as_str(), "lyrics.offsetMs");
+        assert_eq!(
+            SettingsKey::SleepStopAfterCurrent.as_str(),
+            "playback.sleepStopAfterCurrent"
+        );
+        assert_eq!(SettingsKey::Sort.as_str(), "ui.sort");
+        assert_eq!(SettingsKey::Mouse.as_str(), "ui.mouse");
+        assert_eq!(SettingsKey::Extensions.as_str(), "library.extensions");
     }
 
     #[test]

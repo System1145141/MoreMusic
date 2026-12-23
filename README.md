@@ -10,10 +10,10 @@ presets, the share-code format and the plugin's quirks.
 
 | Area | Features |
 | --- | --- |
-| Playback | Local library + Kugou online (mp3/flac/ogg/wav start playing from the growing cache file once 384 KiB arrived; m4a/mp4/aac still download whole because their index sits at the end; `MOREMUSIC_NO_STREAMING=1` forces the old whole-file behaviour), gapless, equal-power crossfade, seek, speed 0.1-5x, 4 repeat modes (off / all / one / shuffle), shuffle with history, ReplayGain-style normalization (user pre-gain plus track/album gain tags), device selection |
+| Playback | Local library + Kugou online (mp3/flac/ogg/wav start playing from the growing cache file once 384 KiB arrived; m4a/mp4/aac still download whole because their index sits at the end; `MOREMUSIC_NO_STREAMING=1` forces the old whole-file behaviour), gapless, equal-power crossfade, seek, speed 0.1-5x (implemented by resampling, so pitch changes with speed; pitch-preserving stretch is planned for v0.3.0), 4 repeat modes (off / all / one / shuffle), shuffle with history, ReplayGain-style normalization (user pre-gain plus track/album gain tags), device selection, sleep timer with stop-after-queue and stop-after-current |
 | Equalizer | 31 peaking bands (20 Hz - 20 kHz, +-6 dB, Q 0.1-18), stereo / left / right / independent / mid-side, linear-phase mode, dynamic EQ, 23 effect sliders (21 audible plus output gain and stereo balance), 35 presets, custom presets, MEQ share codes |
 | Master chain | DC high-pass -> 31-band EQ -> dynamic EQ -> effects bus -> loudness maximizer (with make-up) -> master limiter -> 4x true-peak limiter -> ceiling -> pan -> TPDF dither. The effects bus itself is 7 serial biquads -> dynamic enhancer -> crossfeed -> stereo widener -> loudness compensation -> de-esser -> output gain |
-| Library | Recursive scan with tag reading and cover extraction, incremental rescan, folder watch, FTS5 search, albums/artists/playlists, favourites, ratings, history (1000 plays), backup/restore |
+| Library | Recursive scan with tag reading and cover extraction, incremental rescan, folder watch, FTS5 search, albums/artists/playlists, favourites, ratings, history (1000 plays), user-data JSON backup/restore (playlists, favourites, history and ratings only; settings and the library index are not included — settings backup is planned for v0.3.0) |
 | Lyrics | LRC and KRC (word-level karaoke), sidecar or embedded, translation, offset, Simplified/Traditional conversion; **online loading** — a track with no timed lyrics is looked up on Kugou by rendition hash (online tracks) or artist + title + duration (local tracks), KRC preferred over LRC, and written next to the file when `lyrics.saveOnline` is on (existing files are never overwritten). `r` on the lyrics screen re-fetches |
 | Online | Kugou search, albums, playlists, ranks, stream URL resolution with quality selection; **account playlists (云歌单)** - the online screen's 歌单 tab lists the signed-in account's lists and Enter loads the selected one's playable songs (`/v7/get_all_list` for the rows, `POST /v4/get_list_all_file_v3` for the tracks, public-original fallback for collected copies) |
 | Account | Kugou **concept version** (概念版) login: QR code or phone + SMS, DPAPI-protected credentials, profile/VIP display, token refresh when the token expires (whether the server accepts a refreshed token is not verified - needs a real account) |
@@ -23,14 +23,14 @@ presets, the share-code format and the plugin's quirks.
 
 | Check | Result |
 | --- | --- |
-| `cargo test --workspace` | 723 passed, 0 failing (2 ignored: live-network and the 5 000-track perf gate); mm-ui alone has 238 unit tests — measured after the 2026-12-20 audit fixes |
+| `cargo test --workspace` | 865 passed, 0 failing (2 ignored: live-network and the 5 000-track perf gate); mm-ui alone has 296 unit tests — measured 2026-12-24 for v0.2.1 |
 | `cargo clippy --workspace --all-targets -D warnings` | clean |
-| `scripts/smoke.sh` | indexes 2 files, EQ JSON round-trip, captures a 64-bin reference, lists devices |
+| `scripts/smoke.sh` | headless Linux/WSL (no ffmpeg, no audio device): selftest, scan (indexes 2 files) and EQ JSON round-trip pass; the reference-capture step needs a working audio output device (re-run on Windows/with audio to complete the gate — see docs/parity.md §4) |
 | 31-band plugin parity | 5 golden tests against the plugin's own constants (frequencies, 35 presets, 23 effects, advanced defaults, JSON keys) |
 | Local playback | 44.1 kHz WAV + 48 kHz FLAC via Bluetooth WASAPI, 0 underruns |
 | Online playback | `--play-online 晴天 --seconds 5` -> signed with the concept-version profile (appid 3116, pid 411), 0 underruns |
 | Login | `--login-qr` fetches a real Kugou concept QR ticket and renders it; `--login-status` reports `未登录` without a stored account |
-| Mouse | 31 hit-testing tests through a `TestBackend` (sidebar sections/playlists/tools, content tabs, library/home/now-playing lyrics/settings rows, EQ slider + drag, EQ effect/advanced targets, player-bar cover/transport/progress/volume, dialog, wheel, modal/help) |
+| Mouse | 35 hit-testing tests through a `TestBackend` (sidebar sections/playlists/tools, content tabs, library/home/now-playing lyrics/settings rows, EQ slider + drag, EQ effect/advanced targets, player-bar cover/transport/progress/volume, dialog, wheel, modal/help, floating windows) |
 
 ## Install
 
@@ -55,12 +55,13 @@ Requires Rust 1.90+. Windows 10/11 is the primary target; Linux/macOS build from
 
 | Flag | Effect |
 | --- | --- |
+| `-h, --help` / `-V, --version` | print the option summary / version and exit |
 | `--scan [DIR...]` | index the given folders (or `library.roots`) and exit |
 | `--play-online <QUERY or HASH>` | search Kugou, resolve the first hit, and play it headlessly from the growing cache file when the format allows (reports bytes-at-start and first-audio latency, then underruns) |
 | `--seconds N` | how long `--play-online` plays (default 8) |
 | `--fetch-lyric <QUERY or HASH>` | print the online lyrics of one track: a bare hash (or a full `TrackId` wire form) is fetched directly, anything else is searched and the first hit used. Prints the format, the matched title/artist and the duration difference, the line count and whether the timing is per word, then the first 20 lines. Exits 1 when there is nothing |
-| `--capture [FILE]` | capture a 64-bin reference spectrum while a track plays |
-| `--export-eq / --import-eq FILE` | read/write the plugin's 21-key EQ JSON |
+| `--capture [TRACK] [FILE.json]` | capture a 64-bin reference spectrum from a local file and exit; a trailing `.json` path also writes the raw FFT bins |
+| `--export-eq / --import-eq FILE` | read/write the plugin's 21-key EQ JSON (not a data backup; see `y` in the key table for user-data backups) |
 | `--login-qr` | sign in to the Kugou concept version with a QR code (headless; prints the code as ASCII) |
 | `--login-status` / `--whoami` | print the stored account profile, then exit |
 | `--logout` | forget the stored account, then exit |
@@ -130,6 +131,7 @@ to (this path is not verified against a real member account). The player reports
 | p | add the selected track to a playlist chosen from a picker (↑↓ or j/k, Enter; mouse-clickable) |
 | Enter / F2 | 自建歌单: open the selected playlist's tracks (or double-click the row) / rename the playlist; Esc returns to the playlist list |
 | d / J / K / o | remove (confirm; the queue asks too) / reorder the queue or an open playlist / cycle sort |
+| n / y | 自建歌单: create a playlist (`n`) / export a user-data JSON backup to `<config-dir>/backups/` (`y`; playlists, favourites, history, ratings only) |
 | z / Z | rating +1 / −1 (both wrap around 0–5) |
 | / | search (online results: `n` / `p` page forward / back) |
 | 1-9 | 推荐 / 探索发现 / 我最喜爱 / 本地音乐 / 播放历史 / 自建歌单 / 播放队列（浮窗） / 均衡器（浮窗） / 设置（浮窗） |
@@ -174,6 +176,10 @@ crates/mm-provider  Kugou client: request signing, RSA/AES payloads, endpoint wr
 crates/mm-secret    DPAPI secret storage (the only crate allowed to call Win32)
 crates/mm-ui        ratatui screens, widgets, themes, keymap
 crates/mm-app       binary: CLI, event loop, wiring
+
+docs/feature-plan.md   milestone plan (v0.2.1 … v0.6.0) and status
+docs/parity.md         EchoMusic / MoeKoe parity status and known deviations
+docs/settings.md       config option ↔ Settings row / control ↔ consumer checklist
 ```
 
 ## Changelog and releases

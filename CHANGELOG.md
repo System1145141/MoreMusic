@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
+### Changed
+
+- **Phase 0 可信基线（文档与现状对齐）** — rewrote `docs/parity.md` with honest
+  done / partial / stored-but-unwired / not-done statuses against the updated
+  **EchoMusic 2.3.4-beta.3** baseline and recorded the known docs-vs-code deviations;
+  corrected README, `docs/architecture.md` and UI copy that overstated behaviour
+  (pitch-changing speed vs "不变调", backup scope, in-app keymap vs global shortcuts,
+  pause fades, exclusive mode, embedded lyrics); added the stale-snapshot notice to
+  `docs/research/echomusic-features.md`; added `docs/settings.md`, the config ↔
+  Settings row / control ↔ consumer checklist; unified the test counts in README and
+  parity to the measured run; documented the extra CLI flags/keys (`-h/--help`,
+  `-V/--version`, `n`, `y`, `.json` capture output) and the `--scan [DIR...]` help text.
+- **Settings wiring and cleanup** — `playback.sleepStopAfterCurrent` is now a real
+  one-shot action with a Settings row (本首结束后停止) and a status-bar marker: the
+  player drops any preloaded next track / crossfade, ends the current track in every
+  repeat mode and emits `Eof` once; the app clears the flag, saves config and toasts
+  已在曲末停止. Added wired Settings rows for `ui.sort` (all `SortKey` values),
+  `ui.mouse` (live capture toggle) and `library.extensions` (normalised lowercase
+  list; empty restores defaults). Settings now draws the focused row's hint line.
+  Hid the unwired 索引内嵌歌词 row (`library.indexEmbeddedLyrics` stays in the config
+  for v0.3.0 M3-08; `library.writeTags` stays field-only for v0.3.0 M3-05).
+- **Playback speed setting** — the Settings row now exposes the engine's full
+  **0.1–5.0×** range and states that speed currently changes pitch
+  (当前变速会改变音高（v0.3.0 改为保调）); 0.1 / 5.0 boundary round-trips are tested.
+- **Exclusive-mode copy** — the 独占模式 row now states 当前仅共享输出（真独占见 v0.3.0）
+  alongside the existing shared-output warning/fallback.
+- **Cover-mode consistency** — `ui.coverMode` accepts exactly
+  `auto / halfblocks / sixel / kitty / iterm2` (`COVER_MODES`, config comment and
+  Settings choice now agree; all five options are tested for application, rendering and
+  config round-trip); `--capture [TRACK] [FILE.json]` is documented consistently.
+
+### Fixed
+
+- **Stop after current track actually stops after the current track** — the old flag
+  was only cleared on queue-end `Eof`; it is now enforced inside the player
+  (`PlayerCommand::SetStopAfterCurrent`) with preload/crossfade cancelled.
+- **Settings/startup consistency** — `ui.startScreen` choices now list only
+  restorable full-page screens (+ `nowplaying`) instead of tool windows that were
+  forced back to Home; Settings Repeat / 队列结束即停 keep their mutual exclusion on
+  the Settings path too; the sleep timer re-arms from a non-zero value on startup and
+  clears on reset; mouse capture re-applies after config reset; `ui.sort = modified`
+  compares file mtime in the in-memory sort like the database query.
+- **Backup copy** — the import dialog and Settings row text no longer claim that
+  settings are merged: backups contain playlists, favourites, history and ratings only.
+- **README/architecture keymap drift** — `p` is a playlist picker (not "add to the
+  first playlist"), `o` cycles sort rather than opening a menu, `R` adds a folder
+  when no roots exist, and `n` / `y` are listed.
+
+### Removed
+
+- **Unwired Settings row** — the 索引内嵌歌词 toggle no longer appears in Settings in
+  v0.2.1; the config field is retained and hidden until M3-08.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added
@@ -531,6 +586,7 @@ First public release: milestones M0–M5 are complete.
   tag-triggered release workflow with prebuilt Windows/Linux binaries, changelog-driven
   release notes, and architecture, contract, parity, mouse and login documentation.
 
-[Unreleased]: https://github.com/System1145141/MoreMusic/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/System1145141/MoreMusic/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/System1145141/MoreMusic/releases/tag/v0.2.1
 [0.2.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.2.0
 [0.1.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.1.0

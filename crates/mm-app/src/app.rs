@@ -591,6 +591,8 @@ impl App {
         self.player.set_speed(self.config.playback.speed);
         self.player.set_repeat(self.config.playback.repeat);
         self.player.set_shuffle(self.config.playback.shuffle);
+        self.player
+            .set_stop_after_current(self.config.playback.sleep_stop_after_current);
         self.player.apply_eq(self.eq.clone());
         self.player
             .set_normalization(self.config.audio.normalization_gain);
@@ -605,6 +607,10 @@ impl App {
         if cli_paths {
             let paths = std::mem::take(&mut self.initial_paths);
             self.enqueue_paths(paths, true);
+        }
+        if self.config.playback.sleep_timer_min > 0 {
+            self.state
+                .set_sleep_timer(Some(self.config.playback.sleep_timer_min));
         }
         self.state.now.volume = self.config.audio.volume;
         self.state.now.speed = self.config.playback.speed;
@@ -900,10 +906,14 @@ impl App {
         if let PlayerEvent::Eof = event {
             self.state.apply_event(PlayerEvent::Eof);
             if self.config.playback.sleep_stop_after_current {
+                // One-shot "stop after current track": the player already
+                // ended the queue on the current track instead of advancing.
                 self.config.playback.sleep_stop_after_current = false;
-                self.player.pause();
+                self.state.config.playback.sleep_stop_after_current = false;
+                self.player.set_stop_after_current(false);
                 self.toast("已在曲末停止");
                 self.save_config();
+                self.state.refresh_settings_rows();
             }
             return;
         }
@@ -2228,6 +2238,15 @@ impl App {
     fn reapply_config(&mut self) -> Option<String> {
         self.keymap = Keymap::from_config(&self.config.keys);
         self.state.apply_config(&self.config);
+        if let Err(err) = crate::term::set_mouse_capture(self.config.ui.mouse) {
+            tracing::warn!("cannot toggle mouse capture: {err}");
+        }
+        if self.config.playback.sleep_timer_min == 0 {
+            self.state.clear_sleep_timer();
+        } else if self.state.sleep_deadline_ms.is_none() {
+            self.state
+                .set_sleep_timer(Some(self.config.playback.sleep_timer_min));
+        }
         // A reset may have moved lyrics.script / lyrics.offsetMs: rebuild the
         // visible document from the untouched one, like the settings rows do.
         self.apply_lyrics_settings();
@@ -2238,6 +2257,8 @@ impl App {
         self.player.set_speed(self.config.playback.speed);
         self.player.set_repeat(self.config.playback.repeat);
         self.player.set_shuffle(self.config.playback.shuffle);
+        self.player
+            .set_stop_after_current(self.config.playback.sleep_stop_after_current);
         self.player
             .set_normalization(self.config.audio.normalization_gain);
         // audio.sampleRate / bufferMs / exclusive / crossfadeMs / gapless may
@@ -2313,6 +2334,13 @@ impl App {
             SettingsKey::Repeat => {
                 let mode = parse_repeat(value);
                 self.config.playback.repeat = mode;
+                self.state.repeat = mode;
+                // "队列结束即停" and a loop cannot both hold; keep the Settings
+                // path in step with the r key / player-bar path.
+                if mode != RepeatMode::Off && self.config.playback.stop_after_queue {
+                    self.config.playback.stop_after_queue = false;
+                    self.state.set_stop_after_queue(false);
+                }
                 self.player.set_repeat(mode);
             }
             SettingsKey::Shuffle => {
@@ -2321,7 +2349,26 @@ impl App {
             }
             SettingsKey::ResumeOnStart => self.config.playback.resume_on_start = truthy(value),
             SettingsKey::RememberPosition => self.config.playback.remember_position = truthy(value),
-            SettingsKey::StopAfterQueue => self.config.playback.stop_after_queue = truthy(value),
+            SettingsKey::StopAfterQueue => {
+                let on = truthy(value);
+                self.config.playback.stop_after_queue = on;
+                if on && self.config.playback.repeat != RepeatMode::Off {
+                    self.config.playback.repeat = RepeatMode::Off;
+                    self.state.repeat = RepeatMode::Off;
+                    self.player.set_repeat(RepeatMode::Off);
+                }
+            }
+            SettingsKey::SleepStopAfterCurrent => {
+                let on = truthy(value);
+                self.config.playback.sleep_stop_after_current = on;
+                self.state.config.playback.sleep_stop_after_current = on;
+                self.player.set_stop_after_current(on);
+                self.toast(if on {
+                    "本首结束后停止：开"
+                } else {
+                    "本首结束后停止：关"
+                });
+            }
             SettingsKey::SleepTimerMin => {
                 let minutes = num_u32(value, self.config.playback.sleep_timer_min);
                 self.config.playback.sleep_timer_min = minutes;
@@ -2359,9 +2406,10 @@ impl App {
                     num_u32(value, self.config.library.min_duration_secs);
                 self.sync_library();
             }
-            SettingsKey::IndexEmbeddedLyrics => {
-                self.config.library.index_embedded_lyrics = truthy(value);
+            SettingsKey::Extensions => {
+                self.config.library.extensions = mm_ui::state::parse_extensions(value);
                 self.sync_library();
+                self.sync_watch();
             }
             SettingsKey::PruneMissing => {
                 self.config.library.prune_missing = truthy(value);
@@ -2400,6 +2448,21 @@ impl App {
             SettingsKey::EqCurve => {
                 self.config.ui.eq_curve = truthy(value);
                 self.state.eq_curve = self.config.ui.eq_curve;
+            }
+            SettingsKey::Sort => {
+                if let Some(sort) = mm_core::SortKey::parse(value) {
+                    self.config.ui.sort = sort;
+                    self.state.library.sort = sort;
+                    self.state.library.sort_desc = false;
+                    self.state.library.apply_sort();
+                    self.reload_library();
+                }
+            }
+            SettingsKey::Mouse => {
+                self.config.ui.mouse = truthy(value);
+                if let Err(err) = crate::term::set_mouse_capture(self.config.ui.mouse) {
+                    tracing::warn!("cannot toggle mouse capture: {err}");
+                }
             }
             SettingsKey::StartScreen => self.config.ui.start_screen = value.to_string(),
             SettingsKey::LyricsOffsetMs => {
@@ -2477,6 +2540,7 @@ impl App {
             }
         }
         self.state.config = self.config.clone();
+        self.state.refresh_settings_rows();
         self.save_config();
     }
 
@@ -2530,8 +2594,8 @@ impl App {
 
     /// Push the current `library.*` settings to the worker so changes made in
     /// the Settings screen (hidden files, symlinks, minimum length, prune,
-    /// embedded lyrics) apply to the next scan or watched-path ingest instead
-    /// of waiting for a restart.
+    /// extensions) apply to the next scan or watched-path ingest instead of
+    /// waiting for a restart.
     fn sync_library(&mut self) {
         if let Err(err) = self.library.set_settings(self.config.library.clone()) {
             tracing::warn!("cannot update library settings: {err}");

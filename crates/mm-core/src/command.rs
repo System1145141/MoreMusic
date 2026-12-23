@@ -68,6 +68,9 @@ pub enum PlayerCommand {
     SetRepeat(RepeatMode),
     /// Turn shuffle on/off.
     SetShuffle(bool),
+    /// Arm or cancel "stop after the current track" (one-shot, honoured in
+    /// every repeat mode; the current track finishes and the player emits Eof).
+    SetStopAfterCurrent(bool),
     /// Set the normalization gain in dB (None disables it).
     SetNormalization(Option<f32>),
     /// Replace the whole EQ state (cloned into the audio callback).

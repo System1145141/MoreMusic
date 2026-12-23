@@ -1,5 +1,7 @@
 # EchoMusic 2.3.3-beta.4 功能清单（只读审计，用于 TUI 复刻）
 
+> **过期提示（2026-12-24）**：本文是 2026-12 对 **EchoMusic 2.3.3-beta.4** 的只读调研快照；当前 EchoMusic 基准已更新为 **2.3.4-beta.3**，差距分级、里程碑排期与 MoreMusic 的实际实现状态请以 [feature-plan.md](../feature-plan.md) 与 [parity.md](../parity.md) 为准。本文保留作为历史证据，不再作为“已对齐/待实现”的当前状态依据。
+
 审计对象：EchoMusic 2.3.3-beta.4（Electron，Windows 安装版）。方法：解包 ASAR 后静态扫描
 渲染层 4.6MB、主进程 1.16MB、preload 40KB 的字符串与符号，读后端 237 个 API 模块与 CHANGELOG 全文，
 读本地 SQLite 页内 schema。**未运行程序、未修改任何文件。**

@@ -89,6 +89,20 @@ fn restore_console() {
     );
 }
 
+/// Toggle mouse capture at runtime (Settings row `ui.mouse`).
+///
+/// Only the escape sequence is sent: raw mode, alternate screen or the panic
+/// restore path are untouched, and turning capture off keeps
+/// `DisableMouseCapture` in the restore path idempotent.
+pub fn set_mouse_capture(enabled: bool) -> io::Result<()> {
+    let mut out = io::stdout();
+    if enabled {
+        execute!(out, EnableMouseCapture)
+    } else {
+        execute!(out, DisableMouseCapture)
+    }
+}
+
 /// Make a crash leave the terminal usable.
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();

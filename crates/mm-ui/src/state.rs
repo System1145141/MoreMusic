@@ -691,6 +691,24 @@ impl LibraryView {
     pub fn apply_sort(&mut self) {
         let key = self.sort;
         let desc = self.sort_desc;
+        if key == SortKey::Modified {
+            // Tracks whose file is gone (online/removed) fall back to added_at;
+            // real files use their mtime, matching the DB query ordering.
+            self.tracks.sort_by_cached_key(|track| {
+                track
+                    .path
+                    .as_deref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or(u128::from(track.added_at.max(0) as u64) * 1_000_000)
+            });
+            if desc {
+                self.tracks.reverse();
+            }
+            return;
+        }
         self.tracks.sort_by(|a, b| {
             let ord = match key {
                 SortKey::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
@@ -706,7 +724,8 @@ impl LibraryView {
                     .then_with(|| a.track_no.unwrap_or(0).cmp(&b.track_no.unwrap_or(0)))
                     .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
                 SortKey::Duration => a.duration_ms.cmp(&b.duration_ms),
-                SortKey::Modified => a.added_at.cmp(&b.added_at),
+                // Modified is handled above with file-mtime keys.
+                SortKey::Modified => std::cmp::Ordering::Equal,
                 SortKey::Added => a.added_at.cmp(&b.added_at),
                 SortKey::Plays => a.play_count.cmp(&b.play_count),
             };
@@ -2295,6 +2314,42 @@ pub fn script_label(script: ScriptVariant) -> &'static str {
     }
 }
 
+/// Start-up page choices: every full-page screen plus the merged now-playing
+/// page. Tool screens (queue/EQ/settings/account/help/search) open as floating
+/// windows and are forced back to Home by restore_plan, so offering them here
+/// would be a dead setting.
+pub fn start_screen_choices() -> Vec<String> {
+    let mut out: Vec<String> = Screen::ALL
+        .iter()
+        .filter(|screen| !screen.is_tool())
+        .map(|screen| screen.key().to_string())
+        .collect();
+    if !out.iter().any(|key| key == Screen::NowPlaying.key()) {
+        out.push(Screen::NowPlaying.key().to_string());
+    }
+    out
+}
+
+/// Normalise the editable `library.extensions` text field.
+///
+/// Lowercases, strips a leading dot, splits on whitespace / commas / semicolons
+/// and drops empties and duplicates. An empty result falls back to the default
+/// extension list so clearing the field never means "scan nothing".
+pub fn parse_extensions(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in value.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let part = part.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !part.is_empty() && !out.contains(&part) {
+            out.push(part);
+        }
+    }
+    if out.is_empty() {
+        Config::default().library.extensions
+    } else {
+        out
+    }
+}
+
 /// Settings screen state: the active section and its rows.
 #[derive(Debug, Clone, Default)]
 pub struct SettingsView {
@@ -2469,7 +2524,7 @@ pub fn build_section(
                 "独占模式",
                 SettingKind::Toggle,
                 on_off(config.audio.exclusive),
-                "绕过系统混音器",
+                "当前仅共享输出（真独占见 v0.3.0）",
             );
             push(
                 SettingsKey::CrossfadeMs,
@@ -2513,12 +2568,12 @@ pub fn build_section(
                 SettingsKey::Speed,
                 "播放速度",
                 SettingKind::Number {
-                    min: 0.5,
-                    max: 3.0,
+                    min: 0.1,
+                    max: 5.0,
                     step: 0.05,
                 },
                 format_number(f64::from(config.playback.speed)),
-                "不变调变速",
+                "当前变速会改变音高（v0.3.0 改为保调）",
             );
             push(
                 SettingsKey::Repeat,
@@ -2571,6 +2626,13 @@ pub fn build_section(
                 config.playback.sleep_timer_min.to_string(),
                 "0 表示关闭",
             );
+            push(
+                SettingsKey::SleepStopAfterCurrent,
+                "本首结束后停止",
+                SettingKind::Toggle,
+                on_off(config.playback.sleep_stop_after_current),
+                "当前曲目播放完后停止（一次性；与睡眠定时搭配）",
+            );
         }
         SettingsSection::Library => {
             let roots = config
@@ -2620,6 +2682,13 @@ pub fn build_section(
                 "以点开头的文件和目录",
             );
             push(
+                SettingsKey::Extensions,
+                "扫描扩展名",
+                SettingKind::Text,
+                config.library.extensions.join(" "),
+                "小写扩展名，空格或逗号分隔；留空恢复默认",
+            );
+            push(
                 SettingsKey::MinDurationSecs,
                 "最短时长 (秒)",
                 SettingKind::Number {
@@ -2629,13 +2698,6 @@ pub fn build_section(
                 },
                 config.library.min_duration_secs.to_string(),
                 "过滤提示音等短音频",
-            );
-            push(
-                SettingsKey::IndexEmbeddedLyrics,
-                "索引内嵌歌词",
-                SettingKind::Toggle,
-                on_off(config.library.index_embedded_lyrics),
-                "从标签读取歌词",
             );
             push(
                 SettingsKey::PruneMissing,
@@ -2656,7 +2718,7 @@ pub fn build_section(
                 "导出备份",
                 SettingKind::Action,
                 "▸".to_string(),
-                "Enter 把资料库写成 JSON 备份",
+                "Enter 导出用户资料 JSON（歌单/收藏/历史/评分）",
             );
             push(
                 SettingsKey::Key("action.backupImport".to_string()),
@@ -2695,13 +2757,12 @@ pub fn build_section(
             push(
                 SettingsKey::CoverMode,
                 "封面渲染",
-                SettingKind::Choice(vec![
-                    "auto".to_string(),
-                    "halfblocks".to_string(),
-                    "sixel".to_string(),
-                    "kitty".to_string(),
-                    "iterm2".to_string(),
-                ]),
+                SettingKind::Choice(
+                    mm_core::COVER_MODES
+                        .iter()
+                        .map(|mode| (*mode).to_string())
+                        .collect(),
+                ),
                 config.ui.cover_mode.clone(),
                 "auto 自动探测终端能力；iterm2 需终端支持",
             );
@@ -2747,9 +2808,28 @@ pub fn build_section(
             push(
                 SettingsKey::StartScreen,
                 "启动界面",
-                SettingKind::Choice(Screen::ALL.iter().map(|s| s.key().to_string()).collect()),
+                SettingKind::Choice(start_screen_choices()),
                 config.ui.start_screen.clone(),
-                "home / library / ...",
+                "启动时的页面（工具浮窗不能作为起始页）",
+            );
+            push(
+                SettingsKey::Sort,
+                "默认排序",
+                SettingKind::Choice(
+                    SortKey::ALL
+                        .iter()
+                        .map(|key| key.slug().to_string())
+                        .collect(),
+                ),
+                config.ui.sort.slug().to_string(),
+                "曲库列表的初始排序（o 键可临时切换）",
+            );
+            push(
+                SettingsKey::Mouse,
+                "鼠标操作",
+                SettingKind::Toggle,
+                on_off(config.ui.mouse),
+                "捕获鼠标点击与滚轮（终端文本选择用 --no-mouse）",
             );
         }
         SettingsSection::Lyrics => {
@@ -3132,7 +3212,7 @@ impl DialogState {
         let mut dialog = Self::new(
             DialogKind::ImportBackup,
             "导入备份",
-            "输入备份文件路径，播放列表与设置会合并到当前资料库。",
+            "输入备份文件路径，歌单、收藏、历史与评分会合并到当前资料库（不含设置与曲库索引）。",
             vec!["取消".to_string(), "导入".to_string()],
         );
         dialog.input = Some(TextEdit::new(None, "备份文件", ""));
@@ -3778,6 +3858,9 @@ impl AppState {
         self.apply_cover_mode(&cover_mode);
         self.repeat = config.playback.repeat;
         self.shuffle = config.playback.shuffle;
+        self.library.sort = config.ui.sort;
+        self.library.sort_desc = false;
+        self.library.apply_sort();
         self.show_translation = config.lyrics.show_translation;
         self.lyrics.offset_ms = config.lyrics.offset_ms;
         self.lyrics.script = config.lyrics.script;
@@ -3805,9 +3888,9 @@ impl AppState {
     /// (and every field the settings screen cannot edit) untouched.
     ///
     /// Only the rows [`build_section`] puts on screen for `section` are reset:
-    /// `audio.volume`, `library.extensions`, `library.writeTags`,
-    /// `ui.sort`, `ui.mouse` and `playback.sleepStopAfterCurrent` have no settings
-    /// row, so they keep their current value.
+    /// `audio.volume` (controlled by the +/- keys and the player bar) and the
+    /// reserved, hidden fields `library.writeTags` / `library.indexEmbeddedLyrics`
+    /// have no settings row, so they keep their current value.
     ///
     /// `About` is read-only and does nothing; `Keys` drops the binding overrides,
     /// which restores the built-in defaults — the caller has to rebuild its
@@ -3832,6 +3915,8 @@ impl AppState {
                 config.playback.resume_on_start = defaults.playback.resume_on_start;
                 config.playback.remember_position = defaults.playback.remember_position;
                 config.playback.stop_after_queue = defaults.playback.stop_after_queue;
+                config.playback.sleep_stop_after_current =
+                    defaults.playback.sleep_stop_after_current;
                 config.playback.sleep_timer_min = defaults.playback.sleep_timer_min;
             }
             SettingsSection::Library => {
@@ -3841,7 +3926,7 @@ impl AppState {
                 config.library.follow_symlinks = defaults.library.follow_symlinks;
                 config.library.ignore_hidden = defaults.library.ignore_hidden;
                 config.library.min_duration_secs = defaults.library.min_duration_secs;
-                config.library.index_embedded_lyrics = defaults.library.index_embedded_lyrics;
+                config.library.extensions = defaults.library.extensions;
                 config.library.prune_missing = defaults.library.prune_missing;
             }
             SettingsSection::Ui => {
@@ -3854,6 +3939,8 @@ impl AppState {
                 config.ui.scroll_lines = defaults.ui.scroll_lines;
                 config.ui.restore_screen = defaults.ui.restore_screen;
                 config.ui.eq_curve = defaults.ui.eq_curve;
+                config.ui.sort = defaults.ui.sort;
+                config.ui.mouse = defaults.ui.mouse;
                 config.ui.start_screen = defaults.ui.start_screen;
             }
             SettingsSection::Lyrics => config.lyrics = defaults.lyrics,
@@ -5634,7 +5721,14 @@ mod tests {
         config.audio.buffer_ms = 200;
         config.audio.volume = 0.31;
         config.playback.speed = 1.75;
+        config.playback.sleep_stop_after_current = true;
+        config.library.extensions = vec!["mp3".to_string()];
+        config.library.write_tags = true;
+        config.library.index_embedded_lyrics = false;
         config.ui.theme = "moekoe".to_string();
+        config.ui.sort = SortKey::Artist;
+        config.ui.mouse = false;
+        config.ui.scroll_lines = 7;
 
         AppState::reset_section(&mut config, SettingsSection::Audio);
         assert_eq!(config.audio.buffer_ms, 40, "audio rows go back to defaults");
@@ -5645,8 +5739,30 @@ mod tests {
         );
         assert!((config.playback.speed - 1.75).abs() < 1e-6);
 
+        AppState::reset_section(&mut config, SettingsSection::Playback);
+        assert_eq!(config.playback.speed, 1.0);
+        assert!(
+            !config.playback.sleep_stop_after_current,
+            "playback row resets"
+        );
+
+        AppState::reset_section(&mut config, SettingsSection::Library);
+        assert_eq!(
+            config.library.extensions,
+            Config::default().library.extensions,
+            "the extensions row resets"
+        );
+        assert!(config.library.write_tags, "reserved writeTags must survive");
+        assert!(
+            !config.library.index_embedded_lyrics,
+            "hidden indexEmbeddedLyrics must survive a section reset"
+        );
+
         AppState::reset_section(&mut config, SettingsSection::Ui);
         assert_eq!(config.ui.theme, "default");
+        assert_eq!(config.ui.sort, SortKey::Title);
+        assert!(config.ui.mouse);
+        assert_eq!(config.ui.scroll_lines, 3);
         assert!((config.audio.volume - 0.31).abs() < 1e-6);
 
         config.keys.insert("playPause".to_string(), "x".to_string());
@@ -5655,6 +5771,223 @@ mod tests {
 
         AppState::reset_section(&mut config, SettingsSection::About);
         assert!(config.keys.is_empty(), "About is read-only");
+    }
+
+    #[test]
+    fn settings_rows_cover_previously_unwired_controls() {
+        let config = Config::default();
+
+        let audio = build_section(SettingsSection::Audio, &config, &config.keys);
+        let exclusive = audio
+            .iter()
+            .find(|item| item.key == SettingsKey::Exclusive)
+            .expect("exclusive row");
+        assert!(
+            exclusive.hint.contains("仅共享输出（真独占见 v0.3.0）"),
+            "hint must state the shared-only reality: {}",
+            exclusive.hint
+        );
+
+        let playback = build_section(SettingsSection::Playback, &config, &config.keys);
+        let speed = playback
+            .iter()
+            .find(|item| item.key == SettingsKey::Speed)
+            .expect("speed row");
+        match &speed.kind {
+            SettingKind::Number { min, max, .. } => {
+                assert!((*min - 0.1).abs() < 1e-9, "speed min {min}");
+                assert!((*max - 5.0).abs() < 1e-9, "speed max {max}");
+            }
+            other => panic!("speed row must be numeric: {other:?}"),
+        }
+        assert!(
+            speed.hint.contains("当前变速会改变音高（v0.3.0 改为保调）"),
+            "pitch warning missing: {}",
+            speed.hint
+        );
+        let stop = playback
+            .iter()
+            .find(|item| item.key == SettingsKey::SleepStopAfterCurrent)
+            .expect("sleep stop-after-current row");
+        assert!(matches!(stop.kind, SettingKind::Toggle));
+        assert_eq!(stop.value, "关闭");
+        // Toggling the field shows up on the row.
+        let mut on = config.clone();
+        on.playback.sleep_stop_after_current = true;
+        let playback_on = build_section(SettingsSection::Playback, &on, &on.keys);
+        let stop_on = playback_on
+            .iter()
+            .find(|item| item.key == SettingsKey::SleepStopAfterCurrent)
+            .expect("sleep stop-after-current row");
+        assert_eq!(stop_on.value, "开启");
+
+        let library = build_section(SettingsSection::Library, &config, &config.keys);
+        assert!(
+            !library
+                .iter()
+                .any(|item| item.key.as_str() == "library.indexEmbeddedLyrics"),
+            "unwired embedded-lyrics switch must stay hidden in 0.2.1"
+        );
+        let extensions = library
+            .iter()
+            .find(|item| item.key == SettingsKey::Extensions)
+            .expect("extensions row");
+        assert!(matches!(extensions.kind, SettingKind::Text));
+        assert!(
+            extensions.value.contains("flac"),
+            "value: {}",
+            extensions.value
+        );
+
+        let ui = build_section(SettingsSection::Ui, &config, &config.keys);
+        let sort = ui
+            .iter()
+            .find(|item| item.key == SettingsKey::Sort)
+            .expect("sort row");
+        match &sort.kind {
+            SettingKind::Choice(options) => {
+                assert_eq!(options.len(), SortKey::ALL.len());
+                for key in SortKey::ALL {
+                    assert!(
+                        options.contains(&key.slug().to_string()),
+                        "missing sort choice {}",
+                        key.slug()
+                    );
+                }
+                assert!(
+                    options.contains(&"title".to_string()),
+                    "the default Title sort must be selectable"
+                );
+            }
+            other => panic!("sort row must be a choice: {other:?}"),
+        }
+        assert_eq!(sort.value, "title");
+        let mouse = ui
+            .iter()
+            .find(|item| item.key == SettingsKey::Mouse)
+            .expect("mouse row");
+        assert!(matches!(mouse.kind, SettingKind::Toggle));
+        assert_eq!(mouse.value, "开启");
+    }
+
+    #[test]
+    fn speed_setting_cycles_within_engine_bounds() {
+        let mut config = Config::default();
+        config.playback.speed = 0.1;
+        let mut view = SettingsView {
+            section: SettingsSection::Playback,
+            ..Default::default()
+        };
+        view.rebuild(&config, &config.keys);
+        view.row = view
+            .items
+            .iter()
+            .position(|item| item.key == SettingsKey::Speed)
+            .expect("speed row");
+        let edit = view.cycle_value(-1).expect("speed edit");
+        assert!(
+            matches!(edit, SettingsEdit::Set(SettingsKey::Speed, ref value) if value == "0.1"),
+            "low bound clamped edit: {edit:?}"
+        );
+        config.playback.speed = 5.0;
+        view.rebuild(&config, &config.keys);
+        view.row = view
+            .items
+            .iter()
+            .position(|item| item.key == SettingsKey::Speed)
+            .expect("speed row");
+        let edit = view.cycle_value(1).expect("speed edit");
+        assert!(
+            matches!(edit, SettingsEdit::Set(SettingsKey::Speed, ref value) if value == "5"),
+            "high bound clamped edit: {edit:?}"
+        );
+    }
+
+    #[test]
+    fn start_screen_choices_are_restorable_pages_only() {
+        let choices = start_screen_choices();
+        for tool in ["queue", "eq", "settings", "search", "account", "help"] {
+            assert!(
+                !choices.contains(&tool.to_string()),
+                "tool screen {tool} must not be a start choice"
+            );
+        }
+        for page in [
+            "home",
+            "library",
+            "online",
+            "favorites",
+            "history",
+            "playlists",
+            "nowplaying",
+        ] {
+            assert!(
+                choices.contains(&page.to_string()),
+                "start page {page} missing: {choices:?}"
+            );
+        }
+        for key in &choices {
+            let screen = Screen::from_key(key).expect("valid screen key");
+            assert!(!screen.is_tool(), "choice {key} must not be a tool screen");
+        }
+        let config = Config::default();
+        let items = build_section(SettingsSection::Ui, &config, &config.keys);
+        let row = items
+            .iter()
+            .find(|item| item.key == SettingsKey::StartScreen)
+            .expect("start screen row");
+        match &row.kind {
+            SettingKind::Choice(options) => assert_eq!(options, &choices),
+            other => panic!("start screen row must be a choice: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn modified_sort_uses_file_mtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let older = dir.path().join("older.wav");
+        let newer = dir.path().join("newer.wav");
+        std::fs::write(&older, b"a").unwrap();
+        std::fs::write(&newer, b"b").unwrap();
+        let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let new_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&newer)
+            .unwrap()
+            .set_modified(new_time)
+            .unwrap();
+        let mut old_track = Track::local(older.clone());
+        old_track.added_at = 999; // newer added_at must not beat mtime
+        let mut new_track = Track::local(newer.clone());
+        new_track.added_at = 1;
+        let mut view = LibraryView::default();
+        view.tracks = vec![new_track, old_track];
+        view.sort = SortKey::Modified;
+        view.apply_sort();
+        assert_eq!(view.tracks[0].path.as_deref(), Some(older.as_path()));
+        assert_eq!(view.tracks[1].path.as_deref(), Some(newer.as_path()));
+        view.sort_desc = true;
+        view.apply_sort();
+        assert_eq!(view.tracks[0].path.as_deref(), Some(newer.as_path()));
+    }
+
+    #[test]
+    fn parse_extensions_normalises_and_falls_back() {
+        assert_eq!(
+            parse_extensions("flac, .MP3;  ogg  flac"),
+            vec!["flac".to_string(), "mp3".to_string(), "ogg".to_string()]
+        );
+        assert_eq!(
+            parse_extensions("   , ;"),
+            Config::default().library.extensions
+        );
     }
 
     #[test]

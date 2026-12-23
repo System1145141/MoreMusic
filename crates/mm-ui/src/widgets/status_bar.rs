@@ -158,6 +158,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     if state.config.playback.stop_after_queue {
         info.push(Span::styled("│ 队列结束即停 ", theme.dim_style()));
     }
+    if state.config.playback.sleep_stop_after_current {
+        info.push(Span::styled("│ 本首结束后停止 ", theme.dim_style()));
+    }
     if let Some(scan) = &state.scan
         && scan.is_busy()
     {
@@ -263,11 +266,16 @@ mod tests {
         let mut app = AppState::demo();
         app.sleep_deadline_ms = Some(crate::state::now_ms() + 120_000);
         app.set_stop_after_queue(true);
+        app.config.playback.sleep_stop_after_current = true;
         let text = paint(&app, 200, 2);
         assert!(text.contains("睡眠2m"), "missing sleep timer: {text}");
         assert!(
             text.contains("队列结束即停"),
             "missing stop-after-queue: {text}"
+        );
+        assert!(
+            text.contains("本首结束后停止"),
+            "missing stop-after-current indicator: {text}"
         );
     }
 

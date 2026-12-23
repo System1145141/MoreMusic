@@ -60,7 +60,7 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
 | `6` | 自建歌单 (Playlists) | local playlists and their tracks |
 | `7` | 播放队列 (Queue, floating window) | current queue, reorder, remove, jump |
 | `8` | 均衡器 (EQ, floating window) | tabs: 31-band / effects / advanced (mirrors the plugin panel) |
-| `9` | 设置 (Settings, floating window) | all config sections, keymap editor, backup/restore |
+| `9` | 设置 (Settings, floating window) | 8 sections: 音频 / 播放 / 音乐库 / 界面 / 歌词 / 在线服务 / 快捷键 / 关于; keymap editor; user-data backup/restore (playlists, favourites, history, ratings only — no settings or library index). The focused row's hint is drawn at the bottom of the pane; reserved config fields (`library.writeTags`, `library.indexEmbeddedLyrics`) are hidden until their milestones. See [settings.md](settings.md) |
 | `l` / bar | 正在播放 (NowPlaying) | square cover, lyrics, full-width spectrum |
 | `U` | 账号 (Account, floating window) | concept-version QR / phone login, profile and VIP panel |
 | `?` / `0` | 帮助 (Help, floating window) | keymap cheatsheet, about, licences |
@@ -110,8 +110,8 @@ Global (outside a text field or dialog): `space` play/pause, `[`/`]` prev/next
 (`n`/`p` are the rebindable defaults; screen-local actions still take precedence),
 `+`/`-` volume, `m` mute, `s` shuffle, `r` repeat, `t` theme, `f` favourite,
 `l` now-playing page, `e` EQ, `U` account, `/` search, `1`-`9` the nine
-destinations above (`7`/`8`/`9` toggle their windows), `0`/`?` Help, `R` rescan,
-`Esc` closes the focused window or goes back, `q` quit (confirm).
+destinations above (`7`/`8`/`9` toggle their windows), `0`/`?` Help, `R` rescans when library roots exist (otherwise opens the add-folder
+dialog), `Esc` closes the focused window or goes back, `q` quit (confirm).
 `Tab`/`Shift-Tab` switch the active section's inner tabs; they no longer cycle
 screens. Screen-local actions that still own a global letter keep precedence
 (pending consolidation).
@@ -123,9 +123,11 @@ back. The player bar owns transport; legacy `Screen::Player` still accepts
 `←`/`→` seek and `c` queue when set directly.
 
 Lists: `j/k` or `↑/↓` move, `g/G` top/bottom, `Ctrl-d/u` page (library),
-`Enter` play, `a` enqueue, `A` play next, `d` remove, `J/K` move queue entry,
-`o` sort menu, `n` new playlist, `p` add to the first playlist, `z` rating,
-`r` reload playlists, `y` backup.
+`Enter` play, `a` enqueue, `A` play next, `d` remove (confirm), `J/K` move a queue
+entry or an open-playlist track, `o` cycles the sort key (direction flips on the
+active key), `n` new playlist, `p` adds the selected track to a playlist chosen from
+the picker, `z`/`Z` rating up/down, `r` reloads playlists (on 我最喜爱 it reloads
+我喜欢), `y` exports a user-data JSON backup into `<config-dir>/backups/`.
 
 EQ screen: `Tab` tabs, `h/l` band, `H/L` band ±5, `u/d` gain ±0.5 dB,
 `y/t` Q ∓0.1, `p/P` preset, `x` reset band, `X` reset all, `b`/space bypass,

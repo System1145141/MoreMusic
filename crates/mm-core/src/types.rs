@@ -249,6 +249,46 @@ pub enum SortKey {
     Plays,
 }
 
+impl SortKey {
+    /// Every sort key in the order the settings screen offers them.
+    pub const ALL: [SortKey; 7] = [
+        SortKey::Artist,
+        SortKey::Title,
+        SortKey::Album,
+        SortKey::Duration,
+        SortKey::Added,
+        SortKey::Plays,
+        SortKey::Modified,
+    ];
+
+    /// Stable lowercase key used by `config.toml` and Settings choices.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            SortKey::Title => "title",
+            SortKey::Artist => "artist",
+            SortKey::Album => "album",
+            SortKey::Duration => "duration",
+            SortKey::Modified => "modified",
+            SortKey::Added => "added",
+            SortKey::Plays => "plays",
+        }
+    }
+
+    /// Parse a settings/config slug (case-insensitive).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "title" => Some(SortKey::Title),
+            "artist" => Some(SortKey::Artist),
+            "album" => Some(SortKey::Album),
+            "duration" => Some(SortKey::Duration),
+            "modified" => Some(SortKey::Modified),
+            "added" => Some(SortKey::Added),
+            "plays" => Some(SortKey::Plays),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +298,15 @@ mod tests {
         assert_eq!(format_duration_ms(0), "0:00");
         assert_eq!(format_duration_ms(65_000), "1:05");
         assert_eq!(format_duration_ms(3_725_000), "1:02:05");
+    }
+
+    #[test]
+    fn sort_keys_have_round_tripping_slugs() {
+        for key in SortKey::ALL {
+            assert_eq!(SortKey::parse(key.slug()), Some(key));
+        }
+        assert_eq!(SortKey::parse(" TITLE "), Some(SortKey::Title));
+        assert_eq!(SortKey::parse("bogus"), None);
     }
 
     #[test]

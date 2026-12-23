@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use mm_core::PlayerCommand;
+use mm_core::{PlayerCommand, SortKey};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::action::{
@@ -17,7 +17,7 @@ use crate::action::{
 use crate::state::{
     AccountField, AccountTab, AccountView, AdvancedKey, AppState, DialogKind, EqTab, LibraryTab,
     LibraryView, OnlineTab, Screen, SearchTab, SettingsSection, clamp_index, now_ms,
-    remote_track_of, scroll_window,
+    parse_extensions, remote_track_of, scroll_window,
 };
 
 /// Action ids that may be rebound, with their default keys.
@@ -873,6 +873,35 @@ fn settings_action(state: &mut AppState, edit: SettingsEdit) -> Action {
             state.set_stop_after_queue(value == "true");
             rebuild_settings(state);
             Action::ToggleStopAfterQueue
+        }
+        SettingsEdit::Set(SettingsKey::SleepStopAfterCurrent, value) => {
+            state.config.playback.sleep_stop_after_current = value.trim() == "true";
+            rebuild_settings(state);
+            Action::Settings(edit)
+        }
+        SettingsEdit::Set(SettingsKey::Sort, value) => {
+            if let Some(key) = SortKey::parse(value) {
+                state.config.ui.sort = key;
+                state.library.sort = key;
+                state.library.sort_desc = false;
+                state.library.apply_sort();
+            }
+            rebuild_settings(state);
+            Action::Settings(edit)
+        }
+        SettingsEdit::Set(SettingsKey::Mouse, value) => {
+            state.config.ui.mouse = value.trim() == "true";
+            rebuild_settings(state);
+            Action::Settings(edit)
+        }
+        SettingsEdit::Set(SettingsKey::Extensions, value) => {
+            let extensions = parse_extensions(value);
+            state.config.library.extensions = extensions.clone();
+            rebuild_settings(state);
+            Action::Settings(SettingsEdit::Set(
+                SettingsKey::Extensions,
+                extensions.join(" "),
+            ))
         }
         // The cover picker reads the config instead of only writing it.
         SettingsEdit::Set(SettingsKey::CoverMode, value) => {
@@ -3218,11 +3247,91 @@ mod tests {
     #[test]
     fn cover_mode_setting_reaches_the_state() {
         let mut state = state();
-        state.apply_cover_mode("sixel");
-        assert_eq!(state.cover_mode, "sixel");
-        assert_eq!(state.config.ui.cover_mode, "sixel");
+        for mode in mm_core::COVER_MODES {
+            state.apply_cover_mode(mode);
+            assert_eq!(state.cover_mode, mode);
+            assert_eq!(state.config.ui.cover_mode, mode);
+        }
         state.apply_cover_mode("auto");
         assert_eq!(state.cover_mode, "auto");
+    }
+
+    #[test]
+    fn sleep_stop_after_current_row_toggles_config() {
+        let keymap = Keymap::default();
+        let mut config = mm_core::Config::default();
+        config.playback.sleep_stop_after_current = false;
+        let mut state = AppState::with_config(None, &config);
+        state.screen = Screen::Settings;
+        state.settings.section = SettingsSection::Playback;
+        state
+            .settings
+            .rebuild(&state.config.clone(), &state.config.keys);
+        let index = state
+            .settings
+            .items
+            .iter()
+            .position(|item| item.key == SettingsKey::SleepStopAfterCurrent)
+            .expect("sleep stop-after-current row");
+        assert_eq!(state.settings.items[index].value, "关闭");
+        state.settings.row = index;
+
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Settings(SettingsEdit::Set(
+                    SettingsKey::SleepStopAfterCurrent,
+                    value
+                ))] if value == "true"
+            ),
+            "enter should arm the stop-after-current action: {actions:?}"
+        );
+        assert!(state.config.playback.sleep_stop_after_current);
+        assert_eq!(state.settings.items[index].value, "开启");
+
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Settings(SettingsEdit::Set(
+                SettingsKey::SleepStopAfterCurrent,
+                _
+            ))]
+        ));
+        assert!(!state.config.playback.sleep_stop_after_current);
+        assert_eq!(state.settings.items[index].value, "关闭");
+    }
+
+    #[test]
+    fn sort_row_cycles_options_and_applies_to_the_library() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.screen = Screen::Settings;
+        state.settings.section = SettingsSection::Ui;
+        state
+            .settings
+            .rebuild(&state.config.clone(), &state.config.keys);
+        let index = state
+            .settings
+            .items
+            .iter()
+            .position(|item| item.key == SettingsKey::Sort)
+            .expect("sort row");
+        state.settings.row = index;
+        assert_eq!(state.settings.items[index].value, "title");
+        // Choice list is SortKey::ALL, starting at Artist; title is index 1,
+        // so +1 moves to album.
+        let actions = handle_key(&mut state, key(KeyCode::Right), &keymap);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Settings(SettingsEdit::Set(SettingsKey::Sort, value))]
+                    if value == "album"
+            ),
+            "right should advance the sort choice: {actions:?}"
+        );
+        assert_eq!(state.config.ui.sort, SortKey::Album);
+        assert_eq!(state.library.sort, SortKey::Album);
     }
 
     #[test]
