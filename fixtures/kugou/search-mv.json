@@ -1,0 +1,130 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "error_msg": "",
+  "data": {
+    "pagesize": 2,
+    "page": 1,
+    "from": 0,
+    "size": 2,
+    "total": 500,
+    "correctiontype": 0,
+    "correctionforce": 0,
+    "correctiontip": "",
+    "lists": [
+      {
+        "MvID": 117613,
+        "AudioID": "20505418",
+        "FileName": "周杰伦 - 晴天",
+        "SingerName": "周杰伦",
+        "MvName": "晴天",
+        "Auxiliary": "",
+        "OstAuxiliary": "",
+        "AlbumAux": "",
+        "Remark": "",
+        "IpRemark": "",
+        "Description": "",
+        "MvHot": 5316,
+        "PublishAge": 255,
+        "MvHash": "3B1F32C55F9774501794213C09168A18",
+        "MvTrac": 3,
+        "MvType": 2,
+        "FileHash": "B3A52A7A958BF0AED0EBFBA2E9A818B7",
+        "FileSize": 4317292,
+        "ExtName": "mp3",
+        "Duration": 317,
+        "Bitrate": 128,
+        "AudioCdn": 100,
+        "Privilege": 10,
+        "MixSongID": "32100650",
+        "PublishDate": "2003-07-31 00:00:00",
+        "Pic": "20200620174316264397.jpg",
+        "ErectPic": "20231208231353568089.jpg",
+        "IsNew": 0,
+        "Scid": 20505418,
+        "MvHashMark": "1080P",
+        "IsOfficial": 1,
+        "Isshort": 0,
+        "Username": "",
+        "Userid": 0,
+        "HistoryHeat": 107322510,
+        "IsUgc": 0,
+        "ThumbGif": "http://musiclibpicbssdl.cloud.kugou.com/f43cf12730b40efa7d11b3a900811b60.gif",
+        "ThumbMp4": "http://musiclibpicbssdl.cloud.kugou.com/112c561b42c268dbc5fa50b311d734f7.mp4",
+        "goods_info": {
+          "pay_type": 0
+        },
+        "AlgPath": "",
+        "SingerID": [
+          3520
+        ],
+        "AlbumID": "966846",
+        "Singers": [
+          {
+            "name": "周杰伦",
+            "id": 3520
+          }
+        ]
+      },
+      {
+        "MvID": 592096,
+        "AudioID": "339796",
+        "FileName": "周杰伦 - 青花瓷",
+        "SingerName": "周杰伦",
+        "MvName": "青花瓷",
+        "Auxiliary": "",
+        "OstAuxiliary": "",
+        "AlbumAux": "",
+        "Remark": "",
+        "IpRemark": "",
+        "Description": "",
+        "MvHot": 3931,
+        "PublishAge": 255,
+        "MvHash": "F973F02AEDA7F6B0F90F0872F27F040E",
+        "MvTrac": 3,
+        "MvType": 2,
+        "FileHash": "37A8F50A9EC3B267C3CC6BEC633D9C4A",
+        "FileSize": 3830789,
+        "ExtName": "mp3",
+        "Duration": 243,
+        "Bitrate": 128,
+        "AudioCdn": 100,
+        "Privilege": 10,
+        "MixSongID": "32218352",
+        "PublishDate": "2007-11-02 00:00:00",
+        "Pic": "20231213174015731863.jpg",
+        "ErectPic": "20240102154913838846.jpg",
+        "IsNew": 0,
+        "Scid": 339796,
+        "MvHashMark": "1080P",
+        "IsOfficial": 1,
+        "Isshort": 0,
+        "Username": "",
+        "Userid": 0,
+        "HistoryHeat": 100309914,
+        "IsUgc": 0,
+        "ThumbGif": "http://musiclibpicbssdl.cloud.kugou.com/9777e26ec53e772043ed04d1da10368a.gif",
+        "ThumbMp4": "http://musiclibpicbssdl.cloud.kugou.com/24380dbd0e926742a250e225f3b13422.mp4",
+        "goods_info": {
+          "pay_type": 0
+        },
+        "AlgPath": "",
+        "SingerID": [
+          3520
+        ],
+        "AlbumID": "979856",
+        "Singers": [
+          {
+            "name": "周杰伦",
+            "id": 3520
+          }
+        ]
+      }
+    ],
+    "aggregation": [],
+    "kuwalists": [],
+    "kuwatotal": 0,
+    "istag": 0,
+    "istagresult": 0
+  }
+}

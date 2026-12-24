@@ -27,9 +27,10 @@ pub use action::{
 pub use keymap::{DEFAULT_BINDINGS, KeyChord, Keymap, handle_key};
 pub use mouse::{MouseRuntime, Pane, TabKind, Target, build_hit_map, handle_mouse};
 pub use state::{
-    AccountField, AccountTab, AccountView, AdvancedItem, AdvancedKey, AppState, DialogConfirm,
-    DialogKind, DialogState, EqPanel, EqTab, LibraryTab, LibraryView, LyricOrigin, LyricsStatus,
-    OnlineTab, OnlineView, QUICK_ACTIONS, QrStatus, QrView, ScanPhase, ScanProgress, Screen,
+    AccountField, AccountTab, AccountView, AdvancedItem, AdvancedKey, AppState, CommentFloor,
+    CommentsModal, DetailFocus, DetailKind, DialogConfirm, DialogKind, DialogState, EqPanel, EqTab,
+    FmView, LibraryTab, LibraryView, LyricOrigin, LyricsStatus, MvModal, OnlineDetail, OnlineTab,
+    OnlineView, QUICK_ACTIONS, QrStatus, QrView, RecommendKind, ScanPhase, ScanProgress, Screen,
     SearchTab, SearchView, SettingsSection, SettingsView, TextEdit, clamp_index, scroll_window,
 };
 pub use theme::{StatusKind, THEME_KEYS, THEME_NAMES, Theme};
@@ -96,6 +97,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     // the old `help_visible` overlay path had no producer and is gone.
     if let Some(editor) = state.tag_editor.as_ref() {
         widgets::tag_editor::render(frame, area, editor, &theme);
+    }
+    if let Some(modal) = state.online.comments.as_ref() {
+        widgets::online_modal::render_comments(frame, area, modal, &theme);
+    }
+    if let Some(modal) = state.online.mv.as_ref() {
+        widgets::online_modal::render_mv(frame, area, modal, &theme);
     }
     if let Some(dialog) = state.dialog.as_ref() {
         widgets::dialog::render(frame, area, dialog, &theme);

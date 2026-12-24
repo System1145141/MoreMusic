@@ -50,6 +50,33 @@ const PLAYER_KEYS: &[(&str, &str)] = &[
     ("c", "播放队列（播放页）"),
 ];
 
+/// Online discovery, FM and modal keys (v0.4.0).
+const ONLINE_KEYS: &[(&str, &str)] = &[
+    (
+        "Tab / Shift-Tab",
+        "探索发现七栏：排行榜/我的歌单/推荐/每日/FM/歌手/专辑",
+    ),
+    ("w", "推荐栏切换 推荐歌单 / 推荐歌曲"),
+    (
+        "e / h / c / v",
+        "在线曲目：入队 / 酷狗红心同步（我喜欢，替代本地收藏）/ 只读评论 / MV",
+    ),
+    (
+        "n / x / Esc",
+        "FM：下一首 / 垃圾箱(不喜欢) / 退出 FM 回到原队列（FM 栏内）",
+    ),
+    ("← / →", "在线搜索：切换 综合/单曲/歌单/专辑/歌手/MV"),
+    (
+        "评论弹层",
+        "j/k 移动 · n/p 翻页 · Tab 热门/最新 · Enter 楼层回复 · c 复制 · Esc 返回/关闭",
+    ),
+    (
+        "MV 弹层",
+        "j/k 移动 · Enter 详情 · o 系统外部打开 · c 复制链接 · Esc 返回/关闭",
+    ),
+    ("r", "刷新当前栏目 / 推荐子列表 / FM 下一首"),
+];
+
 /// Navigation and mouse hints.
 const UI_KEYS: &[(&str, &str)] = &[
     ("1 - 9 / 0", "主页 … 设置 / 帮助（7-9、0 为浮窗）"),
@@ -76,6 +103,7 @@ pub fn groups(state: &AppState) -> Vec<Group> {
     let mut groups = help::groups_from(&bindings(state));
     for (title, rows) in [
         ("列表", LIST_KEYS),
+        ("在线", ONLINE_KEYS),
         ("播放", PLAYER_KEYS),
         ("均衡器", EQ_KEYS),
         ("界面", UI_KEYS),
@@ -155,6 +183,7 @@ mod tests {
         for wanted in [
             "全局（可在 [keys] 中自定义）",
             "列表",
+            "在线",
             "播放",
             "均衡器",
             "界面",
@@ -164,6 +193,12 @@ mod tests {
                 "missing {wanted}"
             );
         }
+        assert!(
+            rows(&state)
+                .iter()
+                .any(|(_, label)| label.contains("酷狗红心同步")),
+            "help must document the separate online heart key"
+        );
     }
 
     #[test]

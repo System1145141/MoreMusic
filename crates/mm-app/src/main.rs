@@ -3,6 +3,7 @@
 
 mod app;
 mod cli;
+mod fm;
 mod ipc;
 mod logging;
 mod login;

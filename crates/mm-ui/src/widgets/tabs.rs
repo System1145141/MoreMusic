@@ -12,18 +12,40 @@ use crate::widgets::text;
 /// Column width of the left gutter used by tab strips.
 pub const GUTTER: u16 = 1;
 
+/// Spacing used by one tab strip: (horizontal padding on each side, gap).
+///
+/// Wide terminals keep the roomy layout (one cell each side, three-cell gap);
+/// narrow ones compact to no padding and a one-cell gap so seven or eight
+/// online sections still fit inside an 80-column frame with the sidebar open.
+fn strip_metrics(area: Rect, titles: &[&str]) -> (u16, u16) {
+    let widths: Vec<u16> = titles
+        .iter()
+        .map(|title| u16::try_from(text::width(title)).unwrap_or(u16::MAX))
+        .collect();
+    let gaps_roomy = 3u16.saturating_mul(titles.len().saturating_sub(1) as u16);
+    let roomy = widths
+        .iter()
+        .map(|width| width.saturating_add(2))
+        .sum::<u16>()
+        .saturating_add(gaps_roomy);
+    if roomy <= area.width { (1, 3) } else { (0, 1) }
+}
+
 /// Column rectangles of every tab label, in the same order as the titles.
 pub fn tab_rects(area: Rect, titles: &[&str]) -> Vec<Rect> {
+    let (pad, gap) = strip_metrics(area, titles);
     let mut out = Vec::new();
     let mut x = area.x;
     for title in titles {
-        let width = (text::width(title) as u16).saturating_add(2);
+        let width = u16::try_from(text::width(title))
+            .unwrap_or(u16::MAX)
+            .saturating_add(pad.saturating_mul(2));
         if x >= area.right() || area.height == 0 {
             break;
         }
         let visible = width.min(area.right().saturating_sub(x));
         out.push(Rect::new(x, area.y, visible, 1));
-        x = x.saturating_add(width).saturating_add(3);
+        x = x.saturating_add(width).saturating_add(gap);
     }
     out
 }
@@ -47,21 +69,25 @@ pub fn render(
     active: usize,
     theme: &Theme,
 ) -> Rect {
+    let (pad, gap) = strip_metrics(area, titles);
+    let pad_text = " ".repeat(usize::from(pad));
+    let gap_text = " ".repeat(usize::from(gap));
     let mut spans: Vec<Span<'static>> = Vec::new();
     for (i, title) in titles.iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled("   ", theme.dim_style()));
+            spans.push(Span::styled(gap_text.clone(), theme.dim_style()));
         }
+        let label = format!("{pad_text}{title}{pad_text}");
         if i == active {
             spans.push(Span::styled(
-                format!(" {title} "),
+                label,
                 Style::default()
                     .fg(theme.bg)
                     .bg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ));
         } else {
-            spans.push(Span::styled(format!(" {title} "), theme.dim_style()));
+            spans.push(Span::styled(label, theme.dim_style()));
         }
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);

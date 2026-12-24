@@ -5,7 +5,7 @@
 //! only ever drains those channels and redraws.
 
 use crossbeam_channel::Receiver as CbReceiver;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -19,20 +19,25 @@ use mm_audio::dsp::{AudioChain, Meters, ReferenceSpectrum};
 use mm_core::MusicProvider as _;
 use mm_core::provider::LyricRequest;
 use mm_core::{
-    AccountFile, AlbumDetail, AppPaths, AudioQuality, AuthMaterial, Config, DeviceIdentity,
-    EqSettings, Lyrics, LyricsSettings, PlayerCommand, PlayerEvent, PlaylistDetail,
-    ProviderAccount, RankList, RemoteTrack, RepeatMode, SearchPage, SearchRequest, SessionState,
-    Track,
+    AccountFile, AlbumDetail, AlbumSummary, AppPaths, ArtistDetail, ArtistSummary, AudioQuality,
+    AuthMaterial, CategorySearchPage, CategorySearchRequest, Config, DeviceIdentity, EqSettings,
+    FmFeedback, Lyrics, LyricsSettings, MvDetail, MvSummary, PlayerCommand, PlayerEvent,
+    PlaylistDetail, ProviderAccount, RankList, RemoteTrack, RepeatMode, SearchCategory,
+    SessionState, Track,
 };
 use mm_library::TrackQuery;
 use mm_library::actor::{LibEvent, LibraryHandle, LibraryWorker};
 use mm_provider::KugouProvider;
-use mm_ui::state::{DetailKind, DialogState, OnlineDetail, SearchTab};
+use mm_ui::state::{
+    CommentsModal, DetailFocus, DetailKind, DialogState, MvModal, OnlineDetail, OnlineTab,
+    SearchTab,
+};
 use mm_ui::{
     Action, AppState, Keymap, LibraryAction, LoginAction, ProviderAction, SettingsEdit, SettingsKey,
 };
 
 use crate::cli::Cli;
+use crate::fm::FmState;
 use crate::ipc::{IpcReply, IpcRequest, IpcServer, try_send};
 use crate::login::{LoginEvent, LoginService};
 use crate::session;
@@ -233,7 +238,7 @@ struct AppliedLyrics {
 /// Replies from the detached provider/search threads.
 enum ProviderEvent {
     Search {
-        page: SearchPage,
+        page: CategorySearchPage,
         append: bool,
         /// The request this answer belongs to; a newer search makes it stale.
         seq: u64,
@@ -301,6 +306,47 @@ enum ProviderEvent {
         attempt: u64,
         message: String,
     },
+    /// Artist detail page (hot songs + albums).
+    ArtistDetail {
+        seq: u64,
+        detail: Box<ArtistDetail>,
+    },
+    /// Popular artist list.
+    Artists(Vec<ArtistSummary>),
+    /// New/recommended album list.
+    Albums(Vec<AlbumSummary>),
+    /// Recommended playlists.
+    RecommendPlaylists(Vec<PlaylistDetail>),
+    /// Recommended songs.
+    RecommendSongs(Vec<RemoteTrack>),
+    /// Daily recommended songs.
+    DailySongs(Vec<RemoteTrack>),
+    /// Personal-FM next batch (Ok tracks or an error message).
+    FmTracks {
+        result: Result<Vec<RemoteTrack>, String>,
+    },
+    /// A like/unlike request finished for one track.
+    LikeResult {
+        track_id: String,
+        liked: bool,
+        result: Result<(), String>,
+    },
+    /// Comments or floor replies loaded for the comments modal.
+    CommentsLoaded {
+        seq: u64,
+        floor: bool,
+        result: Result<mm_core::CommentPage, String>,
+    },
+    /// MVs associated with a track loaded for the MV modal.
+    MvListLoaded {
+        seq: u64,
+        result: Result<Vec<MvSummary>, String>,
+    },
+    /// MV metadata detail loaded for the MV modal.
+    MvDetailLoaded {
+        seq: u64,
+        result: Result<MvDetail, String>,
+    },
     /// The expired token was exchanged for a fresh one.
     AuthRefreshed(Box<AuthMaterial>),
     /// The refresh failed; the stored token is still installed and usable.
@@ -359,6 +405,22 @@ pub struct App {
     /// Generation of the latest online search request, so a slower answer to
     /// an older query cannot overwrite the results the user asked for last.
     search_seq: u64,
+    /// Category of the latest online search request (pages reuse it).
+    search_category: SearchCategory,
+    /// Lazily loaded online lists already requested once for this session.
+    online_lazy: HashSet<String>,
+    /// Artist detail to push onto the detail stack once an album opens.
+    detail_back: Option<OnlineDetail>,
+    /// Sequence of the latest comments / floor-replies request.
+    comment_seq: u64,
+    /// Sequence of the latest MV list/detail request.
+    mv_seq: u64,
+    /// Personal-FM session (independent playback source).
+    fm: FmState,
+    /// Ordinary online playback queue (never touched by FM).
+    remote_queue: Vec<RemoteTrack>,
+    /// Cursor inside `remote_queue`.
+    remote_queue_index: usize,
     /// Length of the trial clip the provider announced for the current track.
     ///
     /// Known from the resolve response, so the limit can be shown before playback
@@ -507,6 +569,14 @@ impl App {
             search_page: 1,
             search_query: String::new(),
             search_seq: 0,
+            search_category: SearchCategory::All,
+            online_lazy: HashSet::new(),
+            detail_back: None,
+            comment_seq: 0,
+            mv_seq: 0,
+            fm: FmState::default(),
+            remote_queue: Vec::new(),
+            remote_queue_index: 0,
             audition_secs: None,
             trial_warned: false,
             eq,
@@ -636,14 +706,7 @@ impl App {
     fn load_screen_data(&mut self, screen: mm_ui::Screen) {
         match screen {
             mm_ui::Screen::Favorites => self.ensure_liked_playlist(),
-            mm_ui::Screen::Online => {
-                if self.state.online.ranks.is_empty() {
-                    self.load_ranks();
-                }
-                if self.state.online.account.logged_in && self.state.online.playlists.is_empty() {
-                    self.load_user_playlists();
-                }
-            }
+            mm_ui::Screen::Online => self.sync_online_lists(),
             mm_ui::Screen::Search if self.state.search.tab == SearchTab::Local => {
                 let query = self.state.search.query.clone();
                 self.search_local(&query);
@@ -742,6 +805,7 @@ impl App {
             self.on_login_event(event);
         }
         self.ensure_liked_playlist();
+        self.sync_online_lists();
         self.enforce_sleep_timer();
     }
 
@@ -914,7 +978,22 @@ impl App {
                 self.toast("已在曲末停止");
                 self.save_config();
                 self.state.refresh_settings_rows();
+                return;
             }
+            if self.fm.is_active() {
+                self.advance_fm();
+                return;
+            }
+            if self.remote_control_active() {
+                self.remote_advance_on_eof();
+            }
+            return;
+        }
+        // While FM is active the player queue holds only the current FM track;
+        // keep the ordinary queue visible in AppState so exiting/jumping restores it.
+        if matches!(event, PlayerEvent::Queue(_))
+            && (self.fm.is_active() || self.remote_control_active())
+        {
             return;
         }
         self.state.apply_event(event);
@@ -1290,27 +1369,13 @@ impl App {
     fn on_provider_event(&mut self, event: ProviderEvent) {
         match event {
             ProviderEvent::Search { page, append, seq } => {
-                if seq != self.search_seq {
+                if !apply_search_answer(&mut self.state, seq, self.search_seq, page, append) {
                     return;
                 }
-                self.search_page = page.page;
-                self.state.online.message = None;
-                // Mirror into the search screen before the page is consumed.
-                self.state.search.loading = false;
-                self.state.search.page = page.page;
-                self.state.search.total = page.total;
-                self.state.search.has_more = page.has_more;
-                if append {
-                    self.state.search.online.extend(page.items.iter().cloned());
-                } else {
-                    self.state.search.online = page.items.clone();
-                    self.state.search.selection = 0;
-                    self.state.search.offset = 0;
-                }
-                self.state.set_online_results(page, append);
+                self.search_page = self.state.search.page;
             }
             ProviderEvent::SearchFailed { seq, message } => {
-                if seq != self.search_seq {
+                if !search_answer_current(seq, self.search_seq) {
                     return;
                 }
                 self.state.search.loading = false;
@@ -1324,6 +1389,11 @@ impl App {
                 }
                 self.state.online.loading = false;
                 self.state.online.message = None;
+                if let Some(previous) = self.detail_back.take() {
+                    self.state.online.detail_stack.push(previous);
+                } else {
+                    self.state.online.detail_stack.clear();
+                }
                 let mut view = OnlineDetail::new(
                     DetailKind::Album,
                     detail.name.clone(),
@@ -1352,6 +1422,8 @@ impl App {
                 } else {
                     format!("{} · {} 首", detail.creator, detail.tracks.len())
                 };
+                self.detail_back = None;
+                self.state.online.detail_stack.clear();
                 let mut view =
                     OnlineDetail::new(DetailKind::Playlist, detail.name.clone(), subtitle);
                 view.description = detail.description.clone();
@@ -1387,6 +1459,8 @@ impl App {
                 } else {
                     format!("{subtitle} · {} 首", tracks.len())
                 };
+                self.detail_back = None;
+                self.state.online.detail_stack.clear();
                 let mut view = OnlineDetail::new(DetailKind::Rank, title, meta);
                 view.tracks = tracks;
                 self.state.online.detail = Some(view);
@@ -1398,9 +1472,224 @@ impl App {
                 if seq != self.detail_seq {
                     return;
                 }
+                self.detail_back = None;
                 self.state.online.loading = false;
                 self.state.online.message = Some(message.clone());
                 self.toast(message);
+            }
+            ProviderEvent::ArtistDetail { seq, detail } => {
+                if seq != self.detail_seq {
+                    return;
+                }
+                self.detail_back = None;
+                self.state.online.loading = false;
+                self.state.online.message = None;
+                self.state.online.detail_stack.clear();
+                let info = detail.info.clone();
+                let subtitle = format!(
+                    "{} 首 · {} 专辑 · 粉丝 {}",
+                    info.song_count, info.album_count, info.fans_count
+                );
+                let mut view = OnlineDetail::new(DetailKind::Artist, info.name.clone(), subtitle);
+                view.description = info.description.clone();
+                view.tracks = detail.hot_songs.clone();
+                view.albums = detail.albums.clone();
+                view.artist = Some(info);
+                view.focus = DetailFocus::Tracks;
+                self.state.online.detail = Some(view);
+            }
+            ProviderEvent::Artists(artists) => {
+                self.state.online.artists = artists;
+                self.state.online.loading = false;
+                self.state.online.message = None;
+                self.state.online.clamp();
+            }
+            ProviderEvent::Albums(albums) => {
+                self.state.online.albums = albums;
+                self.state.online.loading = false;
+                self.state.online.message = None;
+                self.state.online.clamp();
+            }
+            ProviderEvent::RecommendPlaylists(playlists) => {
+                self.state.online.recommend_playlists = playlists;
+                self.state.online.loading = false;
+                self.state.online.message = None;
+                self.state.online.clamp();
+            }
+            ProviderEvent::RecommendSongs(songs) => {
+                self.state.online.recommend_songs = songs;
+                self.state.online.loading = false;
+                self.state.online.message = None;
+                self.state.online.clamp();
+            }
+            ProviderEvent::DailySongs(songs) => {
+                self.state.online.daily_songs = songs;
+                self.state.online.loading = false;
+                self.state.online.message = None;
+                self.state.online.clamp();
+            }
+            ProviderEvent::FmTracks { result } => {
+                if !self.fm.is_active() {
+                    return;
+                }
+                self.state.online.loading = false;
+                self.state.online.fm.loading = false;
+                match result {
+                    Ok(tracks) => {
+                        if let Some(track) = self.fm.accept_tracks(tracks) {
+                            self.start_fm_track(track);
+                        } else {
+                            let message =
+                                self.fm.message().unwrap_or("FM 暂无推荐歌曲").to_string();
+                            self.state.online.fm.current = self.fm.current().cloned();
+                            self.state.online.fm.message = Some(message.clone());
+                            self.toast(message);
+                        }
+                    }
+                    Err(err) => {
+                        self.state.online.fm.loading = false;
+                        self.fm.fail(err.clone());
+                        let message = format!("FM 加载失败：{err}");
+                        self.state.online.fm.message = Some(message.clone());
+                        self.toast(message);
+                    }
+                }
+            }
+            ProviderEvent::LikeResult {
+                track_id,
+                liked,
+                result,
+            } => match apply_like_result(&mut self.state, &track_id, liked, result) {
+                Ok(()) => {
+                    if self.fm.is_active()
+                        && self.fm.current().map(|track| track.id.as_str())
+                            == Some(track_id.as_str())
+                    {
+                        self.state.online.fm.message = Some(
+                            if liked {
+                                "已喜欢：将用于 FM 推荐"
+                            } else {
+                                "已取消喜欢"
+                            }
+                            .to_string(),
+                        );
+                    }
+                    self.toast(if liked {
+                        "已加入「我喜欢」"
+                    } else {
+                        "已从「我喜欢」移除"
+                    });
+                    self.load_liked_playlist();
+                }
+                Err(err) => {
+                    self.toast(format!("红心同步失败：{err}"));
+                }
+            },
+            ProviderEvent::CommentsLoaded { seq, floor, result } => {
+                if seq != self.comment_seq {
+                    return;
+                }
+                let mut toast_message: Option<String> = None;
+                if let Some(modal) = self.state.online.comments.as_mut() {
+                    if floor {
+                        if let Some(floor_view) = modal.floor.as_mut() {
+                            floor_view.loading = false;
+                            match result {
+                                Ok(page) => {
+                                    floor_view.items = page.items;
+                                    floor_view.page = page.page;
+                                    floor_view.total = page.total;
+                                    floor_view.has_more = page.has_more;
+                                    floor_view.selection = 0;
+                                    floor_view.offset = 0;
+                                    floor_view.message = if floor_view.items.is_empty() {
+                                        Some("该评论暂无回复".to_string())
+                                    } else {
+                                        None
+                                    };
+                                }
+                                Err(err) => {
+                                    let message = format!("回复加载失败：{err}");
+                                    floor_view.message = Some(message.clone());
+                                    toast_message = Some(message);
+                                }
+                            }
+                        }
+                    } else {
+                        modal.loading = false;
+                        match result {
+                            Ok(page) => {
+                                modal.items = page.items;
+                                modal.page = page.page;
+                                modal.total = page.total;
+                                modal.has_more = page.has_more;
+                                modal.selection = 0;
+                                modal.offset = 0;
+                                modal.message = None;
+                            }
+                            Err(err) => {
+                                let message = format!("评论加载失败：{err}");
+                                modal.message = Some(message.clone());
+                                toast_message = Some(message);
+                            }
+                        }
+                    }
+                }
+                if let Some(message) = toast_message {
+                    self.toast(message);
+                }
+            }
+            ProviderEvent::MvListLoaded { seq, result } => {
+                if seq != self.mv_seq {
+                    return;
+                }
+                let mut toast_message: Option<String> = None;
+                if let Some(modal) = self.state.online.mv.as_mut() {
+                    modal.loading = false;
+                    match result {
+                        Ok(items) => {
+                            modal.items = items;
+                            modal.selection = 0;
+                            modal.offset = 0;
+                            modal.message = if modal.items.is_empty() {
+                                Some("该歌曲没有关联 MV".to_string())
+                            } else {
+                                None
+                            };
+                        }
+                        Err(err) => {
+                            let message = format!("MV 列表加载失败：{err}");
+                            modal.message = Some(message.clone());
+                            toast_message = Some(message);
+                        }
+                    }
+                }
+                if let Some(message) = toast_message {
+                    self.toast(message);
+                }
+            }
+            ProviderEvent::MvDetailLoaded { seq, result } => {
+                if seq != self.mv_seq {
+                    return;
+                }
+                let mut toast_message: Option<String> = None;
+                if let Some(modal) = self.state.online.mv.as_mut() {
+                    modal.loading = false;
+                    match result {
+                        Ok(detail) => {
+                            modal.detail = Some(detail);
+                            modal.message = None;
+                        }
+                        Err(err) => {
+                            let message = format!("MV 详情加载失败：{err}");
+                            modal.message = Some(message.clone());
+                            toast_message = Some(message);
+                        }
+                    }
+                }
+                if let Some(message) = toast_message {
+                    self.toast(message);
+                }
             }
             ProviderEvent::Ranks(ranks) => {
                 self.state.online.message = None;
@@ -1546,6 +1835,11 @@ impl App {
                 }
                 self.state.online.loading = false;
                 self.state.online.message = Some(message.clone());
+                if self.fm.is_active() {
+                    self.fm.fail(message.clone());
+                    self.state.online.fm.loading = false;
+                    self.state.online.fm.message = Some(message.clone());
+                }
                 self.toast(message);
             }
             ProviderEvent::AuthRefreshed(auth) => {
@@ -1767,6 +2061,11 @@ impl App {
             self.pending_remote = None;
         }
         self.state.online.message = None;
+        if self.fm.is_active() {
+            self.fm.fail(message.clone());
+            self.state.online.fm.loading = false;
+            self.state.online.fm.message = Some(message.clone());
+        }
         self.toast(message);
     }
 
@@ -1785,10 +2084,10 @@ impl App {
                 self.player.toggle();
             }
             IpcRequest::Next => {
-                self.player.next();
+                self.on_player_command(PlayerCommand::Next);
             }
             IpcRequest::Prev => {
-                self.player.prev();
+                self.on_player_command(PlayerCommand::Prev);
             }
             IpcRequest::Status => {}
             IpcRequest::Quit => self.quit = true,
@@ -1996,14 +2295,7 @@ impl App {
             | mm_ui::Screen::Favorites
             | mm_ui::Screen::History
             | mm_ui::Screen::Playlists => self.reload_library(),
-            mm_ui::Screen::Online => {
-                if self.state.online.ranks.is_empty() {
-                    self.load_ranks();
-                }
-                if self.state.online.account.logged_in && self.state.online.playlists.is_empty() {
-                    self.load_user_playlists();
-                }
-            }
+            mm_ui::Screen::Online => self.sync_online_lists(),
             mm_ui::Screen::Search => {
                 if self.state.search.tab == SearchTab::Local {
                     let query = self.state.search.query.clone();
@@ -2036,24 +2328,76 @@ impl App {
                 self.toast("正在切换曲库目录");
             }
             PlayerCommand::Load(track) => {
+                self.stop_fm_silent();
                 self.leave_remote_playback();
                 self.player.load(track);
             }
             PlayerCommand::JumpTo(index) => {
+                if self.fm.is_active() {
+                    let saved = self.fm.exit();
+                    self.state.online.fm = mm_ui::FmView::default();
+                    self.state.online.loading = false;
+                    self.leave_remote_playback();
+                    match saved.and_then(|(queue, _)| fm_jump_target(queue, index)) {
+                        Some((queue, index)) => {
+                            self.state.set_queue(queue.clone());
+                            self.state.queue_selection = index;
+                            self.player.play_queue(queue, index);
+                        }
+                        None => {
+                            self.player.stop();
+                            self.player.send(PlayerCommand::ClearQueue);
+                            self.state.set_queue(Vec::new());
+                        }
+                    }
+                    return;
+                }
+                if self.remote_control_active() && !self.remote_queue.is_empty() {
+                    let index = index.min(self.remote_queue.len() - 1);
+                    self.remote_queue_index = index;
+                    self.mirror_remote_queue();
+                    let track = self.remote_queue[index].clone();
+                    self.play_remote(track);
+                    return;
+                }
                 self.leave_remote_playback();
                 self.player.send(PlayerCommand::JumpTo(index));
             }
             PlayerCommand::Next => {
+                if self.fm.is_active() {
+                    self.advance_fm();
+                    return;
+                }
+                if self.remote_control_active() && !self.remote_queue.is_empty() {
+                    self.remote_step(true);
+                    return;
+                }
                 self.leave_remote_playback();
                 self.player.next();
             }
             PlayerCommand::Prev => {
+                if self.fm.is_active() {
+                    if let Some(current) = self.fm.current().cloned() {
+                        self.start_fm_track(current);
+                    }
+                    return;
+                }
+                if self.remote_control_active() && !self.remote_queue.is_empty() {
+                    self.remote_step(false);
+                    return;
+                }
                 self.leave_remote_playback();
                 self.player.prev();
             }
             PlayerCommand::ClearQueue => {
+                self.stop_fm_silent();
                 self.leave_remote_playback();
                 self.player.send(PlayerCommand::ClearQueue);
+            }
+            PlayerCommand::Stop => {
+                self.stop_fm_silent();
+                self.leave_remote_playback();
+                self.player.send(PlayerCommand::Stop);
             }
             // Seeking inside a file that is still being written would silently
             // do nothing (or seek past the buffered bytes): say so instead.
@@ -2075,7 +2419,8 @@ impl App {
             // the gapless/crossfade preload open a second reader on it.
             PlayerCommand::PlayQueue { tracks, start } => {
                 // A new local queue is a deliberate move away from whatever
-                // online track was still resolving or streaming.
+                // online/FM track was still resolving or streaming.
+                self.stop_fm_silent();
                 self.leave_remote_playback();
                 self.player.play_queue(without_partial(tracks), start);
             }
@@ -2153,7 +2498,11 @@ impl App {
         self.stream_attempt = None;
         self.stream_progress = None;
         self.audition_secs = None;
-        self.state.online.message = None;
+        self.remote_queue.clear();
+        self.remote_queue_index = 0;
+        if self.state.online.message.is_some() {
+            self.state.online.message = None;
+        }
     }
 
     fn on_library_action(&mut self, action: LibraryAction) {
@@ -2318,13 +2667,62 @@ impl App {
     fn on_provider_action(&mut self, action: ProviderAction) {
         match action {
             ProviderAction::Search(query) => self.provider_search(query, 1, false),
-            ProviderAction::PlayTrack(track) => self.play_remote(track),
+            ProviderAction::PlayTrack(track) => {
+                self.remote_queue = vec![track.clone()];
+                self.remote_queue_index = 0;
+                self.mirror_remote_queue();
+                self.play_remote(track);
+            }
+            ProviderAction::PlayRemoteQueue { tracks, start } => {
+                self.play_remote_queue(tracks, start);
+            }
+            ProviderAction::EnqueueTrack(track) => self.enqueue_remote(track),
             ProviderAction::LoadAlbum(id) => self.load_album(id),
             ProviderAction::LoadPlaylist(id) => self.load_playlist(id),
             ProviderAction::LoadRank(id) => self.load_rank(id),
             ProviderAction::LoadRanks => self.load_ranks(),
             ProviderAction::LoadUserPlaylists => self.load_user_playlists(),
             ProviderAction::LoadLikedPlaylist => self.load_liked_playlist(),
+            ProviderAction::OpenPlaylist(id) => {
+                self.focus_online_screen();
+                self.load_playlist(id);
+            }
+            ProviderAction::OpenAlbum(id) => {
+                self.focus_online_screen();
+                self.load_album(id);
+            }
+            ProviderAction::OpenArtist(id) => {
+                self.focus_online_screen();
+                self.load_artist(id);
+            }
+            ProviderAction::LoadArtists => self.load_artists(),
+            ProviderAction::LoadAlbums => self.load_albums(),
+            ProviderAction::LoadRecommendedPlaylists => self.load_recommended_playlists(),
+            ProviderAction::LoadRecommendedSongs => self.load_recommended_songs(),
+            ProviderAction::LoadDaily => self.load_daily(),
+            ProviderAction::FmStart => self.start_fm(),
+            ProviderAction::FmNext => self.advance_fm(),
+            ProviderAction::FmLike(track) => self.toggle_like(track),
+            ProviderAction::FmTrash(track) => self.fm_trash(track),
+            ProviderAction::FmExit => self.exit_fm(),
+            ProviderAction::ToggleLike(track) => self.toggle_like(track),
+            ProviderAction::OpenComments(track) => self.open_comments(track),
+            ProviderAction::LoadComments {
+                track_id,
+                mixsongid: _,
+                sort,
+                page,
+            } => self.load_comments(track_id, sort, page),
+            ProviderAction::LoadCommentReplies {
+                mixsongid,
+                special_id,
+                tid,
+                page,
+            } => self.load_comment_replies(mixsongid, special_id, tid, page),
+            ProviderAction::OpenMv(track) => self.open_mv(track),
+            ProviderAction::LoadMvDetail(id) => self.load_mv_detail(id),
+            ProviderAction::OpenUrl(url) => self.open_url(&url),
+            ProviderAction::CopyText(text) => self.copy_text(&text),
             ProviderAction::NextPage => {
                 if !self.state.search.loading
                     && self.state.search.has_more
@@ -3058,7 +3456,9 @@ impl App {
             self.toast("请输入搜索关键词");
             return;
         }
+        let category = self.state.search.category;
         self.search_query = query.clone();
+        self.search_category = category;
         self.search_seq = self.search_seq.wrapping_add(1);
         let seq = self.search_seq;
         // search_page advances only when the response arrives, so a failed
@@ -3069,14 +3469,15 @@ impl App {
         let tx = self.provider_tx.clone();
         let page_size = self.config.provider.page_size;
         std::thread::spawn(move || {
-            let request = SearchRequest {
+            let request = CategorySearchRequest {
                 query,
+                category,
                 page,
                 page_size,
             };
             // An expired session is retried once after a token exchange instead
             // of failing the search.
-            match authed_call(&provider, &tx, || provider.search(&request)) {
+            match authed_call(&provider, &tx, || provider.search_category(&request)) {
                 Ok(results) => {
                     let _ = tx.send(ProviderEvent::Search {
                         page: results,
@@ -3189,7 +3590,15 @@ impl App {
             return;
         };
         let tx = self.provider_tx.clone();
+        self.detail_back = self
+            .state
+            .online
+            .detail
+            .as_ref()
+            .filter(|detail| detail.kind == DetailKind::Artist && detail.album_focused())
+            .cloned();
         self.state.online.loading = true;
+        self.state.online.message = Some("正在加载专辑…".to_string());
         let seq = self.next_detail_request();
         std::thread::spawn(
             move || match authed_call(&provider, &tx, || provider.album(&id)) {
@@ -3215,6 +3624,7 @@ impl App {
             return;
         };
         let tx = self.provider_tx.clone();
+        self.detail_back = None;
         self.state.online.loading = true;
         self.state.online.message = Some("正在获取歌单歌曲…".to_string());
         let seq = self.next_detail_request();
@@ -3256,6 +3666,7 @@ impl App {
             .map(|rank| (rank.name.clone(), rank.update_frequency.clone()))
             .unwrap_or_default();
         let tx = self.provider_tx.clone();
+        self.detail_back = None;
         self.state.online.loading = true;
         self.state.online.message = Some("正在获取榜单歌曲…".to_string());
         let seq = self.next_detail_request();
@@ -3408,6 +3819,637 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Close the search window (if open) and focus the online screen before
+    /// opening a detail page from search results.
+    fn focus_online_screen(&mut self) {
+        if self.state.is_window_open(mm_ui::Screen::Search) {
+            self.state.close_tool_window(mm_ui::Screen::Search);
+        }
+        if self.state.screen != mm_ui::Screen::Online {
+            self.state.navigate(mm_ui::Screen::Online);
+        }
+    }
+
+    /// Load one artist detail page (profile + hot songs + albums).
+    fn load_artist(&mut self, id: String) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        let tx = self.provider_tx.clone();
+        self.state.online.loading = true;
+        self.state.online.message = Some("正在加载歌手详情…".to_string());
+        self.detail_back = None;
+        let seq = self.next_detail_request();
+        std::thread::spawn(
+            move || match authed_call(&provider, &tx, || provider.artist(&id)) {
+                Ok(detail) => {
+                    let _ = tx.send(ProviderEvent::ArtistDetail {
+                        seq,
+                        detail: Box::new(detail),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::DetailFailed {
+                        seq,
+                        message: format!("歌手加载失败：{err}"),
+                    });
+                }
+            },
+        );
+    }
+
+    fn load_artists(&mut self) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        let _ = self.online_lazy.insert("artists".to_string());
+        let tx = self.provider_tx.clone();
+        self.state.online.loading = true;
+        self.state.online.message = Some("正在加载歌手列表…".to_string());
+        std::thread::spawn(
+            move || match authed_call(&provider, &tx, || provider.artists()) {
+                Ok(artists) => {
+                    let _ = tx.send(ProviderEvent::Artists(artists));
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::Error(format!("歌手列表加载失败：{err}")));
+                }
+            },
+        );
+    }
+
+    fn load_albums(&mut self) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        let _ = self.online_lazy.insert("albums".to_string());
+        let tx = self.provider_tx.clone();
+        self.state.online.loading = true;
+        self.state.online.message = Some("正在加载推荐专辑…".to_string());
+        std::thread::spawn(move || {
+            match authed_call(&provider, &tx, || provider.recommended_albums()) {
+                Ok(albums) => {
+                    let _ = tx.send(ProviderEvent::Albums(albums));
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::Error(format!("专辑列表加载失败：{err}")));
+                }
+            }
+        });
+    }
+
+    fn load_recommended_playlists(&mut self) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        let _ = self.online_lazy.insert("recommend-playlists".to_string());
+        let tx = self.provider_tx.clone();
+        self.state.online.loading = true;
+        self.state.online.message = Some("正在加载推荐歌单…".to_string());
+        std::thread::spawn(move || {
+            match authed_call(&provider, &tx, || provider.recommended_playlists()) {
+                Ok(playlists) => {
+                    let _ = tx.send(ProviderEvent::RecommendPlaylists(playlists));
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::Error(format!("推荐歌单加载失败：{err}")));
+                }
+            }
+        });
+    }
+
+    fn load_recommended_songs(&mut self) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        let _ = self.online_lazy.insert("recommend-songs".to_string());
+        let tx = self.provider_tx.clone();
+        self.state.online.loading = true;
+        self.state.online.message = Some("正在加载推荐歌曲…".to_string());
+        std::thread::spawn(move || {
+            match authed_call(&provider, &tx, || provider.recommended_songs()) {
+                Ok(songs) => {
+                    let _ = tx.send(ProviderEvent::RecommendSongs(songs));
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::Error(format!("推荐歌曲加载失败：{err}")));
+                }
+            }
+        });
+    }
+
+    fn load_daily(&mut self) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        let _ = self.online_lazy.insert("daily".to_string());
+        let tx = self.provider_tx.clone();
+        self.state.online.loading = true;
+        self.state.online.message = Some("正在加载每日推荐…".to_string());
+        std::thread::spawn(
+            move || match authed_call(&provider, &tx, || provider.daily_songs()) {
+                Ok(songs) => {
+                    let _ = tx.send(ProviderEvent::DailySongs(songs));
+                }
+                Err(err) => {
+                    let _ = tx.send(ProviderEvent::Error(format!("每日推荐加载失败：{err}")));
+                }
+            },
+        );
+    }
+
+    /// Lazily request the list backing the active online tab once per session.
+    fn sync_online_lists(&mut self) {
+        if self.state.active_screen() != mm_ui::Screen::Online {
+            return;
+        }
+        if self.provider.is_none() {
+            return;
+        }
+        if (self.state.account.is_logged_in() || self.state.online.account.logged_in)
+            && !self.likes_requested
+        {
+            self.load_liked_playlist();
+        }
+        match self.state.online.tab {
+            OnlineTab::Ranks => {
+                if self.state.online.ranks.is_empty()
+                    && self.online_lazy.insert("ranks".to_string())
+                {
+                    self.load_ranks();
+                }
+            }
+            OnlineTab::Playlists => {
+                if (self.state.account.is_logged_in() || self.state.online.account.logged_in)
+                    && self.state.online.playlists.is_empty()
+                    && self.online_lazy.insert("playlists".to_string())
+                {
+                    self.load_user_playlists();
+                }
+            }
+            OnlineTab::Recommend => {
+                if self.state.online.recommend_playlists.is_empty()
+                    && self.online_lazy.insert("recommend-playlists".to_string())
+                {
+                    self.load_recommended_playlists();
+                }
+                if self.state.online.recommend_songs.is_empty()
+                    && self.online_lazy.insert("recommend-songs".to_string())
+                {
+                    self.load_recommended_songs();
+                }
+            }
+            OnlineTab::Daily => {
+                if self.state.online.daily_songs.is_empty()
+                    && self.online_lazy.insert("daily".to_string())
+                {
+                    self.load_daily();
+                }
+            }
+            OnlineTab::Artists => {
+                if self.state.online.artists.is_empty()
+                    && self.online_lazy.insert("artists".to_string())
+                {
+                    self.load_artists();
+                }
+            }
+            OnlineTab::Albums => {
+                if self.state.online.albums.is_empty()
+                    && self.online_lazy.insert("albums".to_string())
+                {
+                    self.load_albums();
+                }
+            }
+            OnlineTab::Fm | OnlineTab::Account => {}
+        }
+    }
+
+    /// True while an ordinary (non-FM) online track is resolving or playing.
+    fn remote_control_active(&self) -> bool {
+        self.remote_now.is_some() || self.pending_remote.is_some()
+    }
+
+    /// Show the active online context queue in the normal queue view so
+    /// enqueue/next/queue-jump stay consistent with local playback.
+    fn mirror_remote_queue(&mut self) {
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        let tracks: Vec<Track> = self
+            .remote_queue
+            .iter()
+            .map(|remote| provider.to_track(remote))
+            .collect();
+        self.state.set_queue(tracks);
+        self.state.queue_selection = self
+            .remote_queue_index
+            .min(self.state.queue.len().saturating_sub(1));
+    }
+
+    fn play_remote_queue(&mut self, tracks: Vec<RemoteTrack>, start: usize) {
+        if tracks.is_empty() {
+            return;
+        }
+        if self.fm.is_active() {
+            self.stop_fm_silent();
+        }
+        self.remote_queue = tracks;
+        let start = start.min(self.remote_queue.len().saturating_sub(1));
+        self.remote_queue_index = start;
+        self.mirror_remote_queue();
+        let track = self.remote_queue[start].clone();
+        self.play_remote(track);
+    }
+
+    fn enqueue_remote(&mut self, track: RemoteTrack) {
+        if self.remote_queue.iter().any(|known| known.id == track.id) {
+            self.toast("已在在线播放队列中");
+            return;
+        }
+        self.remote_queue.push(track);
+        if self.remote_queue_index >= self.remote_queue.len() {
+            self.remote_queue_index = self.remote_queue.len() - 1;
+        }
+        if self.remote_control_active() {
+            self.mirror_remote_queue();
+        }
+        self.toast(format!(
+            "已加入在线播放队列（{} 首）",
+            self.remote_queue.len()
+        ));
+    }
+
+    fn remote_step(&mut self, forward: bool) {
+        if self.remote_queue.is_empty() {
+            return;
+        }
+        let len = self.remote_queue.len();
+        let next = if forward {
+            if self.remote_queue_index + 1 < len {
+                self.remote_queue_index + 1
+            } else if matches!(self.state.repeat, RepeatMode::All | RepeatMode::Shuffle) {
+                0
+            } else {
+                self.toast("已是最后一首");
+                return;
+            }
+        } else if self.remote_queue_index > 0 {
+            self.remote_queue_index - 1
+        } else {
+            return;
+        };
+        self.remote_queue_index = next;
+        self.mirror_remote_queue();
+        let track = self.remote_queue[next].clone();
+        self.play_remote(track);
+    }
+
+    fn remote_advance_on_eof(&mut self) {
+        if !self.remote_queue.is_empty() && self.remote_queue_index + 1 < self.remote_queue.len() {
+            self.remote_queue_index += 1;
+            self.mirror_remote_queue();
+            let track = self.remote_queue[self.remote_queue_index].clone();
+            self.play_remote(track);
+        }
+    }
+
+    /// Start personal FM, remembering the ordinary queue as the restore point.
+    fn start_fm(&mut self) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        provider.fm_reset();
+        if self.fm.is_active() {
+            // Restarting an existing session keeps the saved ordinary queue.
+            self.fm.restart(Vec::new(), 0);
+        } else {
+            let local_playback = !self.remote_control_active() && self.remote_now.is_none();
+            let (queue, saved_index) =
+                if local_playback && self.state.queue.iter().all(|track| track.path.is_some()) {
+                    let index = self
+                        .state
+                        .now
+                        .track
+                        .as_ref()
+                        .filter(|track| track.source == mm_core::SourceKind::Local)
+                        .and_then(|track| self.state.queue_index_of(track.id))
+                        .unwrap_or_else(|| {
+                            self.state
+                                .queue_selection
+                                .min(self.state.queue.len().saturating_sub(1))
+                        });
+                    (self.state.queue.clone(), index)
+                } else if let Some(now) = self
+                    .state
+                    .now
+                    .track
+                    .clone()
+                    .filter(|track| track.path.is_some())
+                {
+                    // Online playback replaces the player queue with cached files;
+                    // the mirrored remote queue has no local paths, so keep only
+                    // the playable current track as the FM restore point.
+                    (vec![now], 0)
+                } else {
+                    (Vec::new(), 0)
+                };
+            self.fm.start(queue, saved_index);
+        }
+        self.state.online.loading = false;
+        self.state.online.fm = mm_ui::FmView {
+            active: true,
+            current: None,
+            loading: true,
+            message: None,
+        };
+        self.state.online.selection = 0;
+        self.state.online.offset = 0;
+        self.toast("私人 FM 已开始");
+        self.request_fm_next(None);
+    }
+
+    fn request_fm_next(&mut self, current: Option<RemoteTrack>) {
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        self.fm.mark_waiting();
+        self.state.online.fm.loading = true;
+        self.state.online.fm.message = None;
+        let tx = self.provider_tx.clone();
+        std::thread::spawn(move || {
+            let result = authed_call(&provider, &tx, || provider.fm_next(current.as_ref()))
+                .map_err(|err| err.to_string());
+            let _ = tx.send(ProviderEvent::FmTracks { result });
+        });
+    }
+
+    fn start_fm_track(&mut self, track: RemoteTrack) {
+        self.fm.set_current(track.clone());
+        self.state.online.fm.active = true;
+        self.state.online.fm.current = Some(track.clone());
+        self.state.online.fm.loading = false;
+        self.state.online.fm.message = None;
+        self.state.online.selection = 0;
+        self.state.online.offset = 0;
+        self.play_remote(track);
+    }
+
+    /// Advance FM: play a buffered track immediately or ask for more.
+    fn advance_fm(&mut self) {
+        if !self.fm.is_active() {
+            self.start_fm();
+            return;
+        }
+        if self.fm.is_waiting() {
+            return;
+        }
+        if let Some(track) = self.fm.next_buffered() {
+            self.start_fm_track(track);
+        } else if self.fm.needs_request() {
+            let current = self.fm.current().cloned();
+            self.request_fm_next(current);
+        }
+    }
+
+    fn fm_trash(&mut self, track: RemoteTrack) {
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        self.state.online.fm.loading = true;
+        self.state.online.fm.message = None;
+        let tx = self.provider_tx.clone();
+        std::thread::spawn(move || {
+            let feedback = authed_call(&provider, &tx, || {
+                provider.fm_feedback(&track, FmFeedback::Trash)
+            });
+            let result = match feedback {
+                Ok(()) => authed_call(&provider, &tx, || provider.fm_next(Some(&track)))
+                    .map_err(|err| err.to_string()),
+                Err(err) => Err(format!("不喜欢提交失败：{err}")),
+            };
+            let _ = tx.send(ProviderEvent::FmTracks { result });
+        });
+    }
+
+    /// Exit FM and restore the ordinary queue saved when FM started.
+    fn exit_fm(&mut self) {
+        self.state.online.fm = mm_ui::FmView::default();
+        self.state.online.loading = false;
+        if !self.fm.is_active() {
+            self.toast("私人 FM 未开始");
+            return;
+        }
+        let saved = self.fm.exit();
+        self.leave_remote_playback();
+        if let Some((queue, index)) = saved {
+            if queue.is_empty() {
+                self.player.stop();
+                self.player.send(PlayerCommand::ClearQueue);
+                self.state.set_queue(Vec::new());
+            } else {
+                let index = index.min(queue.len().saturating_sub(1));
+                self.state.set_queue(queue.clone());
+                self.state.queue_selection = index;
+                self.player.play_queue(queue, index);
+                self.player.pause();
+            }
+        }
+        self.toast("已退出私人 FM，恢复原队列");
+    }
+
+    /// Drop FM when the user chooses another playback context.
+    fn stop_fm_silent(&mut self) {
+        if self.fm.is_active() {
+            self.fm.abandon();
+            self.state.online.fm = mm_ui::FmView::default();
+        }
+    }
+
+    /// Optimistically flip the online heart; roll back on provider failure.
+    fn toggle_like(&mut self, track: RemoteTrack) {
+        let Some(provider) = self.provider.clone() else {
+            self.state.online.liked_pending.remove(&track.id);
+            self.state
+                .online
+                .set_liked_id(&track.id, !self.state.online.is_liked(&track.id));
+            self.toast("在线音乐未启用");
+            return;
+        };
+        if !self.state.account.is_logged_in() && !self.state.online.account.logged_in {
+            let current = self.state.online.is_liked(&track.id);
+            self.state.online.liked_pending.remove(&track.id);
+            self.state.online.set_liked_id(&track.id, !current);
+            self.toast("请先登录酷狗账号 · 按 U 打开账号");
+            return;
+        }
+        let liked = self.state.online.is_liked(&track.id);
+        let track_id = track.id.clone();
+        let fm_current = self.fm.is_active()
+            && self.fm.current().map(|current| current.id.as_str()) == Some(track_id.as_str());
+        let tx = self.provider_tx.clone();
+        std::thread::spawn(move || {
+            let result = authed_call(&provider, &tx, || provider.set_track_liked(&track, liked))
+                .map_err(|err| err.to_string());
+            if result.is_ok() && fm_current {
+                let feedback = if liked {
+                    FmFeedback::Like
+                } else {
+                    FmFeedback::CancelLike
+                };
+                if let Err(err) = provider.fm_feedback(&track, feedback) {
+                    tracing::warn!(%err, "FM like feedback failed");
+                }
+            }
+            let _ = tx.send(ProviderEvent::LikeResult {
+                track_id,
+                liked,
+                result,
+            });
+        });
+    }
+
+    fn open_comments(&mut self, track: RemoteTrack) {
+        let mixsongid = mm_provider::TrackId::decode(&track.id)
+            .map(|id| id.album_audio_id)
+            .unwrap_or_default();
+        if mixsongid.is_empty() {
+            self.toast("该歌曲缺少评论 id");
+            return;
+        }
+        self.state.online.comments = Some(CommentsModal::new(
+            track.id.clone(),
+            track.title.clone(),
+            mixsongid.clone(),
+        ));
+        self.load_comments(track.id, mm_core::CommentSort::Hot, 1);
+    }
+
+    fn load_comments(&mut self, track_id: String, sort: mm_core::CommentSort, page: u32) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        self.comment_seq = self.comment_seq.wrapping_add(1);
+        let seq = self.comment_seq;
+        let tx = self.provider_tx.clone();
+        std::thread::spawn(move || {
+            let result = authed_call(&provider, &tx, || {
+                provider.comments(&track_id, sort, page, 30)
+            })
+            .map_err(|err| err.to_string());
+            let _ = tx.send(ProviderEvent::CommentsLoaded {
+                seq,
+                floor: false,
+                result,
+            });
+        });
+    }
+
+    fn load_comment_replies(
+        &mut self,
+        mixsongid: String,
+        special_id: String,
+        tid: String,
+        page: u32,
+    ) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        self.comment_seq = self.comment_seq.wrapping_add(1);
+        let seq = self.comment_seq;
+        let tx = self.provider_tx.clone();
+        std::thread::spawn(move || {
+            let request = mm_core::CommentReplyRequest {
+                mixsongid,
+                special_id,
+                tid,
+                page,
+                page_size: 30,
+            };
+            let result = authed_call(&provider, &tx, || provider.comment_replies(&request))
+                .map_err(|err| err.to_string());
+            let _ = tx.send(ProviderEvent::CommentsLoaded {
+                seq,
+                floor: true,
+                result,
+            });
+        });
+    }
+
+    fn open_mv(&mut self, track: RemoteTrack) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        self.state.online.mv = Some(MvModal::new(track.id.clone(), track.title.clone()));
+        self.mv_seq = self.mv_seq.wrapping_add(1);
+        let seq = self.mv_seq;
+        let tx = self.provider_tx.clone();
+        let track_id = track.id.clone();
+        std::thread::spawn(move || {
+            let result = authed_call(&provider, &tx, || provider.track_mvs(&track_id))
+                .map_err(|err| err.to_string());
+            let _ = tx.send(ProviderEvent::MvListLoaded { seq, result });
+        });
+    }
+
+    fn load_mv_detail(&mut self, id: String) {
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        self.mv_seq = self.mv_seq.wrapping_add(1);
+        let seq = self.mv_seq;
+        let tx = self.provider_tx.clone();
+        std::thread::spawn(move || {
+            let result = authed_call(&provider, &tx, || provider.mv_detail(&id))
+                .map_err(|err| err.to_string());
+            let _ = tx.send(ProviderEvent::MvDetailLoaded { seq, result });
+        });
+    }
+
+    fn open_url(&mut self, url: &str) {
+        if url.trim().is_empty() {
+            return;
+        }
+        match spawn_external_opener(self.config.provider.mv_opener.as_deref(), url) {
+            Ok(()) => self.toast(format!("已在外部打开：{url}")),
+            Err(err) => {
+                tracing::warn!(%url, %err, "cannot open external URL");
+                self.copy_text(url);
+                self.toast(format!(
+                    "无法打开外部播放器（{err}），链接已复制/可手动复制：{url}"
+                ));
+            }
+        }
+    }
+
+    /// Copy text using the terminal clipboard escape (OSC 52).
+    fn copy_text(&mut self, text: &str) {
+        use base64::Engine as _;
+        use std::io::Write as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let sequence = format!("\x1b]52;c;{encoded}\x07");
+        let mut stdout = std::io::stdout();
+        if let Err(err) = stdout
+            .write_all(sequence.as_bytes())
+            .and_then(|_| stdout.flush())
+        {
+            self.toast(format!("复制到终端剪贴板失败：{err}"));
+            return;
+        }
+        let preview: String = text.chars().take(24).collect();
+        self.toast(format!("已复制：{preview}"));
     }
 
     fn enqueue_paths(&mut self, paths: Vec<PathBuf>, play: bool) {
@@ -3720,6 +4762,17 @@ fn is_partial_path(path: &Path) -> bool {
 
 /// Drop tracks that still live in a `.part` file before they reach the player
 /// queue, where gapless/crossfade would pre-open them.
+/// Resolve a queue jump while FM was active: restore the saved ordinary
+/// queue (dropping stale .part entries) and clamp the requested row.
+fn fm_jump_target(queue: Vec<Track>, requested: usize) -> Option<(Vec<Track>, usize)> {
+    let queue = without_partial(queue);
+    if queue.is_empty() {
+        return None;
+    }
+    let index = requested.min(queue.len() - 1);
+    Some((queue, index))
+}
+
 fn without_partial(tracks: Vec<Track>) -> Vec<Track> {
     tracks
         .into_iter()
@@ -3863,7 +4916,104 @@ fn restored_queue_index(queue: &[i64], requested: usize, tracks: &[Track]) -> us
 /// track the user is waiting for or hearing.
 /// True for the account playlist shown on the 我最喜爱 screen.
 fn is_liked_playlist(list: &PlaylistDetail) -> bool {
-    list.name.trim() == "我喜欢"
+    list.is_default || list.name.trim() == "我喜欢" || list.name.trim() == "我喜歡"
+}
+
+/// Apply the provider answer for an optimistic online-heart toggle.
+fn apply_like_result(
+    state: &mut AppState,
+    track_id: &str,
+    liked: bool,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    state.online.liked_pending.remove(track_id);
+    match &result {
+        Ok(()) => state.online.set_liked_id(track_id, liked),
+        Err(_) => state.online.set_liked_id(track_id, !liked),
+    }
+    result
+}
+
+/// True when a search answer belongs to the latest search request.
+fn search_answer_current(answer_seq: u64, current_seq: u64) -> bool {
+    answer_seq == current_seq
+}
+
+/// Apply a categorized search page only when it is not stale.
+fn apply_search_answer(
+    state: &mut AppState,
+    answer_seq: u64,
+    current_seq: u64,
+    page: CategorySearchPage,
+    append: bool,
+) -> bool {
+    if !search_answer_current(answer_seq, current_seq) {
+        return false;
+    }
+    state.online.message = None;
+    state.set_online_results(page, append);
+    true
+}
+
+/// Build the external-opener command for a URL.
+///
+/// A configured template is split on whitespace and passed straight to
+/// Command (never through a shell); {url} is replaced in any argument, or the
+/// URL is appended when the template has no placeholder. Empty templates use
+/// the platform default browser/opener.
+fn external_opener_command(opener: Option<&str>, url: &str) -> (String, Vec<String>) {
+    if let Some(template) = opener.map(str::trim).filter(|text| !text.is_empty()) {
+        let mut parts = template.split_whitespace();
+        let program = parts.next().unwrap_or_default().to_string();
+        let rest: Vec<String> = parts.map(str::to_string).collect();
+        let has_placeholder = rest.iter().any(|part| part.contains("{url}"));
+        let mut args: Vec<String> = rest
+            .into_iter()
+            .map(|part| part.replace("{url}", url))
+            .collect();
+        if !has_placeholder {
+            args.push(url.to_string());
+        }
+        return (program, args);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        (
+            "cmd".to_string(),
+            vec![
+                "/C".to_string(),
+                "start".to_string(),
+                String::new(),
+                url.to_string(),
+            ],
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ("open".to_string(), vec![url.to_string()])
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        ("xdg-open".to_string(), vec![url.to_string()])
+    }
+}
+
+/// Spawn the external opener detached from the TUI without waiting for it.
+fn spawn_external_opener(opener: Option<&str>, url: &str) -> std::io::Result<()> {
+    let (program, args) = external_opener_command(opener, url);
+    if program.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "外部打开命令为空",
+        ));
+    }
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
 }
 
 fn online_key_current(
@@ -5383,5 +6533,113 @@ mod tests {
         let err = download_online_cover(&provider, &url, &covers).unwrap_err();
         assert!(err.contains("无法解码"), "unexpected error: {err}");
         assert!(!online_cover_cache_path(&covers, &url).exists());
+    }
+
+    #[test]
+    fn fm_queue_jump_target_restores_the_saved_queue_and_clamps_the_row() {
+        let queue = vec![Track::local("/music/a.flac"), Track::local("/music/b.flac")];
+        let (restored, index) = fm_jump_target(queue, 9).expect("non-empty saved queue");
+        assert_eq!(restored.len(), 2);
+        assert_eq!(index, 1, "out-of-range row is clamped");
+        let (_, index) = fm_jump_target(vec![Track::local("/music/a.flac")], 0).unwrap();
+        assert_eq!(index, 0);
+        assert!(fm_jump_target(Vec::new(), 0).is_none());
+    }
+
+    #[test]
+    fn stale_search_answer_never_overwrites_a_newer_query() {
+        let mut state = AppState::default();
+        let old = CategorySearchPage {
+            category: SearchCategory::Song,
+            items: vec![mm_core::SearchHit::Track(RemoteTrack {
+                id: "old".to_string(),
+                title: "旧结果".to_string(),
+                ..RemoteTrack::default()
+            })],
+            total: 1,
+            page: 1,
+            has_more: false,
+        };
+        let new = CategorySearchPage {
+            category: SearchCategory::All,
+            items: vec![mm_core::SearchHit::Track(RemoteTrack {
+                id: "new".to_string(),
+                title: "新结果".to_string(),
+                ..RemoteTrack::default()
+            })],
+            total: 1,
+            page: 1,
+            has_more: false,
+        };
+        assert!(!apply_search_answer(&mut state, 1, 2, old, false));
+        assert!(state.search.online.is_empty(), "late answer is dropped");
+        assert!(apply_search_answer(&mut state, 2, 2, new, false));
+        assert_eq!(state.search.online.len(), 1);
+        assert!(state.search.online[0].title().contains("新结果"));
+    }
+
+    #[test]
+    fn external_opener_command_supports_templates_and_platform_default() {
+        let url = "https://www.kugou.com/mv/117613.html";
+        let (program, args) = external_opener_command(Some("mpv --fs {url}"), url);
+        assert_eq!(program, "mpv");
+        assert_eq!(args, vec!["--fs".to_string(), url.to_string()]);
+
+        let (program, args) = external_opener_command(Some("firefox"), url);
+        assert_eq!(program, "firefox");
+        assert_eq!(args, vec![url.to_string()]);
+
+        let (program, args) = external_opener_command(None, url);
+        assert!(!program.is_empty());
+        assert_eq!(args.last().map(String::as_str), Some(url));
+        let (program_blank, args_blank) = external_opener_command(Some("   "), url);
+        assert_eq!(program_blank, program);
+        assert_eq!(args_blank, args);
+    }
+
+    #[test]
+    fn like_failure_rolls_back_and_success_clears_pending() {
+        let mut state = AppState::default();
+        state.online.liked_pending.insert("t1".to_string());
+        let outcome = apply_like_result(
+            &mut state,
+            "t1",
+            true,
+            Err("authentication required".to_string()),
+        );
+        assert!(outcome.is_err());
+        assert!(!state.online.is_liked("t1"), "failed like rolls back");
+        assert!(!state.online.is_like_pending("t1"));
+
+        state.online.liked_pending.insert("t1".to_string());
+        let outcome = apply_like_result(&mut state, "t1", true, Ok(()));
+        assert!(outcome.is_ok());
+        assert!(state.online.is_liked("t1"));
+        assert!(!state.online.is_like_pending("t1"));
+
+        state.online.liked_pending.insert("t1".to_string());
+        let outcome = apply_like_result(&mut state, "t1", false, Ok(()));
+        assert!(outcome.is_ok());
+        assert!(!state.online.is_liked("t1"));
+    }
+
+    #[test]
+    fn liked_playlist_uses_service_default_flag_or_exact_name() {
+        let flagged = PlaylistDetail {
+            is_default: true,
+            name: "Favorites".to_string(),
+            ..PlaylistDetail::default()
+        };
+        assert!(is_liked_playlist(&flagged));
+        let named = PlaylistDetail {
+            name: " 我喜欢 ".to_string(),
+            ..PlaylistDetail::default()
+        };
+        assert!(is_liked_playlist(&named));
+        let other = PlaylistDetail {
+            name: "我喜欢的东西".to_string(),
+            ..PlaylistDetail::default()
+        };
+        assert!(!is_liked_playlist(&other));
     }
 }

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use mm_core::{PlayerCommand, SortKey};
+use mm_core::{PlayerCommand, SearchHit, SortKey};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::action::{
@@ -16,8 +16,8 @@ use crate::action::{
 };
 use crate::state::{
     AccountField, AccountTab, AccountView, AdvancedKey, AppState, DialogKind, EqTab, LibraryTab,
-    LibraryView, OnlineTab, Screen, SearchTab, SettingsSection, clamp_index, now_ms,
-    remote_track_of, scroll_window,
+    LibraryView, MvModal, OnlineTab, RecommendKind, Screen, SearchTab, SettingsSection,
+    clamp_index, now_ms, remote_track_of, scroll_window,
 };
 
 /// Action ids that may be rebound, with their default keys.
@@ -394,7 +394,13 @@ fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
                 || matches!(ch, Some('j' | 'k' | 'h' | 'l' | 's' | 'r'))
         }
         Screen::Online => {
-            tab || esc || enter || arrows || matches!(ch, Some('j' | 'k' | 's' | 'n' | 'r'))
+            tab || esc
+                || enter
+                || arrows
+                || matches!(
+                    ch,
+                    Some('j' | 'k' | 's' | 'n' | 'r' | 'e' | 'h' | 'c' | 'v' | 'x' | 'w')
+                )
         }
         Screen::Account => {
             account_digit
@@ -405,7 +411,14 @@ fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
                 || matches!(key.code, KeyCode::Backspace)
                 || matches!(ch, Some('j' | 'k' | 'i' | 'r' | 'l' | 'a'))
         }
-        Screen::Search => tab || esc || enter || arrows || matches!(ch, Some('j' | 'k' | 'i')),
+        Screen::Search => {
+            tab || esc
+                || enter
+                || arrows
+                || matches!(ch, Some('j' | 'k' | 'i'))
+                || (state.search.tab == SearchTab::Online
+                    && matches!(ch, Some('c' | 'v' | 'h' | 'e')))
+        }
         Screen::Lyrics => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 't' | 'r')),
         Screen::Player => arrows || matches!(ch, Some('c')),
         Screen::Home => enter || arrows || esc,
@@ -435,6 +448,12 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
     }
     if state.tag_editor.is_some() {
         return tag_editor_key(state, key);
+    }
+    if state.online.comments.is_some() {
+        return comments_key(state, key);
+    }
+    if state.online.mv.is_some() {
+        return mv_key(state, key);
     }
     if state.help_visible {
         if matches!(key.code, KeyCode::Esc)
@@ -598,7 +617,7 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
         "favorite" => {
             let track = state.selected_track()?;
             if track.source == mm_core::SourceKind::Remote {
-                state.set_toast("在线曲目请在酷狗客户端收藏");
+                state.set_toast("在线曲目请按 h 同步酷狗红心");
                 return Some(vec![Action::None]);
             }
             vec![Action::Library(LibraryAction::ToggleFavorite(track.id))]
@@ -1459,7 +1478,11 @@ fn search_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         KeyCode::Tab => {
             state.search.tab = state.search.tab.toggle();
             state.search.selection = 0;
+            state.search.offset = 0;
             vec![Action::None]
+        }
+        KeyCode::Left | KeyCode::Right if state.search.tab == SearchTab::Online => {
+            search_step_category(state, key.code == KeyCode::Right)
         }
         KeyCode::Char('j') | KeyCode::Down => {
             state.search.selection = clamp_index(state.search.selection + 1, len);
@@ -1486,14 +1509,11 @@ fn search_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                     None => vec![Action::None],
                 }
             }
-            SearchTab::Online => {
-                let track = state.search.online.get(state.search.selection).cloned();
-                match track {
-                    Some(track) => vec![Action::Provider(ProviderAction::PlayTrack(track))],
-                    None => vec![Action::None],
-                }
-            }
+            SearchTab::Online => search_open_selected(state),
         },
+        KeyCode::Char('c' | 'v' | 'h' | 'e') if state.search.tab == SearchTab::Online => {
+            context_track_action(state, key.code)
+        }
         KeyCode::Char('n') if state.search.tab == SearchTab::Online => {
             vec![Action::Provider(ProviderAction::NextPage)]
         }
@@ -1507,6 +1527,111 @@ fn search_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         }
         _ => vec![Action::None],
     }
+}
+
+/// Cycle the online search category and re-run the query when one is typed.
+fn search_step_category(state: &mut AppState, forward: bool) -> Vec<Action> {
+    state.search.category = if forward {
+        state.search.category.next()
+    } else {
+        state.search.category.prev()
+    };
+    state.search.selection = 0;
+    state.search.offset = 0;
+    state.search.page = 1;
+    state.search.has_more = false;
+    state.search.total = 0;
+    state.search.online.clear();
+    let query = state.search.query.trim().to_string();
+    if query.is_empty() {
+        state.search.loading = false;
+        state.set_toast(format!("搜索分类：{}", state.search.category.title()));
+        vec![Action::None]
+    } else {
+        state.search.loading = true;
+        state.online.message = None;
+        vec![Action::Provider(ProviderAction::Search(query))]
+    }
+}
+
+fn search_open_selected(state: &mut AppState) -> Vec<Action> {
+    match state.search.online.get(state.search.selection).cloned() {
+        Some(SearchHit::Track(track)) => vec![Action::Provider(ProviderAction::PlayTrack(track))],
+        Some(SearchHit::Playlist(list)) => {
+            vec![Action::Provider(ProviderAction::OpenPlaylist(list.id))]
+        }
+        Some(SearchHit::Album(album)) => {
+            vec![Action::Provider(ProviderAction::OpenAlbum(album.id))]
+        }
+        Some(SearchHit::Artist(artist)) => {
+            vec![Action::Provider(ProviderAction::OpenArtist(artist.id))]
+        }
+        Some(SearchHit::Mv(mv)) => {
+            let id = mv.id.clone();
+            let title = format!("{} · {}", mv.artist, mv.title);
+            let mut modal = MvModal::new(String::new(), title);
+            modal.items = vec![mv];
+            state.online.mv = Some(modal);
+            vec![Action::Provider(ProviderAction::LoadMvDetail(id))]
+        }
+        None => vec![Action::None],
+    }
+}
+
+/// Selected online track in the active context (detail, search hits, daily,
+/// recommended songs or FM).
+fn current_online_track(state: &AppState) -> Option<mm_core::RemoteTrack> {
+    match state.active_screen() {
+        Screen::Search if state.search.tab == SearchTab::Online => state
+            .search
+            .online
+            .get(state.search.selection)
+            .and_then(|hit| hit.track().cloned()),
+        Screen::Online => {
+            if let Some(detail) = state.online.detail.as_ref() {
+                if detail.album_focused() {
+                    return None;
+                }
+                return detail.selected().cloned();
+            }
+            if state.online.tab == OnlineTab::Fm && state.online.fm.active {
+                return state.online.fm.current.clone();
+            }
+            state.online.selected_track()
+        }
+        _ => None,
+    }
+}
+
+/// Shared e/h/c/v handling for the selected online track.
+fn context_track_action(state: &mut AppState, code: KeyCode) -> Vec<Action> {
+    let Some(track) = current_online_track(state) else {
+        return vec![Action::None];
+    };
+    match code {
+        KeyCode::Char('e') => vec![Action::Provider(ProviderAction::EnqueueTrack(track))],
+        KeyCode::Char('h') => toggle_online_like(state, track),
+        KeyCode::Char('c') => vec![Action::Provider(ProviderAction::OpenComments(track))],
+        KeyCode::Char('v') => vec![Action::Provider(ProviderAction::OpenMv(track))],
+        _ => vec![Action::None],
+    }
+}
+
+/// Optimistically flip the online heart; the app rolls it back on failure.
+fn toggle_online_like(state: &mut AppState, track: mm_core::RemoteTrack) -> Vec<Action> {
+    let id = track.id.clone();
+    if state.online.is_like_pending(&id) {
+        state.set_toast("红心同步中…");
+        return vec![Action::None];
+    }
+    if !state.account.is_logged_in() && !state.online.account.logged_in {
+        state.set_toast("请先登录酷狗账号 · 按 U 打开账号");
+        return vec![Action::None];
+    }
+    let liked = !state.online.is_liked(&id);
+    state.online.set_liked_id(&id, liked);
+    state.online.liked_pending.insert(id);
+    vec![Action::Provider(ProviderAction::ToggleLike(track))]
 }
 
 fn queue_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
@@ -2193,12 +2318,17 @@ fn online_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         KeyCode::Tab => {
             state.online.tab = state.online.tab.next();
             state.online.selection = 0;
+            state.online.offset = 0;
+            vec![Action::None]
+        }
+        KeyCode::BackTab => {
+            state.online.tab = state.online.tab.prev();
+            state.online.selection = 0;
+            state.online.offset = 0;
             vec![Action::None]
         }
         KeyCode::Char('s') | KeyCode::Char('/') => {
-            // Online search is the Search window's online tab; the Online
-            // screen itself has no input field, so a hidden editor would be a
-            // dead end. Prefill the online tab and focus the query box.
+            // Online search is the Search window's online tab.
             let opened = state.ensure_tool_window(Screen::Search);
             state.search.tab = SearchTab::Online;
             state.search.editing = true;
@@ -2209,20 +2339,84 @@ fn online_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 Action::None
             }]
         }
-        KeyCode::Char('n') => vec![Action::Provider(ProviderAction::NextPage)],
-        KeyCode::Enter => online_open(state),
-        KeyCode::Char('r') => vec![Action::Provider(match state.online.tab {
-            OnlineTab::Ranks => ProviderAction::LoadRanks,
-            OnlineTab::Playlists => ProviderAction::LoadUserPlaylists,
-            OnlineTab::Albums => ProviderAction::LoadRanks,
-            OnlineTab::Account => ProviderAction::LoadRanks,
-        })],
-        KeyCode::Esc => {
-            state.back();
+        KeyCode::Char('w') if state.online.tab == OnlineTab::Recommend => {
+            state.online.recommend_kind = state.online.recommend_kind.toggle();
+            state.online.selection = 0;
+            state.online.offset = 0;
             vec![Action::None]
+        }
+        KeyCode::Char('c' | 'v' | 'h' | 'e') => context_track_action(state, key.code),
+        KeyCode::Char('n') => {
+            if state.online.tab == OnlineTab::Fm
+                && state.online.fm.active
+                && !state.online.fm.loading
+            {
+                state.online.fm.loading = true;
+                vec![Action::Provider(ProviderAction::FmNext)]
+            } else {
+                vec![Action::None]
+            }
+        }
+        KeyCode::Char('x') if state.online.tab == OnlineTab::Fm && state.online.fm.active => {
+            if state.online.fm.loading {
+                return vec![Action::None];
+            }
+            match state.online.fm.current.clone() {
+                Some(track) => {
+                    state.online.fm.loading = true;
+                    vec![Action::Provider(ProviderAction::FmTrash(track))]
+                }
+                None => vec![Action::None],
+            }
+        }
+        KeyCode::Enter => online_open(state),
+        KeyCode::Char('r') => online_refresh(state),
+        KeyCode::Esc => {
+            if state.online.tab == OnlineTab::Fm && state.online.fm.active {
+                vec![Action::Provider(ProviderAction::FmExit)]
+            } else {
+                state.back();
+                vec![Action::None]
+            }
         }
         _ => vec![Action::None],
     }
+}
+
+fn online_refresh(state: &mut AppState) -> Vec<Action> {
+    let action = match state.online.tab {
+        OnlineTab::Ranks => ProviderAction::LoadRanks,
+        OnlineTab::Playlists => ProviderAction::LoadUserPlaylists,
+        OnlineTab::Recommend => match state.online.recommend_kind {
+            RecommendKind::Playlists => ProviderAction::LoadRecommendedPlaylists,
+            RecommendKind::Songs => ProviderAction::LoadRecommendedSongs,
+        },
+        OnlineTab::Daily => ProviderAction::LoadDaily,
+        OnlineTab::Fm => {
+            if state.online.fm.active {
+                state.online.fm.loading = true;
+                ProviderAction::FmNext
+            } else {
+                state.online.loading = true;
+                ProviderAction::FmStart
+            }
+        }
+        OnlineTab::Artists => ProviderAction::LoadArtists,
+        OnlineTab::Albums => ProviderAction::LoadAlbums,
+        OnlineTab::Account => ProviderAction::LoadRanks,
+    };
+    if matches!(
+        state.online.tab,
+        OnlineTab::Ranks
+            | OnlineTab::Playlists
+            | OnlineTab::Recommend
+            | OnlineTab::Daily
+            | OnlineTab::Artists
+            | OnlineTab::Albums
+    ) {
+        state.online.loading = true;
+    }
+    vec![Action::Provider(action)]
 }
 
 fn online_open(state: &mut AppState) -> Vec<Action> {
@@ -2238,6 +2432,63 @@ fn online_open(state: &mut AppState) -> Vec<Action> {
             let playlist = state.online.playlists.get(state.online.selection).cloned();
             match playlist {
                 Some(playlist) => vec![Action::Provider(ProviderAction::LoadPlaylist(playlist.id))],
+                None => vec![Action::None],
+            }
+        }
+        OnlineTab::Recommend => match state.online.recommend_kind {
+            RecommendKind::Playlists => {
+                let playlist = state
+                    .online
+                    .recommend_playlists
+                    .get(state.online.selection)
+                    .cloned();
+                match playlist {
+                    Some(playlist) => {
+                        vec![Action::Provider(ProviderAction::LoadPlaylist(playlist.id))]
+                    }
+                    None => vec![Action::None],
+                }
+            }
+            RecommendKind::Songs => {
+                let tracks = state.online.recommend_songs.clone();
+                if tracks.is_empty() {
+                    vec![Action::None]
+                } else {
+                    let start = state.online.selection.min(tracks.len() - 1);
+                    vec![Action::Provider(ProviderAction::PlayRemoteQueue {
+                        tracks,
+                        start,
+                    })]
+                }
+            }
+        },
+        OnlineTab::Daily => {
+            let tracks = state.online.daily_songs.clone();
+            if tracks.is_empty() {
+                vec![Action::None]
+            } else {
+                let start = state.online.selection.min(tracks.len() - 1);
+                vec![Action::Provider(ProviderAction::PlayRemoteQueue {
+                    tracks,
+                    start,
+                })]
+            }
+        }
+        OnlineTab::Fm => {
+            if !state.online.fm.active {
+                state.online.loading = true;
+                vec![Action::Provider(ProviderAction::FmStart)]
+            } else if state.online.fm.loading {
+                vec![Action::None]
+            } else {
+                state.online.fm.loading = true;
+                vec![Action::Provider(ProviderAction::FmNext)]
+            }
+        }
+        OnlineTab::Artists => {
+            let artist = state.online.artists.get(state.online.selection).cloned();
+            match artist {
+                Some(artist) => vec![Action::Provider(ProviderAction::OpenArtist(artist.id))],
                 None => vec![Action::None],
             }
         }
@@ -2259,38 +2510,254 @@ fn online_open(state: &mut AppState) -> Vec<Action> {
 }
 
 fn online_detail_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
-    let (len, selection) = match &state.online.detail {
-        Some(detail) => (detail.tracks.len(), detail.selection),
-        None => return vec![Action::None],
+    let Some(detail) = state.online.detail.as_ref() else {
+        return vec![Action::None];
     };
+    let album_focus = detail.album_focused();
+    let (track_len, track_sel) = (detail.tracks.len(), detail.selection);
+    let (album_len, album_sel) = (detail.albums.len(), detail.album_selection);
     match key.code {
         KeyCode::Esc => {
-            state.online.detail = None;
+            if let Some(previous) = state.online.detail_stack.pop() {
+                state.online.detail = Some(previous);
+            } else {
+                state.online.detail = None;
+            }
+            vec![Action::None]
+        }
+        KeyCode::Tab => {
+            if let Some(detail) = state.online.detail.as_mut() {
+                detail.toggle_focus();
+            }
             vec![Action::None]
         }
         KeyCode::Char('j') | KeyCode::Down => {
             if let Some(detail) = state.online.detail.as_mut() {
-                detail.selection = clamp_index(selection + 1, len);
+                if album_focus {
+                    detail.album_selection = clamp_index(album_sel + 1, album_len);
+                } else {
+                    detail.selection = clamp_index(track_sel + 1, track_len);
+                }
             }
             vec![Action::None]
         }
         KeyCode::Char('k') | KeyCode::Up => {
             if let Some(detail) = state.online.detail.as_mut() {
-                detail.selection = selection.saturating_sub(1);
+                if album_focus {
+                    detail.album_selection = album_sel.saturating_sub(1);
+                } else {
+                    detail.selection = track_sel.saturating_sub(1);
+                }
             }
             vec![Action::None]
         }
+        KeyCode::Char('c' | 'v' | 'h' | 'e') => context_track_action(state, key.code),
         KeyCode::Enter => {
-            let track = state
-                .online
-                .detail
-                .as_ref()
-                .and_then(|detail| detail.selected().cloned());
-            match track {
-                Some(track) => vec![Action::Provider(ProviderAction::PlayTrack(track))],
-                None => vec![Action::None],
+            let Some(detail) = state.online.detail.as_ref() else {
+                return vec![Action::None];
+            };
+            if detail.album_focused() {
+                match detail.selected_album() {
+                    Some(album) => vec![Action::Provider(ProviderAction::LoadAlbum(
+                        album.id.clone(),
+                    ))],
+                    None => vec![Action::None],
+                }
+            } else if detail.tracks.is_empty() {
+                vec![Action::None]
+            } else {
+                let tracks = detail.tracks.clone();
+                let start = detail.selection.min(tracks.len() - 1);
+                vec![Action::Provider(ProviderAction::PlayRemoteQueue {
+                    tracks,
+                    start,
+                })]
             }
         }
+        _ => vec![Action::None],
+    }
+}
+
+fn comments_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    let Some(modal) = state.online.comments.as_mut() else {
+        return vec![Action::None];
+    };
+    match key.code {
+        KeyCode::Esc => {
+            if modal.floor.take().is_none() {
+                state.online.comments = None;
+            }
+            vec![Action::None]
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            let len = modal.active_len();
+            if len > 0 {
+                let index = modal.active_selection();
+                *modal.active_selection_mut() = clamp_index(index + 1, len);
+            }
+            vec![Action::None]
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            let index = modal.active_selection();
+            *modal.active_selection_mut() = index.saturating_sub(1);
+            vec![Action::None]
+        }
+        KeyCode::Char('n') => {
+            if let Some(floor) = modal.floor.as_mut() {
+                if floor.loading || !floor.has_more {
+                    return vec![Action::None];
+                }
+                floor.page += 1;
+                floor.loading = true;
+                floor.message = None;
+                floor.selection = 0;
+                floor.offset = 0;
+                let request = ProviderAction::LoadCommentReplies {
+                    mixsongid: modal.mixsongid.clone(),
+                    special_id: floor.root.special_id.clone(),
+                    tid: floor.root.id.clone(),
+                    page: floor.page,
+                };
+                vec![Action::Provider(request)]
+            } else {
+                if modal.loading || !modal.has_more {
+                    return vec![Action::None];
+                }
+                modal.page += 1;
+                modal.loading = true;
+                modal.message = None;
+                modal.selection = 0;
+                modal.offset = 0;
+                let request = ProviderAction::LoadComments {
+                    track_id: modal.track_id.clone(),
+                    mixsongid: modal.mixsongid.clone(),
+                    sort: modal.sort,
+                    page: modal.page,
+                };
+                vec![Action::Provider(request)]
+            }
+        }
+        KeyCode::Char('p') => {
+            if let Some(floor) = modal.floor.as_mut() {
+                if floor.loading || floor.page <= 1 {
+                    return vec![Action::None];
+                }
+                floor.page -= 1;
+                floor.loading = true;
+                floor.message = None;
+                floor.selection = 0;
+                floor.offset = 0;
+                let request = ProviderAction::LoadCommentReplies {
+                    mixsongid: modal.mixsongid.clone(),
+                    special_id: floor.root.special_id.clone(),
+                    tid: floor.root.id.clone(),
+                    page: floor.page,
+                };
+                vec![Action::Provider(request)]
+            } else {
+                if modal.loading || modal.page <= 1 {
+                    return vec![Action::None];
+                }
+                modal.page -= 1;
+                modal.loading = true;
+                modal.message = None;
+                modal.selection = 0;
+                modal.offset = 0;
+                let request = ProviderAction::LoadComments {
+                    track_id: modal.track_id.clone(),
+                    mixsongid: modal.mixsongid.clone(),
+                    sort: modal.sort,
+                    page: modal.page,
+                };
+                vec![Action::Provider(request)]
+            }
+        }
+        KeyCode::Tab if modal.floor.is_none() => {
+            modal.sort = modal.sort.toggle();
+            modal.page = 1;
+            modal.total = 0;
+            modal.has_more = false;
+            modal.items.clear();
+            modal.selection = 0;
+            modal.offset = 0;
+            modal.loading = true;
+            modal.message = None;
+            let request = ProviderAction::LoadComments {
+                track_id: modal.track_id.clone(),
+                mixsongid: modal.mixsongid.clone(),
+                sort: modal.sort,
+                page: 1,
+            };
+            vec![Action::Provider(request)]
+        }
+        KeyCode::Enter if modal.floor.is_none() => {
+            let Some(comment) = modal.selected().cloned() else {
+                return vec![Action::None];
+            };
+            if comment.replies == 0 {
+                state.set_toast("该评论没有回复");
+                return vec![Action::None];
+            }
+            let request = ProviderAction::LoadCommentReplies {
+                mixsongid: modal.mixsongid.clone(),
+                special_id: comment.special_id.clone(),
+                tid: comment.id.clone(),
+                page: 1,
+            };
+            modal.floor = Some(crate::state::CommentFloor::new(comment));
+            vec![Action::Provider(request)]
+        }
+        KeyCode::Char('c') => {
+            let Some(comment) = modal.selected() else {
+                return vec![Action::None];
+            };
+            let text = format!("{}: {}", comment.user, comment.content);
+            vec![Action::Provider(ProviderAction::CopyText(text))]
+        }
+        _ => vec![Action::None],
+    }
+}
+
+fn mv_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    let Some(modal) = state.online.mv.as_mut() else {
+        return vec![Action::None];
+    };
+    match key.code {
+        KeyCode::Esc => {
+            if modal.detail.is_some() {
+                modal.detail = None;
+            } else {
+                state.online.mv = None;
+            }
+            vec![Action::None]
+        }
+        KeyCode::Char('j') | KeyCode::Down if modal.detail.is_none() => {
+            let len = modal.items.len();
+            if len > 0 {
+                modal.selection = clamp_index(modal.selection + 1, len);
+            }
+            vec![Action::None]
+        }
+        KeyCode::Char('k') | KeyCode::Up if modal.detail.is_none() => {
+            modal.selection = modal.selection.saturating_sub(1);
+            vec![Action::None]
+        }
+        KeyCode::Enter if modal.detail.is_none() => {
+            let Some(mv) = modal.selected().cloned() else {
+                return vec![Action::None];
+            };
+            modal.loading = true;
+            modal.message = None;
+            vec![Action::Provider(ProviderAction::LoadMvDetail(mv.id))]
+        }
+        KeyCode::Char('o') => match modal.selected_url() {
+            Some(url) => vec![Action::Provider(ProviderAction::OpenUrl(url))],
+            None => vec![Action::None],
+        },
+        KeyCode::Char('c') => match modal.selected_url() {
+            Some(url) => vec![Action::Provider(ProviderAction::CopyText(url))],
+            None => vec![Action::None],
+        },
         _ => vec![Action::None],
     }
 }
@@ -2419,7 +2886,8 @@ pub fn clamp_library(library: &mut LibraryView) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::SettingsSection;
+    use crate::state::{CommentsModal, DetailFocus, DetailKind, OnlineDetail, SettingsSection};
+    use mm_core::SearchCategory;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -4708,5 +5176,540 @@ mod tests {
             "phone tab types digits"
         );
         assert_eq!(state.account.mobile, "1");
+    }
+
+    #[test]
+    fn online_tab_cycle_covers_all_seven_sections_and_backtab_reverses() {
+        let keymap = Keymap::default();
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        state.online.tab = OnlineTab::Ranks;
+        let mut seen = vec![state.online.tab];
+        for _ in 1..OnlineTab::ALL.len() {
+            handle_key(&mut state, key(KeyCode::Tab), &keymap);
+            seen.push(state.online.tab);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                OnlineTab::Ranks,
+                OnlineTab::Playlists,
+                OnlineTab::Recommend,
+                OnlineTab::Daily,
+                OnlineTab::Fm,
+                OnlineTab::Artists,
+                OnlineTab::Albums,
+            ]
+        );
+        handle_key(&mut state, key(KeyCode::Tab), &keymap);
+        assert_eq!(state.online.tab, OnlineTab::Ranks, "Tab wraps");
+        handle_key(&mut state, key(KeyCode::BackTab), &keymap);
+        assert_eq!(state.online.tab, OnlineTab::Albums, "BackTab reverses");
+    }
+
+    #[test]
+    fn online_refresh_maps_each_section_to_its_loader() {
+        let keymap = Keymap::default();
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        for (tab, expected) in [
+            (OnlineTab::Ranks, "ranks"),
+            (OnlineTab::Playlists, "playlists"),
+            (OnlineTab::Recommend, "recommend-playlists"),
+            (OnlineTab::Daily, "daily"),
+            (OnlineTab::Artists, "artists"),
+            (OnlineTab::Albums, "albums"),
+        ] {
+            state.online.tab = tab;
+            state.online.recommend_kind = RecommendKind::Playlists;
+            let actions = handle_key(&mut state, key(KeyCode::Char('r')), &keymap);
+            let got = match actions.as_slice() {
+                [Action::Provider(action)] => match action {
+                    ProviderAction::LoadRanks => "ranks",
+                    ProviderAction::LoadUserPlaylists => "playlists",
+                    ProviderAction::LoadRecommendedPlaylists => "recommend-playlists",
+                    ProviderAction::LoadDaily => "daily",
+                    ProviderAction::LoadArtists => "artists",
+                    ProviderAction::LoadAlbums => "albums",
+                    other => panic!("unexpected refresh action {other:?}"),
+                },
+                other => panic!("unexpected actions {other:?}"),
+            };
+            assert_eq!(got, expected, "{tab:?}");
+        }
+        state.online.tab = OnlineTab::Recommend;
+        state.online.recommend_kind = RecommendKind::Songs;
+        let actions = handle_key(&mut state, key(KeyCode::Char('r')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadRecommendedSongs)]
+        ));
+
+        state.online.tab = OnlineTab::Fm;
+        state.online.fm.active = false;
+        let actions = handle_key(&mut state, key(KeyCode::Char('r')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::FmStart)]
+        ));
+    }
+
+    #[test]
+    fn online_recommend_subtab_and_open_actions_follow_the_selected_row() {
+        let keymap = Keymap::default();
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        state.online.tab = OnlineTab::Recommend;
+        state.online.recommend_playlists = vec![mm_core::PlaylistDetail {
+            id: "collection_1".to_string(),
+            name: "推荐精选".to_string(),
+            count: 10,
+            ..mm_core::PlaylistDetail::default()
+        }];
+        state.online.recommend_songs = vec![
+            mm_core::RemoteTrack {
+                id: "s1".to_string(),
+                title: "推荐一".to_string(),
+                ..mm_core::RemoteTrack::default()
+            },
+            mm_core::RemoteTrack {
+                id: "s2".to_string(),
+                title: "推荐二".to_string(),
+                ..mm_core::RemoteTrack::default()
+            },
+        ];
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadPlaylist(id))] if id == "collection_1"
+        ));
+
+        handle_key(&mut state, key(KeyCode::Char('w')), &keymap);
+        assert_eq!(state.online.recommend_kind, RecommendKind::Songs);
+        handle_key(&mut state, key(KeyCode::Char('j')), &keymap);
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        match actions.as_slice() {
+            [Action::Provider(ProviderAction::PlayRemoteQueue { tracks, start })] => {
+                assert_eq!(tracks.len(), 2);
+                assert_eq!(*start, 1);
+            }
+            other => panic!("expected queue play, got {other:?}"),
+        }
+
+        state.online.tab = OnlineTab::Artists;
+        state.online.selection = 0;
+        state.online.artists = vec![mm_core::ArtistSummary {
+            id: "3520".to_string(),
+            name: "周杰伦".to_string(),
+            ..mm_core::ArtistSummary::default()
+        }];
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::OpenArtist(id))] if id == "3520"
+        ));
+
+        state.online.tab = OnlineTab::Albums;
+        state.online.selection = 0;
+        state.online.albums = vec![mm_core::AlbumSummary {
+            id: "960399".to_string(),
+            name: "魔杰座".to_string(),
+            ..mm_core::AlbumSummary::default()
+        }];
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadAlbum(id))] if id == "960399"
+        ));
+    }
+
+    #[test]
+    fn online_detail_song_enter_plays_the_whole_context_queue_from_the_row() {
+        let keymap = Keymap::default();
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        let mut detail = OnlineDetail::new(DetailKind::Playlist, "歌单", "2 首");
+        detail.tracks = vec![
+            mm_core::RemoteTrack {
+                id: "a".to_string(),
+                title: "A".to_string(),
+                ..mm_core::RemoteTrack::default()
+            },
+            mm_core::RemoteTrack {
+                id: "b".to_string(),
+                title: "B".to_string(),
+                ..mm_core::RemoteTrack::default()
+            },
+        ];
+        detail.selection = 1;
+        state.online.detail = Some(detail);
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        match actions.as_slice() {
+            [Action::Provider(ProviderAction::PlayRemoteQueue { tracks, start })] => {
+                assert_eq!(tracks.len(), 2);
+                assert_eq!(*start, 1);
+            }
+            other => panic!("expected queue play, got {other:?}"),
+        }
+        let actions = handle_key(&mut state, key(KeyCode::Char('e')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::EnqueueTrack(track))] if track.id == "b"
+        ));
+    }
+
+    #[test]
+    fn artist_detail_tab_toggles_albums_and_enter_opens_the_selected_album() {
+        let keymap = Keymap::default();
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        let mut detail = OnlineDetail::new(DetailKind::Artist, "周杰伦", "1904 首 · 49 专辑");
+        detail.tracks = vec![mm_core::RemoteTrack {
+            id: "t1".to_string(),
+            title: "晴天".to_string(),
+            ..mm_core::RemoteTrack::default()
+        }];
+        detail.albums = vec![
+            mm_core::AlbumSummary {
+                id: "a1".to_string(),
+                name: "魔杰座".to_string(),
+                ..mm_core::AlbumSummary::default()
+            },
+            mm_core::AlbumSummary {
+                id: "a2".to_string(),
+                name: "叶惠美".to_string(),
+                ..mm_core::AlbumSummary::default()
+            },
+        ];
+        state.online.detail = Some(detail);
+        handle_key(&mut state, key(KeyCode::Tab), &keymap);
+        assert_eq!(
+            state.online.detail.as_ref().map(|d| d.focus),
+            Some(DetailFocus::Albums)
+        );
+        handle_key(&mut state, key(KeyCode::Char('j')), &keymap);
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadAlbum(id))] if id == "a2"
+        ));
+
+        // Esc pops a previous artist detail when the album opened from one.
+        let artist = OnlineDetail::new(DetailKind::Artist, "周杰伦", "hot");
+        let album = OnlineDetail::new(DetailKind::Album, "魔杰座", "周杰伦");
+        state.online.detail_stack.push(artist);
+        state.online.detail = Some(album);
+        handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert_eq!(
+            state.online.detail.as_ref().map(|d| d.kind),
+            Some(DetailKind::Artist)
+        );
+    }
+
+    #[test]
+    fn search_online_left_right_cycles_categories_and_reissues_the_query() {
+        let keymap = Keymap::default();
+        let mut state = AppState::demo();
+        state.navigate(Screen::Search);
+        state.search.tab = SearchTab::Online;
+        state.search.category = SearchCategory::All;
+        state.search.query = "周杰伦".to_string();
+        let actions = handle_key(&mut state, key(KeyCode::Right), &keymap);
+        assert_eq!(state.search.category, SearchCategory::Song);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::Search(query))] if query == "周杰伦"
+        ));
+        assert!(state.search.loading);
+        let actions = handle_key(&mut state, key(KeyCode::Left), &keymap);
+        assert_eq!(state.search.category, SearchCategory::All);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::Search(_))]
+        ));
+    }
+
+    #[test]
+    fn search_hit_enter_dispatches_by_type() {
+        let keymap = Keymap::default();
+        let mut state = AppState::demo();
+        state.navigate(Screen::Search);
+        state.search.tab = SearchTab::Online;
+        state.search.online = vec![SearchHit::Album(mm_core::AlbumSummary {
+            id: "960399".to_string(),
+            name: "魔杰座".to_string(),
+            ..mm_core::AlbumSummary::default()
+        })];
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::OpenAlbum(id))] if id == "960399"
+        ));
+
+        state.search.online = vec![SearchHit::Playlist(mm_core::PlaylistDetail {
+            id: "collection_1".to_string(),
+            ..mm_core::PlaylistDetail::default()
+        })];
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::OpenPlaylist(id))] if id == "collection_1"
+        ));
+
+        state.search.online = vec![SearchHit::Artist(mm_core::ArtistSummary {
+            id: "3520".to_string(),
+            ..mm_core::ArtistSummary::default()
+        })];
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::OpenArtist(id))] if id == "3520"
+        ));
+
+        state.search.online = vec![SearchHit::Mv(mm_core::MvSummary {
+            id: "117613".to_string(),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            ..mm_core::MvSummary::default()
+        })];
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadMvDetail(id))] if id == "117613"
+        ));
+        assert!(state.online.mv.is_some());
+    }
+
+    #[test]
+    fn online_heart_requires_login_and_toggles_optimistically_when_signed_in() {
+        let keymap = Keymap::default();
+        let track = mm_core::RemoteTrack {
+            id: "32100650|h128|h320|||966846".to_string(),
+            title: "晴天".to_string(),
+            ..mm_core::RemoteTrack::default()
+        };
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        state.online.tab = OnlineTab::Daily;
+        state.online.daily_songs = vec![track.clone()];
+        let actions = handle_key(&mut state, key(KeyCode::Char('h')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert!(!state.online.is_liked(&track.id));
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("登录"))
+        );
+
+        let auth = mm_core::AuthMaterial::new(
+            mm_core::Platform::Lite,
+            42,
+            "token",
+            mm_core::DeviceIdentity::default(),
+        );
+        state.set_auth_material(auth);
+        let actions = handle_key(&mut state, key(KeyCode::Char('h')), &keymap);
+        assert!(state.online.is_liked(&track.id), "optimistic heart");
+        assert!(state.online.is_like_pending(&track.id));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::ToggleLike(t))] if t.id == track.id
+        ));
+        // A second press while pending must not launch another request.
+        let actions = handle_key(&mut state, key(KeyCode::Char('h')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+    }
+
+    #[test]
+    fn fm_keys_start_next_trash_and_exit_without_touching_the_local_queue() {
+        let keymap = Keymap::default();
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        state.online.tab = OnlineTab::Fm;
+        state.queue = vec![mm_core::Track::local("/tmp/a.flac")];
+        let local_queue = state.queue.clone();
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::FmStart)]
+        ));
+        state.online.fm.active = true;
+        state.online.fm.current = Some(mm_core::RemoteTrack {
+            id: "fm-1".to_string(),
+            title: "FM 曲".to_string(),
+            ..mm_core::RemoteTrack::default()
+        });
+        let actions = handle_key(&mut state, key(KeyCode::Char('n')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::FmNext)]
+        ));
+        state.online.fm.loading = false;
+        let actions = handle_key(&mut state, key(KeyCode::Char('x')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::FmTrash(track))] if track.id == "fm-1"
+        ));
+        let actions = handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::FmExit)]
+        ));
+        assert_eq!(
+            state.queue, local_queue,
+            "FM keys never edit the local queue"
+        );
+    }
+
+    #[test]
+    fn comments_modal_keys_page_sort_reply_copy_and_close() {
+        let keymap = Keymap::default();
+        let mut state = AppState::demo();
+        let mut modal = CommentsModal::new("track", "晴天", "32100650");
+        modal.loading = false;
+        modal.total = 100;
+        modal.has_more = true;
+        modal.items = vec![
+            mm_core::Comment {
+                id: "c1".to_string(),
+                user: "甲".to_string(),
+                content: "第一条".to_string(),
+                likes: 5,
+                replies: 2,
+                special_id: "20505418".to_string(),
+                ..mm_core::Comment::default()
+            },
+            mm_core::Comment {
+                id: "c2".to_string(),
+                user: "乙".to_string(),
+                content: "第二条".to_string(),
+                ..mm_core::Comment::default()
+            },
+        ];
+        state.online.comments = Some(modal);
+        let actions = handle_key(&mut state, key(KeyCode::Char('j')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert_eq!(state.online.comments.as_ref().map(|m| m.selection), Some(1));
+        let actions = handle_key(&mut state, key(KeyCode::Char('n')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadComments {
+                page: 2,
+                sort: mm_core::CommentSort::Hot,
+                ..
+            })]
+        ));
+        let actions = handle_key(&mut state, key(KeyCode::Tab), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadComments {
+                page: 1,
+                sort: mm_core::CommentSort::Newest,
+                ..
+            })]
+        ));
+        // Reset to a selectable root comment and open replies.
+        let modal = state.online.comments.as_mut().expect("modal");
+        modal.items = vec![mm_core::Comment {
+            id: "c1".to_string(),
+            user: "甲".to_string(),
+            content: "第一条".to_string(),
+            replies: 2,
+            special_id: "20505418".to_string(),
+            ..mm_core::Comment::default()
+        }];
+        modal.selection = 0;
+        modal.loading = false;
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadCommentReplies { page: 1, special_id, tid, .. })]
+                if special_id == "20505418" && tid == "c1"
+        ));
+        assert!(
+            state
+                .online
+                .comments
+                .as_ref()
+                .is_some_and(|m| m.floor.is_some())
+        );
+        let _ = handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert!(
+            state
+                .online
+                .comments
+                .as_ref()
+                .is_some_and(|m| m.floor.is_none())
+        );
+        let modal = state.online.comments.as_mut().expect("modal");
+        modal.floor = None;
+        modal.items = vec![mm_core::Comment {
+            id: "c1".to_string(),
+            user: "甲".to_string(),
+            content: "要复制的评论".to_string(),
+            ..mm_core::Comment::default()
+        }];
+        modal.selection = 0;
+        let actions = handle_key(&mut state, key(KeyCode::Char('c')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::CopyText(text))] if text.contains("要复制的评论")
+        ));
+        let _ = handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert!(state.online.comments.is_none());
+    }
+
+    #[test]
+    fn mv_modal_keys_open_detail_copy_open_external_and_close() {
+        let keymap = Keymap::default();
+        let mut state = AppState::demo();
+        let mut modal = MvModal::new("track", "晴天");
+        modal.loading = false;
+        modal.items = vec![
+            mm_core::MvSummary {
+                id: "117613".to_string(),
+                title: "晴天".to_string(),
+                artist: "周杰伦".to_string(),
+                ..mm_core::MvSummary::default()
+            },
+            mm_core::MvSummary {
+                id: "117614".to_string(),
+                title: "七里香".to_string(),
+                artist: "周杰伦".to_string(),
+                ..mm_core::MvSummary::default()
+            },
+        ];
+        state.online.mv = Some(modal);
+        let _ = handle_key(&mut state, key(KeyCode::Char('j')), &keymap);
+        assert_eq!(state.online.mv.as_ref().map(|m| m.selection), Some(1));
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadMvDetail(id))] if id == "117614"
+        ));
+        let actions = handle_key(&mut state, key(KeyCode::Char('c')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::CopyText(url))]
+                if url == "https://www.kugou.com/mv/117614.html"
+        ));
+        let actions = handle_key(&mut state, key(KeyCode::Char('o')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::OpenUrl(url))]
+                if url == "https://www.kugou.com/mv/117614.html"
+        ));
+        let modal = state.online.mv.as_mut().expect("mv modal");
+        modal.detail = Some(mm_core::MvDetail {
+            id: "117614".to_string(),
+            title: "七里香".to_string(),
+            artist: "周杰伦".to_string(),
+            ..mm_core::MvDetail::default()
+        });
+        let _ = handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert!(state.online.mv.as_ref().is_some_and(|m| m.detail.is_none()));
+        let _ = handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert!(state.online.mv.is_none());
     }
 }

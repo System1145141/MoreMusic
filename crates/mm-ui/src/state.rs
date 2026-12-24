@@ -4,16 +4,18 @@
 //! the player thread and the provider, then calls crate::render and
 //! crate::handle_key.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use mm_core::eq::{GAIN_MAX, GAIN_MIN, GAIN_STEP, Q_MAX, Q_MIN, Q_STEP};
 use mm_core::presets::preset_by_key;
 use mm_core::{
-    AlbumDetail, AppPaths, AuthMaterial, BUILTIN_PRESETS, ChannelMode, Config, DcFilterSettings,
-    DitherSettings, DynamicEqSettings, EFFECT_DEFS, EQ_BAND_COUNT, EQ_FREQUENCIES, EffectsSettings,
-    EqSettings, LyricLine, LyricWord, Lyrics, NowPlaying, PlaybackState, PlayerCommand,
-    PlayerEvent, Playlist, PlaylistDetail, ProviderAccount, RankList, RemoteTrack, RepeatMode,
-    ScriptVariant, SearchPage, SortKey, SpectrumFrame, Track, TrackId, TruePeakSettings,
+    AlbumSummary, AppPaths, ArtistSummary, AuthMaterial, BUILTIN_PRESETS, CategorySearchPage,
+    ChannelMode, Comment, CommentSort, Config, DcFilterSettings, DitherSettings, DynamicEqSettings,
+    EFFECT_DEFS, EQ_BAND_COUNT, EQ_FREQUENCIES, EffectsSettings, EqSettings, LyricLine, LyricWord,
+    Lyrics, MvDetail, MvSummary, NowPlaying, PlaybackState, PlayerCommand, PlayerEvent, Playlist,
+    PlaylistDetail, ProviderAccount, RankList, RemoteTrack, RepeatMode, ScriptVariant,
+    SearchCategory, SearchHit, SortKey, SpectrumFrame, Track, TrackId, TruePeakSettings,
 };
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
@@ -866,10 +868,12 @@ pub struct SearchView {
     pub editing: bool,
     /// Active tab.
     pub tab: SearchTab,
+    /// Active online category (综合/单曲/歌单/专辑/歌手/MV).
+    pub category: SearchCategory,
     /// Local hits.
     pub results: Vec<Track>,
     /// Online hits (mirrored from OnlineView by mm-app).
-    pub online: Vec<RemoteTrack>,
+    pub online: Vec<SearchHit>,
     /// Selected row.
     pub selection: usize,
     /// Scroll offset.
@@ -907,24 +911,43 @@ pub enum OnlineTab {
     /// Rank lists (排行榜).
     #[default]
     Ranks,
-    /// Playlists (歌单).
+    /// Account playlists (我的歌单).
     Playlists,
-    /// Albums (专辑).
+    /// Recommended playlists/songs (推荐).
+    Recommend,
+    /// Daily recommended songs (每日推荐).
+    Daily,
+    /// Personal FM (私人 FM).
+    Fm,
+    /// Popular artists (歌手).
+    Artists,
+    /// New/recommended albums (专辑).
     Albums,
-    /// Account (账号).
+    /// Account (账号) — kept for the legacy hidden tab.
     Account,
 }
 
 impl OnlineTab {
-    /// Tabs shown in the UI. `Albums` stays defined for the album detail
-    /// view but has no listing source yet, so it is not offered as an empty tab.
-    pub const ALL: [OnlineTab; 2] = [OnlineTab::Ranks, OnlineTab::Playlists];
+    /// Tabs shown in the UI (排行榜 / 我的歌单 / 推荐 / 每日 / FM / 歌手 / 专辑).
+    pub const ALL: [OnlineTab; 7] = [
+        OnlineTab::Ranks,
+        OnlineTab::Playlists,
+        OnlineTab::Recommend,
+        OnlineTab::Daily,
+        OnlineTab::Fm,
+        OnlineTab::Artists,
+        OnlineTab::Albums,
+    ];
 
     /// Tab title.
     pub const fn title(self) -> &'static str {
         match self {
             OnlineTab::Ranks => "排行榜",
             OnlineTab::Playlists => "我的歌单",
+            OnlineTab::Recommend => "推荐",
+            OnlineTab::Daily => "每日",
+            OnlineTab::Fm => "FM",
+            OnlineTab::Artists => "歌手",
             OnlineTab::Albums => "专辑",
             OnlineTab::Account => "账号",
         }
@@ -934,6 +957,45 @@ impl OnlineTab {
     pub fn next(self) -> Self {
         let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
         Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    /// Previous tab (wraps).
+    pub fn prev(self) -> Self {
+        let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    /// True for tabs whose rows are tracks (comment/MV/heart actions apply).
+    pub const fn shows_tracks(self) -> bool {
+        matches!(self, OnlineTab::Daily | OnlineTab::Fm)
+    }
+}
+
+/// Which sub-list the 推荐 tab shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecommendKind {
+    /// Recommended playlists.
+    #[default]
+    Playlists,
+    /// Recommended songs (新歌速递).
+    Songs,
+}
+
+impl RecommendKind {
+    /// Title of the sub-list.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Playlists => "推荐歌单",
+            Self::Songs => "推荐歌曲",
+        }
+    }
+
+    /// Toggle between the two sub-lists.
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Playlists => Self::Songs,
+            Self::Songs => Self::Playlists,
+        }
     }
 }
 
@@ -948,9 +1010,21 @@ pub enum DetailKind {
     Playlist,
     /// A rank list.
     Rank,
+    /// An artist.
+    Artist,
 }
 
-/// An opened album/playlist/rank.
+/// Which list of an artist detail has focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DetailFocus {
+    /// Hot songs / album tracks.
+    #[default]
+    Tracks,
+    /// Artist album list.
+    Albums,
+}
+
+/// An opened album/playlist/rank/artist detail.
 #[derive(Debug, Clone)]
 pub struct OnlineDetail {
     /// What this is.
@@ -961,12 +1035,22 @@ pub struct OnlineDetail {
     pub subtitle: String,
     /// Tracks.
     pub tracks: Vec<RemoteTrack>,
-    /// Selected row.
+    /// Selected track row.
     pub selection: usize,
-    /// Scroll offset.
+    /// Track scroll offset.
     pub offset: usize,
     /// Free-form description.
     pub description: String,
+    /// Artist albums (only for DetailKind::Artist).
+    pub albums: Vec<AlbumSummary>,
+    /// Selected album row.
+    pub album_selection: usize,
+    /// Album scroll offset.
+    pub album_offset: usize,
+    /// Focused list inside the detail pane.
+    pub focus: DetailFocus,
+    /// Artist profile summary, when this is an artist detail.
+    pub artist: Option<ArtistSummary>,
 }
 
 impl OnlineDetail {
@@ -980,12 +1064,246 @@ impl OnlineDetail {
             selection: 0,
             offset: 0,
             description: String::new(),
+            albums: Vec::new(),
+            album_selection: 0,
+            album_offset: 0,
+            focus: DetailFocus::Tracks,
+            artist: None,
         }
     }
 
     /// Selected remote track.
     pub fn selected(&self) -> Option<&RemoteTrack> {
         self.tracks.get(self.selection)
+    }
+
+    /// Selected album (artist detail).
+    pub fn selected_album(&self) -> Option<&AlbumSummary> {
+        self.albums.get(self.album_selection)
+    }
+
+    /// True when the artist detail currently focuses its album list.
+    pub fn album_focused(&self) -> bool {
+        self.kind == DetailKind::Artist
+            && self.focus == DetailFocus::Albums
+            && !self.albums.is_empty()
+    }
+
+    /// Switch artist detail focus between songs and albums.
+    pub fn toggle_focus(&mut self) {
+        if self.kind == DetailKind::Artist && !self.albums.is_empty() {
+            self.focus = match self.focus {
+                DetailFocus::Tracks => DetailFocus::Albums,
+                DetailFocus::Albums => DetailFocus::Tracks,
+            };
+        }
+    }
+}
+
+/// Personal-FM snapshot shown by the FM tab and status hints.
+#[derive(Debug, Clone, Default)]
+pub struct FmView {
+    /// True while FM is the active playback source.
+    pub active: bool,
+    /// Current FM track.
+    pub current: Option<RemoteTrack>,
+    /// Requesting the next track / feedback in flight.
+    pub loading: bool,
+    /// Status or error message.
+    pub message: Option<String>,
+}
+
+/// Floor replies opened under one root comment.
+#[derive(Debug, Clone)]
+pub struct CommentFloor {
+    /// Parent comment.
+    pub root: Comment,
+    /// Reply rows.
+    pub items: Vec<Comment>,
+    /// Current page.
+    pub page: u32,
+    /// Total reply count when reported.
+    pub total: u64,
+    /// More pages available.
+    pub has_more: bool,
+    /// Selected reply row.
+    pub selection: usize,
+    /// Scroll offset.
+    pub offset: usize,
+    /// A page request is in flight.
+    pub loading: bool,
+    /// Status or error message.
+    pub message: Option<String>,
+}
+
+impl CommentFloor {
+    /// Build an empty replies view for a root comment.
+    pub fn new(root: Comment) -> Self {
+        Self {
+            root,
+            items: Vec::new(),
+            page: 1,
+            total: 0,
+            has_more: false,
+            selection: 0,
+            offset: 0,
+            loading: true,
+            message: None,
+        }
+    }
+}
+
+/// Read-only comments modal state.
+#[derive(Debug, Clone)]
+pub struct CommentsModal {
+    /// Track whose comments are shown.
+    pub track_id: String,
+    /// Track title for the modal header.
+    pub track_title: String,
+    /// Mix-song id used for floor requests.
+    pub mixsongid: String,
+    /// Current order.
+    pub sort: CommentSort,
+    /// Top-level comment rows.
+    pub items: Vec<Comment>,
+    /// Current page.
+    pub page: u32,
+    /// Total count when reported.
+    pub total: u64,
+    /// More top-level pages.
+    pub has_more: bool,
+    /// Selected top-level row.
+    pub selection: usize,
+    /// Scroll offset.
+    pub offset: usize,
+    /// A page request is in flight.
+    pub loading: bool,
+    /// Status or error message.
+    pub message: Option<String>,
+    /// Opened floor replies, if any.
+    pub floor: Option<CommentFloor>,
+}
+
+impl CommentsModal {
+    /// Open a modal for one track; the first page is requested by the caller.
+    pub fn new(
+        track_id: impl Into<String>,
+        track_title: impl Into<String>,
+        mixsongid: impl Into<String>,
+    ) -> Self {
+        Self {
+            track_id: track_id.into(),
+            track_title: track_title.into(),
+            mixsongid: mixsongid.into(),
+            sort: CommentSort::Hot,
+            items: Vec::new(),
+            page: 1,
+            total: 0,
+            has_more: false,
+            selection: 0,
+            offset: 0,
+            loading: true,
+            message: None,
+            floor: None,
+        }
+    }
+
+    /// Rows of the currently visible level (replies or top-level).
+    pub fn active_len(&self) -> usize {
+        match &self.floor {
+            Some(floor) => floor.items.len(),
+            None => self.items.len(),
+        }
+    }
+
+    /// Selected comment of the visible level.
+    pub fn selected(&self) -> Option<&Comment> {
+        match &self.floor {
+            Some(floor) => floor.items.get(floor.selection),
+            None => self.items.get(self.selection),
+        }
+    }
+
+    /// Selected index of the visible level.
+    pub fn active_selection(&self) -> usize {
+        match &self.floor {
+            Some(floor) => floor.selection,
+            None => self.selection,
+        }
+    }
+
+    /// Selected index mutably.
+    pub fn active_selection_mut(&mut self) -> &mut usize {
+        match &mut self.floor {
+            Some(floor) => &mut floor.selection,
+            None => &mut self.selection,
+        }
+    }
+
+    /// Scroll offset of the visible level.
+    pub fn active_offset(&self) -> usize {
+        match &self.floor {
+            Some(floor) => floor.offset,
+            None => self.offset,
+        }
+    }
+
+    /// Mutable scroll offset of the visible level.
+    pub fn active_offset_mut(&mut self) -> &mut usize {
+        match &mut self.floor {
+            Some(floor) => &mut floor.offset,
+            None => &mut self.offset,
+        }
+    }
+}
+
+/// MV list/detail modal state.
+#[derive(Debug, Clone, Default)]
+pub struct MvModal {
+    /// Owning track id.
+    pub track_id: String,
+    /// Owning track title.
+    pub track_title: String,
+    /// MVs associated with the track.
+    pub items: Vec<MvSummary>,
+    /// Selected row.
+    pub selection: usize,
+    /// Scroll offset.
+    pub offset: usize,
+    /// Loaded metadata of the selected MV.
+    pub detail: Option<MvDetail>,
+    /// A request is in flight.
+    pub loading: bool,
+    /// Status or error message.
+    pub message: Option<String>,
+}
+
+impl MvModal {
+    /// Open the MV modal for one track with an empty list.
+    pub fn new(track_id: impl Into<String>, track_title: impl Into<String>) -> Self {
+        Self {
+            track_id: track_id.into(),
+            track_title: track_title.into(),
+            items: Vec::new(),
+            selection: 0,
+            offset: 0,
+            detail: None,
+            loading: true,
+            message: None,
+        }
+    }
+
+    /// Selected MV summary.
+    pub fn selected(&self) -> Option<&MvSummary> {
+        self.items.get(self.selection)
+    }
+
+    /// URL of the selected MV (detail when loaded, else the summary id).
+    pub fn selected_url(&self) -> Option<String> {
+        if let Some(detail) = &self.detail {
+            return Some(detail.web_url());
+        }
+        self.selected().map(|mv| mm_core::mv_web_url(&mv.id))
     }
 }
 
@@ -1012,19 +1330,43 @@ pub struct OnlineView {
     pub tab: OnlineTab,
     /// Rank lists.
     pub ranks: Vec<RankList>,
-    /// Playlists from the provider.
+    /// Playlists from the provider (account playlists).
     pub playlists: Vec<PlaylistDetail>,
-    /// Albums from the provider.
-    pub albums: Vec<AlbumDetail>,
+    /// Recommended playlists.
+    pub recommend_playlists: Vec<PlaylistDetail>,
+    /// Recommended songs.
+    pub recommend_songs: Vec<RemoteTrack>,
+    /// Sub-list shown inside the 推荐 tab.
+    pub recommend_kind: RecommendKind,
+    /// Daily recommended songs.
+    pub daily_songs: Vec<RemoteTrack>,
+    /// Daily recommendation date label, when the provider sends one.
+    pub daily_date: Option<String>,
+    /// Popular artists.
+    pub artists: Vec<ArtistSummary>,
+    /// New/recommended albums.
+    pub albums: Vec<AlbumSummary>,
+    /// Personal-FM snapshot.
+    pub fm: FmView,
     /// Opened detail pane.
     pub detail: Option<OnlineDetail>,
+    /// Detail pages to return to (e.g. artist detail after opening an album).
+    pub detail_stack: Vec<OnlineDetail>,
     /// Signed-in account, when the provider reports one.
     pub account: ProviderAccount,
     /// Player-facing message ("解析中…", "该曲目无版权").
     pub message: Option<String>,
     /// Width of the left pane in terminal cells after the user dragged the
-    /// divider; `None` keeps the default 46% split.
+    /// divider; None keeps the default 46% split.
     pub split_left: Option<u16>,
+    /// Online track ids currently known to be in the account's 「我喜欢」 list.
+    pub liked_ids: HashSet<String>,
+    /// Track ids with a like request in flight.
+    pub liked_pending: HashSet<String>,
+    /// Read-only comments modal.
+    pub comments: Option<CommentsModal>,
+    /// MV metadata modal.
+    pub mv: Option<MvModal>,
 }
 
 /// Default percentage of the online screen body given to the left pane.
@@ -1048,9 +1390,55 @@ impl OnlineView {
         match self.tab {
             OnlineTab::Ranks => self.ranks.len(),
             OnlineTab::Playlists => self.playlists.len(),
+            OnlineTab::Recommend => match self.recommend_kind {
+                RecommendKind::Playlists => self.recommend_playlists.len(),
+                RecommendKind::Songs => self.recommend_songs.len(),
+            },
+            OnlineTab::Daily => self.daily_songs.len(),
+            OnlineTab::Fm => usize::from(self.fm.current.is_some()),
+            OnlineTab::Artists => self.artists.len(),
             OnlineTab::Albums => self.albums.len(),
             OnlineTab::Account => 0,
         }
+    }
+
+    /// Selected remote track when the current tab's row is a track.
+    pub fn selected_track(&self) -> Option<RemoteTrack> {
+        match self.tab {
+            OnlineTab::Recommend if self.recommend_kind == RecommendKind::Songs => {
+                self.recommend_songs.get(self.selection).cloned()
+            }
+            OnlineTab::Daily => self.daily_songs.get(self.selection).cloned(),
+            OnlineTab::Fm if self.selection == 0 => self.fm.current.clone(),
+            _ => None,
+        }
+    }
+
+    /// Track ids currently marked as liked.
+    pub fn is_liked(&self, track_id: &str) -> bool {
+        self.liked_ids.contains(track_id)
+    }
+
+    /// True while a like request for this track is in flight.
+    pub fn is_like_pending(&self, track_id: &str) -> bool {
+        self.liked_pending.contains(track_id)
+    }
+
+    /// Set the optimistic liked flag for one track.
+    pub fn set_liked_id(&mut self, track_id: &str, liked: bool) {
+        if liked {
+            self.liked_ids.insert(track_id.to_string());
+        } else {
+            self.liked_ids.remove(track_id);
+        }
+    }
+
+    /// Replace the liked set from a loaded 「我喜欢」 playlist.
+    pub fn set_liked_from_tracks(&mut self, tracks: &[Track]) {
+        self.liked_ids = tracks
+            .iter()
+            .filter_map(|track| track.remote_id.clone())
+            .collect();
     }
 
     /// Clamp the list selection.
@@ -5019,19 +5407,26 @@ impl AppState {
         self.apply_cover_mode(&mode);
     }
 
-    /// Merge a provider search page into the online view.
-    pub fn set_online_results(&mut self, page: SearchPage, append: bool) {
+    /// Merge a categorized provider search page into the search view.
+    pub fn set_online_results(&mut self, page: CategorySearchPage, append: bool) {
         if !append {
-            self.online.results.clear();
-            self.online.selection = 0;
-            self.online.offset = 0;
+            self.search.online.clear();
+            self.search.selection = 0;
+            self.search.offset = 0;
         }
-        self.online.results.extend(page.items);
+        self.search.category = page.category;
+        self.search.online.extend(page.items);
+        self.search.total = page.total;
+        self.search.page = page.page;
+        self.search.has_more = page.has_more;
+        self.search.loading = false;
         self.online.total = page.total;
         self.online.page = page.page;
         self.online.has_more = page.has_more;
         self.online.loading = false;
+        self.online.results.clear();
         self.online.clamp();
+        self.search.clamp();
     }
 
     /// Replace the rank list.
@@ -5050,6 +5445,11 @@ impl AppState {
 
     /// Replace the 我最喜爱 screen with the account's 「我喜欢」 playlist tracks.
     pub fn set_liked_tracks(&mut self, tracks: Vec<Track>) {
+        self.online.liked_ids = tracks
+            .iter()
+            .filter_map(|track| track.remote_id.clone())
+            .collect();
+        self.online.liked_pending.clear();
         self.library.liked_tracks = tracks;
         self.library.liked_loading = false;
         self.library.liked_message = None;
@@ -5067,6 +5467,8 @@ impl AppState {
     pub fn set_liked_error(&mut self, message: impl Into<String>) {
         self.library.liked_loading = false;
         self.library.liked_message = Some(message.into());
+        self.online.liked_ids.clear();
+        self.online.liked_pending.clear();
     }
 
     /// Drop the 我最喜爱 screen's online playlist (logout / account change).
@@ -5074,6 +5476,8 @@ impl AppState {
         self.library.liked_tracks.clear();
         self.library.liked_loading = false;
         self.library.liked_message = None;
+        self.online.liked_ids.clear();
+        self.online.liked_pending.clear();
         self.library.clamp();
     }
 
@@ -5822,17 +6226,19 @@ mod tests {
             artist: "米津玄師".to_string(),
             ..RemoteTrack::default()
         };
-        let page = SearchPage {
-            items: vec![track.clone()],
+        let page = CategorySearchPage {
+            category: SearchCategory::Song,
+            items: vec![SearchHit::Track(track.clone())],
             total: 1,
             page: 1,
             has_more: false,
         };
         state.set_online_results(page.clone(), false);
-        assert_eq!(state.online.results.len(), 1);
-        assert!(!state.online.loading);
+        assert_eq!(state.search.online.len(), 1);
+        assert_eq!(state.search.category, SearchCategory::Song);
+        assert!(!state.search.loading);
         state.set_online_results(page, true);
-        assert_eq!(state.online.results.len(), 2);
+        assert_eq!(state.search.online.len(), 2);
     }
 
     #[test]

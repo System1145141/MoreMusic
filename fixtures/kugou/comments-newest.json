@@ -1,0 +1,45 @@
+{
+  "status": 1,
+  "err_code": 0,
+  "msg": "success",
+  "count": 714702,
+  "current_page": 1,
+  "list": [
+    {
+      "id": 1785182190,
+      "user_name": "旁觀者",
+      "content": "我听了多长时间呢",
+      "addtime": "2026-12-24 22:29:38",
+      "like": {
+        "hasoppose": false,
+        "count": 1,
+        "haslike": false,
+        "opposenum": 0,
+        "likenum": 1
+      },
+      "reply_num": 0,
+      "comments_num": 0,
+      "special_id": "2364",
+      "special_child_id": "20505418",
+      "location": "山西"
+    },
+    {
+      "id": 1282684235,
+      "user_name": "海凤",
+      "content": "生日快乐",
+      "addtime": "2026-12-24 22:25:55",
+      "like": {
+        "hasoppose": false,
+        "count": 0,
+        "haslike": false,
+        "opposenum": 0,
+        "likenum": 0
+      },
+      "reply_num": 0,
+      "comments_num": 0,
+      "special_id": "2364",
+      "special_child_id": "20505418",
+      "location": "广东"
+    }
+  ]
+}

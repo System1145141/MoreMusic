@@ -17,12 +17,14 @@ use crate::action::{Action, LibraryAction, ProviderAction};
 use crate::screens::lyrics as lyrics_screen;
 use crate::screens::now_playing as now_playing_screen;
 use crate::screens::online as online_screen;
+use crate::screens::search as search_screen;
 use crate::state::{
-    AccountTab, AdvancedKey, AppState, EqTab, LibraryTab, OnlineTab, QUICK_ACTIONS, Screen,
-    SearchTab, clamp_index, now_ms, online_split_left, scroll_window,
+    AccountTab, AdvancedKey, AppState, CommentFloor, EqTab, LibraryTab, MvModal, OnlineTab,
+    QUICK_ACTIONS, RecommendKind, Screen, SearchTab, clamp_index, now_ms, online_split_left,
+    scroll_window,
 };
 use crate::widgets;
-use crate::widgets::{dialog, eq_panel, help, player_bar, sidebar, tabs, track_list};
+use crate::widgets::{dialog, eq_panel, help, online_modal, player_bar, sidebar, tabs, track_list};
 
 /// The tab strips that accept mouse input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,10 @@ pub enum TabKind {
     Online,
     /// Search tabs (local, online).
     Search,
+    /// Online search category strip (综合/单曲/歌单/专辑/歌手/MV).
+    SearchCategory,
+    /// Recommend sub-tabs (推荐歌单/推荐歌曲).
+    Recommend,
     /// Account tabs (QR, phone, info).
     Account,
 }
@@ -123,6 +129,10 @@ pub enum Target {
     TagEditorRow(usize),
     /// A tag editor button: 0 = 保存, 1 = 取消.
     TagEditorButton(usize),
+    /// One comment / floor-reply row in the comments modal.
+    CommentRow(usize),
+    /// One MV row in the MV modal.
+    MvRow(usize),
     /// The help panel: the overlay itself, or the whole Help screen.
     HelpPanel,
     /// The status bar's info row (screen name, device, hints).
@@ -317,7 +327,12 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
     }
     // A modal owns the whole frame. Everything the modal does not claim lands on
     // this blocker instead of the screen (or status bar) underneath.
-    if state.dialog.is_some() || state.help_visible || state.tag_editor.is_some() {
+    if state.dialog.is_some()
+        || state.help_visible
+        || state.tag_editor.is_some()
+        || state.online.comments.is_some()
+        || state.online.mv.is_some()
+    {
         map.push((area, Target::Blocked));
     }
     if state.help_visible {
@@ -330,6 +345,18 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
         }
         for (index, rect) in widgets::tag_editor::button_rects(area, editor) {
             map.push((rect, Target::TagEditorButton(index)));
+        }
+    }
+    if let Some(modal) = &state.online.mv {
+        map.push((online_modal::mv_rect(area), Target::Dialog));
+        for (index, rect) in online_modal::mv_row_rects(area, modal) {
+            map.push((rect, Target::MvRow(index)));
+        }
+    }
+    if let Some(modal) = &state.online.comments {
+        map.push((online_modal::comments_rect(area), Target::Dialog));
+        for (index, rect) in online_modal::comment_row_rects(area, modal) {
+            map.push((rect, Target::CommentRow(index)));
         }
     }
     if let Some(dialog) = &state.dialog {
@@ -419,10 +446,7 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             state.navigate(Screen::NowPlaying);
             vec![Action::Navigate(Screen::NowPlaying)]
         }
-        Target::TabStrip { kind, index } => {
-            switch_tab(state, kind, index);
-            vec![Action::None]
-        }
+        Target::TabStrip { kind, index } => switch_tab(state, kind, index),
         Target::ListRow { pane, index } => {
             let now = now_ms();
             let double = state.mouse.last_click.is_some_and(|last| {
@@ -557,6 +581,8 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             vec![Action::None]
         }
         Target::TagEditorButton(_) => vec![Action::None],
+        Target::CommentRow(index) => comment_row_click(state, index, event),
+        Target::MvRow(index) => mv_row_click(state, index, event),
         Target::DialogButton(index) => dialog_button(state, index),
         Target::DialogOption(index) => {
             if let Some(dialog) = state.dialog.as_mut()
@@ -586,6 +612,16 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             // or EQ share overlay a click dismisses the overlay.
             if state.tag_editor.is_some() {
                 return vec![Action::None];
+            }
+            if state.dialog.is_none() && !state.help_visible {
+                if state.online.comments.is_some() {
+                    state.online.comments = None;
+                    return vec![Action::None];
+                }
+                if state.online.mv.is_some() {
+                    state.online.mv = None;
+                    return vec![Action::None];
+                }
             }
             if state.dialog.is_none() && !state.help_visible && state.eq.share_buffer.is_some() {
                 state.eq.close_share();
@@ -723,7 +759,7 @@ fn scroll(
     }
 }
 
-fn switch_tab(state: &mut AppState, kind: TabKind, index: usize) {
+fn switch_tab(state: &mut AppState, kind: TabKind, index: usize) -> Vec<Action> {
     match kind {
         TabKind::Library => {
             if let Some(tab) = LibraryTab::LOCAL.get(index) {
@@ -754,6 +790,36 @@ fn switch_tab(state: &mut AppState, kind: TabKind, index: usize) {
             state.search.selection = 0;
             state.search.offset = 0;
         }
+        TabKind::SearchCategory => {
+            if let Some(category) = mm_core::SearchCategory::ALL.get(index) {
+                state.search.category = *category;
+                state.search.selection = 0;
+                state.search.offset = 0;
+                state.search.page = 1;
+                state.search.total = 0;
+                state.search.has_more = false;
+                state.search.online.clear();
+                let query = state.search.query.trim().to_string();
+                if !query.is_empty() {
+                    state.search.loading = true;
+                    state.online.message = None;
+                    return vec![Action::Provider(ProviderAction::Search(query))];
+                }
+                state.search.loading = false;
+            }
+        }
+        TabKind::Recommend => {
+            let kind = match index {
+                0 => Some(RecommendKind::Playlists),
+                1 => Some(RecommendKind::Songs),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                state.online.recommend_kind = kind;
+                state.online.selection = 0;
+                state.online.offset = 0;
+            }
+        }
         TabKind::Account => {
             if let Some(tab) = AccountTab::ALL.get(index) {
                 state.account.tab = *tab;
@@ -761,6 +827,83 @@ fn switch_tab(state: &mut AppState, kind: TabKind, index: usize) {
             }
         }
     }
+    vec![Action::None]
+}
+
+/// Click or double-click on one row of the comments modal.
+fn comment_row_click(state: &mut AppState, index: usize, event: MouseEvent) -> Vec<Action> {
+    let now = now_ms();
+    let target = Target::CommentRow(index);
+    let double = state.mouse.last_click.is_some_and(|last| {
+        last.target == target
+            && now.saturating_sub(last.at_ms) <= 400
+            && last.column.abs_diff(event.column) <= 1
+            && last.row.abs_diff(event.row) <= 1
+    });
+    state.mouse.last_click = Some(Click {
+        target,
+        column: event.column,
+        row: event.row,
+        at_ms: now,
+    });
+    let Some(modal) = state.online.comments.as_mut() else {
+        return vec![Action::None];
+    };
+    if index >= modal.active_len() {
+        return vec![Action::None];
+    }
+    *modal.active_selection_mut() = index;
+    if double && modal.floor.is_none() {
+        let Some(comment) = modal.items.get(index).cloned() else {
+            return vec![Action::None];
+        };
+        if comment.replies == 0 {
+            return vec![Action::None];
+        }
+        state.mouse.last_click = None;
+        let request = ProviderAction::LoadCommentReplies {
+            mixsongid: modal.mixsongid.clone(),
+            special_id: comment.special_id.clone(),
+            tid: comment.id.clone(),
+            page: 1,
+        };
+        modal.floor = Some(CommentFloor::new(comment));
+        return vec![Action::Provider(request)];
+    }
+    vec![Action::None]
+}
+
+/// Click or double-click on one row of the MV modal.
+fn mv_row_click(state: &mut AppState, index: usize, event: MouseEvent) -> Vec<Action> {
+    let now = now_ms();
+    let target = Target::MvRow(index);
+    let double = state.mouse.last_click.is_some_and(|last| {
+        last.target == target
+            && now.saturating_sub(last.at_ms) <= 400
+            && last.column.abs_diff(event.column) <= 1
+            && last.row.abs_diff(event.row) <= 1
+    });
+    state.mouse.last_click = Some(Click {
+        target,
+        column: event.column,
+        row: event.row,
+        at_ms: now,
+    });
+    let Some(modal) = state.online.mv.as_mut() else {
+        return vec![Action::None];
+    };
+    if modal.detail.is_some() || index >= modal.items.len() {
+        return vec![Action::None];
+    }
+    modal.selection = index;
+    if double {
+        state.mouse.last_click = None;
+        let id = modal.items[index].id.clone();
+        modal.loading = true;
+        modal.message = None;
+        return vec![Action::Provider(ProviderAction::LoadMvDetail(id))];
+    }
+    vec![Action::None]
 }
 
 fn select_row(state: &mut AppState, pane: Pane, index: usize) {
@@ -772,7 +915,11 @@ fn select_row(state: &mut AppState, pane: Pane, index: usize) {
         Pane::Online => state.online.selection = index,
         Pane::OnlineDetail => {
             if let Some(detail) = state.online.detail.as_mut() {
-                detail.selection = index;
+                if detail.album_focused() {
+                    detail.album_selection = index;
+                } else {
+                    detail.selection = index;
+                }
             }
         }
         Pane::Search | Pane::SearchOnline => state.search.selection = index,
@@ -821,9 +968,29 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
             }
         }
         Pane::SearchOnline => {
-            if let Some(track) = state.search.online.get(state.search.selection).cloned() {
-                return vec![Action::Provider(ProviderAction::PlayTrack(track))];
-            }
+            return match state.search.online.get(state.search.selection).cloned() {
+                Some(mm_core::SearchHit::Track(track)) => {
+                    vec![Action::Provider(ProviderAction::PlayTrack(track))]
+                }
+                Some(mm_core::SearchHit::Playlist(list)) => {
+                    vec![Action::Provider(ProviderAction::OpenPlaylist(list.id))]
+                }
+                Some(mm_core::SearchHit::Album(album)) => {
+                    vec![Action::Provider(ProviderAction::OpenAlbum(album.id))]
+                }
+                Some(mm_core::SearchHit::Artist(artist)) => {
+                    vec![Action::Provider(ProviderAction::OpenArtist(artist.id))]
+                }
+                Some(mm_core::SearchHit::Mv(mv)) => {
+                    let id = mv.id.clone();
+                    let title = format!("{} · {}", mv.artist, mv.title);
+                    let mut modal = MvModal::new(String::new(), title);
+                    modal.items = vec![mv];
+                    state.online.mv = Some(modal);
+                    vec![Action::Provider(ProviderAction::LoadMvDetail(id))]
+                }
+                None => vec![Action::None],
+            };
         }
         Pane::Online => match state.online.tab {
             OnlineTab::Ranks => {
@@ -835,6 +1002,48 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
                 if let Some(playlist) = state.online.playlists.get(index) {
                     return vec![Action::Provider(ProviderAction::LoadPlaylist(
                         playlist.id.clone(),
+                    ))];
+                }
+            }
+            OnlineTab::Recommend => match state.online.recommend_kind {
+                RecommendKind::Playlists => {
+                    if let Some(playlist) = state.online.recommend_playlists.get(index) {
+                        return vec![Action::Provider(ProviderAction::LoadPlaylist(
+                            playlist.id.clone(),
+                        ))];
+                    }
+                }
+                RecommendKind::Songs => {
+                    let tracks = state.online.recommend_songs.clone();
+                    if !tracks.is_empty() {
+                        return vec![Action::Provider(ProviderAction::PlayRemoteQueue {
+                            start: index.min(tracks.len() - 1),
+                            tracks,
+                        })];
+                    }
+                }
+            },
+            OnlineTab::Daily => {
+                let tracks = state.online.daily_songs.clone();
+                if !tracks.is_empty() {
+                    return vec![Action::Provider(ProviderAction::PlayRemoteQueue {
+                        start: index.min(tracks.len() - 1),
+                        tracks,
+                    })];
+                }
+            }
+            OnlineTab::Fm => {
+                if !state.online.fm.active {
+                    state.online.loading = true;
+                    return vec![Action::Provider(ProviderAction::FmStart)];
+                }
+                state.online.fm.loading = true;
+                return vec![Action::Provider(ProviderAction::FmNext)];
+            }
+            OnlineTab::Artists => {
+                if let Some(artist) = state.online.artists.get(index) {
+                    return vec![Action::Provider(ProviderAction::OpenArtist(
+                        artist.id.clone(),
                     ))];
                 }
             }
@@ -852,10 +1061,21 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
             }
         },
         Pane::OnlineDetail => {
-            if let Some(detail) = state.online.detail.as_ref()
-                && let Some(track) = detail.tracks.get(detail.selection).cloned()
-            {
-                return vec![Action::Provider(ProviderAction::PlayTrack(track))];
+            if let Some(detail) = state.online.detail.as_ref() {
+                if detail.album_focused() {
+                    if let Some(album) = detail.selected_album() {
+                        return vec![Action::Provider(ProviderAction::LoadAlbum(
+                            album.id.clone(),
+                        ))];
+                    }
+                } else if !detail.tracks.is_empty() {
+                    let tracks = detail.tracks.clone();
+                    let start = detail.selection.min(tracks.len() - 1);
+                    return vec![Action::Provider(ProviderAction::PlayRemoteQueue {
+                        tracks,
+                        start,
+                    })];
+                }
             }
         }
         Pane::Home => {
@@ -1038,13 +1258,24 @@ fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
         }
         Pane::OnlineDetail => {
             if let Some(detail) = state.online.detail.as_mut() {
-                let len = detail.tracks.len();
-                if len == 0 {
-                    return;
+                if detail.album_focused() {
+                    let len = detail.albums.len();
+                    if len == 0 {
+                        return;
+                    }
+                    let selection = step(detail.album_selection, len, down, lines);
+                    detail.album_offset =
+                        scroll_window(detail.album_offset, selection, visible, len);
+                    detail.album_selection = selection;
+                } else {
+                    let len = detail.tracks.len();
+                    if len == 0 {
+                        return;
+                    }
+                    let selection = step(detail.selection, len, down, lines);
+                    detail.offset = scroll_window(detail.offset, selection, visible, len);
+                    detail.selection = selection;
                 }
-                let selection = step(detail.selection, len, down, lines);
-                detail.offset = scroll_window(detail.offset, selection, visible, len);
-                detail.selection = selection;
             }
         }
         Pane::Search => {
@@ -1340,13 +1571,9 @@ fn set_effect(state: &mut AppState, index: usize, bar: Rect, column: u16) -> Vec
 }
 
 fn push_online(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
+    let lay = online_screen::layout(main, state.online.tab);
     let titles: Vec<&str> = OnlineTab::ALL.iter().map(|tab| tab.title()).collect();
-    let strip = Rect {
-        y: main.y + 1,
-        height: 1,
-        ..main
-    };
-    for (index, rect) in tabs::tab_rects(strip, &titles).into_iter().enumerate() {
+    for (index, rect) in tabs::tab_rects(lay.tabs, &titles).into_iter().enumerate() {
         map.push((
             rect,
             Target::TabStrip {
@@ -1355,12 +1582,23 @@ fn push_online(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
             },
         ));
     }
+    if let Some(sub) = lay.sub {
+        let subtitles = [
+            RecommendKind::Playlists.title(),
+            RecommendKind::Songs.title(),
+        ];
+        for (index, rect) in tabs::tab_rects(sub, &subtitles).into_iter().enumerate() {
+            map.push((
+                rect,
+                Target::TabStrip {
+                    kind: TabKind::Recommend,
+                    index,
+                },
+            ));
+        }
+    }
 
-    let body = Rect {
-        y: main.y + 2,
-        height: main.height.saturating_sub(3),
-        ..main
-    };
+    let body = lay.body;
     if body.height == 0 {
         return;
     }
@@ -1375,14 +1613,25 @@ fn push_online(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
             height: inner.bottom().saturating_sub(table_y),
             ..inner
         };
-        push_plain_rows(
-            map,
-            tracks,
-            detail.offset,
-            detail.selection,
-            detail.tracks.len(),
-            Pane::OnlineDetail,
-        );
+        if detail.album_focused() {
+            push_plain_rows(
+                map,
+                tracks,
+                detail.album_offset,
+                detail.album_selection,
+                detail.albums.len(),
+                Pane::OnlineDetail,
+            );
+        } else {
+            push_plain_rows(
+                map,
+                tracks,
+                detail.offset,
+                detail.selection,
+                detail.tracks.len(),
+                Pane::OnlineDetail,
+            );
+        }
         // The two adjacent pane borders form the draggable divider. Keep it
         // above the rows in the hit map so grabbing the border never selects a
         // row that happens to end there.
@@ -1418,11 +1667,7 @@ fn online_split_body(state: &AppState) -> Rect {
     if state.show_sidebar && body.width < 80 {
         shell = split_top(body, 1.min(body.height)).1;
     }
-    Rect {
-        y: shell.y.saturating_add(2),
-        height: shell.height.saturating_sub(3),
-        ..shell
-    }
+    online_screen::layout(shell, state.online.tab).body
 }
 
 fn push_online_list(map: &mut Vec<(Rect, Target)>, state: &AppState, area: Rect) {
@@ -1435,13 +1680,9 @@ fn push_online_list(map: &mut Vec<(Rect, Target)>, state: &AppState, area: Rect)
 }
 
 fn push_search(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
+    let lay = search_screen::layout(main, state.search.tab);
     let titles = [SearchTab::Local.title(), SearchTab::Online.title()];
-    let strip = Rect {
-        y: main.y + 1,
-        height: 1,
-        ..main
-    };
-    for (index, rect) in tabs::tab_rects(strip, &titles).into_iter().enumerate() {
+    for (index, rect) in tabs::tab_rects(lay.tabs, &titles).into_iter().enumerate() {
         map.push((
             rect,
             Target::TabStrip {
@@ -1450,12 +1691,23 @@ fn push_search(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
             },
         ));
     }
+    if let Some(row) = lay.categories {
+        let categories: Vec<&str> = mm_core::SearchCategory::ALL
+            .iter()
+            .map(|c| c.title())
+            .collect();
+        for (index, rect) in tabs::tab_rects(row, &categories).into_iter().enumerate() {
+            map.push((
+                rect,
+                Target::TabStrip {
+                    kind: TabKind::SearchCategory,
+                    index,
+                },
+            ));
+        }
+    }
 
-    let body = Rect {
-        y: main.y + 2,
-        height: main.height.saturating_sub(3),
-        ..main
-    };
+    let body = lay.body;
     if body.height == 0 {
         return;
     }
@@ -1719,7 +1971,7 @@ fn split_pct(area: Rect, pct: u16) -> (Rect, Rect) {
 mod tests {
     use super::*;
     use crate::action::Action;
-    use crate::state::{AppState, DialogState, LibraryTab, Screen};
+    use crate::state::{AppState, DetailKind, DialogState, LibraryTab, OnlineDetail, Screen};
     use mm_core::{PlayerCommand, RepeatMode, Track, TrackId};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -2848,10 +3100,11 @@ mod tests {
 
         let actions = handle_mouse(&mut state, event);
         match actions.as_slice() {
-            [Action::Provider(ProviderAction::PlayTrack(track))] => {
-                assert_eq!(track.id, "hash-2");
-                assert_eq!(track.artist, "陈奕迅");
-                assert_eq!(track.album, "What's Going On...?");
+            [Action::Provider(ProviderAction::PlayRemoteQueue { tracks, start })] => {
+                assert_eq!(*start, 1);
+                assert_eq!(tracks[1].id, "hash-2");
+                assert_eq!(tracks[1].artist, "陈奕迅");
+                assert_eq!(tracks[1].album, "What's Going On...?");
             }
             other => panic!("expected the second detail row to play, got {other:?}"),
         }
@@ -2946,5 +3199,194 @@ mod tests {
         let tool = rect_of(&state, Target::Sidebar(Screen::Help));
         handle_mouse(&mut state, down(tool.x + 2, tool.y));
         assert!(!state.is_window_open(Screen::Help));
+    }
+
+    #[test]
+    fn online_tab_strip_and_recommend_subtabs_are_mouse_clickable() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        draw(&mut state, 120, 36);
+        let actions = click(
+            &mut state,
+            Target::TabStrip {
+                kind: TabKind::Online,
+                index: 2,
+            },
+        );
+        assert!(actions.iter().all(Action::is_none));
+        assert_eq!(state.online.tab, OnlineTab::Recommend);
+        draw(&mut state, 120, 36);
+        let actions = click(
+            &mut state,
+            Target::TabStrip {
+                kind: TabKind::Recommend,
+                index: 1,
+            },
+        );
+        assert!(actions.iter().all(Action::is_none));
+        assert_eq!(state.online.recommend_kind, RecommendKind::Songs);
+        draw(&mut state, 120, 36);
+        let actions = click(
+            &mut state,
+            Target::TabStrip {
+                kind: TabKind::Online,
+                index: 5,
+            },
+        );
+        assert!(actions.iter().all(Action::is_none));
+        assert_eq!(state.online.tab, OnlineTab::Artists);
+        let _ = (state.online.tab, actions);
+    }
+
+    #[test]
+    fn search_category_strip_click_switches_category_and_searches() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Search);
+        state.search.tab = SearchTab::Online;
+        state.search.query = "晴天".to_string();
+        draw(&mut state, 120, 36);
+        let actions = click(
+            &mut state,
+            Target::TabStrip {
+                kind: TabKind::SearchCategory,
+                index: 1,
+            },
+        );
+        assert_eq!(state.search.category, mm_core::SearchCategory::Song);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::Search(query))] if query == "晴天"
+        ));
+    }
+
+    #[test]
+    fn artist_detail_album_row_double_click_opens_the_album() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        let mut detail = OnlineDetail::new(DetailKind::Artist, "周杰伦", "1904 首");
+        detail.albums = vec![
+            mm_core::AlbumSummary {
+                id: "a1".to_string(),
+                name: "魔杰座".to_string(),
+                ..mm_core::AlbumSummary::default()
+            },
+            mm_core::AlbumSummary {
+                id: "a2".to_string(),
+                name: "叶惠美".to_string(),
+                ..mm_core::AlbumSummary::default()
+            },
+        ];
+        detail.focus = crate::state::DetailFocus::Albums;
+        state.online.tab = OnlineTab::Artists;
+        state.online.detail = Some(detail);
+        draw(&mut state, 120, 36);
+        let row = rect_of(
+            &state,
+            Target::ListRow {
+                pane: Pane::OnlineDetail,
+                index: 1,
+            },
+        );
+        let event = down(row.x + 2, row.y);
+        let actions = handle_mouse(&mut state, event);
+        assert!(actions.iter().all(Action::is_none));
+        assert_eq!(
+            state.online.detail.as_ref().map(|d| d.album_selection),
+            Some(1)
+        );
+        let actions = handle_mouse(&mut state, event);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadAlbum(id))] if id == "a2"
+        ));
+    }
+
+    #[test]
+    fn comments_modal_rows_double_click_open_replies_and_outside_click_closes() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Home);
+        let mut modal = crate::state::CommentsModal::new("track", "晴天", "32100650");
+        modal.loading = false;
+        modal.items = vec![
+            mm_core::Comment {
+                id: "c1".to_string(),
+                user: "甲".to_string(),
+                content: "第一条".to_string(),
+                replies: 2,
+                special_id: "20505418".to_string(),
+                ..mm_core::Comment::default()
+            },
+            mm_core::Comment {
+                id: "c2".to_string(),
+                user: "乙".to_string(),
+                content: "第二条".to_string(),
+                ..mm_core::Comment::default()
+            },
+        ];
+        state.online.comments = Some(modal);
+        draw(&mut state, 100, 30);
+        let row = rect_of(&state, Target::CommentRow(1));
+        let event = down(row.x + 2, row.y);
+        let actions = handle_mouse(&mut state, event);
+        assert!(actions.iter().all(Action::is_none));
+        assert_eq!(state.online.comments.as_ref().map(|m| m.selection), Some(1));
+        let row0 = rect_of(&state, Target::CommentRow(0));
+        let event0 = down(row0.x + 2, row0.y);
+        let _ = handle_mouse(&mut state, event0);
+        let actions = handle_mouse(&mut state, event0);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadCommentReplies { page: 1, tid, .. })] if tid == "c1"
+        ));
+        assert!(
+            state
+                .online
+                .comments
+                .as_ref()
+                .is_some_and(|m| m.floor.is_some())
+        );
+        let actions = handle_mouse(&mut state, down(1, 1));
+        assert!(actions.iter().all(Action::is_none));
+        assert!(
+            state.online.comments.is_none(),
+            "outside click closes modal"
+        );
+    }
+
+    #[test]
+    fn mv_modal_row_double_click_loads_detail_and_outside_click_closes() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Home);
+        let mut modal = crate::state::MvModal::new("track", "晴天");
+        modal.loading = false;
+        modal.items = vec![
+            mm_core::MvSummary {
+                id: "117613".to_string(),
+                title: "晴天".to_string(),
+                artist: "周杰伦".to_string(),
+                ..mm_core::MvSummary::default()
+            },
+            mm_core::MvSummary {
+                id: "117614".to_string(),
+                title: "七里香".to_string(),
+                artist: "周杰伦".to_string(),
+                ..mm_core::MvSummary::default()
+            },
+        ];
+        state.online.mv = Some(modal);
+        draw(&mut state, 100, 30);
+        let row = rect_of(&state, Target::MvRow(1));
+        let event = down(row.x + 2, row.y);
+        let actions = handle_mouse(&mut state, event);
+        assert!(actions.iter().all(Action::is_none));
+        assert_eq!(state.online.mv.as_ref().map(|m| m.selection), Some(1));
+        let actions = handle_mouse(&mut state, event);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadMvDetail(id))] if id == "117614"
+        ));
+        let actions = handle_mouse(&mut state, down(1, 1));
+        assert!(actions.iter().all(Action::is_none));
+        assert!(state.online.mv.is_none(), "outside click closes modal");
     }
 }

@@ -1,0 +1,61 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "error_msg": "",
+  "data": {
+    "pagesize": 2,
+    "page": 1,
+    "from": 0,
+    "size": 2,
+    "total": 29,
+    "correctiontype": 0,
+    "correctionforce": 0,
+    "correctiontip": "",
+    "lists": [
+      {
+        "AuthorId": 3520,
+        "AuthorName": "周杰伦",
+        "IsSettledAuthor": 0,
+        "Avatar": "http://singerimg.kugou.com/uploadpic/softhead/240/20260324/20260324203006202058.jpg",
+        "Heat": 20726097,
+        "Auxiliary": "",
+        "AlbumCount": 49,
+        "AudioCount": 1904,
+        "VideoCount": 2860,
+        "LyricistCount": 18281,
+        "ComposerCount": 84181,
+        "Identity": 1135,
+        "ComplexSongName": "",
+        "FansNum": 26119020,
+        "UserId": 0,
+        "AuthorStatus": 0,
+        "AlgPath": "",
+        "FirstFrameImage": "http://singerimg.kugou.com/uploadpic/softhead/{size}/20260326/20260326154852384779.jpg",
+        "IsReal": 1,
+        "IsPioneer": 0
+      },
+      {
+        "AuthorId": 9895911,
+        "AuthorName": "周杰伦音乐集",
+        "IsSettledAuthor": 0,
+        "Avatar": "",
+        "Heat": 84,
+        "Auxiliary": "",
+        "AlbumCount": 0,
+        "AudioCount": 1,
+        "VideoCount": 0,
+        "LyricistCount": 0,
+        "ComposerCount": 0,
+        "Identity": 1,
+        "ComplexSongName": "",
+        "FansNum": 367,
+        "UserId": 0,
+        "AuthorStatus": 0,
+        "AlgPath": "",
+        "FirstFrameImage": "",
+        "IsReal": 0,
+        "IsPioneer": 0
+      }
+    ]
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "data": {
+    "has_next": 1,
+    "special_list": [
+      {
+        "specialid": 7002969,
+        "global_collection_id": "collection_3_1735164987_36_0",
+        "specialname": "你绝对喜欢的动漫歌曲",
+        "nickname": "5",
+        "singername": "群星",
+        "imgurl": "http://c1.kgimg.com/custom/{size}/20230823/20230823200353632630.jpg",
+        "pic": "http://imge.kugou.com/kugouicon/165/20230823/20230823194315575526.jpg",
+        "intro": "更多原耽音乐等着你哦",
+        "collectcount": 21623,
+        "play_count": 2026326,
+        "suid": 1735164987
+      },
+      {
+        "specialid": 6171300,
+        "global_collection_id": "collection_3_509005713_33_0",
+        "specialname": "快乐魔法|就是要歌名古怪又可爱",
+        "nickname": "火戒魔神",
+        "singername": "群星",
+        "imgurl": "http://imge.kugou.com/soft/collection/{size}/20221025/20221025172114829068.jpg",
+        "pic": "http://imge.kugou.com/kugouicon/165/20161103/20161103181241186.jpg",
+        "intro": "这些歌名好奇怪哦，不确定，再看一眼→",
+        "collectcount": 2294,
+        "play_count": 4993593,
+        "suid": 509005713
+      }
+    ]
+  }
+}

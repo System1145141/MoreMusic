@@ -164,7 +164,13 @@ pub fn sign_cloud_key(hash: &str, pid: &str) -> String {
 
 /// `signParamsKey`: `md5(appid + salt + clientver + data)`.
 pub fn sign_params_key(data: &str, appid: u32, clientver: u32) -> String {
-    md5_hex(format!("{appid}{ANDROID_SALT}{clientver}{data}"))
+    sign_params_key_with_salt(data, appid, clientver, ANDROID_SALT)
+}
+
+/// [`sign_params_key`] with an explicit platform salt (the lite client uses
+/// [`ANDROID_SALT_LITE`]).
+pub fn sign_params_key_with_salt(data: &str, appid: u32, clientver: u32, salt: &str) -> String {
+    md5_hex(format!("{appid}{salt}{clientver}{data}"))
 }
 /// Source of cryptographic randomness for RSA padding and playlist keys.
 struct SysRng;

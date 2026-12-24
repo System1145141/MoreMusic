@@ -1,6 +1,10 @@
 //! Serde models for the Kugou JSON responses, tolerant of missing or stringy fields.
 
-use mm_core::provider::{AlbumDetail, AudioQuality, PlaylistDetail, RankList, RemoteTrack};
+use mm_core::provider::{
+    AlbumDetail, AlbumSummary, ArtistSummary, AudioQuality, CategorySearchPage, Comment,
+    CommentPage, MvDetail, MvSummary, PlaylistDetail, RankList, RemoteTrack, SearchCategory,
+    SearchHit,
+};
 use serde::{Deserialize, Deserializer};
 
 /// A number that Kugou sometimes encodes as a string (or omits entirely).
@@ -1046,6 +1050,7 @@ impl PlaylistItem {
             cover_url: self.pic.option(),
             description: self.intro.to_string(),
             count: tracks.len() as u64,
+            is_default: false,
             tracks,
         }
     }
@@ -1172,6 +1177,9 @@ pub struct UserPlaylistItem {
     /// Track count.
     #[serde(alias = "songcount", alias = "song_count")]
     pub count: Num,
+    /// Service marker: 2 means the account's default 「我喜欢」 list.
+    #[serde(alias = "isDef", alias = "is_default")]
+    pub is_def: Num,
 }
 
 impl UserPlaylistItem {
@@ -1206,6 +1214,7 @@ impl UserPlaylistItem {
             cover_url: self.pic.option(),
             description: self.intro.to_string(),
             count: self.count.get(),
+            is_default: self.is_def.get() == 2,
             tracks: Vec::new(),
         }
     }
@@ -1534,6 +1543,790 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+// ---------------------------------------------------------------------------
+// v0.4.0 online discovery models
+// ---------------------------------------------------------------------------
+
+/// Pick the first non-empty string among the candidates.
+fn first_text<'a>(candidates: &[&'a Text]) -> &'a str {
+    candidates
+        .iter()
+        .map(|text| text.as_str())
+        .find(|text| !text.is_empty())
+        .unwrap_or("")
+}
+
+/// Clip a long description to a UI-friendly length without splitting UTF-8.
+fn clip_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+/// One song object shared by the new-song feed, daily recommendations,
+/// personal FM and artist audios.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct WebSong {
+    pub hash: Text,
+    pub hash_128: Text,
+    pub hash_320: Text,
+    pub hash_high: Text,
+    pub hash_flac: Text,
+    pub hash_super: Text,
+    pub songname: Text,
+    pub audio_name: Text,
+    pub author_name: Text,
+    pub album_name: Text,
+    pub album_id: Text,
+    pub album_audio_id: Text,
+    pub mixsongid: Text,
+    pub songid: Text,
+    pub time_length: Num,
+    pub timelength: Num,
+    pub duration: Num,
+    pub sizable_cover: Text,
+    pub album_sizable_cover: Text,
+    pub cover: Text,
+    #[serde(alias = "TransParam")]
+    pub trans_param: Option<TransParam>,
+}
+
+impl WebSong {
+    /// Convert into a provider-neutral track.
+    pub fn to_remote(&self) -> RemoteTrack {
+        let album_audio_id = first_text(&[&self.album_audio_id, &self.mixsongid, &self.songid]);
+        let album_id = first_text(&[&self.album_id]);
+        let h128 = first_text(&[&self.hash_128, &self.hash]);
+        let h320 = first_text(&[&self.hash_320, &self.hash_high]);
+        let hflac = first_text(&[&self.hash_flac]);
+        let hsuper = first_text(&[&self.hash_super]);
+        let mut id = TrackId::new(album_audio_id, album_id);
+        let mut qualities = Vec::new();
+        for (quality, hash) in [
+            (AudioQuality::Standard, h128),
+            (AudioQuality::High, h320),
+            (AudioQuality::Lossless, hflac),
+            (AudioQuality::HiRes, hsuper),
+        ] {
+            if hash.is_empty() {
+                continue;
+            }
+            qualities.push(quality);
+            id = id.with(quality, hash);
+        }
+        let duration_ms = if self.time_length.get() > 0 {
+            self.time_length.get().saturating_mul(1000)
+        } else if self.timelength.get() > 0 {
+            self.timelength.get()
+        } else {
+            self.duration.get()
+        };
+        let cover = self
+            .sizable_cover
+            .option()
+            .or_else(|| self.album_sizable_cover.option())
+            .or_else(|| self.cover.option())
+            .or_else(|| {
+                self.trans_param
+                    .as_ref()
+                    .and_then(|param| param.union_cover.option())
+            })
+            .map(|url| resolve_cover_url(&url));
+        RemoteTrack {
+            id: id.encode(),
+            title: first_text(&[&self.songname, &self.audio_name]).to_string(),
+            artist: self.author_name.to_string(),
+            album: self.album_name.to_string(),
+            album_id: self.album_id.option(),
+            duration_ms,
+            cover_url: cover,
+            qualities,
+        }
+    }
+}
+
+/// Top-level list body that carries total next to data (artist audios,
+/// artist albums, new-song feed).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DirectList<T> {
+    pub total: Num,
+    pub data: Vec<T>,
+    pub status: Option<i64>,
+    pub error_code: Option<i64>,
+}
+
+/// Playlist search payload (/v1/search/special).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PlaylistSearchData {
+    pub total: Num,
+    pub page: Num,
+    pub pagesize: Num,
+    pub lists: Vec<PlaylistSearchItem>,
+}
+
+/// One playlist search hit.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PlaylistSearchItem {
+    pub specialid: Text,
+    pub global_collection_id: Text,
+    pub specialname: Text,
+    pub nickname: Text,
+    pub singername: Text,
+    pub img: Text,
+    pub imgurl: Text,
+    pub intro: Text,
+    pub song_count: Num,
+}
+
+impl PlaylistSearchItem {
+    /// Convert into a playlist summary (no tracks loaded).
+    pub fn to_detail(&self) -> PlaylistDetail {
+        let id = if self.global_collection_id.is_empty() {
+            self.specialid.to_string()
+        } else {
+            self.global_collection_id.to_string()
+        };
+        PlaylistDetail {
+            id,
+            name: self.specialname.to_string(),
+            creator: first_text(&[&self.nickname, &self.singername]).to_string(),
+            cover_url: self
+                .img
+                .option()
+                .or_else(|| self.imgurl.option())
+                .map(|url| resolve_cover_url(&url)),
+            description: self.intro.to_string(),
+            count: self.song_count.get(),
+            is_default: false,
+            tracks: Vec::new(),
+        }
+    }
+}
+
+/// Album search payload (/v1/search/album).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AlbumSearchData {
+    pub total: Num,
+    pub page: Num,
+    pub pagesize: Num,
+    pub lists: Vec<AlbumSearchItem>,
+}
+
+/// One album search hit.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AlbumSearchItem {
+    pub albumid: Text,
+    pub albumname: Text,
+    pub singer: Text,
+    pub img: Text,
+    pub intro: Text,
+    pub publishtime: Text,
+    pub songcount: Num,
+}
+
+impl AlbumSearchItem {
+    pub fn to_summary(&self) -> AlbumSummary {
+        AlbumSummary {
+            id: self.albumid.to_string(),
+            name: self.albumname.to_string(),
+            artist: self.singer.to_string(),
+            cover_url: self.img.option().map(|url| resolve_cover_url(&url)),
+            release_date: self.publishtime.option(),
+            description: self.intro.to_string(),
+            track_count: self.songcount.get(),
+        }
+    }
+}
+
+/// Artist search payload (/v1/search/author).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ArtistSearchData {
+    pub total: Num,
+    pub page: Num,
+    pub pagesize: Num,
+    pub lists: Vec<ArtistSearchItem>,
+}
+
+/// One artist search hit (PascalCase keys on the wire).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ArtistSearchItem {
+    #[serde(rename = "AuthorId")]
+    pub author_id: Text,
+    #[serde(rename = "AuthorName")]
+    pub author_name: Text,
+    #[serde(rename = "Avatar", alias = "SizableAvatar")]
+    pub avatar: Text,
+    #[serde(rename = "AudioCount", alias = "SongCount")]
+    pub audio_count: Num,
+    #[serde(rename = "AlbumCount")]
+    pub album_count: Num,
+    #[serde(rename = "VideoCount")]
+    pub video_count: Num,
+    #[serde(rename = "FansNum")]
+    pub fans_num: Num,
+    #[serde(rename = "Intro", alias = "Resume")]
+    pub intro: Text,
+}
+
+impl ArtistSearchItem {
+    pub fn to_summary(&self) -> ArtistSummary {
+        ArtistSummary {
+            id: self.author_id.to_string(),
+            name: self.author_name.to_string(),
+            avatar: self.avatar.option().map(|url| resolve_cover_url(&url)),
+            song_count: self.audio_count.get(),
+            album_count: self.album_count.get(),
+            mv_count: self.video_count.get(),
+            fans_count: self.fans_num.get(),
+            description: self.intro.to_string(),
+        }
+    }
+}
+
+/// MV search payload (/v1/search/mv).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MvSearchData {
+    pub total: Num,
+    pub page: Num,
+    pub pagesize: Num,
+    pub lists: Vec<MvSearchItem>,
+}
+
+/// One MV search hit.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MvSearchItem {
+    #[serde(rename = "MvID")]
+    pub mv_id: Text,
+    #[serde(rename = "SingerName")]
+    pub singer_name: Text,
+    #[serde(rename = "MvName")]
+    pub mv_name: Text,
+    #[serde(rename = "FileName")]
+    pub file_name: Text,
+    #[serde(rename = "Duration")]
+    pub duration: Num,
+    #[serde(rename = "Pic")]
+    pub pic: Text,
+    #[serde(rename = "PublishDate")]
+    pub publish_date: Text,
+    #[serde(rename = "Description")]
+    pub description: Text,
+    #[serde(rename = "MvHash")]
+    pub mv_hash: Text,
+    #[serde(rename = "MixSongID")]
+    pub mix_song_id: Text,
+}
+
+impl MvSearchItem {
+    pub fn to_summary(&self) -> MvSummary {
+        let cover_url = self.pic.option().map(|pic| {
+            if pic.starts_with("http://") || pic.starts_with("https://") {
+                resolve_cover_url(&pic)
+            } else {
+                format!("https://imge.kugou.com/mvhdpic/400/{pic}")
+            }
+        });
+        MvSummary {
+            id: self.mv_id.to_string(),
+            title: first_text(&[&self.mv_name, &self.file_name]).to_string(),
+            artist: self.singer_name.to_string(),
+            duration_ms: self.duration.get().saturating_mul(1000),
+            cover_url,
+            publish_date: self.publish_date.option(),
+            description: self.description.to_string(),
+        }
+    }
+}
+
+/// Top-level artist listing payload (/ocean/v6/singer/list).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ArtistListData {
+    pub info: Vec<ArtistGroup>,
+}
+
+/// One group in the artist listing.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ArtistGroup {
+    pub singer: Vec<ArtistListSinger>,
+}
+
+/// One singer row of /ocean/v6/singer/list.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ArtistListSinger {
+    pub singerid: Num,
+    pub singername: Text,
+    pub imgurl: Text,
+    pub fanscount: Num,
+    pub albumcount: Num,
+    pub songcount: Num,
+    pub mvcount: Num,
+    pub intro: Text,
+}
+
+impl ArtistListSinger {
+    pub fn to_summary(&self) -> ArtistSummary {
+        ArtistSummary {
+            id: self.singerid.get().to_string(),
+            name: self.singername.to_string(),
+            avatar: self.imgurl.option().map(|url| resolve_cover_url(&url)),
+            song_count: self.songcount.get(),
+            album_count: self.albumcount.get(),
+            mv_count: self.mvcount.get(),
+            fans_count: self.fanscount.get(),
+            description: self.intro.to_string(),
+        }
+    }
+}
+
+/// One long_intro entry of an artist detail.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LongIntro {
+    pub content: Text,
+}
+
+/// Artist detail payload (/kmr/v3/author).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ArtistDetailItem {
+    pub author_id: Text,
+    pub author_name: Text,
+    pub sizable_avatar: Text,
+    pub song_count: Num,
+    pub album_count: Num,
+    pub mv_count: Num,
+    pub fansnums: Num,
+    pub intro: Text,
+    pub long_intro: Vec<LongIntro>,
+}
+
+impl ArtistDetailItem {
+    pub fn to_summary(&self) -> ArtistSummary {
+        let description = if !self.intro.is_empty() {
+            self.intro.to_string()
+        } else {
+            self.long_intro
+                .first()
+                .map(|entry| clip_text(entry.content.as_str(), 500))
+                .unwrap_or_default()
+        };
+        ArtistSummary {
+            id: self.author_id.to_string(),
+            name: self.author_name.to_string(),
+            avatar: self
+                .sizable_avatar
+                .option()
+                .map(|url| resolve_cover_url(&url)),
+            song_count: self.song_count.get(),
+            album_count: self.album_count.get(),
+            mv_count: self.mv_count.get(),
+            fans_count: self.fansnums.get(),
+            description: clip_text(&description, 600),
+        }
+    }
+}
+
+/// One album row of /kmr/v1/author/albums.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ArtistAlbumItem {
+    pub album_id: Text,
+    pub album_name: Text,
+    pub author_name: Text,
+    pub publish_date: Text,
+    pub sizable_cover: Text,
+    pub intro: Text,
+    #[serde(alias = "songcount")]
+    pub song_count: Num,
+}
+
+impl ArtistAlbumItem {
+    pub fn to_summary(&self) -> AlbumSummary {
+        AlbumSummary {
+            id: self.album_id.to_string(),
+            name: self.album_name.to_string(),
+            artist: self.author_name.to_string(),
+            cover_url: self
+                .sizable_cover
+                .option()
+                .map(|url| resolve_cover_url(&url)),
+            release_date: self.publish_date.option(),
+            description: self.intro.to_string(),
+            track_count: self.song_count.get(),
+        }
+    }
+}
+
+/// Top-level new-album payload (/musicadservice/v1/mobile_newalbum_sp).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TopAlbumData {
+    pub chn: Vec<TopAlbumItem>,
+    pub eur: Vec<TopAlbumItem>,
+    pub jpn: Vec<TopAlbumItem>,
+    pub kor: Vec<TopAlbumItem>,
+}
+
+/// One row of the new-album feed.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TopAlbumItem {
+    pub albumid: Text,
+    pub albumname: Text,
+    pub singername: Text,
+    pub intro: Text,
+    pub publishtime: Text,
+    pub imgurl: Text,
+    pub songcount: Num,
+}
+
+impl TopAlbumItem {
+    pub fn to_summary(&self) -> AlbumSummary {
+        AlbumSummary {
+            id: self.albumid.to_string(),
+            name: self.albumname.to_string(),
+            artist: self.singername.to_string(),
+            cover_url: self.imgurl.option().map(|url| resolve_cover_url(&url)),
+            release_date: self.publishtime.option(),
+            description: self.intro.to_string(),
+            track_count: self.songcount.get(),
+        }
+    }
+}
+
+/// Top-level recommended-playlist payload (/v2/special_recommend).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TopPlaylistData {
+    pub special_list: Vec<TopPlaylistItem>,
+}
+
+/// One recommended-playlist row.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TopPlaylistItem {
+    pub specialid: Text,
+    pub global_collection_id: Text,
+    pub specialname: Text,
+    pub nickname: Text,
+    pub singername: Text,
+    pub imgurl: Text,
+    pub pic: Text,
+    pub intro: Text,
+    #[serde(alias = "songcount")]
+    pub song_count: Num,
+}
+
+impl TopPlaylistItem {
+    pub fn to_detail(&self) -> PlaylistDetail {
+        let id = if self.global_collection_id.is_empty() {
+            self.specialid.to_string()
+        } else {
+            self.global_collection_id.to_string()
+        };
+        PlaylistDetail {
+            id,
+            name: self.specialname.to_string(),
+            creator: first_text(&[&self.nickname, &self.singername]).to_string(),
+            cover_url: self
+                .imgurl
+                .option()
+                .or_else(|| self.pic.option())
+                .map(|url| resolve_cover_url(&url)),
+            description: self.intro.to_string(),
+            count: self.song_count.get(),
+            is_default: false,
+            tracks: Vec::new(),
+        }
+    }
+}
+
+/// Data block of the daily/new-song recommendation feeds.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SongListData {
+    pub creation_date: Text,
+    pub sub_title: Text,
+    pub song_list: Vec<WebSong>,
+}
+
+/// Data block of the personal-FM endpoint.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FmData {
+    pub song_list: Vec<WebSong>,
+    pub cur_mark: Text,
+}
+
+/// Like block of a comment.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CommentLike {
+    pub count: Num,
+    pub likenum: Num,
+}
+
+/// One raw comment row shared by the hot/newest/floor endpoints.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawComment {
+    pub id: Text,
+    pub user_name: Text,
+    pub nickname: Text,
+    pub content: Text,
+    pub addtime: Text,
+    pub like: Option<CommentLike>,
+    pub reply_num: Num,
+    pub comments_num: Num,
+    pub special_id: Text,
+    pub special_child_id: Text,
+    pub tid: Text,
+    pub location: Text,
+}
+
+impl RawComment {
+    pub fn to_comment(&self) -> Comment {
+        let likes = self
+            .like
+            .as_ref()
+            .map(|like| like.count.get().max(like.likenum.get()))
+            .unwrap_or(0);
+        Comment {
+            id: if self.id.is_empty() {
+                self.tid.to_string()
+            } else {
+                self.id.to_string()
+            },
+            user: first_text(&[&self.user_name, &self.nickname]).to_string(),
+            content: self.content.to_string(),
+            time: self.addtime.to_string(),
+            likes,
+            replies: self.reply_num.get().max(self.comments_num.get()),
+            special_id: first_text(&[&self.special_child_id, &self.special_id]).to_string(),
+        }
+    }
+}
+
+/// Raw comment page (old hot list, newest rank list and floor replies).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawCommentPage {
+    pub status: Option<i64>,
+    pub err_code: Option<i64>,
+    pub msg: Text,
+    pub count: Num,
+    pub comments_num: Num,
+    pub current_page: Num,
+    pub list: Vec<RawComment>,
+}
+
+impl RawCommentPage {
+    pub fn is_failure(&self) -> bool {
+        self.status == Some(0) || self.err_code.is_some_and(|code| code != 0 && code != 60102)
+    }
+
+    pub fn to_page(&self, page: u32, page_size: u32) -> CommentPage {
+        let page = if self.current_page.get() == 0 {
+            page.max(1)
+        } else {
+            self.current_page.get().min(u64::from(u32::MAX)) as u32
+        };
+        let total = if self.count.get() > 0 {
+            self.count.get()
+        } else {
+            self.comments_num.get()
+        };
+        let items: Vec<Comment> = self.list.iter().map(RawComment::to_comment).collect();
+        let has_more = if total > 0 {
+            u64::from(page).saturating_mul(u64::from(page_size.max(1))) < total
+        } else {
+            self.list.len() >= page_size.max(1) as usize
+        };
+        CommentPage {
+            items,
+            page,
+            total,
+            has_more,
+        }
+    }
+}
+
+/// One MV entry returned by /kmr/v1/audio/mv.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MvForSongItem {
+    pub video_id: Num,
+    pub mv_name: Text,
+    pub duration: Num,
+    pub desc: Text,
+    pub remark: Text,
+    pub publish_time: Text,
+    pub authors: Vec<Author>,
+    pub singer: Text,
+    pub hdpic: Text,
+    pub thumb: Text,
+}
+
+impl MvForSongItem {
+    pub fn to_summary(&self) -> MvSummary {
+        let artist = self
+            .authors
+            .iter()
+            .map(|author| author.author_name.to_string())
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>()
+            .join("、");
+        let description = if !self.desc.is_empty() {
+            self.desc.to_string()
+        } else {
+            self.remark.to_string()
+        };
+        MvSummary {
+            id: self.video_id.get().to_string(),
+            title: self.mv_name.to_string(),
+            artist: if artist.is_empty() {
+                self.singer.to_string()
+            } else {
+                artist
+            },
+            duration_ms: self.duration.get(),
+            cover_url: self
+                .hdpic
+                .option()
+                .map(|url| resolve_cover_url(&url))
+                .or_else(|| {
+                    self.thumb.option().map(|thumb| {
+                        if thumb.starts_with("http://") || thumb.starts_with("https://") {
+                            resolve_cover_url(&thumb)
+                        } else {
+                            format!("https://imge.kugou.com/mvthumb/400/{thumb}")
+                        }
+                    })
+                }),
+            publish_date: self.publish_time.option(),
+            description,
+        }
+    }
+}
+
+/// One row of /v1/video (MV detail).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MvDetailItem {
+    pub video_id: Text,
+    pub video_name: Text,
+    pub author_name: Text,
+    pub timelength: Num,
+    pub publish_date: Text,
+    pub intro: Text,
+    pub remark: Text,
+    pub hdpic: Text,
+    pub pic: Text,
+}
+
+impl MvDetailItem {
+    pub fn to_detail(&self) -> MvDetail {
+        let description = if !self.intro.is_empty() {
+            self.intro.to_string()
+        } else {
+            self.remark.to_string()
+        };
+        MvDetail {
+            id: self.video_id.to_string(),
+            title: self.video_name.to_string(),
+            artist: self.author_name.to_string(),
+            duration_ms: self.timelength.get(),
+            cover_url: self
+                .hdpic
+                .option()
+                .map(|url| resolve_cover_url(&url))
+                .or_else(|| {
+                    self.pic.option().map(|pic| {
+                        if pic.starts_with("http://") || pic.starts_with("https://") {
+                            resolve_cover_url(&pic)
+                        } else {
+                            format!("https://imge.kugou.com/mvhdpic/400/{pic}")
+                        }
+                    })
+                }),
+            publish_date: self.publish_date.option(),
+            description,
+        }
+    }
+}
+
+/// Assemble one category's search page from its mapped hits.
+pub fn search_page(
+    category: SearchCategory,
+    items: Vec<SearchHit>,
+    total: u64,
+    page: u64,
+    served_page_size: u64,
+    requested_page: u32,
+    requested_page_size: u32,
+) -> CategorySearchPage {
+    let page = if page == 0 {
+        u64::from(requested_page)
+    } else {
+        page
+    };
+    let page_size = if served_page_size == 0 {
+        u64::from(requested_page_size.max(1))
+    } else {
+        served_page_size
+    };
+    let has_more = page.saturating_mul(page_size) < total;
+    CategorySearchPage {
+        category,
+        items,
+        total,
+        page: page.min(u64::from(u32::MAX)) as u32,
+        has_more,
+    }
+}
+
+/// Merge per-category hits into the 综合 view.
+///
+/// The dedicated /v6/search/complex endpoint answers error_code 152
+/// (Parameter Error) for current guest sessions (see
+/// docs/research/kugou-capabilities-2026.md), so All is built locally from
+/// each category. Tracks come first, then playlists, albums, artists and MVs,
+/// each capped at per_category entries.
+pub fn merge_all_hits(
+    groups: &[(SearchCategory, Vec<SearchHit>)],
+    per_category: usize,
+) -> Vec<SearchHit> {
+    let mut out = Vec::new();
+    for category in [
+        SearchCategory::Song,
+        SearchCategory::Playlist,
+        SearchCategory::Album,
+        SearchCategory::Artist,
+        SearchCategory::Mv,
+    ] {
+        if let Some((_, hits)) = groups.iter().find(|(kind, _)| *kind == category) {
+            out.extend(hits.iter().take(per_category).cloned());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod user_playlist_tests {
     use super::*;
@@ -1689,5 +2482,355 @@ mod user_playlist_tests {
         assert_eq!(track.album, "Hearts of Iron IV Soundtrack");
         assert_eq!(track.title, "HOI4 main the meallies");
         assert_eq!(track.duration_ms, 352705);
+    }
+}
+
+#[cfg(test)]
+mod discovery_model_tests {
+    use super::*;
+    use mm_core::provider::{CommentSort, SearchCategory};
+
+    fn parse<T: serde::de::DeserializeOwned>(file: &str) -> T {
+        let text = match file {
+            "albums-new.json" => include_str!("../../../fixtures/kugou/albums-new.json"),
+            "artist-albums.json" => include_str!("../../../fixtures/kugou/artist-albums.json"),
+            "artist-audios.json" => include_str!("../../../fixtures/kugou/artist-audios.json"),
+            "artist-detail.json" => include_str!("../../../fixtures/kugou/artist-detail.json"),
+            "artist-list.json" => include_str!("../../../fixtures/kugou/artist-list.json"),
+            "comments-floor.json" => include_str!("../../../fixtures/kugou/comments-floor.json"),
+            "comments-hot.json" => include_str!("../../../fixtures/kugou/comments-hot.json"),
+            "comments-newest.json" => include_str!("../../../fixtures/kugou/comments-newest.json"),
+            "daily-songs.json" => include_str!("../../../fixtures/kugou/daily-songs.json"),
+            "liked-playlists.json" => include_str!("../../../fixtures/kugou/liked-playlists.json"),
+            "mv-detail.json" => include_str!("../../../fixtures/kugou/mv-detail.json"),
+            "mvs-for-song.json" => include_str!("../../../fixtures/kugou/mvs-for-song.json"),
+            "personal-fm.json" => include_str!("../../../fixtures/kugou/personal-fm.json"),
+            "recommend-playlists.json" => {
+                include_str!("../../../fixtures/kugou/recommend-playlists.json")
+            }
+            "recommend-songs.json" => include_str!("../../../fixtures/kugou/recommend-songs.json"),
+            "search-album.json" => include_str!("../../../fixtures/kugou/search-album.json"),
+            "search-artist.json" => include_str!("../../../fixtures/kugou/search-artist.json"),
+            "search-mv.json" => include_str!("../../../fixtures/kugou/search-mv.json"),
+            "search-playlist.json" => include_str!("../../../fixtures/kugou/search-playlist.json"),
+            other => panic!("unknown fixture {other}"),
+        };
+        serde_json::from_str(text).expect("fixture json")
+    }
+
+    #[test]
+    fn playlist_search_fixture_maps_to_summaries() {
+        let env: Envelope<PlaylistSearchData> = parse("search-playlist.json");
+        let data = env.data.expect("data");
+        assert_eq!(data.total.get(), 480);
+        let item = &data.lists[0];
+        assert_eq!(
+            item.specialname.as_str(),
+            "周杰伦必听热歌｜播放属于我们的青春记忆"
+        );
+        assert_eq!(item.song_count.get(), 194);
+        let detail = item.to_detail();
+        assert!(!detail.id.is_empty());
+        assert!(!detail.cover_url.as_deref().unwrap_or("").contains("{size}"));
+        assert!(detail.tracks.is_empty());
+    }
+
+    #[test]
+    fn album_search_fixture_maps_to_summaries() {
+        let env: Envelope<AlbumSearchData> = parse("search-album.json");
+        let data = env.data.expect("data");
+        assert_eq!(data.lists.len(), 2);
+        let album = data.lists[0].to_summary();
+        assert_eq!(album.id, "960399");
+        assert_eq!(album.name, "魔杰座");
+        assert_eq!(album.artist, "周杰伦");
+        assert!(album.track_count > 0);
+    }
+
+    #[test]
+    fn artist_search_fixture_maps_to_summaries() {
+        let env: Envelope<ArtistSearchData> = parse("search-artist.json");
+        let data = env.data.expect("data");
+        let artist = data.lists[0].to_summary();
+        assert_eq!(artist.id, "3520");
+        assert_eq!(artist.name, "周杰伦");
+        assert!(artist.fans_count > 0);
+    }
+
+    #[test]
+    fn mv_search_fixture_maps_to_summaries() {
+        let env: Envelope<MvSearchData> = parse("search-mv.json");
+        let data = env.data.expect("data");
+        let mv = data.lists[0].to_summary();
+        assert_eq!(mv.id, "117613");
+        assert_eq!(mv.title, "晴天");
+        assert_eq!(mv.artist, "周杰伦");
+        assert_eq!(mv.duration_ms, 317_000);
+        assert!(
+            mv.cover_url
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("https://imge.kugou.com/")
+        );
+    }
+
+    #[test]
+    fn search_page_flags_more_pages_from_the_served_page_size() {
+        let page = search_page(SearchCategory::Mv, Vec::new(), 500, 1, 2, 1, 30);
+        assert!(page.has_more);
+        assert_eq!(page.page, 1);
+        let last = search_page(SearchCategory::Mv, Vec::new(), 500, 250, 2, 250, 30);
+        assert!(!last.has_more);
+    }
+
+    #[test]
+    fn merge_all_hits_orders_categories_and_caps_each() {
+        let groups = vec![
+            (
+                SearchCategory::Mv,
+                vec![
+                    SearchHit::Mv(MvSummary {
+                        id: "m1".into(),
+                        title: "MV1".into(),
+                        ..MvSummary::default()
+                    }),
+                    SearchHit::Mv(MvSummary {
+                        id: "m2".into(),
+                        title: "MV2".into(),
+                        ..MvSummary::default()
+                    }),
+                ],
+            ),
+            (
+                SearchCategory::Song,
+                vec![
+                    SearchHit::Track(RemoteTrack {
+                        title: "歌1".into(),
+                        ..RemoteTrack::default()
+                    }),
+                    SearchHit::Track(RemoteTrack {
+                        title: "歌2".into(),
+                        ..RemoteTrack::default()
+                    }),
+                ],
+            ),
+            (
+                SearchCategory::Artist,
+                vec![SearchHit::Artist(ArtistSummary {
+                    id: "a1".into(),
+                    name: "歌手".into(),
+                    ..ArtistSummary::default()
+                })],
+            ),
+        ];
+        let merged = merge_all_hits(&groups, 1);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].kind_label(), "单曲");
+        assert_eq!(merged[1].kind_label(), "歌手");
+        assert_eq!(merged[2].kind_label(), "MV");
+    }
+
+    #[test]
+    fn artist_detail_fixture_has_profile_counts_and_clipped_intro() {
+        let env: Envelope<ArtistDetailItem> = parse("artist-detail.json");
+        let info = env.data.expect("data").to_summary();
+        assert_eq!(info.id, "3520");
+        assert_eq!(info.name, "周杰伦");
+        assert_eq!(info.album_count, 49);
+        assert_eq!(info.song_count, 1904);
+        assert!(!info.description.is_empty());
+        assert!(info.description.chars().count() <= 601);
+        assert!(info.avatar.as_deref().unwrap_or("").starts_with("http"));
+    }
+
+    #[test]
+    fn artist_audios_and_albums_fixtures_map_to_web_songs_and_summaries() {
+        let audios: DirectList<WebSong> = parse("artist-audios.json");
+        assert_eq!(audios.total.get(), 1904);
+        let tracks: Vec<RemoteTrack> = audios.data.iter().map(WebSong::to_remote).collect();
+        assert_eq!(tracks[0].title, "晴天");
+        assert_eq!(tracks[0].artist, "周杰伦");
+        assert_eq!(tracks[0].album, "叶惠美");
+        assert_eq!(tracks[0].duration_ms, 269_000);
+        assert!(tracks[0].qualities.contains(&AudioQuality::Lossless));
+        let id = TrackId::decode(&tracks[0].id).expect("track id");
+        assert_eq!(id.album_audio_id, "32100650");
+        assert_eq!(id.h128, "B3A52A7A958BF0AED0EBFBA2E9A818B7");
+
+        let albums: DirectList<ArtistAlbumItem> = parse("artist-albums.json");
+        assert_eq!(albums.total.get(), 49);
+        let first = albums.data[0].to_summary();
+        assert_eq!(first.name, "太阳之子");
+        assert_eq!(first.artist, "周杰伦");
+        assert_eq!(first.release_date.as_deref(), Some("2026-03-25"));
+        assert_eq!(first.track_count, 0, "artist album rows omit track counts");
+        assert!(first.cover_url.is_some());
+    }
+
+    #[test]
+    fn artist_list_fixture_flattens_singer_groups() {
+        let env: Envelope<ArtistListData> = parse("artist-list.json");
+        let singers: Vec<ArtistSummary> = env
+            .data
+            .unwrap_or_default()
+            .info
+            .into_iter()
+            .flat_map(|group| group.singer)
+            .map(|singer| singer.to_summary())
+            .collect();
+        assert_eq!(singers.len(), 2);
+        assert_eq!(singers[0].id, "3520");
+        assert_eq!(singers[0].name, "周杰伦");
+        assert!(singers[0].fans_count > 0);
+    }
+
+    #[test]
+    fn new_album_fixture_flattens_regions() {
+        let env: Envelope<TopAlbumData> = parse("albums-new.json");
+        let data = env.data.expect("data");
+        let count = data.chn.len() + data.eur.len() + data.jpn.len() + data.kor.len();
+        assert_eq!(count, 3);
+        let first = data.chn[0].to_summary();
+        assert_eq!(first.name, "忘川花开花落");
+        assert_eq!(first.artist, "洛天依");
+        assert!(first.cover_url.is_some());
+    }
+
+    #[test]
+    fn recommended_playlists_fixture_maps_to_details() {
+        let env: Envelope<TopPlaylistData> = parse("recommend-playlists.json");
+        let list = env.data.expect("data").special_list[0].to_detail();
+        assert!(!list.id.is_empty());
+        assert_eq!(list.name, "你绝对喜欢的动漫歌曲");
+        assert!(!list.is_default);
+        assert!(list.cover_url.is_some());
+    }
+
+    #[test]
+    fn recommended_songs_fixture_maps_to_playable_tracks() {
+        let list: DirectList<WebSong> = parse("recommend-songs.json");
+        assert_eq!(list.total.get(), 100);
+        let tracks: Vec<RemoteTrack> = list.data.iter().map(WebSong::to_remote).collect();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].title, "妄渡");
+        assert_eq!(tracks[0].artist, "潘修宇、舞乐蝉歌乐团、杨芮");
+        assert_eq!(tracks[0].duration_ms, 175_000);
+        let id = TrackId::decode(&tracks[0].id).expect("id");
+        assert_eq!(id.album_audio_id, "994545635");
+        assert!(!id.h320.is_empty());
+        assert!(tracks[0].qualities.contains(&AudioQuality::Lossless));
+    }
+
+    #[test]
+    fn daily_songs_fixture_uses_seconds_as_milliseconds() {
+        let env: Envelope<SongListData> = parse("daily-songs.json");
+        let data = env.data.expect("data");
+        let track = data.song_list[0].to_remote();
+        assert_eq!(track.title, "Maybe On Monday");
+        assert_eq!(track.artist, "Calexico");
+        assert_eq!(track.duration_ms, 217_000);
+        assert_eq!(data.creation_date.as_str(), "20261224");
+    }
+
+    #[test]
+    fn personal_fm_fixture_maps_tracks_and_cursor() {
+        let env: Envelope<FmData> = parse("personal-fm.json");
+        let data = env.data.expect("data");
+        assert!(!data.cur_mark.is_empty());
+        let tracks: Vec<RemoteTrack> = data.song_list.iter().map(WebSong::to_remote).collect();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].title, "你的泪滴像倾盆大雨");
+        let id = TrackId::decode(&tracks[0].id).expect("id");
+        assert_eq!(id.album_audio_id, "571077544");
+        assert!(!id.h320.is_empty());
+    }
+
+    #[test]
+    fn comment_fixtures_map_hot_newest_and_floor_pages() {
+        let hot: RawCommentPage = parse("comments-hot.json");
+        assert!(!hot.is_failure());
+        let page = hot.to_page(1, 30);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].user, "Snowy_Land专注于诡异故事");
+        assert_eq!(page.items[0].likes, 27353);
+        assert_eq!(page.items[0].replies, 894);
+        assert_eq!(page.items[0].special_id, "20505418");
+        assert!(page.has_more);
+        assert!(page.total > 700_000);
+
+        let newest: RawCommentPage = parse("comments-newest.json");
+        let page = newest.to_page(1, 30);
+        assert_eq!(page.items[0].user, "旁觀者");
+        assert_eq!(page.items[0].content, "我听了多长时间呢");
+
+        let floor: RawCommentPage = parse("comments-floor.json");
+        assert!(!floor.is_failure(), "60102/empty floor is not a failure");
+        let page = floor.to_page(1, 30);
+        assert_eq!(page.items.len(), 2);
+        assert!(!page.items[0].content.is_empty());
+    }
+
+    #[test]
+    fn comment_failure_detection_ignores_60102_but_catches_errors() {
+        let empty_floor = RawCommentPage {
+            status: Some(1),
+            err_code: Some(60102),
+            ..RawCommentPage::default()
+        };
+        assert!(!empty_floor.is_failure());
+        let failed = RawCommentPage {
+            status: Some(0),
+            err_code: Some(10002),
+            msg: Text("参数错误".to_string()),
+            ..RawCommentPage::default()
+        };
+        assert!(failed.is_failure());
+    }
+
+    #[test]
+    fn mv_fixtures_map_song_mvs_and_detail() {
+        let env: Envelope<Vec<Vec<MvForSongItem>>> = parse("mvs-for-song.json");
+        let mvs: Vec<MvSummary> = env
+            .data
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .map(|item| item.to_summary())
+            .collect();
+        assert_eq!(mvs.len(), 2);
+        assert_eq!(mvs[0].id, "117613");
+        assert_eq!(mvs[0].title, "晴天");
+        assert!(mvs[0].artist.contains("周杰伦"));
+        assert_eq!(mvs[0].duration_ms, 317_400);
+
+        let env: Envelope<Vec<MvDetailItem>> = parse("mv-detail.json");
+        let detail = env.data.unwrap_or_default()[0].to_detail();
+        assert_eq!(detail.id, "117613");
+        assert_eq!(detail.title, "晴天");
+        assert_eq!(detail.artist, "周杰伦");
+        assert_eq!(detail.duration_ms, 317_400);
+        assert_eq!(detail.web_url(), "https://www.kugou.com/mv/117613.html");
+    }
+
+    #[test]
+    fn liked_playlists_fixture_marks_the_default_list() {
+        let env: Envelope<UserPlaylistsData> = parse("liked-playlists.json");
+        let playlists: Vec<PlaylistDetail> = env
+            .data
+            .unwrap_or_default()
+            .info
+            .iter()
+            .map(UserPlaylistItem::to_detail)
+            .collect();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].name, "我喜欢");
+        assert!(playlists[0].is_default);
+        assert!(CloudPlaylistRef::decode(&playlists[0].id).is_some());
+    }
+
+    #[test]
+    fn comment_sorts_have_labels_and_toggle() {
+        assert_eq!(CommentSort::Hot.title(), "热门");
+        assert_eq!(CommentSort::Hot.toggle(), CommentSort::Newest);
     }
 }

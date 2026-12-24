@@ -1,0 +1,161 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "error_msg": "",
+  "data": {
+    "pagesize": 2,
+    "page": 1,
+    "from": 0,
+    "size": 2,
+    "total": 480,
+    "correctiontype": 0,
+    "correctionforce": 0,
+    "correctiontip": "",
+    "theme": {
+      "valid": false
+    },
+    "lists": [
+      {
+        "grade": 0,
+        "quality": 0,
+        "quality_new": 0,
+        "version": 0,
+        "high_quality": 0,
+        "isugc": 0,
+        "ispublish": 1,
+        "isvip": 0,
+        "isperiodical": 0,
+        "nper": 0,
+        "iscustom": 0,
+        "specialid": 6409645,
+        "song_count": 194,
+        "specialname": "周杰伦必听热歌｜播放属于我们的青春记忆",
+        "contain": "",
+        "img": "http://imge.kugou.com/soft/collection/150/20261105/20261105174305581202.jpg",
+        "grade_int": "0",
+        "grade_float": "0",
+        "publish_time": "2023-01-10 00:00:01",
+        "collect_count": "0",
+        "suid": "2132029040",
+        "nickname": "酷乐推荐",
+        "srid": "0",
+        "play_count": "165039",
+        "total_play_count": "41102897",
+        "gid": "collection_3_2132029040_287_0",
+        "alg_path": "",
+        "tag_str": "",
+        "is_mutual": 0,
+        "abtags": [],
+        "trans_param": {
+          "trans_flag": 1,
+          "iden": 0,
+          "skin": {
+            "status_bar_height": 0,
+            "module_type": "pag",
+            "thumbnail": "https://mobileservicebssdl.kugou.com/f23d546c3e274675cc858e903cf0606b.jpg",
+            "id": "737",
+            "title": "周杰伦歌单皮肤常用",
+            "preview": {
+              "dynamic_url": "",
+              "static_url": ""
+            },
+            "free_start": "",
+            "background_info_type": "image",
+            "free_end": "",
+            "module_theme_info": {
+              "num": 1,
+              "url": "https://mobileservicebssdl.kugou.com/064710ba494272cadefd5e9e921bb277.zip",
+              "md5": "064710ba494272cadefd5e9e921bb277",
+              "max_height_rate": "0.7",
+              "size": {
+                "width": 1080,
+                "height": 1250
+              },
+              "images": [],
+              "layout": "1"
+            },
+            "font_color": "white",
+            "background_info": {
+              "image_info": {
+                "image_url": "https://mobileservicebssdl.kugou.com/98dc4c71de45f3ec37e9c6ef4b721aa0.jpg"
+              },
+              "color_info": {
+                "color": ""
+              },
+              "gradient_info": {
+                "mask_color": "",
+                "orientation": "",
+                "to_color": "",
+                "from_color": ""
+              },
+              "blur_info": {
+                "radiu": null,
+                "mask_color": ""
+              }
+            },
+            "resource_type": 1,
+            "display_version_userids": {
+              "userids": [],
+              "version": {
+                "android": [
+                  {
+                    "b": 0,
+                    "e": 9999999
+                  }
+                ],
+                "ios": [
+                  {
+                    "b": 0,
+                    "e": 9999999
+                  }
+                ]
+              }
+            },
+            "vip_type": 1,
+            "used_count": 0
+          },
+          "special_tag": 0
+        },
+        "intro": "一晃二十六载，从首张专辑横空出世开始，他以独属于自己的周氏曲风改写华语乐坛。古典、说唱、中国风、抒情情歌信手拈来，一首首金曲烙印在几代人的青春里。前奏响起便是回忆翻涌，这一份歌单，收集他一路留下的动人旋律，一同重温永不褪色的周式浪漫。"
+      },
+      {
+        "grade": 0,
+        "quality": 0,
+        "quality_new": 0,
+        "version": 0,
+        "high_quality": 0,
+        "isugc": 0,
+        "ispublish": 1,
+        "isvip": 0,
+        "isperiodical": 0,
+        "nper": 0,
+        "iscustom": 0,
+        "specialid": 9404077,
+        "song_count": 106,
+        "specialname": "演唱会曲目 | 周杰伦 《嘉年华Ⅱ》巡演",
+        "contain": "",
+        "img": "http://imge.kugou.com/soft/collection/150/20261118/20261118154811427337.jpg",
+        "grade_int": "0",
+        "grade_float": "0",
+        "publish_time": "2026-03-16 16:30:25",
+        "collect_count": "0",
+        "suid": "2132040296",
+        "nickname": "酷狗站-现场看我的",
+        "srid": "0",
+        "play_count": "29779",
+        "total_play_count": "995386",
+        "gid": "collection_3_2132040296_638_0",
+        "alg_path": "",
+        "tag_str": "",
+        "is_mutual": 0,
+        "abtags": [],
+        "trans_param": {
+          "iden": 0,
+          "special_tag": 0,
+          "trans_flag": 1
+        },
+        "intro": ""
+      }
+    ]
+  }
+}

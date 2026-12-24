@@ -37,8 +37,11 @@ pub use presets::{
     BUILTIN_PRESETS, EFFECT_CATEGORIES, EFFECT_DEFS, PresetDef, effect_by_key, preset_by_key,
 };
 pub use provider::{
-    AlbumDetail, AudioQuality, MusicProvider, PlaylistDetail, ProviderAccount, ProviderError,
-    RankList, RemoteLyric, RemoteTrack, SearchPage, SearchRequest, StreamInfo,
+    AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, AudioQuality, CategorySearchPage,
+    CategorySearchRequest, Comment, CommentPage, CommentReplyRequest, CommentSort, FmFeedback,
+    MusicProvider, MvDetail, MvSummary, PlaylistDetail, ProviderAccount, ProviderError, RankList,
+    RemoteLyric, RemoteTrack, SearchCategory, SearchHit, SearchPage, SearchRequest, StreamInfo,
+    mv_web_url,
 };
 pub use types::{
     NowPlaying, PlaybackState, Playlist, RepeatMode, ScriptVariant, SortKey, SourceKind, Track,

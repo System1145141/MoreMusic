@@ -4,7 +4,7 @@ A terminal (TUI) music player in Rust, built to cover most of **EchoMusic**'s fe
 reproduce the **MoeKoe 31-band equalizer plugin** exactly - all 31 bands, all 23 effects, all 35
 presets, the share-code format and the plugin's quirks.
 
-![status](https://img.shields.io/badge/status-v0.3.0-brightgreen) ![tests](https://img.shields.io/badge/tests-passing-brightgreen)
+![status](https://img.shields.io/badge/status-v0.4.0-brightgreen) ![tests](https://img.shields.io/badge/tests-passing-brightgreen)
 
 ## What it does
 
@@ -15,7 +15,7 @@ presets, the share-code format and the plugin's quirks.
 | Master chain | DC high-pass -> 31-band EQ -> dynamic EQ -> effects bus -> loudness maximizer (with make-up) -> master limiter -> 4x true-peak limiter -> ceiling -> pan -> TPDF dither. The effects bus itself is 7 serial biquads -> dynamic enhancer -> crossfeed -> stereo widener -> loudness compensation -> de-esser -> output gain |
 | Library | Recursive scan with tag reading and cover extraction, incremental rescan, folder watch, FTS5 search, albums/artists/playlists, favourites, ratings, history (1000 plays), **backup v2** (scrubbed settings + `library.roots` + playlists/favourites/history/ratings; v1 backups still import; no index/cover cache), **single-file tag editor** (`E`: title/artist/album/album artist/track/year/genre/cover/embedded lyrics for MP3/FLAC/M4A/OGG with atomic replace and DB refresh), **CUE virtual tracks** (`.cue` sheets parsed into per-track rows; image not duplicated as a single; segment playback, relative seek, gapless into the next track), **M3U/M3U8/PLS playlist import** (`i` dialog or `--import-playlist FILE`), **embedded-lyrics index** (`library.indexEmbeddedLyrics`: USLT/UNSYNCEDLYRICS cached in schema v5 and read first), **format matrix** (`mp3/flac/m4a/aac/ogg/wav/aiff` decodable and scanned; APE/DSF/WV/Opus rejected with a notice — see `docs/formats.md`) |
 | Lyrics | LRC and KRC (word-level karaoke), sidecar or embedded, translation, offset, Simplified/Traditional conversion; **online loading** — a track with no timed lyrics is looked up on Kugou by rendition hash (online tracks) or artist + title + duration (local tracks), KRC preferred over LRC, and written next to the file when `lyrics.saveOnline` is on (existing files are never overwritten). `r` on the lyrics screen re-fetches |
-| Online | Kugou search, albums, playlists, ranks, stream URL resolution with quality selection; **account playlists (云歌单)** - the online screen's 歌单 tab lists the signed-in account's lists and Enter loads the selected one's playable songs (`/v7/get_all_list` for the rows, `POST /v4/get_list_all_file_v3` for the tracks, public-original fallback for collected copies) |
+| Online | Kugou categorized search (综合/单曲/歌单/专辑/歌手/MV, paged; 综合 merges the five category endpoints after the complex endpoint's guest error), seven 探索发现 sections (排行榜 / 我的歌单 / 推荐 / 每日 / FM / 歌手 / 专辑), artist pages (profile, hot songs, albums), album list + fully paged album detail, recommended playlists/songs, daily recommendations, personal FM as an independent playback source that never pollutes the ordinary queue (next / like / trash / exit restoring the saved queue), read-only comments modal (hot/newest, floor replies, paging, copy), MV metadata modal with copy/external open (`provider.mvOpener`), and 酷狗红心同步 (`h`, optimistic heart with rollback; login required, separate from local `f`). Guest endpoints verified live; logged-in red-heart write responses are not verified against a real account (see `docs/research/kugou-capabilities-2026.md`). **Account playlists (云歌单)**: 我的歌单 tab lists the signed-in account's lists and Enter loads the selected one's songs (`/v7/get_all_list`, `POST /v4/get_list_all_file_v3`, public-original fallback) |
 | Account | Kugou **concept version** (概念版) login: QR code or phone + SMS, DPAPI-protected credentials, profile/VIP display, token refresh when the token expires (whether the server accepts a refreshed token is not verified - needs a real account) |
 | TUI | EchoMusic-style left sidebar (sections, local playlists, tool row) + main content + a 3-row player bar (square thumbnail, transport, progress, volume); 9 destinations on number keys; a merged now-playing page with square cover, lyrics and spectrum; keyboard **and mouse**, cover art (sixel/kitty/iTerm2/halfblocks), EQ curve, themes, configurable keys |
 
@@ -23,14 +23,14 @@ presets, the share-code format and the plugin's quirks.
 
 | Check | Result |
 | --- | --- |
-| `cargo test --workspace` | 986 passed, 0 failing (2 ignored: live-network and the 5 000-track perf gate); mm-ui alone has 303 unit tests — measured 2026-12-24 for v0.3.0 |
+| `cargo test --workspace` | **1046 passed, 0 failed** (4 ignored: 3 live-network tests and the 5 000-track perf gate); mm-ui alone has **327 unit tests** (41 mouse hit-testing tests) — measured 2026-12-24 for v0.4.0 |
 | `cargo clippy --workspace --all-targets -D warnings` | clean |
-| `scripts/smoke.sh` | headless Linux/WSL with temporary ffmpeg/python shims (not in repo): all steps pass — selftest, scan (indexes 2 files), EQ JSON round-trip, `--list-devices`, reference capture (1024 bins @ 48 kHz) → `smoke test ok`; re-run with real ffmpeg/python on Windows/with audio as the release hand-check (see docs/parity.md §4) |
+| `scripts/smoke.sh` | v0.4.0 re-run on headless Linux/WSL with temporary ffmpeg/python shims (not in repo): all steps pass — selftest, scan (indexes 2 files), EQ JSON round-trip, `--list-devices`, reference capture (1024 bins @ 48 kHz) → `smoke test ok`; re-run with real ffmpeg/python on Windows/with audio as the release hand-check (see docs/parity.md §4) |
 | 31-band plugin parity | 5 golden tests against the plugin's own constants (frequencies, 35 presets, 23 effects, advanced defaults, JSON keys) |
 | Local playback (historical) | 44.1 kHz WAV + 48 kHz FLAC via Bluetooth WASAPI, 0 underruns (earlier build; not re-run in v0.3.0) |
 | Online playback | `--play-online 晴天 --seconds 5` -> signed with the concept-version profile (appid 3116, pid 411), 0 underruns |
 | Login | `--login-qr` fetches a real Kugou concept QR ticket and renders it; `--login-status` reports `未登录` without a stored account |
-| Mouse | 36 hit-testing tests through a `TestBackend` (sidebar sections/playlists/tools, content tabs, library/home/now-playing lyrics/settings rows, EQ slider + drag, EQ effect/advanced targets, player-bar cover/transport/progress/volume, dialog, tag editor rows/save/cancel, wheel, modal/help, floating windows) |
+| Mouse | 41 hit-testing tests through a `TestBackend` (sidebar sections/playlists/tools, content tabs incl. seven online sections/recommend sub-tabs/search category strip, library/home/now-playing lyrics/settings rows, EQ slider + drag, EQ effect/advanced targets, player-bar cover/transport/progress/volume, dialog, tag editor rows/save/cancel, comments/MV modal rows + outside-click close, wheel, modal/help, floating windows) |
 | Windows WASAPI exclusive | `cargo check`/`clippy` on `x86_64-pc-windows-gnu` pass; format negotiation, busy-fallback and status-bar 独占/共享 wiring covered by pure-logic/Linux tests. **Not run on a Windows audio device yet** — hand-test on Windows is the remaining release check |
 
 ## Install
@@ -136,13 +136,14 @@ to (this path is not verified against a real member account). The player reports
 | n / i / y | 自建歌单: create a playlist (`n`) / **import an M3U/M3U8/PLS file** (`i`, library and playlists screens; path dialog) / export a backup v2 JSON to `<config-dir>/backups/` (`y`; scrubbed settings + `library.roots` + playlists/favourites/history/ratings; v1 backups still restore in Settings) |
 | E | **tag editor modal** on the selected local track (title / artist / album / album artist / track no / year / genre / cover / embedded lyrics). `↑↓`/`j k` (or click) a row, `Enter` edits / confirms, `Ctrl+S` saves, `Esc` reverts an edit or closes; cover/lyrics fields: empty = keep, `-` = remove, otherwise a local PNG/JPEG path or lyric text. CUE virtual tracks and online tracks are rejected |
 | z / Z | rating +1 / −1 (both wrap around 0–5) |
-| / | search (online results: `n` / `p` page forward / back) |
+| / | search (online results: `n` / `p` page forward / back; `←`/`→` switch 综合/单曲/歌单/专辑/歌手/MV; `c`/`v`/`h`/`e` comments / MV / heart / enqueue on track hits) |
 | 1-9 | 推荐 / 探索发现 / 我最喜爱 / 本地音乐 / 播放历史 / 自建歌单 / 播放队列（浮窗） / 均衡器（浮窗） / 设置（浮窗） |
 | 0 / ? | help window (either key toggles it; `j`/`k`, `PgUp`/`PgDn`, `g`/`G`, Home/End scroll) |
 | e / l | equalizer window / merged now-playing page |
 | U | account window (login / profile) |
 | floating windows | 六个工具入口（搜索 / 队列 / 均衡 / 设置 / 账号 / 帮助）开在内容区浮窗里，不遮挡侧栏和播放栏；再次触发已聚焦的浮窗会关闭它，已开但失焦则置顶聚焦；拖标题栏移动，点 `✕` 或按 `esc` 关闭（输入框里的 `esc` 先退出编辑）；窗口位置和大小会记住 |
-| tab / shift-tab | inner tabs of the active section: 本地音乐 (曲目/专辑/艺术家/文件夹), 探索发现 (排行榜/我的歌单), 搜索 (本地/在线), EQ (频段/效果/高级), Settings sections, Account tabs |
+| tab / shift-tab | inner tabs of the active section: 本地音乐 (曲目/专辑/艺术家/文件夹), 探索发现 (排行榜/我的歌单/推荐/每日/FM/歌手/专辑; `w` or mouse toggles the 推荐 sub-strip 推荐歌单/推荐歌曲), 搜索 (本地/在线), EQ (频段/效果/高级), Settings sections, Account tabs |
+| online keys | 探索发现 / online details / search track rows: `enter` play (detail rows play the whole list as a remote context queue), `e` enqueue, `h` online heart sync into 我喜欢, `c` read-only comments, `v` MV metadata/external link, `r` refresh current tab, `esc` back (pops artist → album, or exits FM to the saved ordinary queue on the FM tab). FM: `enter`/`r` start or next, `n` next, `x` trash/dislike, `h` like, `esc` exit. Comments modal: `j`/`k`, `n`/`p`, `tab` hot/newest, `enter` floor replies, `c` copy, `esc` back/close. MV modal: `j`/`k`, `enter` detail, `o` external open, `c` copy link, `esc` back/close |
 | esc | back |
 | q | quit (confirm) |
 | sidebar | click a section or a local playlist; the tool row toggles the search / queue / EQ / settings / account / help floating windows |
@@ -187,6 +188,7 @@ docs/feature-plan.md   milestone plan (v0.2.1 … v0.6.0) and status
 docs/parity.md         EchoMusic / MoeKoe parity status and known deviations
 docs/settings.md       config option ↔ Settings row / control ↔ consumer checklist
 docs/formats.md        decode / scan / progressive playback format matrix
+docs/research/kugou-capabilities-2026.md   v0.4.0 Kugou endpoint spike, fixtures and degradation notes
 ```
 
 ## Changelog and releases

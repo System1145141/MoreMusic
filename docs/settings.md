@@ -96,7 +96,7 @@ tag editor (old config files with `writeTags` only get the unknown-key warning).
 | --- | --- | --- | --- |
 | `provider.enabled` | 启用在线音乐 (Toggle) | `sync_provider` rebuilds/drops provider, login client and stream cache | wired |
 | `provider.quality` | 音质 (Choice) | `parse_quality` in `play_remote` / provider request | wired |
-| `provider.pageSize` | 每页数量 (Number) | `SearchRequest.page_size` in `provider_search` | wired |
+| `provider.pageSize` | 每页数量 (Number) | `CategorySearchRequest.page_size` in `provider_search` (single-song search uses the same value) | wired |
 | `provider.timeoutSecs` | 超时 (秒) | `sync_provider` → `KugouClient` HTTP timeout + `StreamCache::with_provider` | wired |
 | `provider.streamCacheSecs` | 流缓存 (秒) | `sync_provider` → provider URL cache window | wired |
 | `provider.cookie` | Cookie (Text) | `sync_provider` rebuilds provider/login/cache with the header | wired |
@@ -122,6 +122,7 @@ appears as an editable row).
 | Config key | Where set | Consumer | Status |
 | --- | --- | --- | --- |
 | `provider.platform` | `config.toml` (advanced; default `lite` concept app) | `KugouClient::new` → `appid`/`clientver`/`pid`/`page_id`/signing salt | wired, config-only |
+| `provider.mvOpener` | `config.toml` (optional string; e.g. "mpv --fs {url}" or "firefox") | `open_url` → `spawn_external_opener` for MV web links; `{url}` is replaced when present, otherwise the URL is appended; empty uses xdg-open (Linux) / open (macOS) / cmd start (Windows) | wired, config-only |
 | `keys.*` | `config.toml` `[keys]` or Settings 快捷键 section | `Keymap::from_config` | wired (rows exist in Keys section) |
 | `session.*` | legacy config placeholder (kept for `config.toml` schema compatibility) | nothing reads it; real sessions are saved/restored through `session.json` (`session.rs`, `persist_session` / `resume_session`) | legacy placeholder (unused) |
 | `eq_preset` | `persist_eq` | EQ preset identity mirror of `eq.json` | internal state |

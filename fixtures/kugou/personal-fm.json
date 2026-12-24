@@ -1,0 +1,41 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "data": {
+    "cur_mark": 99999998,
+    "song_list": [
+      {
+        "hash": "29294B7326C96E05706E02D6979E82FB",
+        "hash_128": "29294B7326C96E05706E02D6979E82FB",
+        "hash_320": "BBB112675FE99E09B59C90AB4B0BDEDC",
+        "hash_flac": "3ADB5A83540838F86879BDFC8EEF6CAF",
+        "songname": "你的泪滴像倾盆大雨",
+        "author_name": "Zy",
+        "album_id": "80495694",
+        "mixsongid": "571077544",
+        "songid": 367776259,
+        "time_length": 180,
+        "sizable_cover": "http://imge.kugou.com/stdmusic/{size}/20250327/20250327151407480809.jpg",
+        "trans_param": {
+          "union_cover": "http://imge.kugou.com/stdmusic/{size}/20250327/20250327151407480809.jpg"
+        }
+      },
+      {
+        "hash": "00FFFD2AF63C5647E4586A2037D814AB",
+        "hash_128": "00FFFD2AF63C5647E4586A2037D814AB",
+        "hash_320": "E6AC450BDCC2E13B79B362A5E42AE139",
+        "hash_flac": "59DEF6FADAD8F5E608708B812C594EAF",
+        "songname": "兜兜转转 (情绪版)",
+        "author_name": "小京东",
+        "album_id": "79427875",
+        "mixsongid": "568785454",
+        "songid": 359821044,
+        "time_length": 119,
+        "sizable_cover": "http://imge.kugou.com/stdmusic/{size}/20231020/20231020192403314135.jpg",
+        "trans_param": {
+          "union_cover": "http://imge.kugou.com/stdmusic/{size}/20231020/20231020192403314135.jpg"
+        }
+      }
+    ]
+  }
+}

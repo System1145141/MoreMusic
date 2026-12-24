@@ -6,8 +6,10 @@ use std::sync::Mutex;
 use mm_core::account::{AuthMaterial, now_millis};
 use mm_core::config::ProviderSettings;
 use mm_core::provider::{
-    AlbumDetail, AudioQuality, LyricRequest, MusicProvider, PlaylistDetail, ProviderAccount,
-    ProviderError, RankList, RemoteLyric, RemoteTrack, SearchPage, SearchRequest, StreamInfo,
+    AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, AudioQuality, CategorySearchPage,
+    CategorySearchRequest, CommentPage, CommentReplyRequest, CommentSort, FmFeedback, LyricRequest,
+    MusicProvider, MvDetail, MvSummary, PlaylistDetail, ProviderAccount, ProviderError, RankList,
+    RemoteLyric, RemoteTrack, SearchCategory, SearchHit, SearchPage, SearchRequest, StreamInfo,
 };
 use serde_json::{Value, json};
 
@@ -19,10 +21,13 @@ use crate::client::{
 use crate::lyric_codec;
 use crate::lyric_match::pick_candidate as pick_lyric_candidate;
 use crate::models::{
-    AlbumItem, AlbumSong, AlbumSongsData, CloudPlaylistRef, CloudSong, CloudSongsData, Envelope,
-    LyricCandidate, LyricDownload, LyricSearch, PlaylistItem, PlaylistSong, PlaylistSongsData,
-    QualityCandidate, RankAudioData, RankListData, SearchData, TrackId, UrlItem, UserPlaylistsData,
-    quality_rank, resolve_cover_url,
+    AlbumItem, AlbumSearchData, AlbumSong, AlbumSongsData, ArtistAlbumItem, ArtistDetailItem,
+    ArtistListData, ArtistSearchData, CloudPlaylistRef, CloudSong, CloudSongsData, DirectList,
+    Envelope, FmData, LyricCandidate, LyricDownload, LyricSearch, MvDetailItem, MvForSongItem,
+    MvSearchData, PlaylistItem, PlaylistSearchData, PlaylistSong, PlaylistSongsData,
+    QualityCandidate, RankAudioData, RankListData, RawCommentPage, SearchData, SongListData,
+    TopAlbumData, TopPlaylistData, TrackId, UrlItem, UserPlaylistsData, WebSong, merge_all_hits,
+    quality_rank, resolve_cover_url, search_page,
 };
 use crate::signing;
 
@@ -36,6 +41,24 @@ const ROUTER_OPENAPI: &str = "openapi.kugou.com";
 const ROUTER_PUBSONGS: &str = "pubsongs.kugou.com";
 /// Router header for the concept-version cloud playlist endpoint.
 const ROUTER_CLOUDLIST: &str = "cloudlist.service.kugou.com";
+/// Router header for recommended playlists.
+const ROUTER_SPECIAL_REC: &str = "specialrec.service.kugou.com";
+/// Router header for daily recommendations.
+const ROUTER_EVERYDAY: &str = "everydayrec.service.kugou.com";
+/// Router header for personal FM.
+const ROUTER_PERSNFM: &str = "persnfm.service.kugou.com";
+/// Router header for MV detail.
+const ROUTER_KMR_VIDEO: &str = "kmr.service.kugou.com";
+/// Host for the newest-comment rank endpoint.
+const HOST_COMMENT_SERVICE: &str = "http://m.comment.service.kugou.com";
+/// Fixed comment pool code the web/app clients send.
+const MUSIC_COMMENT_CODE: &str = "fc4be23b4e972707f36b8a828a93ba8a";
+/// Static device token the official client sends with personal FM requests.
+const FM_FAKEM: &str = "ca981cfc583a4c37f28d2d49000013c16a0a";
+/// Page size used when a comment page request leaves it unspecified.
+const COMMENT_PAGE_SIZE: u32 = 30;
+/// How many hits each category contributes to the 综合 (All) view.
+const ALL_SEARCH_PER_CATEGORY: usize = 4;
 /// `total_ver` the concept build sends with `/v7/get_all_list`.
 const USER_PLAYLIST_TOTAL_VER: u64 = 979;
 /// Page size used when walking the account's playlists.
@@ -83,6 +106,12 @@ struct CachedStream {
     fetched_at: i64,
 }
 
+/// Cursor echoed across personal-FM requests of one session.
+#[derive(Debug, Clone, Default)]
+struct FmCursor {
+    cur_mark: String,
+}
+
 /// Kugou Music client implementing MusicProvider.
 #[derive(Debug)]
 pub struct KugouProvider {
@@ -90,6 +119,8 @@ pub struct KugouProvider {
     cache: Mutex<HashMap<String, CachedStream>>,
     /// Serialises token refreshes so concurrent callers refresh at most once.
     refresh_lock: Mutex<()>,
+    /// Personal-FM session cursor (reset by [`MusicProvider::fm_reset`]).
+    fm: Mutex<FmCursor>,
     page_size: u32,
     cache_secs: i64,
     platform: String,
@@ -102,6 +133,7 @@ impl KugouProvider {
             client: KugouClient::new(cfg),
             cache: Mutex::new(HashMap::new()),
             refresh_lock: Mutex::new(()),
+            fm: Mutex::new(FmCursor::default()),
             page_size: cfg.page_size.max(1),
             cache_secs: cfg.stream_cache_secs.min(i64::MAX as u64) as i64,
             platform: PLATFORM_ANDROID.to_string(),
@@ -733,6 +765,325 @@ impl KugouProvider {
         detail.tracks = tracks;
         Ok(detail)
     }
+
+    /// Signed POST whose parameters all travel in the query string (empty body).
+    fn post_query_signed(
+        &self,
+        base: &str,
+        path: &str,
+        router: Option<&str>,
+        extra: &[(&str, &str)],
+        headers: &[(&str, &str)],
+    ) -> Result<Value, ProviderError> {
+        let url = self.client.signed_url(&format!("{base}{path}"), extra, b"");
+        let value = self.client.post_json_body_with(&url, router, "", headers)?;
+        match map_api_error(&value) {
+            Some(err) => Err(err),
+            None => Ok(value),
+        }
+    }
+
+    /// Fetch one single-category search page.
+    fn search_category_one(
+        &self,
+        query: &str,
+        category: SearchCategory,
+        page: u32,
+        page_size: u32,
+    ) -> Result<CategorySearchPage, ProviderError> {
+        let page = page.max(1);
+        let page_size = page_size.max(1);
+        let page_text = page.to_string();
+        let pagesize_text = page_size.to_string();
+        if category == SearchCategory::Song {
+            let items = self.search(&SearchRequest {
+                query: query.to_string(),
+                page,
+                page_size,
+            })?;
+            return Ok(CategorySearchPage {
+                category,
+                has_more: items.has_more,
+                total: items.total,
+                page: items.page,
+                items: items.items.into_iter().map(SearchHit::Track).collect(),
+            });
+        }
+        let value = match category {
+            SearchCategory::Playlist => self.get_signed(
+                HOST_SEARCH,
+                "/v1/search/special",
+                Some(ROUTER_SEARCH),
+                &[
+                    ("albumhide", "0"),
+                    ("iscorrection", "1"),
+                    ("keyword", query),
+                    ("nocollect", "0"),
+                    ("page", page_text.as_str()),
+                    ("pagesize", pagesize_text.as_str()),
+                    ("platform", self.platform.as_str()),
+                ],
+                &[],
+            )?,
+            SearchCategory::Album => self.get_signed(
+                HOST_SEARCH,
+                "/v1/search/album",
+                Some(ROUTER_SEARCH),
+                &[
+                    ("keyword", query),
+                    ("page", page_text.as_str()),
+                    ("pagesize", pagesize_text.as_str()),
+                    ("platform", self.platform.as_str()),
+                    ("iscorrection", "1"),
+                    ("category", "1"),
+                    ("sorttype", "0"),
+                    ("searchsong", "0"),
+                ],
+                &[],
+            )?,
+            SearchCategory::Artist => self.get_signed(
+                HOST_SEARCH,
+                "/v1/search/author",
+                Some(ROUTER_SEARCH),
+                &[
+                    ("albumhide", "0"),
+                    ("iscorrection", "1"),
+                    ("keyword", query),
+                    ("nocollect", "0"),
+                    ("page", page_text.as_str()),
+                    ("pagesize", pagesize_text.as_str()),
+                    ("platform", self.platform.as_str()),
+                ],
+                &[],
+            )?,
+            SearchCategory::Mv => self.get_signed(
+                HOST_SEARCH,
+                "/v1/search/mv",
+                Some(ROUTER_SEARCH),
+                &[
+                    ("albumhide", "0"),
+                    ("iscorrection", "1"),
+                    ("keyword", query),
+                    ("nocollect", "0"),
+                    ("page", page_text.as_str()),
+                    ("pagesize", pagesize_text.as_str()),
+                    ("platform", self.platform.as_str()),
+                ],
+                &[],
+            )?,
+            SearchCategory::Song | SearchCategory::All => unreachable!("handled above"),
+        };
+        match category {
+            SearchCategory::Playlist => {
+                let env: Envelope<PlaylistSearchData> =
+                    serde_json::from_value(value).map_err(decode_error)?;
+                let data = env.data.unwrap_or_default();
+                let hits = data
+                    .lists
+                    .iter()
+                    .map(|item| SearchHit::Playlist(item.to_detail()))
+                    .collect();
+                Ok(search_page(
+                    category,
+                    hits,
+                    data.total.get(),
+                    data.page.get(),
+                    data.pagesize.get(),
+                    page,
+                    page_size,
+                ))
+            }
+            SearchCategory::Album => {
+                let env: Envelope<AlbumSearchData> =
+                    serde_json::from_value(value).map_err(decode_error)?;
+                let data = env.data.unwrap_or_default();
+                let hits = data
+                    .lists
+                    .iter()
+                    .map(|item| SearchHit::Album(item.to_summary()))
+                    .collect();
+                Ok(search_page(
+                    category,
+                    hits,
+                    data.total.get(),
+                    data.page.get(),
+                    data.pagesize.get(),
+                    page,
+                    page_size,
+                ))
+            }
+            SearchCategory::Artist => {
+                let env: Envelope<ArtistSearchData> =
+                    serde_json::from_value(value).map_err(decode_error)?;
+                let data = env.data.unwrap_or_default();
+                let hits = data
+                    .lists
+                    .iter()
+                    .map(|item| SearchHit::Artist(item.to_summary()))
+                    .collect();
+                Ok(search_page(
+                    category,
+                    hits,
+                    data.total.get(),
+                    data.page.get(),
+                    data.pagesize.get(),
+                    page,
+                    page_size,
+                ))
+            }
+            SearchCategory::Mv => {
+                let env: Envelope<MvSearchData> =
+                    serde_json::from_value(value).map_err(decode_error)?;
+                let data = env.data.unwrap_or_default();
+                let hits = data
+                    .lists
+                    .iter()
+                    .map(|item| SearchHit::Mv(item.to_summary()))
+                    .collect();
+                Ok(search_page(
+                    category,
+                    hits,
+                    data.total.get(),
+                    data.page.get(),
+                    data.pagesize.get(),
+                    page,
+                    page_size,
+                ))
+            }
+            SearchCategory::Song | SearchCategory::All => unreachable!("handled above"),
+        }
+    }
+
+    /// Fetch one category for the merged 综合 view.
+    fn search_all_one(&self, query: &str, page: u32) -> Result<CategorySearchPage, ProviderError> {
+        let page = page.max(1);
+        let page_size = ALL_SEARCH_PER_CATEGORY as u32;
+        let mut groups: Vec<(SearchCategory, Vec<SearchHit>)> = Vec::new();
+        let mut total = 0u64;
+        let mut has_more = false;
+        let mut succeeded = 0usize;
+        let mut last_error = None;
+        for category in [
+            SearchCategory::Song,
+            SearchCategory::Playlist,
+            SearchCategory::Album,
+            SearchCategory::Artist,
+            SearchCategory::Mv,
+        ] {
+            match self.search_category_one(query, category, page, page_size) {
+                Ok(result) => {
+                    succeeded += 1;
+                    total = total.saturating_add(result.total);
+                    has_more |= result.has_more;
+                    groups.push((category, result.items));
+                }
+                Err(err) => last_error = Some(err),
+            }
+        }
+        if succeeded == 0 {
+            return Err(last_error.unwrap_or(ProviderError::NotFound));
+        }
+        let items = merge_all_hits(&groups, ALL_SEARCH_PER_CATEGORY);
+        Ok(CategorySearchPage {
+            category: SearchCategory::All,
+            items,
+            total,
+            page,
+            has_more,
+        })
+    }
+
+    /// Daily-recommendation request body (guest userid 0, account userid when signed in).
+    fn daily_body(&self) -> Value {
+        let userid = self
+            .client
+            .auth()
+            .map(|auth| auth.userid.to_string())
+            .unwrap_or_else(|| "0".to_string());
+        json!({
+            "platform": "android",
+            "userid": userid,
+        })
+    }
+
+    /// Shared body builder for personal-FM play/feedback requests.
+    fn fm_body(&self, action: &str, track: Option<&RemoteTrack>) -> Value {
+        let platform = self.client.platform();
+        let device = self.client.device();
+        let auth = self.client.auth();
+        let now_ms = now_millis();
+        let key = signing::sign_params_key_with_salt(
+            &now_ms.to_string(),
+            platform.appid(),
+            platform.clientver(),
+            platform.android_salt(),
+        );
+        let mid = if device.mid.is_empty() {
+            DEFAULT_MID.to_string()
+        } else {
+            device.mid.clone()
+        };
+        let mut body = json!({
+            "appid": platform.appid(),
+            "clienttime": now_ms,
+            "mid": mid,
+            "action": action,
+            "recommend_source_locked": 0,
+            "song_pool_id": 0,
+            "callerid": 0,
+            "m_type": 1,
+            "platform": "ios",
+            "area_code": 1,
+            "remain_songcnt": 0,
+            "clientver": platform.clientver(),
+            "is_overplay": 0,
+            "mode": "normal",
+            "fakem": FM_FAKEM,
+            "key": key,
+        });
+        if let Some(auth) = &auth {
+            body["userid"] = json!(auth.userid);
+            body["kguid"] = json!(auth.userid);
+            if !auth.token.is_empty() {
+                body["token"] = json!(auth.token);
+            }
+            if auth.vip_type > 0 {
+                body["vip_type"] = json!(auth.vip_type);
+            }
+        }
+        let cur_mark = self
+            .fm
+            .lock()
+            .map(|state| state.cur_mark.clone())
+            .unwrap_or_default();
+        if !cur_mark.is_empty() {
+            body["cur_mark"] = json!(cur_mark);
+        }
+        if let Some(track) = track
+            && let Some(id) = TrackId::decode(&track.id)
+        {
+            if let Some(hash) = id.playback_hash() {
+                body["hash"] = json!(hash);
+            }
+            if !id.album_audio_id.is_empty() {
+                body["songid"] = json_id(&id.album_audio_id);
+            }
+        }
+        body
+    }
+
+    /// Resolve the account's 「我喜欢」 playlist reference.
+    fn liked_playlist_reference(&self) -> Result<CloudPlaylistRef, ProviderError> {
+        let lists = MusicProvider::user_playlists(self)?;
+        let liked = lists
+            .iter()
+            .find(|list| {
+                list.is_default || list.name.trim() == "我喜欢" || list.name.trim() == "我喜歡"
+            })
+            .ok_or(ProviderError::NotFound)?;
+        CloudPlaylistRef::decode(&liked.id)
+            .ok_or_else(|| ProviderError::Unsupported("我喜欢歌单缺少云歌单标识".to_string()))
+    }
 }
 impl MusicProvider for KugouProvider {
     fn id(&self) -> &'static str {
@@ -1009,6 +1360,627 @@ impl MusicProvider for KugouProvider {
         self.client.set_auth(Some(refreshed));
         Ok(account)
     }
+
+    fn search_category(
+        &self,
+        request: &CategorySearchRequest,
+    ) -> Result<CategorySearchPage, ProviderError> {
+        let query = request.query.trim();
+        if query.is_empty() {
+            return Err(ProviderError::Unsupported("搜索关键词为空".to_string()));
+        }
+        let page = request.page.max(1);
+        let page_size = self.page_size_for(request.page_size);
+        if request.category == SearchCategory::All {
+            self.search_all_one(query, page)
+        } else {
+            self.search_category_one(query, request.category, page, page_size)
+        }
+    }
+
+    fn artist(&self, id: &str) -> Result<ArtistDetail, ProviderError> {
+        let body = json!({ "author_id": json_id(id) });
+        let headers = [("kg-tid", "36")];
+        let value = self.post_signed(
+            HOST_OPENAPI,
+            "/kmr/v3/author",
+            Some(ROUTER_OPENAPI),
+            &[],
+            &headers,
+            &body,
+        )?;
+        let env: Envelope<ArtistDetailItem> =
+            serde_json::from_value(value).map_err(decode_error)?;
+        let info = env.data.ok_or(ProviderError::NotFound)?.to_summary();
+        let platform = self.client.platform();
+        let device = self.client.device();
+        let clienttime = now_secs();
+        let key = signing::sign_params_key_with_salt(
+            &clienttime.to_string(),
+            platform.appid(),
+            platform.clientver(),
+            platform.android_salt(),
+        );
+        let mid = if device.mid.is_empty() {
+            DEFAULT_MID.to_string()
+        } else {
+            device.mid.clone()
+        };
+        let audio_body = json!({
+            "appid": platform.appid(),
+            "clientver": platform.clientver(),
+            "mid": mid,
+            "clienttime": clienttime,
+            "key": key,
+            "author_id": json_id(id),
+            "pagesize": 50,
+            "page": 1,
+            "sort": 1,
+            "area_code": "all",
+        });
+        let audio_value = self.post_signed(
+            HOST_OPENAPI,
+            "/kmr/v1/audio_group/author",
+            Some(ROUTER_OPENAPI),
+            &[],
+            &[("kg-tid", "220")],
+            &audio_body,
+        )?;
+        let audios: DirectList<WebSong> =
+            serde_json::from_value(audio_value).map_err(decode_error)?;
+        let hot_songs = audios
+            .data
+            .iter()
+            .map(WebSong::to_remote)
+            .filter(|track| !track.title.is_empty() || !track.id.is_empty())
+            .collect();
+        let mut albums: Vec<AlbumSummary> = Vec::new();
+        let mut fetched = 0usize;
+        let album_page_size = 30u32;
+        for page in 1..=10u32 {
+            let album_body = json!({
+                "author_id": json_id(id),
+                "pagesize": album_page_size,
+                "page": page,
+                "sort": 1,
+                "category": 1,
+                "area_code": "all",
+            });
+            let album_value = self.post_signed(
+                HOST_OPENAPI,
+                "/kmr/v1/author/albums",
+                Some(ROUTER_OPENAPI),
+                &[],
+                &[("kg-tid", "36")],
+                &album_body,
+            )?;
+            let list: DirectList<ArtistAlbumItem> =
+                serde_json::from_value(album_value).map_err(decode_error)?;
+            let total = list.total.get();
+            let len = list.data.len();
+            fetched += len;
+            albums.extend(
+                list.data
+                    .iter()
+                    .map(ArtistAlbumItem::to_summary)
+                    .filter(|album| !album.id.is_empty()),
+            );
+            if len == 0
+                || len < album_page_size as usize
+                || (total > 0 && fetched >= total as usize)
+            {
+                break;
+            }
+        }
+        Ok(ArtistDetail {
+            info,
+            hot_songs,
+            albums,
+        })
+    }
+
+    fn artists(&self) -> Result<Vec<ArtistSummary>, ProviderError> {
+        let extra = [
+            ("musician", "0"),
+            ("sextype", "0"),
+            ("showtype", "2"),
+            ("type", "0"),
+            ("hotsize", "60"),
+        ];
+        let value = self.get_signed(HOST_GATEWAY, "/ocean/v6/singer/list", None, &extra, &[])?;
+        let env: Envelope<ArtistListData> = serde_json::from_value(value).map_err(decode_error)?;
+        let mut out: Vec<ArtistSummary> = Vec::new();
+        for group in env.data.unwrap_or_default().info {
+            for singer in group.singer {
+                let summary = singer.to_summary();
+                if !summary.id.is_empty() && !out.iter().any(|known| known.id == summary.id) {
+                    out.push(summary);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn recommended_albums(&self) -> Result<Vec<AlbumSummary>, ProviderError> {
+        let auth = self.client.auth();
+        let token = auth.map(|auth| auth.token).unwrap_or_default();
+        let body = json!({
+            "apiver": 20,
+            "token": token,
+            "page": 1,
+            "pagesize": 10,
+            "withpriv": 1,
+        });
+        let value = self.post_signed(
+            HOST_GATEWAY,
+            "/musicadservice/v1/mobile_newalbum_sp",
+            None,
+            &[],
+            &[],
+            &body,
+        )?;
+        let env: Envelope<TopAlbumData> = serde_json::from_value(value).map_err(decode_error)?;
+        let data = env.data.unwrap_or_default();
+        let mut out: Vec<AlbumSummary> = Vec::new();
+        for list in [data.chn, data.eur, data.jpn, data.kor] {
+            for item in list {
+                let summary = item.to_summary();
+                if !summary.id.is_empty() && !out.iter().any(|known| known.id == summary.id) {
+                    out.push(summary);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn recommended_playlists(&self) -> Result<Vec<PlaylistDetail>, ProviderError> {
+        let platform = self.client.platform();
+        let device = self.client.device();
+        let auth = self.client.auth();
+        let now = now_secs();
+        let now_text = now.to_string();
+        let key = signing::sign_params_key_with_salt(
+            &now_text,
+            platform.appid(),
+            platform.clientver(),
+            platform.android_salt(),
+        );
+        let mid = if device.mid.is_empty() {
+            DEFAULT_MID.to_string()
+        } else {
+            device.mid.clone()
+        };
+        let userid = auth.as_ref().map(|auth| auth.userid).unwrap_or(0);
+        let body = json!({
+            "appid": platform.appid(),
+            "mid": mid,
+            "clientver": platform.clientver(),
+            "platform": "android",
+            "clienttime": now_text,
+            "userid": userid,
+            "module_id": 1,
+            "page": 1,
+            "pagesize": 30,
+            "key": key,
+            "special_recommend": {
+                "withtag": 1,
+                "withsong": 1,
+                "sort": 1,
+                "ugc": 1,
+                "is_selected": 0,
+                "withrecommend": 1,
+                "area_code": 1,
+                "categoryid": 0,
+            },
+            "req_multi": 1,
+            "retrun_min": 5,
+            "return_special_falg": 1,
+        });
+        let value = self.post_signed(
+            HOST_GATEWAY,
+            "/v2/special_recommend",
+            Some(ROUTER_SPECIAL_REC),
+            &[],
+            &[],
+            &body,
+        )?;
+        let env: Envelope<TopPlaylistData> = serde_json::from_value(value).map_err(decode_error)?;
+        Ok(env
+            .data
+            .unwrap_or_default()
+            .special_list
+            .iter()
+            .map(|item| item.to_detail())
+            .filter(|list| !list.id.is_empty())
+            .collect())
+    }
+
+    fn recommended_songs(&self) -> Result<Vec<RemoteTrack>, ProviderError> {
+        let userid = self.client.auth().map(|auth| auth.userid).unwrap_or(0);
+        let body = json!({
+            "show_video": 1,
+            "filter_original_remarks": 1,
+            "user_id": userid,
+            "page": 1,
+            "pagesize": 50,
+            "rank_id": 0,
+            "area_code": "1",
+        });
+        let value = self.post_signed(
+            HOST_GATEWAY,
+            "/musicadservice/container/v1/newsong_publish",
+            None,
+            &[],
+            &[],
+            &body,
+        )?;
+        let list: DirectList<WebSong> = serde_json::from_value(value).map_err(decode_error)?;
+        Ok(list
+            .data
+            .iter()
+            .map(WebSong::to_remote)
+            .filter(|track| !track.title.is_empty() || !track.id.is_empty())
+            .collect())
+    }
+
+    fn daily_songs(&self) -> Result<Vec<RemoteTrack>, ProviderError> {
+        let body = self.daily_body();
+        let value = self.post_signed(
+            HOST_GATEWAY,
+            "/everyday_song_recommend",
+            Some(ROUTER_EVERYDAY),
+            &[],
+            &[],
+            &body,
+        )?;
+        let env: Envelope<SongListData> = serde_json::from_value(value).map_err(decode_error)?;
+        Ok(env
+            .data
+            .unwrap_or_default()
+            .song_list
+            .iter()
+            .map(WebSong::to_remote)
+            .filter(|track| !track.title.is_empty() || !track.id.is_empty())
+            .collect())
+    }
+
+    fn fm_reset(&self) {
+        if let Ok(mut state) = self.fm.lock() {
+            state.cur_mark.clear();
+        }
+    }
+
+    fn fm_next(&self, current: Option<&RemoteTrack>) -> Result<Vec<RemoteTrack>, ProviderError> {
+        let body = self.fm_body("play", current);
+        let value = self.post_signed(
+            HOST_GATEWAY,
+            "/v2/personal_recommend",
+            Some(ROUTER_PERSNFM),
+            &[],
+            &[],
+            &body,
+        )?;
+        let env: Envelope<FmData> = serde_json::from_value(value).map_err(decode_error)?;
+        let data = env.data.unwrap_or_default();
+        if !data.cur_mark.is_empty()
+            && let Ok(mut state) = self.fm.lock()
+        {
+            state.cur_mark = data.cur_mark.to_string();
+        }
+        Ok(data
+            .song_list
+            .iter()
+            .map(WebSong::to_remote)
+            .filter(|track| !track.id.is_empty())
+            .collect())
+    }
+
+    fn fm_feedback(&self, track: &RemoteTrack, feedback: FmFeedback) -> Result<(), ProviderError> {
+        let body = self.fm_body(feedback.action(), Some(track));
+        self.post_signed(
+            HOST_GATEWAY,
+            "/v2/personal_recommend",
+            Some(ROUTER_PERSNFM),
+            &[],
+            &[],
+            &body,
+        )?;
+        Ok(())
+    }
+
+    fn comments(
+        &self,
+        track_id: &str,
+        sort: CommentSort,
+        page: u32,
+        page_size: u32,
+    ) -> Result<CommentPage, ProviderError> {
+        let track = TrackId::decode(track_id)
+            .ok_or_else(|| ProviderError::Unsupported(format!("无法识别的歌曲 id: {track_id}")))?;
+        let mixsongid = track.album_audio_id.clone();
+        if mixsongid.is_empty() {
+            return Err(ProviderError::Unsupported("歌曲缺少评论 id".to_string()));
+        }
+        let page = page.max(1);
+        let pagesize = if page_size == 0 {
+            COMMENT_PAGE_SIZE
+        } else {
+            page_size
+        };
+        let page_text = page.to_string();
+        let pagesize_text = pagesize.to_string();
+        let value = match sort {
+            CommentSort::Hot => {
+                let extra = [
+                    ("ver", "6"),
+                    ("mixsongid", mixsongid.as_str()),
+                    ("need_show_image", "0"),
+                    ("p", page_text.as_str()),
+                    ("pagesize", pagesize_text.as_str()),
+                    ("show_classify", "0"),
+                    ("show_hotword_list", "0"),
+                    ("extdata", "0"),
+                    ("code", MUSIC_COMMENT_CODE),
+                ];
+                self.post_query_signed(HOST_GATEWAY, "/mcomment/v1/cmtlist", None, &extra, &[])?
+            }
+            CommentSort::Newest => {
+                let hash = track
+                    .playback_hash()
+                    .map(str::to_string)
+                    .unwrap_or_default();
+                if hash.is_empty() {
+                    return Err(ProviderError::Unsupported(
+                        "歌曲缺少 hash，无法获取最新评论".to_string(),
+                    ));
+                }
+                let mut extra: Vec<(String, String)> = vec![
+                    ("ver".to_string(), "10".to_string()),
+                    ("code".to_string(), MUSIC_COMMENT_CODE.to_string()),
+                    ("mixsongid".to_string(), mixsongid.clone()),
+                    ("extdata".to_string(), hash.clone()),
+                    ("schash".to_string(), hash),
+                    ("p".to_string(), page_text),
+                    ("pagesize".to_string(), pagesize_text),
+                    ("ret_relativity_label".to_string(), "1".to_string()),
+                    ("ret_images".to_string(), "0".to_string()),
+                    ("hidden_cmt".to_string(), "1".to_string()),
+                    ("reply_version".to_string(), "3".to_string()),
+                ];
+                if let Some(auth) = self.client.auth() {
+                    extra.push(("clienttoken".to_string(), auth.token));
+                    extra.push(("kugouid".to_string(), auth.userid.to_string()));
+                }
+                let pairs: Vec<(&str, &str)> = extra
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str()))
+                    .collect();
+                let url = self.client.signed_url(
+                    &format!("{HOST_COMMENT_SERVICE}/r/v1/rank/newest"),
+                    &pairs,
+                    b"",
+                );
+                let value = self.client.get_json(&url, None)?;
+                match map_api_error(&value) {
+                    Some(err) => return Err(err),
+                    None => value,
+                }
+            }
+        };
+        let raw: RawCommentPage = serde_json::from_value(value).map_err(decode_error)?;
+        if raw.is_failure() {
+            return Err(ProviderError::Api {
+                code: raw.err_code.unwrap_or(0),
+                message: raw.msg.to_string(),
+            });
+        }
+        Ok(raw.to_page(page, pagesize))
+    }
+
+    fn comment_replies(&self, request: &CommentReplyRequest) -> Result<CommentPage, ProviderError> {
+        if request.tid.is_empty() || request.special_id.is_empty() || request.mixsongid.is_empty() {
+            return Err(ProviderError::Unsupported("评论缺少楼层参数".to_string()));
+        }
+        let page = request.page.max(1);
+        let pagesize = if request.page_size == 0 {
+            COMMENT_PAGE_SIZE
+        } else {
+            request.page_size
+        };
+        let page_text = page.to_string();
+        let pagesize_text = pagesize.to_string();
+        let extra = [
+            ("childrenid", request.special_id.as_str()),
+            ("need_show_image", "0"),
+            ("p", page_text.as_str()),
+            ("pagesize", pagesize_text.as_str()),
+            ("show_classify", "0"),
+            ("show_hotword_list", "0"),
+            ("code", MUSIC_COMMENT_CODE),
+            ("tid", request.tid.as_str()),
+            ("mixsongid", request.mixsongid.as_str()),
+        ];
+        let value = self.post_query_signed(
+            HOST_GATEWAY,
+            "/mcomment/v1/hot_replylist",
+            None,
+            &extra,
+            &[],
+        )?;
+        let raw: RawCommentPage = serde_json::from_value(value).map_err(decode_error)?;
+        if raw.status == Some(0) {
+            return Err(ProviderError::Api {
+                code: raw.err_code.unwrap_or(0),
+                message: raw.msg.to_string(),
+            });
+        }
+        Ok(raw.to_page(page, pagesize))
+    }
+
+    fn track_mvs(&self, track_id: &str) -> Result<Vec<MvSummary>, ProviderError> {
+        let track = TrackId::decode(track_id)
+            .ok_or_else(|| ProviderError::Unsupported(format!("无法识别的歌曲 id: {track_id}")))?;
+        if track.album_audio_id.is_empty() {
+            return Err(ProviderError::Unsupported(
+                "歌曲缺少 MV 查询 id".to_string(),
+            ));
+        }
+        let body = json!({
+            "data": [{ "album_audio_id": track.album_audio_id }],
+            "fields": "mkv,tags,h264,h265,authors",
+        });
+        let value = self.post_signed(
+            HOST_GATEWAY,
+            "/kmr/v1/audio/mv",
+            Some(ROUTER_OPENAPI),
+            &[],
+            &[("kg-tid", "38")],
+            &body,
+        )?;
+        let env: Envelope<Vec<Vec<MvForSongItem>>> =
+            serde_json::from_value(value).map_err(decode_error)?;
+        Ok(env
+            .data
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .map(|item| item.to_summary())
+            .filter(|mv| !mv.id.is_empty() && mv.id != "0" && !mv.title.is_empty())
+            .collect())
+    }
+
+    fn mv_detail(&self, id: &str) -> Result<MvDetail, ProviderError> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(ProviderError::Unsupported("MV id 为空".to_string()));
+        }
+        let platform = self.client.platform();
+        let device = self.client.device();
+        let auth = self.client.auth();
+        let token = auth
+            .as_ref()
+            .map(|auth| auth.token.clone())
+            .unwrap_or_default();
+        let mid = if device.mid.is_empty() {
+            DEFAULT_MID.to_string()
+        } else {
+            device.mid.clone()
+        };
+        let dfid = if device.dfid.is_empty() {
+            "-".to_string()
+        } else {
+            device.dfid.clone()
+        };
+        let uuid = signing::md5_hex(format!("{dfid}{mid}"));
+        let clienttime = now_secs();
+        let key = signing::sign_params_key_with_salt(
+            &clienttime.to_string(),
+            platform.appid(),
+            platform.clientver(),
+            platform.android_salt(),
+        );
+        let body = json!({
+            "appid": platform.appid(),
+            "clientver": platform.clientver(),
+            "clienttime": clienttime,
+            "mid": mid,
+            "uuid": uuid,
+            "dfid": dfid,
+            "token": token,
+            "key": key,
+            "show_resolution": 1,
+            "data": [{ "video_id": id }],
+        });
+        let value = self.post_signed(
+            HOST_GATEWAY,
+            "/v1/video",
+            Some(ROUTER_KMR_VIDEO),
+            &[],
+            &[],
+            &body,
+        )?;
+        let env: Envelope<Vec<MvDetailItem>> =
+            serde_json::from_value(value).map_err(decode_error)?;
+        env.data
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .map(|item| item.to_detail())
+            .ok_or(ProviderError::NotFound)
+    }
+
+    fn set_track_liked(&self, track: &RemoteTrack, liked: bool) -> Result<(), ProviderError> {
+        let Some(auth) = self.client.auth() else {
+            return Err(ProviderError::Auth("尚未登录酷狗账号".to_string()));
+        };
+        let reference = self.liked_playlist_reference()?;
+        let Some(track_id) = TrackId::decode(&track.id) else {
+            return Err(ProviderError::Unsupported(format!(
+                "无法识别的歌曲 id: {}",
+                track.id
+            )));
+        };
+        let hash = if !track_id.h128.is_empty() {
+            track_id.h128.clone()
+        } else {
+            track_id.playback_hash().unwrap_or("").to_string()
+        };
+        if track_id.album_audio_id.is_empty() || hash.is_empty() {
+            return Err(ProviderError::Unsupported(
+                "歌曲缺少红心同步标识".to_string(),
+            ));
+        }
+        let userid_text = auth.userid.to_string();
+        if liked {
+            let clienttime = now_secs().to_string();
+            let body = liked_add_body(&auth, reference.listid, track, &track_id, &hash);
+            let extra = [
+                ("last_time", clienttime.as_str()),
+                ("last_area", "gztx"),
+                ("userid", userid_text.as_str()),
+                ("token", auth.token.as_str()),
+            ];
+            self.post_signed(
+                HOST_GATEWAY,
+                "/cloudlist.service/v6/add_song",
+                None,
+                &extra,
+                &[],
+                &body,
+            )?;
+        } else {
+            let body = liked_remove_body(&auth, reference.listid, &track_id);
+            self.post_signed(
+                HOST_GATEWAY,
+                "/v4/delete_songs",
+                Some(ROUTER_CLOUDLIST),
+                &[],
+                &[],
+                &body,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn liked(&self, track: &RemoteTrack) -> Result<bool, ProviderError> {
+        let reference = self.liked_playlist_reference()?;
+        let detail = self.cloud_playlist(&reference)?;
+        let Some(want) = TrackId::decode(&track.id) else {
+            return Ok(false);
+        };
+        Ok(detail.tracks.iter().any(|candidate| {
+            let Some(have) = TrackId::decode(&candidate.id) else {
+                return false;
+            };
+            if !want.album_audio_id.is_empty() && !have.album_audio_id.is_empty() {
+                return want.album_audio_id == have.album_audio_id;
+            }
+            match (want.playback_hash(), have.playback_hash()) {
+                (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+                _ => false,
+            }
+        }))
+    }
 }
 
 impl KugouProvider {
@@ -1261,6 +2233,49 @@ fn lyric_keyword(title: &str, artist: &str) -> String {
 }
 
 /// Quality token the URL endpoint understands.
+/// Request body for adding one track to the account's 「我喜欢」 playlist
+/// (`/cloudlist.service/v6/add_song`).
+fn liked_add_body(
+    auth: &AuthMaterial,
+    listid: u64,
+    track: &RemoteTrack,
+    track_id: &TrackId,
+    hash: &str,
+) -> Value {
+    json!({
+        "userid": auth.userid,
+        "token": auth.token,
+        "listid": listid,
+        "list_ver": 0,
+        "type": 0,
+        "slow_upload": 1,
+        "scene": "false;null",
+        "data": [{
+            "number": 1,
+            "name": track.title,
+            "hash": hash,
+            "size": 0,
+            "sort": 0,
+            "timelen": 0,
+            "bitrate": 0,
+            "album_id": json_id(&track_id.album_id),
+            "mixsongid": json_id(&track_id.album_audio_id),
+        }],
+    })
+}
+
+/// Request body for removing one track from 「我喜欢」 (`/v4/delete_songs`).
+fn liked_remove_body(auth: &AuthMaterial, listid: u64, track_id: &TrackId) -> Value {
+    json!({
+        "listid": listid,
+        "userid": auth.userid,
+        "data": [{ "fileid": json_id(&track_id.album_audio_id) }],
+        "type": 0,
+        "token": auth.token,
+        "list_ver": 0,
+    })
+}
+
 fn wire_quality(quality: AudioQuality) -> &'static str {
     match quality {
         AudioQuality::Standard => "128",
@@ -2334,5 +3349,212 @@ mod login_tests {
             |_| panic!("anonymous providers have nothing to refresh"),
         );
         assert!(matches!(result, Err(ProviderError::Auth(_))));
+    }
+
+    fn provider() -> KugouProvider {
+        KugouProvider::new(&settings())
+    }
+
+    #[test]
+    fn fm_body_carries_platform_key_track_hash_and_cursor() {
+        let provider = provider();
+        let track = RemoteTrack {
+            id: "571077544|29294B7326C96E05706E02D6979E82FB|BBB112675FE99E09B59C90AB4B0BDEDC|||80495694"
+                .to_string(),
+            title: "你的泪滴像倾盆大雨".to_string(),
+            artist: "Zy".to_string(),
+            ..RemoteTrack::default()
+        };
+        provider.fm.lock().expect("fm").cur_mark = "cursor-9".to_string();
+        let body = provider.fm_body("play", Some(&track));
+        assert_eq!(body["action"], "play");
+        assert_eq!(body["cur_mark"], "cursor-9");
+        assert_eq!(body["hash"], "29294B7326C96E05706E02D6979E82FB");
+        assert_eq!(body["songid"], 571077544);
+        assert_eq!(body["platform"], "ios");
+        assert_eq!(body["fakem"], FM_FAKEM);
+        assert_eq!(body["key"].as_str().map(str::len), Some(32));
+        assert_eq!(body["appid"], 3116);
+
+        let trash = provider.fm_body("garbage", Some(&track));
+        assert_eq!(trash["action"], "garbage");
+        assert_eq!(trash["hash"], "29294B7326C96E05706E02D6979E82FB");
+    }
+
+    #[test]
+    fn guest_and_logged_in_request_bodies_pick_the_right_account_fields() {
+        let provider = provider();
+        assert_eq!(provider.daily_body()["userid"], "0");
+        assert!(provider.fm_body("play", None).get("userid").is_none());
+
+        provider.set_auth(Some(auth()));
+        assert_eq!(provider.daily_body()["userid"], "7");
+        let body = provider.fm_body("play", None);
+        assert_eq!(body["userid"], 7);
+        assert_eq!(body["kguid"], 7);
+        assert_eq!(body["token"], "token-abc");
+    }
+
+    #[test]
+    fn like_request_bodies_match_the_cloudlist_contract() {
+        let account = auth();
+        let track = RemoteTrack {
+            id: "32100650|B3A52A7A958BF0AED0EBFBA2E9A818B7|1B56126A8A03924F1DD066259C095CBC|||966846"
+                .to_string(),
+            title: "晴天".to_string(),
+            ..RemoteTrack::default()
+        };
+        let track_id = TrackId::decode(&track.id).expect("track id");
+        let add = liked_add_body(
+            &account,
+            2,
+            &track,
+            &track_id,
+            "B3A52A7A958BF0AED0EBFBA2E9A818B7",
+        );
+        assert_eq!(add["listid"], 2);
+        assert_eq!(add["userid"], 7);
+        assert_eq!(add["token"], "token-abc");
+        assert_eq!(add["type"], 0);
+        assert_eq!(add["slow_upload"], 1);
+        let item = &add["data"][0];
+        assert_eq!(item["number"], 1);
+        assert_eq!(item["name"], "晴天");
+        assert_eq!(item["hash"], "B3A52A7A958BF0AED0EBFBA2E9A818B7");
+        assert_eq!(item["album_id"], 966846);
+        assert_eq!(item["mixsongid"], 32100650);
+
+        let remove = liked_remove_body(&account, 2, &track_id);
+        assert_eq!(remove["listid"], 2);
+        assert_eq!(remove["token"], "token-abc");
+        assert_eq!(remove["data"][0]["fileid"], 32100650);
+    }
+
+    #[test]
+    fn cloudlist_remove_fixture_accepts_the_like_response_contract() {
+        let value: Value =
+            serde_json::from_str(include_str!("../../../fixtures/kugou/like-success.json"))
+                .expect("like fixture");
+        assert!(map_api_error(&value).is_none());
+    }
+
+    #[test]
+    fn like_requires_a_stored_login_before_any_network_call() {
+        let provider = provider();
+        let track = RemoteTrack {
+            id: "1|a|b|||2".to_string(),
+            ..RemoteTrack::default()
+        };
+        assert!(matches!(
+            provider.set_track_liked(&track, true),
+            Err(ProviderError::Auth(_))
+        ));
+        assert!(matches!(
+            provider.set_track_liked(&track, false),
+            Err(ProviderError::Auth(_))
+        ));
+    }
+
+    #[test]
+    #[ignore = "hits the live Kugou API"]
+    fn live_discovery_and_comments_smoke() {
+        let provider = provider();
+        for category in [
+            SearchCategory::All,
+            SearchCategory::Song,
+            SearchCategory::Playlist,
+            SearchCategory::Album,
+            SearchCategory::Artist,
+            SearchCategory::Mv,
+        ] {
+            let page = provider
+                .search_category(&CategorySearchRequest {
+                    query: "周杰伦".to_string(),
+                    category,
+                    page: 1,
+                    page_size: 2,
+                })
+                .unwrap_or_else(|err| panic!("category {category:?}: {err}"));
+            assert!(
+                !page.items.is_empty(),
+                "category {category:?} returned no hits"
+            );
+        }
+        assert!(!provider.artists().expect("artists").is_empty());
+        assert!(!provider.recommended_albums().expect("albums").is_empty());
+        assert!(
+            !provider
+                .recommended_playlists()
+                .expect("playlists")
+                .is_empty()
+        );
+        assert!(
+            !provider
+                .recommended_songs()
+                .expect("recommended songs")
+                .is_empty()
+        );
+        assert!(!provider.daily_songs().expect("daily songs").is_empty());
+
+        let artist = provider.artist("3520").expect("artist");
+        assert_eq!(artist.info.name, "周杰伦");
+        assert!(!artist.hot_songs.is_empty());
+        assert!(!artist.albums.is_empty());
+
+        let songs = provider
+            .search_category(&CategorySearchRequest {
+                query: "周杰伦 晴天".to_string(),
+                category: SearchCategory::Song,
+                page: 1,
+                page_size: 2,
+            })
+            .expect("song search");
+        let track = songs
+            .items
+            .iter()
+            .find_map(|hit| hit.track().cloned())
+            .expect("track hit");
+
+        let mvs = provider.track_mvs(&track.id).expect("track mvs");
+        let mv = mvs.first().expect("song has an MV");
+        let detail = provider.mv_detail(&mv.id).expect("mv detail");
+        assert_eq!(detail.id, mv.id);
+
+        let hot = provider
+            .comments(&track.id, CommentSort::Hot, 1, 5)
+            .expect("hot comments");
+        assert!(!hot.items.is_empty());
+        let newest = provider
+            .comments(&track.id, CommentSort::Newest, 1, 5)
+            .expect("newest comments");
+        assert!(!newest.items.is_empty());
+        let top = &hot.items[0];
+        let track_id = TrackId::decode(&track.id).expect("track id");
+        if !top.special_id.is_empty() {
+            let replies = provider
+                .comment_replies(&CommentReplyRequest {
+                    mixsongid: track_id.album_audio_id.clone(),
+                    special_id: top.special_id.clone(),
+                    tid: top.id.clone(),
+                    page: 1,
+                    page_size: 5,
+                })
+                .expect("comment replies");
+            assert!(replies.items.len() <= 5);
+        }
+    }
+
+    #[test]
+    #[ignore = "hits the live Kugou API"]
+    fn live_personal_fm_smoke() {
+        let provider = provider();
+        provider.fm_reset();
+        let tracks = provider.fm_next(None).expect("fm start");
+        assert!(!tracks.is_empty());
+        let second = provider.fm_next(Some(&tracks[0])).expect("fm next");
+        assert!(!second.is_empty());
+        // Guest feedback is best-effort; the request must still be signed and
+        // reach the provider without a transport/signing failure.
+        let _ = provider.fm_feedback(&second[0], FmFeedback::Trash);
     }
 }

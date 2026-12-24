@@ -1,0 +1,47 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "errmsg": "",
+  "data": [
+    [
+      {
+        "video_id": 117613,
+        "mv_name": "晴天",
+        "duration": 317400,
+        "desc": "",
+        "remark": "",
+        "publish_time": "2003-07-31 00:00:00",
+        "authors": [
+          {
+            "is_publish": 1,
+            "author_id": 3520,
+            "sizable_avatar": "http://singerimg.kugou.com/uploadpic/softhead/{size}/20260324/20260324203006202058.jpg",
+            "author_name": "周杰伦"
+          }
+        ],
+        "hdpic": "http://imge.kugou.com/mvhdpic/{size}/20200620/20200620174316264397.jpg",
+        "thumb": "http://imge.kugou.com/mvthumb/{size}/cb/99/cb99ee208820d878570e63e71cb8468c.jpg",
+        "singer": "周杰伦"
+      },
+      {
+        "video_id": 10901746,
+        "mv_name": "晴天",
+        "duration": 255192,
+        "desc": "",
+        "remark": "2023鼓浪屿元宇宙比特LIVE秀",
+        "publish_time": "2023-05-08 00:00:00",
+        "authors": [
+          {
+            "is_publish": 1,
+            "author_id": 3520,
+            "sizable_avatar": "http://singerimg.kugou.com/uploadpic/softhead/{size}/20260324/20260324203006202058.jpg",
+            "author_name": "周杰伦"
+          }
+        ],
+        "hdpic": "http://imge.kugou.com/mvhdpic/{size}/20230511/20230511191829962525.jpg",
+        "thumb": "http://imge.kugou.com/mvthumb/{size}/97/0a/970ad74bb8d418eb17b9fa2ecf121c73.jpg",
+        "singer": "周杰伦"
+      }
+    ]
+  ]
+}

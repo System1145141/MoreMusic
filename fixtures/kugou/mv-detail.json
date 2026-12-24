@@ -1,0 +1,18 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "errmsg": "",
+  "data": [
+    {
+      "video_id": "117613",
+      "video_name": "晴天",
+      "author_name": "周杰伦",
+      "timelength": "317400",
+      "publish_date": "2003-07-31 00:00:00",
+      "intro": "",
+      "remark": "",
+      "hdpic": "http://imge.kugou.com/mvhdpic/{size}/20200620/20200620174316264397.jpg",
+      "pic": "20200620174316264397.jpg"
+    }
+  ]
+}

@@ -1,0 +1,643 @@
+{
+  "total": 1904,
+  "error_code": 0,
+  "data": [
+    {
+      "video_track": 3,
+      "filesize_flac": 31633244,
+      "old_hide_flac": 1,
+      "playcount": 0,
+      "status": 0,
+      "video_file_head": 1,
+      "filesize_320": 10792943,
+      "rp_id": 20505418,
+      "bitrate_flac": 937,
+      "old_hide": 1,
+      "trans_param": {
+        "cpy_grade": 5,
+        "classmap": {
+          "attr0": 234885128
+        },
+        "language": "国语",
+        "cpy_attr0": 58727552,
+        "musicpack_advance": 1,
+        "display": 32,
+        "display_rate": 1,
+        "flags": {},
+        "ogg_320_hash": "6BB59E9DAFACFE4332E07F9E9841E912",
+        "cpy_map": "2",
+        "union_cover": "http://imge.kugou.com/stdmusic/{size}/20230920/20230920142503632013.jpg",
+        "ogg_320_filesize": 10331568,
+        "qualitymap": {
+          "bits": "28fffc0db411ffffff3fc074",
+          "attr0": 2134884468,
+          "attr1": 1747189759
+        },
+        "is_original": 1,
+        "ogg_128_filesize": 2927865,
+        "cid": 2456863,
+        "ogg_128_hash": "D6E0229D1BCD4453981743F6B53F9D75",
+        "pay_block_tpl": 1,
+        "ipmap": {
+          "attr0": 2200130555908,
+          "bits": "10020042001004"
+        },
+        "hash_offset": {
+          "clip_hash": "BBB8430047ADCBAFD1920315B38DDC0A",
+          "start_byte": 0,
+          "end_ms": 60000,
+          "end_byte": 960115,
+          "file_type": 0,
+          "start_ms": 0,
+          "offset_hash": "C31E6556C4E262FB19A88FAE85A2E103"
+        },
+        "appid_block": "3124",
+        "hash_multitrack": "7207ED4C710C8308EEF9EA1F76778CB5",
+        "cpy_level": 1
+      },
+      "pay_type_128": 3,
+      "remarks": [
+        {
+          "rel_album_audio_id": 0,
+          "remark_type": 15,
+          "remark": "首款动态勋章上线",
+          "is_defaut_alias": "0"
+        },
+        {
+          "remark": "《左手上篮》动画ED",
+          "ip_type": 1,
+          "rel_album_audio_id": 0,
+          "work_type": "4",
+          "remark_type": 2
+        },
+        {
+          "remark": "《Left-Hand Layup!》动画ED",
+          "ip_type": 2,
+          "rel_album_audio_id": 0,
+          "work_type": "4",
+          "remark_type": 2
+        },
+        {
+          "remark": "《第10届全球华语榜中榜》奖项最佳歌曲 (港台)",
+          "ip_type": 1,
+          "rel_album_audio_id": 0,
+          "work_type": "46",
+          "remark_type": 2
+        },
+        {
+          "remark": "《China Music Awards》奖项最佳歌曲 (港台)",
+          "ip_type": 2,
+          "rel_album_audio_id": 0,
+          "work_type": "46",
+          "remark_type": 2
+        }
+      ],
+      "all_privs_super": {},
+      "video_hash": "AE03041C1FAB725569983CFB832C27D9",
+      "is_original": 1,
+      "version": 1,
+      "topic_url_high": "",
+      "identity": 1,
+      "album_id": 966846,
+      "old_cpy_320": 0,
+      "privilege_high": 10,
+      "pay_type": 3,
+      "all_privs_128": {
+        "3": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "4": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "5": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "6": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "7": {
+          "fail_process": 4,
+          "privilege": 10,
+          "status": 0
+        }
+      },
+      "topic_url_flac": "",
+      "rp_publish": 1,
+      "pkg_price_super": 0,
+      "pkg_price_high": 1,
+      "pkg_price_flac": 1,
+      "video_filesize": 44163473,
+      "price_high": 200,
+      "tmp_privilege": 2,
+      "pkg_price": 1,
+      "status_320": 0,
+      "album_audio_id": 32100650,
+      "pay_type_super": 0,
+      "old_hide_320": 1,
+      "pkg_price_320": 1,
+      "topic_remark": "",
+      "pay_type_high": 3,
+      "privilege_128": 10,
+      "timelength_320": 269000,
+      "price_flac": 200,
+      "fail_process_128": 4,
+      "audio_name": "晴天",
+      "timelength_flac": 269000,
+      "price_320": 200,
+      "pay_type_flac": 3,
+      "topic_url": "",
+      "cid": 2456863,
+      "audio_file_head": 100,
+      "filesize_super": 0,
+      "topic_url_super": "",
+      "old_cpy_super": 1,
+      "all_privs_high": {
+        "3": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "4": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "5": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "6": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "7": {
+          "fail_process": 4,
+          "privilege": 10,
+          "status": 0
+        }
+      },
+      "all_privs": {
+        "3": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "4": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "5": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "6": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "7": {
+          "fail_process": 4,
+          "privilege": 10,
+          "status": 0
+        }
+      },
+      "topic_url_320": "",
+      "mixsong_type": 0,
+      "rp_type_320": "audio",
+      "hash": "B3A52A7A958BF0AED0EBFBA2E9A818B7",
+      "author_name": "周杰伦",
+      "all_privs_flac": {
+        "3": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "4": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "5": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "6": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "7": {
+          "fail_process": 4,
+          "privilege": 10,
+          "status": 0
+        }
+      },
+      "fail_process_high": 4,
+      "status_flac": 0,
+      "audio_id": 20505418,
+      "status_128": 0,
+      "price_128": 200,
+      "rp_type_flac": "audio",
+      "pay_type_320": 3,
+      "all_privs_320": {
+        "3": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "4": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "5": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "6": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "7": {
+          "fail_process": 4,
+          "privilege": 10,
+          "status": 0
+        }
+      },
+      "timelength_high": 269000,
+      "filesize_128": 4317292,
+      "rp_type_super": "",
+      "album_name": "叶惠美",
+      "rp_type_high": "audio",
+      "topic_url_128": "",
+      "rp_type_128": "audio",
+      "songid": 689,
+      "rp_type": "audio",
+      "fail_process_super": 0,
+      "extname_super": "",
+      "status_high": 0,
+      "publish_date": "2003-07-31",
+      "hash_320": "1B56126A8A03924F1DD066259C095CBC",
+      "bitrate_super": 0,
+      "hash_high": "D667BC5EE93F201126697CB3BA745009",
+      "extname": "mp3",
+      "fail_process_320": 4,
+      "fail_process": 4,
+      "old_cpy_high": 0,
+      "timelength_super": 0,
+      "old_cpy_flac": 0,
+      "level": 2,
+      "old_hide_super": 0,
+      "privilege_flac": 10,
+      "old_cpy": 0,
+      "status_super": 1,
+      "old_cpy_128": 0,
+      "old_hide_128": 1,
+      "video_timelength": 317400,
+      "bitrate": 128,
+      "cd_url": "",
+      "privilege_320": 10,
+      "pkg_price_128": 1,
+      "price": 200,
+      "filesize_high": 55397039,
+      "filesize": 4317292,
+      "timelength_128": 269000,
+      "price_super": 0,
+      "has_obbligato": 1,
+      "hash_128": "B3A52A7A958BF0AED0EBFBA2E9A818B7",
+      "album_audio_remark": "首款动态勋章上线",
+      "bitrate_high": 1642,
+      "fail_process_flac": 4,
+      "hash_flac": "0A69169202DE95AAF24A9944CCF0730D",
+      "old_hide_high": 1,
+      "hash_super": "",
+      "timelength": 269000,
+      "privilege": 10,
+      "privilege_super": 0,
+      "video_id": 117613
+    },
+    {
+      "video_track": 3,
+      "filesize_flac": 36226753,
+      "old_hide_flac": 1,
+      "playcount": 0,
+      "status": 0,
+      "video_file_head": 1,
+      "filesize_320": 11972641,
+      "rp_id": 339589,
+      "bitrate_flac": 968,
+      "old_hide": 1,
+      "trans_param": {
+        "cpy_grade": 6,
+        "classmap": {
+          "attr0": 234885128
+        },
+        "language": "国语",
+        "cpy_attr0": 58727552,
+        "musicpack_advance": 1,
+        "display": 32,
+        "display_rate": 1,
+        "flags": {},
+        "ogg_320_hash": "2E34FF8DAD5971FE2A7482D30BDCE3F3",
+        "cpy_map": "2",
+        "union_cover": "http://imge.kugou.com/stdmusic/{size}/20250125/20250125121901851911.jpg",
+        "ogg_320_filesize": 12859033,
+        "qualitymap": {
+          "bits": "28fffc0db411fefebf3fc074",
+          "attr0": 1061142644,
+          "attr1": 1747189245
+        },
+        "is_original": 1,
+        "ogg_128_filesize": 3557435,
+        "cid": 2556386,
+        "ogg_128_hash": "A1A416E6E4AE0FDCCD51BD29C123DD91",
+        "pay_block_tpl": 1,
+        "ipmap": {
+          "attr0": 2200197664768,
+          "bits": "10020046001000"
+        },
+        "hash_offset": {
+          "clip_hash": "14137E87988DF2D2632225B4367F6F3B",
+          "start_byte": 0,
+          "end_ms": 129600,
+          "end_byte": 2073984,
+          "file_type": 0,
+          "start_ms": 69600,
+          "offset_hash": "303E5D512610A9D5F6D737F3259B64B8"
+        },
+        "appid_block": "3124",
+        "hash_multitrack": "BF15DBEB91E947DAC229012F67AEF7A4",
+        "cpy_level": 1
+      },
+      "pay_type_128": 3,
+      "remarks": [
+        {
+          "rel_album_audio_id": 0,
+          "remark_type": 8,
+          "remark": "《发如雪》国语版",
+          "is_defaut_alias": "0"
+        }
+      ],
+      "all_privs_super": {},
+      "video_hash": "7AE3E2309AE6DE1871FC04261EBAC0A6",
+      "is_original": 1,
+      "version": 1,
+      "topic_url_high": "",
+      "identity": 1,
+      "album_id": 958909,
+      "old_cpy_320": 0,
+      "privilege_high": 10,
+      "pay_type": 3,
+      "all_privs_128": {
+        "3": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "4": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "5": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "6": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "7": {
+          "fail_process": 4,
+          "privilege": 10,
+          "status": 0
+        }
+      },
+      "topic_url_flac": "",
+      "rp_publish": 1,
+      "pkg_price_super": 0,
+      "pkg_price_high": 1,
+      "pkg_price_flac": 1,
+      "video_filesize": 42228255,
+      "price_high": 200,
+      "tmp_privilege": 2,
+      "pkg_price": 1,
+      "status_320": 0,
+      "album_audio_id": 32029513,
+      "pay_type_super": 0,
+      "old_hide_320": 1,
+      "pkg_price_320": 1,
+      "topic_remark": "",
+      "pay_type_high": 3,
+      "privilege_128": 10,
+      "timelength_320": 299284,
+      "price_flac": 200,
+      "fail_process_128": 4,
+      "audio_name": "发如雪",
+      "timelength_flac": 299240,
+      "price_320": 200,
+      "pay_type_flac": 3,
+      "topic_url": "",
+      "cid": 2556386,
+      "audio_file_head": 100,
+      "filesize_super": 0,
+      "topic_url_super": "",
+      "old_cpy_super": 1,
+      "all_privs_high": {
+        "3": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "4": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "5": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "6": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "7": {
+          "fail_process": 4,
+          "privilege": 10,
+          "status": 0
+        }
+      },
+      "all_privs": {
+        "3": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "4": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "5": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "6": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "7": {
+          "fail_process": 4,
+          "privilege": 10,
+          "status": 0
+        }
+      },
+      "topic_url_320": "",
+      "mixsong_type": 0,
+      "rp_type_320": "audio",
+      "hash": "1F7E7659B9FFF4FB6F71562A61BBC25F",
+      "author_name": "周杰伦",
+      "all_privs_flac": {
+        "3": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "4": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "5": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "6": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "7": {
+          "fail_process": 4,
+          "privilege": 10,
+          "status": 0
+        }
+      },
+      "fail_process_high": 4,
+      "status_flac": 0,
+      "audio_id": 339589,
+      "status_128": 0,
+      "price_128": 200,
+      "rp_type_flac": "audio",
+      "pay_type_320": 3,
+      "all_privs_320": {
+        "3": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "4": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "5": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "6": {
+          "fail_process": 0,
+          "privilege": 5,
+          "status": 0
+        },
+        "7": {
+          "fail_process": 4,
+          "privilege": 10,
+          "status": 0
+        }
+      },
+      "timelength_high": 299240,
+      "filesize_128": 4789176,
+      "rp_type_super": "",
+      "album_name": "十一月的萧邦",
+      "rp_type_high": "audio",
+      "topic_url_128": "",
+      "rp_type_128": "audio",
+      "songid": 452,
+      "rp_type": "audio",
+      "fail_process_super": 0,
+      "extname_super": "",
+      "status_high": 0,
+      "publish_date": "2005-11-01",
+      "hash_320": "CE2F056CA8CDC1027942C6067C532D87",
+      "bitrate_super": 0,
+      "hash_high": "E794A76A484C22429D1FAC16D1B3715C",
+      "extname": "mp3",
+      "fail_process_320": 4,
+      "fail_process": 4,
+      "old_cpy_high": 0,
+      "timelength_super": 0,
+      "old_cpy_flac": 0,
+      "level": 2,
+      "old_hide_super": 0,
+      "privilege_flac": 10,
+      "old_cpy": 0,
+      "status_super": 1,
+      "old_cpy_128": 0,
+      "old_hide_128": 1,
+      "video_timelength": 300699,
+      "bitrate": 128,
+      "cd_url": "",
+      "privilege_320": 10,
+      "pkg_price_128": 1,
+      "price": 200,
+      "filesize_high": 37017096,
+      "filesize": 4789176,
+      "timelength_128": 299284,
+      "price_super": 0,
+      "has_obbligato": 1,
+      "hash_128": "1F7E7659B9FFF4FB6F71562A61BBC25F",
+      "album_audio_remark": "《发如雪》国语版",
+      "bitrate_high": 989,
+      "fail_process_flac": 4,
+      "hash_flac": "ED63BDB17B06B6F31ACDD7A18A0C0503",
+      "old_hide_high": 1,
+      "hash_super": "",
+      "timelength": 299284,
+      "privilege": 10,
+      "privilege_super": 0,
+      "video_id": 2761
+    }
+  ],
+  "extra": {
+    "page_total": 1904,
+    "group": 0
+  },
+  "errcode": 0,
+  "status": 1,
+  "errmsg": ""
+}

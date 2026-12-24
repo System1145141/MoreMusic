@@ -13,9 +13,11 @@ the terminal keeps its native text selection. Keys keep working in both modes.
    `slider_rects`, `bar_rect`, `button_rects`, `sidebar::layout`, `player_bar::hits`,
    `now_playing::layout`, `lyrics::window`), so a click never drifts from what is drawn.
 2. The hit map returns `(Rect, Target)` pairs, where `Target` is one of:
-   `Sidebar(Screen)`, `TabStrip { kind, index }` (`TabKind::Library | Eq | Online | Search | Account`),
+   `Sidebar(Screen)`, `TabStrip { kind, index }` (`TabKind::Library | Eq | Online | Search |
+   SearchCategory | Recommend | Account`),
    `ListRow { pane, index }` (`Pane::Library | Favorites | History | LibraryGrouped | Queue | Online |
    OnlineDetail | Search | SearchOnline | Home | Lyrics | Settings | SettingsSection`),
+   `CommentRow(index)` / `MvRow(index)` (online comments and MV modals),
    `OnlineDivider` (the draggable divider between the online list and detail panes),
    `EqSlider { band }`, `EqEffect { index }`, `AdvancedRow(AdvancedKey)`, `Progress`,
    `NowPlaying`, `SidebarPlaylist(index)`, `QuickAction(index)`, `DialogButton(index)`,
@@ -30,9 +32,9 @@ Terminals smaller than 30x8 produce an empty hit map.
 
 ### Modality
 
-A dialog, the tag editor modal or the in-place help overlay owns every click and wheel event
-while it is open. When any is open the map ends with a full-frame `Target::Blocked` beneath the
-overlay's own targets,
+A dialog, the tag editor modal, the online comments/MV modals or the in-place help overlay owns
+every click and wheel event while it is open. When any is open the map ends with a full-frame
+`Target::Blocked` beneath the overlay's own targets,
 so anything the modal does not claim itself (sidebar rows, tabs, lists, the status bar) lands on
 the blocker and is ignored — it can never reach the screen underneath.
 
@@ -42,7 +44,10 @@ the blocker and is ignored — it can never reach the screen underneath.
 | --- | --- |
 | click a sidebar section or tool | open that destination (`Action::Navigate`) |
 | click a local playlist in the sidebar | open 自建歌单 with that playlist selected |
-| click a content tab strip | switch the section's inner tab in place |
+| click a content tab strip | switch the section's inner tab in place (including the seven 探索发现 sections, the 推荐 sub-strip and the search category strip; clicking a search category re-runs the current query) |
+| click a comments modal row / double-click it | select the comment / open its floor replies and request page 1 |
+| click an MV modal row / double-click it | select the MV / load its metadata detail |
+| click outside the comments or MV modal | close that modal (`Target::Blocked`) |
 | click a Home quick action | run the same action as its displayed key (folder/rescan prompt, EQ, search, help) |
 | click a chooser option (playlist picker) | select that playlist; click 添加 (or press Enter) to confirm |
 | click the player-bar cover or title | open the merged now-playing page |

@@ -1,0 +1,43 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "data": {
+    "timestamp": 1798122667,
+    "chn": [
+      {
+        "albumid": 220103260,
+        "albumname": "忘川花开花落",
+        "singerid": 88936,
+        "singername": "洛天依",
+        "intro": "斩不断的因果 执念入忘川河\n三生蹉跎难断我的执着\n今生沦为过客 时间匆匆而过\n执念难捱等到花开花落",
+        "publishtime": "2026-12-24 00:00:00",
+        "imgurl": "http://imge.kugou.com/stdmusic/{size}/20261224/20261224174920534906.jpg",
+        "songcount": 1
+      },
+      {
+        "albumid": 220081231,
+        "albumname": "人无再少年",
+        "singerid": 829435,
+        "singername": "半吨兄弟",
+        "intro": "人无再少年 岁月不等闲\n一壶浊酒 我敬明天\n以为梦能圆 又怎知世道险\n这一路跌宕不过谈笑间",
+        "publishtime": "2026-12-24 00:00:00",
+        "imgurl": "http://imge.kugou.com/stdmusic/{size}/20261224/20261224163533311890.jpg",
+        "songcount": 1
+      }
+    ],
+    "eur": [
+      {
+        "albumid": 219966920,
+        "albumname": "Emily in Paris The Final Season (Soundtrack from the Netflix Series)",
+        "singerid": 103185,
+        "singername": "Various Artists",
+        "intro": "NetFlix当家热门剧集《艾米丽在巴黎》（Emily in Paris）第六季于2026年圣诞节前夕开播，本季同时也是系列最终季。艾米丽将在希腊面对新生活。剧集原声带现已正式上线！",
+        "publishtime": "2026-12-24 00:00:00",
+        "imgurl": "http://imge.kugou.com/stdmusic/{size}/20261211/20261211110734880185.jpg",
+        "songcount": 0
+      }
+    ],
+    "jpn": [],
+    "kor": []
+  }
+}

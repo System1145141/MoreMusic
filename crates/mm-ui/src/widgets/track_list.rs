@@ -247,6 +247,145 @@ pub fn row(
     Line::from(spans)
 }
 
+/// One row for an online track; the rating column shows the online heart state.
+#[allow(clippy::too_many_arguments)]
+pub fn online_row(
+    number: usize,
+    track: &Track,
+    width: u16,
+    cols: &Columns,
+    theme: &Theme,
+    playing: bool,
+    selected: bool,
+    liked: bool,
+    pending: bool,
+) -> Line<'static> {
+    let (tw, aw, bw) = text_widths(width, cols);
+    let base = if selected {
+        theme.row_style(true)
+    } else {
+        Style::default().fg(theme.fg)
+    };
+    let dim = if selected { base } else { theme.dim_style() };
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if cols.index {
+        let glyph = if playing { "▶" } else { " " };
+        spans.push(Span::styled(
+            format!("{glyph}{:>2} ", number),
+            if playing {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                dim
+            },
+        ));
+    }
+    spans.push(Span::styled(
+        text::pad_right(
+            &text::truncate(&track.title, usize::from(tw)),
+            usize::from(tw),
+        ),
+        if playing {
+            Style::default().fg(theme.accent)
+        } else {
+            base
+        },
+    ));
+    if cols.artist {
+        spans.push(Span::styled(
+            format!(
+                " {}",
+                text::pad_right(
+                    &text::truncate(&track.artist, usize::from(aw)),
+                    usize::from(aw)
+                )
+            ),
+            dim,
+        ));
+    }
+    if cols.album {
+        spans.push(Span::styled(
+            format!(
+                " {}",
+                text::pad_right(
+                    &text::truncate(&track.album, usize::from(bw)),
+                    usize::from(bw)
+                )
+            ),
+            dim,
+        ));
+    }
+    if cols.duration {
+        spans.push(Span::styled(
+            format!(" {:>5}", text::duration(track.duration_ms)),
+            dim,
+        ));
+    }
+    if cols.rating {
+        let (glyph, style) = if pending {
+            ("…", theme.dim_style())
+        } else if liked {
+            ("♥", Style::default().fg(theme.accent))
+        } else {
+            ("♡", theme.dim_style())
+        };
+        spans.push(Span::styled(format!(" {glyph}"), style));
+    }
+    Line::from(spans)
+}
+
+/// Compact one-line row used by plain online lists (search hits, daily, FM).
+///
+/// liked = Some((is_liked, pending)); None hides the heart column.
+pub fn plain_remote_row(
+    title: &str,
+    meta: &str,
+    width: u16,
+    theme: &Theme,
+    selected: bool,
+    playing: bool,
+    liked: Option<(bool, bool)>,
+) -> Line<'static> {
+    let marker = if playing { "▶ " } else { "" };
+    let prefix_width = text::width(marker) + usize::from(liked.is_some()) * 2;
+    let meta_width = text::width(meta).min(usize::from(width) / 2);
+    let room = usize::from(width)
+        .saturating_sub(prefix_width)
+        .saturating_sub(meta_width)
+        .saturating_sub(2);
+    let style = if selected {
+        theme.row_style(true)
+    } else {
+        Style::default().fg(theme.fg)
+    };
+    let text_style = if playing {
+        Style::default().fg(theme.accent)
+    } else {
+        style
+    };
+    let mut spans = Vec::new();
+    if playing {
+        spans.push(Span::styled(marker, Style::default().fg(theme.accent)));
+    }
+    if let Some((is_liked, pending)) = liked {
+        let (glyph, glyph_style) = if pending {
+            ("… ", style)
+        } else if is_liked {
+            ("♥ ", Style::default().fg(theme.accent))
+        } else {
+            ("♡ ", theme.dim_style())
+        };
+        spans.push(Span::styled(glyph, glyph_style));
+    }
+    spans.push(Span::styled(
+        text::pad_right(&text::truncate(title, room), room),
+        text_style,
+    ));
+    spans.push(Span::styled(format!("  {meta}"), theme.dim_style()));
+    Line::from(spans).style(style)
+}
+
 /// The row area under the column header, and its height.
 pub fn table_body(area: Rect) -> (Rect, u16) {
     let inner = ratatui::widgets::Block::bordered().inner(area);

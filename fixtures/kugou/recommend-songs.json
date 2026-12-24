@@ -1,0 +1,43 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "total": 100,
+  "data": [
+    {
+      "hash": "93E33952C9C76ECDBC0948D419D89A3B",
+      "hash_128": "93E33952C9C76ECDBC0948D419D89A3B",
+      "hash_320": "2B1B9CC11D392C215CAAA93A5BC15EC4",
+      "hash_high": "9E83DFD05AD132537F00201AB679012C",
+      "hash_flac": "447B043B8ACEE158FF63ACD56484EBEA",
+      "hash_super": "",
+      "songname": "妄渡",
+      "author_name": "潘修宇、舞乐蝉歌乐团、杨芮",
+      "album_name": "妄渡 (《火旺》动画片尾曲)",
+      "album_id": 217476541,
+      "album_audio_id": 994545635,
+      "timelength": 175000,
+      "album_sizable_cover": "http://imge.kugou.com/stdmusic/{size}/20261202/20261202020903554684.jpg",
+      "trans_param": {
+        "union_cover": "http://imge.kugou.com/stdmusic/{size}/20261202/20261202020903554684.jpg"
+      }
+    },
+    {
+      "hash": "942D247FD23431C128FD04D5B63D784F",
+      "hash_128": "942D247FD23431C128FD04D5B63D784F",
+      "hash_320": "9B97930D6BB1AF76152ABE8AAB01A80A",
+      "hash_high": "7FE3C168D8BE1E1D26C6FCC46E97E5DA",
+      "hash_flac": "6E771620242EF4196908E828DB7C55D6",
+      "hash_super": "",
+      "songname": "悟人生",
+      "author_name": "祁隆",
+      "album_name": "悟人生",
+      "album_id": 217524132,
+      "album_audio_id": 994713512,
+      "timelength": 266000,
+      "album_sizable_cover": "http://imge.kugou.com/stdmusic/{size}/20261211/20261211171143496789.jpg",
+      "trans_param": {
+        "union_cover": "http://imge.kugou.com/stdmusic/{size}/20261211/20261211171143496789.jpg"
+      }
+    }
+  ]
+}

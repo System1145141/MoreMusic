@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
+### Added
+
+- **在线能力框架与接口 spike（M4-01）** — MusicProvider gains optional methods that
+  default to Unsupported (categorized search, artist detail/list, new/recommended albums,
+  recommended playlists/songs, daily songs, personal FM reset/next/feedback, comments and
+  floor replies, track MVs and MV detail, online like/unlike and liked status). Kugou
+  implements every capability with fixture-backed models, request-body tests and ignored
+  live smoke tests; the spike report lives in docs/research/kugou-capabilities-2026.md.
+  Degradation: /v6/search/complex returns error_code 152 for guest sessions, so the 综合
+  search merges the five category endpoints locally (4 hits per category).
+- **在线导航七栏目与二级条（M4-02）** — 探索发现 now has 排行榜 / 我的歌单 / 推荐 / 每日 /
+  FM / 歌手 / 专辑 tabs with an adaptive 80×24 tab strip (sidebar included), a Recommend
+  sub-strip (推荐歌单/推荐歌曲, key w or mouse), detail return stack (artist → album → back),
+  unified loading/empty/error states, and generic centered overlays for comments and MV.
+- **分类搜索（M4-03）** — 综合/单曲/歌单/专辑/歌手/MV category strip in the search window,
+  clickable with the mouse and cycled with ←/→ (re-runs the query), n/p paging, header with
+  category and page, type-aware Enter (play track, open playlist/album/artist/MV), enqueue
+  (e), heart (h), comments (c), MV (v), loading/empty/error states and sequence guards that
+  drop stale responses. Local search tab is unchanged.
+- **歌手与专辑浏览（M4-04）** — artist list / detail (profile, hot songs, album list with
+  Tab focus switch and album open), new-album list source (re-enabling the 专辑 tab), album
+  detail with full pagination; every track can play as a whole-list remote context queue
+  (Enter; mirrored into the normal queue view so next/prev/jump/enqueue stay consistent
+  while online playback is active), enqueue (e), or join 我喜欢 (h). FM keeps its own
+  independent source; queue jumps restore the saved ordinary queue. Unauthenticated guest
+  browsing is verified live.
+- **推荐与每日推荐（M4-05）** — 推荐歌单, 推荐歌曲 and 每日 tabs backed by
+  /v2/special_recommend, /musicadservice/container/v1/newsong_publish and
+  /everyday_song_recommend (all guest-accessible); r refreshes the active sub-list.
+- **私人 FM（M4-06）** — /v2/personal_recommend play/click_red/cancel_red/garbage with
+  platform-salted signParamsKey; pure FM state machine saves the ordinary queue, buffers
+  tracks, handles empty responses/errors, and restores the saved queue paused on exit. FM
+  is an independent playback source that never writes into the ordinary queue; Enter/r
+  start, n next, h like, x trash, Esc exits FM; Eof auto-advance and error states covered.
+- **评论只读与 MV 元数据/外链（M4-07，Nice 已交付）** — comments modal with hot/newest sort,
+  floor replies, paging, OSC52 copy and mouse/keyboard rows (no write actions); MV modal
+  with song-associated MV list, detail metadata, copy link and external opening through
+  configurable provider.mvOpener (default xdg-open / open / cmd start; falls back to
+  copying the link when opening fails); terminal never plays video.
+- **酷狗红心同步（M4-08）** — h on online tracks optimistic-heart toggle with pending guard;
+  calls /cloudlist.service/v6/add_song or /v4/delete_songs against the account's 我喜欢 list
+  (located via is_def=2 or exact name). Unauthenticated shows a login prompt, failures roll
+  back the heart and toast, success refreshes 我最喜爱 and list ♥ markers; local favourite f
+  is untouched. Request bodies, success envelope fixture, optimistic toggle and rollback
+  are covered by tests; **the logged-in write path was not verified with a real account**.
+
+### Changed
+
+- Online search requests use the categorized provider API; SearchRequest stays for the
+  single-song endpoint. provider.pageSize still caps search pages.
+- Online screens and search gained keyboard/mouse actions documented in README and
+  docs/mouse.md; provider.mvOpener is a documented config-only option in docs/settings.md.
+- Docs: rewritten parity online tables, feature-plan v0.4.0 completion record, capability
+  report, settings checklist, mouse/help text; CHANGELOG/workspace version 0.4.0.
+
+### Known limitations
+
+- Live-network checks in this environment cover guest endpoints only; red-heart and FM
+  feedback write responses remain unverified against a real signed-in account (failure
+  handling is tested).
+- Newest comments use the upstream http comment-service host; networks blocking plain HTTP
+  will fail that sort while hot comments still use gateway HTTPS.
+- "加入歌单" for online tracks is implemented as heart sync into 我喜欢 (the only new write
+  operation); arbitrary cloud playlist writes and remote tracks in local playlists are not
+  added.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added
@@ -681,7 +749,8 @@ First public release: milestones M0–M5 are complete.
   tag-triggered release workflow with prebuilt Windows/Linux binaries, changelog-driven
   release notes, and architecture, contract, parity, mouse and login documentation.
 
-[Unreleased]: https://github.com/System1145141/MoreMusic/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/System1145141/MoreMusic/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.4.0
 [0.3.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.3.0
 [0.2.1]: https://github.com/System1145141/MoreMusic/releases/tag/v0.2.1
 [0.2.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.2.0

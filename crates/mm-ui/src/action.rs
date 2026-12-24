@@ -196,10 +196,19 @@ pub enum LibraryAction {
 /// Online-provider requests.
 #[derive(Debug, Clone)]
 pub enum ProviderAction {
-    /// Run a search for this query (first page).
+    /// Run a search for this query (first page, current category).
     Search(String),
     /// Resolve a stream URL and play this remote track.
     PlayTrack(RemoteTrack),
+    /// Play an online queue starting at one row (detail / search list).
+    PlayRemoteQueue {
+        /// Tracks of the context queue.
+        tracks: Vec<RemoteTrack>,
+        /// Start index.
+        start: usize,
+    },
+    /// Append one remote track to the ordinary online queue.
+    EnqueueTrack(RemoteTrack),
     /// Load an album detail page by id.
     LoadAlbum(String),
     /// Load a playlist detail page by id.
@@ -212,6 +221,66 @@ pub enum ProviderAction {
     LoadUserPlaylists,
     /// Load the signed-in account's 「我喜欢」 playlist for the 我最喜爱 screen.
     LoadLikedPlaylist,
+    /// Load the popular-artist list.
+    LoadArtists,
+    /// Load the new/recommended album list.
+    LoadAlbums,
+    /// Load recommended playlists.
+    LoadRecommendedPlaylists,
+    /// Load recommended songs.
+    LoadRecommendedSongs,
+    /// Load daily recommended songs.
+    LoadDaily,
+    /// Open a playlist detail from search results (focuses the online screen).
+    OpenPlaylist(String),
+    /// Open an album detail from search results (focuses the online screen).
+    OpenAlbum(String),
+    /// Open an artist detail from search results (focuses the online screen).
+    OpenArtist(String),
+    /// Start / resume personal FM (independent playback source).
+    FmStart,
+    /// Advance to the next personal-FM track.
+    FmNext,
+    /// Like the current FM track.
+    FmLike(RemoteTrack),
+    /// Dislike (trash) the current FM track and advance.
+    FmTrash(RemoteTrack),
+    /// Exit FM and restore the ordinary queue.
+    FmExit,
+    /// Toggle the online 「我喜欢」 heart for one track (login required).
+    ToggleLike(RemoteTrack),
+    /// Open the read-only comments modal for a track.
+    OpenComments(RemoteTrack),
+    /// Load one comments page (sort/page already reflected in modal state).
+    LoadComments {
+        /// Track provider id.
+        track_id: String,
+        /// Mix-song id used by the comment endpoints.
+        mixsongid: String,
+        /// Sort order.
+        sort: mm_core::CommentSort,
+        /// 1-based page.
+        page: u32,
+    },
+    /// Load one floor-replies page.
+    LoadCommentReplies {
+        /// Mix-song id used by the floor endpoint.
+        mixsongid: String,
+        /// Floor id (special_child_id).
+        special_id: String,
+        /// Root comment id (tid).
+        tid: String,
+        /// 1-based page.
+        page: u32,
+    },
+    /// Open the MV modal for a track (loads its associated MVs).
+    OpenMv(RemoteTrack),
+    /// Load metadata for one MV id into the open modal.
+    LoadMvDetail(String),
+    /// Open an external URL with the configured opener (MV web link).
+    OpenUrl(String),
+    /// Copy text to the terminal clipboard (OSC52) and toast.
+    CopyText(String),
     /// Request the next result page of the current query.
     NextPage,
     /// Request the previous result page of the current query.

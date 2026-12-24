@@ -1,0 +1,36 @@
+{
+  "status": 1,
+  "error_code": 0,
+  "data": {
+    "timestamp": 1798122667,
+    "info": [
+      {
+        "title": "热门歌手",
+        "singer": [
+          {
+            "singerid": 3520,
+            "singername": "周杰伦",
+            "imgurl": "http://singerimg.kugou.com/uploadpic/softhead/{size}/20260324/20260324203006202058.jpg",
+            "fanscount": 26119109,
+            "albumcount": 0,
+            "songcount": 0,
+            "mvcount": 0,
+            "intro": "",
+            "heat": 46875
+          },
+          {
+            "singerid": 3060,
+            "singername": "薛之谦",
+            "imgurl": "http://singerimg.kugou.com/uploadpic/softhead/{size}/20251211/20251211160051447265.jpg",
+            "fanscount": 20243729,
+            "albumcount": 0,
+            "songcount": 0,
+            "mvcount": 0,
+            "intro": "",
+            "heat": 27401
+          }
+        ]
+      }
+    ]
+  }
+}

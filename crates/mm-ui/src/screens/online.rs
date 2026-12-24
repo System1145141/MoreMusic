@@ -1,4 +1,5 @@
-//! Online screen: ranks, playlists, albums, account and detail panes.
+//! Online screen: ranks, playlists, recommendations, daily, FM, artists,
+//! albums, account and detail panes.
 
 use mm_core::{SortKey, Track};
 use ratatui::Frame;
@@ -7,7 +8,10 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::state::{AppState, OnlineTab, clamp_index, scroll_window};
+use crate::state::{
+    AppState, DetailFocus, DetailKind, OnlineDetail, OnlineTab, RecommendKind, clamp_index,
+    scroll_window,
+};
 use crate::widgets::{self, text, track_list};
 
 use super::{hsplit, pane, vsplit, vsplit_bottom};
@@ -18,15 +22,44 @@ pub(crate) fn split_panes(area: Rect, saved: Option<u16>) -> (Rect, Rect) {
     hsplit(area, crate::state::online_split_left(area.width, saved))
 }
 
+/// Layout rectangles of the online screen, shared by the renderer and mouse map.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OnlineLayout {
+    pub head: Rect,
+    pub tabs: Rect,
+    pub sub: Option<Rect>,
+    pub body: Rect,
+    pub foot: Rect,
+}
+
+/// Compute the online screen layout for a tab (the secondary strip only exists
+/// on the 推荐 tab).
+pub(crate) fn layout(area: Rect, tab: OnlineTab) -> OnlineLayout {
+    let (head, rest) = vsplit(area, 1);
+    let (tabs, rest) = vsplit(rest, 1);
+    let (sub, rest) = if tab == OnlineTab::Recommend && rest.height > 0 {
+        let (sub, rest) = vsplit(rest, 1);
+        (Some(sub), rest)
+    } else {
+        (None, rest)
+    };
+    let (body, foot) = vsplit_bottom(rest, 1);
+    OnlineLayout {
+        head,
+        tabs,
+        sub,
+        body,
+        foot,
+    }
+}
+
 /// Draw the online screen.
 pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let theme = state.theme;
-    let (head, rest) = vsplit(area, 1);
-    let (tab_row, rest) = vsplit(rest, 1);
-    let (body, foot) = vsplit_bottom(rest, 1);
+    let lay = layout(area, state.online.tab);
     let account = if state.online.account.logged_in {
         state
             .online
@@ -55,22 +88,34 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 theme.dim_style(),
             ),
         ])),
-        head,
+        lay.head,
     );
     let titles: Vec<&str> = OnlineTab::ALL.iter().map(|tab| tab.title()).collect();
     let active = OnlineTab::ALL
         .iter()
         .position(|tab| *tab == state.online.tab)
         .unwrap_or(0);
-    let _ = widgets::tabs::render(frame, tab_row, &titles, active, &theme);
+    let _ = widgets::tabs::render(frame, lay.tabs, &titles, active, &theme);
+    if let Some(sub) = lay.sub {
+        let subtitles = [
+            RecommendKind::Playlists.title(),
+            RecommendKind::Songs.title(),
+        ];
+        let sub_active = match state.online.recommend_kind {
+            RecommendKind::Playlists => 0,
+            RecommendKind::Songs => 1,
+        };
+        let _ = widgets::tabs::render(frame, sub, &subtitles, sub_active, &theme);
+    }
     if let Some(detail) = state.online.detail.as_ref() {
-        let (list_area, detail_area) = split_panes(body, state.online.split_left);
+        let (list_area, detail_area) = split_panes(lay.body, state.online.split_left);
         render_tab(frame, list_area, state);
         render_detail(frame, detail_area, state, detail);
     } else {
-        render_tab(frame, body, state);
+        render_tab(frame, lay.body, state);
     }
-    let hints = [
+    let has_track = context_track(state).is_some();
+    let mut hints = vec![
         widgets::Hint {
             key: "Tab",
             label: "切换",
@@ -79,22 +124,116 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             key: "Enter",
             label: "打开/播放",
         },
-        widgets::Hint {
-            key: "s",
-            label: "搜索",
-        },
-        widgets::Hint {
-            key: "r",
-            label: "刷新",
-        },
-        widgets::Hint {
-            key: "Esc",
-            label: "返回",
-        },
     ];
+    if state.online.tab == OnlineTab::Recommend && state.online.detail.is_none() {
+        hints.push(widgets::Hint {
+            key: "w",
+            label: "歌单/歌曲",
+        });
+    }
+    if has_track {
+        hints.extend([
+            widgets::Hint {
+                key: "e",
+                label: "入队",
+            },
+            widgets::Hint {
+                key: "h",
+                label: "红心",
+            },
+            widgets::Hint {
+                key: "c",
+                label: "评论",
+            },
+            widgets::Hint {
+                key: "v",
+                label: "MV",
+            },
+        ]);
+    }
+    if state.online.tab == OnlineTab::Fm && state.online.fm.active {
+        hints.push(widgets::Hint {
+            key: "n",
+            label: "下一首",
+        });
+        hints.push(widgets::Hint {
+            key: "x",
+            label: "垃圾箱",
+        });
+    }
+    hints.push(widgets::Hint {
+        key: "r",
+        label: "刷新",
+    });
+    hints.push(widgets::Hint {
+        key: "Esc",
+        label: "返回",
+    });
     let mut spans = vec![Span::styled(" ", Style::default())];
     spans.extend(widgets::hint_spans(&hints, &theme));
-    frame.render_widget(Paragraph::new(Line::from(spans)), foot);
+    frame.render_widget(Paragraph::new(Line::from(spans)), lay.foot);
+}
+
+/// Selected track when the current screen context points at a playable online
+/// row (shared by render hints and key handling decisions).
+pub fn context_track(state: &AppState) -> Option<mm_core::RemoteTrack> {
+    if let Some(detail) = state.online.detail.as_ref() {
+        if detail.album_focused() {
+            return None;
+        }
+        return detail.selected().cloned();
+    }
+    if state.online.tab == OnlineTab::Fm && state.online.fm.active {
+        return state.online.fm.current.clone();
+    }
+    state.online.selected_track()
+}
+
+fn track_from_remote(remote: &mm_core::RemoteTrack) -> Track {
+    Track {
+        source: mm_core::SourceKind::Remote,
+        remote_id: Some(remote.id.clone()),
+        title: remote.title.clone(),
+        artist: remote.artist.clone(),
+        album: remote.album.clone(),
+        duration_ms: remote.duration_ms,
+        ..Track::default()
+    }
+}
+
+fn playing_remote_id(state: &AppState) -> Option<&str> {
+    state
+        .now
+        .track
+        .as_ref()
+        .filter(|track| track.source == mm_core::SourceKind::Remote)
+        .and_then(|track| track.remote_id.as_deref())
+}
+
+fn track_row_for(
+    state: &AppState,
+    index: usize,
+    remote: &mm_core::RemoteTrack,
+    width: u16,
+    selected: bool,
+) -> Line<'static> {
+    let theme = state.theme;
+    let playing = playing_remote_id(state) == Some(remote.id.as_str());
+    let meta = format!("{} · {}", remote.artist, text::duration(remote.duration_ms));
+    let liked = Some((
+        state.online.is_liked(&remote.id),
+        state.online.is_like_pending(&remote.id),
+    ));
+    let _ = index;
+    track_list::plain_remote_row(
+        &remote.title,
+        &meta,
+        width,
+        &theme,
+        selected,
+        playing,
+        liked,
+    )
 }
 
 fn render_tab(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -106,10 +245,33 @@ fn render_tab(frame: &mut Frame, area: Rect, state: &AppState) {
         render_account(frame, area, state);
         return;
     }
-    let title = state.online.tab.title();
-    let inner = pane(frame, area, title, true, &theme);
+    let title = match state.online.tab {
+        OnlineTab::Recommend => {
+            format!("推荐 · {}", state.online.recommend_kind.title())
+        }
+        OnlineTab::Fm if state.online.fm.active => "私人 FM · 播放中".to_string(),
+        other => other.title().to_string(),
+    };
+    let inner = pane(frame, area, &title, true, &theme);
     if inner.width == 0 || inner.height == 0 {
         return;
+    }
+    let visible = usize::from(inner.height);
+    let width = inner.width;
+    match state.online.tab {
+        OnlineTab::Recommend if state.online.recommend_kind == RecommendKind::Songs => {
+            render_track_list(frame, inner, state, &state.online.recommend_songs);
+            return;
+        }
+        OnlineTab::Daily => {
+            render_track_list(frame, inner, state, &state.online.daily_songs);
+            return;
+        }
+        OnlineTab::Fm => {
+            render_fm(frame, inner, state);
+            return;
+        }
+        _ => {}
     }
     let rows: Vec<(String, String)> = match state.online.tab {
         OnlineTab::Ranks => state
@@ -123,8 +285,6 @@ fn render_tab(frame: &mut Frame, area: Rect, state: &AppState) {
             .playlists
             .iter()
             .map(|list| {
-                // A list response carries no tracks; fall back to the loaded
-                // count only when the server did not report one.
                 let count = if list.count > 0 {
                     list.count
                 } else {
@@ -136,40 +296,70 @@ fn render_tab(frame: &mut Frame, area: Rect, state: &AppState) {
                 )
             })
             .collect(),
+        OnlineTab::Recommend => state
+            .online
+            .recommend_playlists
+            .iter()
+            .map(|list| {
+                (
+                    list.name.clone(),
+                    format!("{} · {} 曲", list.creator, list.count),
+                )
+            })
+            .collect(),
+        OnlineTab::Artists => state
+            .online
+            .artists
+            .iter()
+            .map(|artist| {
+                let mut meta = String::new();
+                if artist.song_count > 0 {
+                    meta.push_str(&format!("{} 首 · ", artist.song_count));
+                }
+                if artist.album_count > 0 {
+                    meta.push_str(&format!("{} 专辑 · ", artist.album_count));
+                }
+                meta.push_str(&format!("粉丝 {}", artist.fans_count));
+                (artist.name.clone(), meta)
+            })
+            .collect(),
         OnlineTab::Albums => state
             .online
             .albums
             .iter()
             .map(|album| {
-                (
-                    album.name.clone(),
-                    format!("{} · {} 曲", album.artist, album.tracks.len()),
-                )
+                let mut meta = album.artist.clone();
+                if let Some(date) = album.release_date.as_deref() {
+                    let day = date.split_whitespace().next().unwrap_or(date);
+                    if !day.is_empty() {
+                        meta.push_str(&format!(" · {day}"));
+                    }
+                }
+                if album.track_count > 0 {
+                    meta.push_str(&format!(" · {} 首", album.track_count));
+                }
+                (album.name.clone(), meta)
             })
             .collect(),
-        OnlineTab::Account => Vec::new(),
+        OnlineTab::Account | OnlineTab::Daily | OnlineTab::Fm => Vec::new(),
     };
     if rows.is_empty() {
-        let hint = match state.online.tab {
-            OnlineTab::Playlists if !state.online.account.logged_in => {
-                "登录后可获取账号歌单 · U 打开账号页"
-            }
-            OnlineTab::Playlists => "账号还没有歌单 · 按 r 重新获取",
-            _ => "暂无数据 · 按 r 刷新或 s 搜索",
-        };
+        let hint = empty_hint(state);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(hint, theme.dim_style()))),
             inner,
         );
         return;
     }
-    let visible = usize::from(inner.height);
     let selection = state.online.selection.min(rows.len() - 1);
     let offset = scroll_window(0, selection, visible, rows.len());
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (index, (name, meta)) in rows.iter().enumerate().skip(offset).take(visible) {
         let selected = index == selection;
-        let room = usize::from(inner.width.saturating_sub(20));
+        let meta_width = text::width(meta).min(usize::from(width) / 2);
+        let room = usize::from(width)
+            .saturating_sub(meta_width)
+            .saturating_sub(2);
         lines.push(
             Line::from(vec![
                 Span::styled(
@@ -192,18 +382,123 @@ fn render_tab(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_detail(
+fn empty_hint(state: &AppState) -> String {
+    match state.online.tab {
+        OnlineTab::Playlists if !state.online.account.logged_in => {
+            "登录后可获取账号歌单 · U 打开账号页".to_string()
+        }
+        OnlineTab::Playlists => "账号还没有歌单 · 按 r 重新获取".to_string(),
+        OnlineTab::Recommend if state.online.loading => "正在加载推荐…".to_string(),
+        OnlineTab::Recommend => "暂无推荐 · 按 r 刷新".to_string(),
+        OnlineTab::Daily if state.online.loading => "正在加载每日推荐…".to_string(),
+        OnlineTab::Daily => "暂无每日推荐 · 按 r 加载".to_string(),
+        OnlineTab::Artists if state.online.loading => "正在加载歌手列表…".to_string(),
+        OnlineTab::Artists => "暂无歌手 · 按 r 加载".to_string(),
+        OnlineTab::Albums if state.online.loading => "正在加载推荐专辑…".to_string(),
+        OnlineTab::Albums => "暂无专辑 · 按 r 加载".to_string(),
+        OnlineTab::Fm if state.online.loading => "正在获取 FM 歌曲…".to_string(),
+        OnlineTab::Fm if !state.online.fm.active => {
+            "私人 FM 未开始 · 按 r 或 Enter 开始（独立播放来源）".to_string()
+        }
+        _ => "暂无数据 · 按 r 刷新或 s 搜索".to_string(),
+    }
+}
+
+fn render_track_list(
     frame: &mut Frame,
-    area: Rect,
+    inner: Rect,
     state: &AppState,
-    detail: &crate::state::OnlineDetail,
+    tracks: &[mm_core::RemoteTrack],
 ) {
     let theme = state.theme;
-    let inner = pane(frame, area, "详情", true, &theme);
+    if tracks.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                empty_hint(state),
+                theme.dim_style(),
+            ))),
+            inner,
+        );
+        return;
+    }
+    let visible = usize::from(inner.height);
+    let selection = state.online.selection.min(tracks.len() - 1);
+    let offset = scroll_window(0, selection, visible, tracks.len());
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (index, remote) in tracks.iter().enumerate().skip(offset).take(visible) {
+        lines.push(track_row_for(
+            state,
+            index,
+            remote,
+            inner.width,
+            index == selection,
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_fm(frame: &mut Frame, inner: Rect, state: &AppState) {
+    let theme = state.theme;
+    if let Some(message) = state.online.fm.message.as_deref()
+        && state.online.fm.current.is_none()
+        && !message.is_empty()
+    {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(message, theme.dim_style()))),
+            inner,
+        );
+        return;
+    }
+    let Some(current) = state.online.fm.current.as_ref() else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                empty_hint(state),
+                theme.dim_style(),
+            ))),
+            inner,
+        );
+        return;
+    };
+    let mut lines = vec![track_row_for(state, 0, current, inner.width, true)];
+    if let Some(message) = state.online.fm.message.as_deref()
+        && !message.is_empty()
+        && inner.height > 1
+    {
+        lines.push(Line::from(Span::styled(
+            text::truncate(message, usize::from(inner.width)),
+            theme.dim_style(),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "n 下一首 · x 不喜欢(垃圾箱) · h 喜欢 · Esc 退出 FM 回原队列",
+        theme.dim_style(),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_detail(frame: &mut Frame, area: Rect, state: &AppState, detail: &OnlineDetail) {
+    let theme = state.theme;
+    let title = match detail.kind {
+        DetailKind::Artist => format!("歌手 · {}", detail.title),
+        DetailKind::Album => format!("专辑 · {}", detail.title),
+        DetailKind::Playlist => format!("歌单 · {}", detail.title),
+        DetailKind::Rank => format!("榜单 · {}", detail.title),
+        DetailKind::Search => "详情".to_string(),
+    };
+    let inner = pane(frame, area, &title, true, &theme);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
     let (head, rest) = vsplit(inner, 3.min(inner.height));
+    let description = if detail.kind == DetailKind::Artist && !detail.albums.is_empty() {
+        let (current, other) = match detail.focus {
+            DetailFocus::Tracks => ("热门歌曲", "专辑列表"),
+            DetailFocus::Albums => ("专辑列表", "热门歌曲"),
+        };
+        format!("{} · Tab 切换: {current}/{other}", detail.description)
+    } else {
+        detail.description.clone()
+    };
     let lines = vec![
         Line::from(Span::styled(
             text::truncate(&detail.title, usize::from(inner.width)),
@@ -216,12 +511,17 @@ fn render_detail(
             Style::default().fg(theme.fg),
         )),
         Line::from(Span::styled(
-            text::truncate(&detail.description, usize::from(inner.width)),
+            text::truncate(&description, usize::from(inner.width)),
             theme.dim_style(),
         )),
     ];
     frame.render_widget(Paragraph::new(lines), head);
     if rest.height == 0 {
+        return;
+    }
+    let albums_focus = detail.album_focused();
+    if albums_focus {
+        render_artist_albums(frame, rest, state, detail);
         return;
     }
     if detail.tracks.is_empty() {
@@ -232,9 +532,6 @@ fn render_detail(
         );
         return;
     }
-    // Use the same table as the 我喜欢 screen. Keep both metadata columns on
-    // ordinary terminal widths instead of dropping the album when the detail
-    // pane is narrower than a full library list.
     let cols = if rest.width >= 30 {
         track_list::Columns::default()
     } else {
@@ -244,16 +541,32 @@ fn render_detail(
         height: 1.min(rest.height),
         ..rest
     };
+    let header_title = if detail.kind == DetailKind::Artist && !detail.albums.is_empty() {
+        "热门歌曲"
+    } else {
+        "曲目"
+    };
     frame.render_widget(
-        Paragraph::new(track_list::header(
-            rest.width,
-            &cols,
-            SortKey::Title,
-            false,
-            &theme,
-        )),
+        Paragraph::new(Line::from(Span::styled(
+            format!(" {header_title}"),
+            Style::default().fg(theme.dim).add_modifier(Modifier::BOLD),
+        ))),
         header_area,
     );
+    // Draw the proper column header on the same row when space allows; the
+    // online table stays compatible with the library table geometry below it.
+    if rest.width >= 34 {
+        frame.render_widget(
+            Paragraph::new(track_list::header(
+                rest.width,
+                &cols,
+                SortKey::Title,
+                false,
+                &theme,
+            )),
+            header_area,
+        );
+    }
     let rows = Rect {
         y: rest.y.saturating_add(1),
         height: rest.height.saturating_sub(1),
@@ -265,24 +578,11 @@ fn render_detail(
     let visible = usize::from(rows.height);
     let selection = clamp_index(detail.selection, detail.tracks.len());
     let offset = scroll_window(detail.offset, selection, visible, detail.tracks.len());
-    let playing_remote = state
-        .now
-        .track
-        .as_ref()
-        .filter(|track| track.source == mm_core::SourceKind::Remote)
-        .and_then(|track| track.remote_id.as_deref());
+    let playing_remote = playing_remote_id(state);
     for (index, remote) in detail.tracks.iter().enumerate().skip(offset).take(visible) {
         let selected = index == selection;
-        let track = Track {
-            source: mm_core::SourceKind::Remote,
-            remote_id: Some(remote.id.clone()),
-            title: remote.title.clone(),
-            artist: remote.artist.clone(),
-            album: remote.album.clone(),
-            duration_ms: remote.duration_ms,
-            ..Track::default()
-        };
-        let line = track_list::row(
+        let track = track_from_remote(remote);
+        let line = track_list::online_row(
             index + 1,
             &track,
             rows.width,
@@ -290,6 +590,8 @@ fn render_detail(
             &theme,
             playing_remote == Some(remote.id.as_str()),
             selected,
+            state.online.is_liked(&remote.id),
+            state.online.is_like_pending(&remote.id),
         );
         let rect = Rect {
             y: rows.y + (index - offset) as u16,
@@ -305,6 +607,69 @@ fn render_detail(
             rect,
         );
     }
+}
+
+fn render_artist_albums(frame: &mut Frame, rest: Rect, state: &AppState, detail: &OnlineDetail) {
+    let theme = state.theme;
+    let header_area = Rect {
+        height: 1.min(rest.height),
+        ..rest
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            " 专辑列表 · Tab 返回热门歌曲 · Enter 打开专辑",
+            Style::default().fg(theme.dim).add_modifier(Modifier::BOLD),
+        ))),
+        header_area,
+    );
+    let rows = Rect {
+        y: rest.y.saturating_add(1),
+        height: rest.height.saturating_sub(1),
+        ..rest
+    };
+    if rows.height == 0 {
+        return;
+    }
+    let visible = usize::from(rows.height);
+    let selection = clamp_index(detail.album_selection, detail.albums.len());
+    let offset = scroll_window(detail.album_offset, selection, visible, detail.albums.len());
+    let mut lines = Vec::new();
+    for (index, album) in detail.albums.iter().enumerate().skip(offset).take(visible) {
+        let selected = index == selection;
+        let meta = match album.release_date.as_deref() {
+            Some(date) if !date.is_empty() => {
+                format!(
+                    "  {} · {}",
+                    album.artist,
+                    date.split_whitespace().next().unwrap_or(date)
+                )
+            }
+            _ => format!("  {}", album.artist),
+        };
+        let meta_width = text::width(&meta).min(usize::from(rows.width) / 2);
+        let room = usize::from(rows.width)
+            .saturating_sub(meta_width)
+            .saturating_sub(1);
+        lines.push(
+            Line::from(vec![
+                Span::styled(
+                    text::pad_right(&text::truncate(&album.name, room), room),
+                    Style::default().fg(if selected {
+                        theme.highlight_fg
+                    } else {
+                        theme.fg
+                    }),
+                ),
+                Span::styled(meta, theme.dim_style()),
+            ])
+            .style(if selected {
+                theme.row_style(true)
+            } else {
+                Style::default()
+            }),
+        );
+    }
+    frame.render_widget(Paragraph::new(lines), rows);
 }
 
 fn render_account(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -409,8 +774,7 @@ mod tests {
     #[test]
     fn playlist_detail_uses_the_track_table_with_artist_and_album() {
         let mut state = AppState::demo();
-        state.show_sidebar = true;
-        state.screen = Screen::Online;
+        state.navigate(Screen::Online);
         state.online.tab = OnlineTab::Playlists;
         state.online.detail = Some(playlist_detail());
 
@@ -419,9 +783,103 @@ mod tests {
             for expected in ["艺术家", "专辑", "周杰伦", "叶惠美", "陈奕迅"] {
                 assert!(
                     text.contains(expected),
-                    "missing {expected} at {width}x{height}"
+                    "missing {expected} at {width}x{height}: {text}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn online_tabs_fit_at_80x24_with_sidebar_and_all_sections_visible() {
+        let mut state = AppState::demo();
+        state.show_sidebar = true;
+        state.navigate(Screen::Online);
+        let text = draw(&mut state, 80, 24);
+        for expected in ["排行榜", "我的歌单", "推荐", "每日", "FM", "歌手", "专辑"]
+        {
+            assert!(text.contains(expected), "missing tab {expected}: {text}");
+        }
+        for tab in OnlineTab::ALL {
+            state.online.tab = tab;
+            let rendered = draw(&mut state, 80, 24);
+            assert!(rendered.contains(tab.title().replace(' ', "").as_str()));
+        }
+    }
+
+    #[test]
+    fn recommend_tab_renders_sub_tabs_and_toggles_to_songs() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        state.online.tab = OnlineTab::Recommend;
+        let text = draw(&mut state, 80, 24);
+        assert!(text.contains("推荐歌单"));
+        assert!(text.contains("推荐歌曲"));
+        state.online.recommend_kind = RecommendKind::Songs;
+        state.online.recommend_songs = vec![RemoteTrack {
+            id: "t1".to_string(),
+            title: "新歌".to_string(),
+            artist: "歌手".to_string(),
+            duration_ms: 90_000,
+            ..RemoteTrack::default()
+        }];
+        state.online.liked_ids.insert("t1".to_string());
+        let text = draw(&mut state, 80, 24);
+        assert!(text.contains("新歌"));
+        assert!(text.contains('♥'));
+    }
+
+    #[test]
+    fn artist_detail_renders_albums_focus_and_heart_markers() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        let mut detail = OnlineDetail::new(DetailKind::Artist, "周杰伦", "1904 首 · 49 专辑");
+        detail.description = "华语流行".to_string();
+        detail.tracks = vec![RemoteTrack {
+            id: "track-1".to_string(),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            album: "叶惠美".to_string(),
+            duration_ms: 269_000,
+            ..RemoteTrack::default()
+        }];
+        detail.albums = vec![mm_core::AlbumSummary {
+            id: "960399".to_string(),
+            name: "魔杰座".to_string(),
+            artist: "周杰伦".to_string(),
+            release_date: Some("2008-10-15".to_string()),
+            ..mm_core::AlbumSummary::default()
+        }];
+        detail.kind = DetailKind::Artist;
+        detail.selection = 0;
+        state.online.detail = Some(detail);
+        state.online.liked_ids.insert("track-1".to_string());
+        let text = draw(&mut state, 120, 36);
+        assert!(text.contains("晴天"));
+        assert!(text.contains('♥'));
+        let detail = state.online.detail.as_mut().expect("detail");
+        detail.toggle_focus();
+        let text = draw(&mut state, 120, 36);
+        assert!(text.contains("魔杰座"));
+        assert!(text.contains("专辑列表"));
+    }
+
+    #[test]
+    fn fm_tab_shows_idle_hint_and_current_track_without_touching_queue() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        state.online.tab = OnlineTab::Fm;
+        let idle = draw(&mut state, 80, 24);
+        assert!(idle.contains("私人FM未开始"), "{idle}");
+        state.online.fm.active = true;
+        state.online.fm.current = Some(RemoteTrack {
+            id: "fm-1".to_string(),
+            title: "FM 当前曲".to_string(),
+            artist: "电台".to_string(),
+            duration_ms: 200_000,
+            ..RemoteTrack::default()
+        });
+        let playing = draw(&mut state, 80, 24);
+        assert!(playing.contains("FM当前曲"), "{playing}");
+        assert!(playing.contains("垃圾箱"));
     }
 }

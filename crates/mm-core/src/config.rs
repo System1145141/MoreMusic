@@ -326,6 +326,10 @@ pub struct ProviderSettings {
     pub timeout_secs: u64,
     /// Cache stream URLs for N seconds before re-resolving.
     pub stream_cache_secs: u64,
+    /// Optional external opener command for MV links (config.toml
+    /// provider.mvOpener). Supports a {url} placeholder; empty uses the system
+    /// default browser/opener.
+    pub mv_opener: Option<String>,
 }
 
 impl Default for ProviderSettings {
@@ -339,6 +343,7 @@ impl Default for ProviderSettings {
             page_size: 30,
             timeout_secs: 15,
             stream_cache_secs: 600,
+            mv_opener: None,
         }
     }
 }

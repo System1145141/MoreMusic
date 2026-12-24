@@ -1,0 +1,45 @@
+{
+  "status": 1,
+  "err_code": 0,
+  "msg": "success",
+  "comments_num": 894,
+  "current_page": 1,
+  "list": [
+    {
+      "id": 587374650,
+      "user_name": "Snowy_Land专注于诡异故事",
+      "content": "各位兄弟，帮我冲个热评。这个也属于很火的歌了。我马上就评论达人了。//@Snowy_Land:真是一个美好的晴天，高考完玩得十分开心。安徽679分，全省605名，去中科大喽。[玫瑰][玫瑰][玫瑰]祝愿喜欢并一直在听这首歌的人高考也会成功，人生也会成功[玫瑰][玫瑰][玫瑰]。",
+      "addtime": "2024-07-15 12:33:17",
+      "like": {
+        "hasoppose": false,
+        "count": 2551,
+        "haslike": false,
+        "opposenum": 0,
+        "likenum": 2551
+      },
+      "comments_num": 21,
+      "special_id": "2364",
+      "special_child_id": "20505418",
+      "tid": 1666797300,
+      "location": "安徽"
+    },
+    {
+      "id": 587799284,
+      "user_name": "华生",
+      "content": "[at=2115869610]物理100分是人能考出来的？😱//@Snowy_Land:真是一个美好的晴天，高考完玩得十分开心。安徽679分，全省605名，去中科大喽。[玫瑰][玫瑰][玫瑰]祝愿喜欢并一直在听这首歌的人高考也会成功，人生也会成功[玫瑰][玫瑰][玫瑰]。",
+      "addtime": "2024-07-20 17:35:34",
+      "like": {
+        "hasoppose": false,
+        "count": 1392,
+        "haslike": false,
+        "opposenum": 0,
+        "likenum": 1392
+      },
+      "comments_num": 24,
+      "special_id": "2364",
+      "special_child_id": "20505418",
+      "tid": 1666797300,
+      "location": "河南"
+    }
+  ]
+}

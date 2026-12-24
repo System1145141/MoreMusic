@@ -1,0 +1,29 @@
+{
+  "total": 49,
+  "error_code": 0,
+  "data": [
+    {
+      "album_id": 179652761,
+      "album_name": "太阳之子",
+      "author_name": "周杰伦",
+      "publish_date": "2026-03-25",
+      "sizable_cover": "http://imge.kugou.com/stdmusic/{size}/20260319/20260319101420611881.jpg",
+      "intro": "万众期盼！雨过天晴\n太阳之子以音乐能量的光芒照耀全球！\n周杰伦JAY CHOU\n暌违近四年最新创作专辑\n太阳之子\nChildren of the Sun\n\n太阳，所到之处即带来光，随性挥洒无与伦比的音乐创意\n太阳之子带领我们探索正能量的跃动，领略音乐最抽象的艺术激荡\n\n周杰伦暌违近四年以12首全新创作歌曲及特别收录给歌…",
+      "song_count": 0
+    },
+    {
+      "album_id": 169677025,
+      "album_name": "恒星不忘 Forever Forever",
+      "author_name": "周杰伦、言承旭、吴建豪、周渝民、五月天 阿信",
+      "publish_date": "2025-12-05",
+      "sizable_cover": "http://imge.kugou.com/stdmusic/{size}/20251205/20251205173531835445.jpg",
+      "intro": "回应你的愿望，\n把不可能，变成正在发生的此刻！\n\n宇宙级最强恒星阵容梦幻合体 ——\n周杰伦 ╳ 言承旭 ╳ 吴建豪 ╳ 周渝民 ╳ 五月天 阿信\n\n【 恒星不忘 ✦ Forever Forever 】\n周杰伦作曲｜五月天 阿信作词\n神级阵容  世纪级联手\n携手写下前所未见的传奇新篇章\n\n别来无恙，无论你走到哪，\n也要在…",
+      "song_count": 0
+    }
+  ],
+  "extra": {
+    "page_total": 49
+  },
+  "status": 1,
+  "errmsg": ""
+}

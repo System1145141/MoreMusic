@@ -1,0 +1,45 @@
+{
+  "status": 1,
+  "err_code": 0,
+  "msg": "success",
+  "count": 714701,
+  "current_page": 1,
+  "list": [
+    {
+      "id": 1666797300,
+      "user_name": "Snowy_Land专注于诡异故事",
+      "content": "真是一个美好的晴天，高考完玩得十分开心。安徽679分，全省605名，去中科大喽。[玫瑰][玫瑰][玫瑰]祝愿喜欢并一直在听这首歌的人高考也会成功，人生也会成功[玫瑰][玫瑰][玫瑰]。",
+      "addtime": "2024-07-15 12:32:23",
+      "like": {
+        "count": 27353,
+        "haslike": false,
+        "hasoppose": false,
+        "likenum": 27353,
+        "opposenum": 0
+      },
+      "reply_num": 894,
+      "comments_num": 0,
+      "special_id": 2364,
+      "special_child_id": "20505418",
+      "location": "安徽"
+    },
+    {
+      "id": 1784248370,
+      "user_name": "沉默是金",
+      "content": "《晴天》永远是青春的注脚。简单的旋律，藏着年少未说出口的心动与遗憾。一晃许多年过去，还是会在听见这首歌的时候，想起那个夏天、那场雨，和没能留住的人。这就是经典的力量，无论什么时候响起，都能轻易勾起心底最柔软的回忆。",
+      "addtime": "2026-12-19 17:20:14",
+      "like": {
+        "count": 38,
+        "haslike": false,
+        "hasoppose": false,
+        "likenum": 38,
+        "opposenum": 0
+      },
+      "reply_num": 0,
+      "comments_num": 0,
+      "special_id": 2364,
+      "special_child_id": "20505418",
+      "location": "内蒙古"
+    }
+  ]
+}
