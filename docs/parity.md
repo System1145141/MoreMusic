@@ -176,12 +176,12 @@ Still open / limitations:
 `scripts/check.sh` runs `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`:
 
-- `cargo test --workspace`: **985 passed, 0 failed, 2 ignored** (live-network and the
+- `cargo test --workspace`: **986 passed, 0 failed, 2 ignored** (live-network and the
   5 000-track perf gate); **mm-ui alone has 303 unit tests**, including **36 hit-testing
   tests** in `mm-ui/src/mouse.rs`. Per crate: mm-app 72, mm-audio 93 unit + 3 doctests,
-  mm-core 50 unit + 5 integration, mm-dsp 118, mm-library 89 unit + 53 integration + 2
+  mm-core 50 unit + 5 integration, mm-dsp 118, mm-library 90 unit + 53 integration + 2
   doctests, mm-lyrics 61 unit + 1 doctest, mm-platform 11 unit + 1 doctest, mm-provider
-  120 unit (1 ignored), mm-secret 3, mm-ui 303 (978 unit/integration + 7 doctests = 985;
+  120 unit (1 ignored), mm-secret 3, mm-ui 303 (979 unit/integration + 7 doctests = 986;
   counted 2026-12-24 for v0.3.0).
 - `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
   exit 0.

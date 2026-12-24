@@ -1156,7 +1156,7 @@ fn remove_under(conn: &Connection, dir: &Path) -> Result<usize> {
     // `_` and the backslash itself, so append the wildcard after escaping.
     let escaped = escape_like(&prefix);
     let like_sep = format!("{escaped}/%");
-    let like_bs = format!("{escaped}\\%");
+    let like_bs = format!("{escaped}\\\\%");
     let n = conn
         .execute(
             "DELETE FROM tracks WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\' OR path LIKE ?3 ESCAPE '\\'",
@@ -1226,4 +1226,37 @@ pub(crate) fn track_id_by_path(conn: &Connection, path: &str) -> Result<Option<T
     .optional()
     .map(|opt| opt.map(TrackId))
     .map_err(schema::db)
+}
+#[cfg(test)]
+mod tests {
+    use super::remove_under;
+    use std::path::Path;
+
+    #[test]
+    fn remove_under_matches_both_path_separators() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open");
+        conn.execute("CREATE TABLE tracks (path TEXT)", [])
+            .expect("table");
+        for path in [
+            r"/music/album/a.flac",
+            r"/music/album 2/b.flac",
+            r"C:\Music\album\c.wav",
+            r"C:\Music\album 2\d.wav",
+        ] {
+            conn.execute("INSERT INTO tracks VALUES (?1)", [path])
+                .expect("insert");
+        }
+        assert_eq!(
+            remove_under(&conn, Path::new("/music/album")).expect("unix"),
+            1
+        );
+        assert_eq!(
+            remove_under(&conn, Path::new(r"C:\Music\album")).expect("windows"),
+            1
+        );
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(left, 2, "only the sibling-prefix rows must survive");
+    }
 }

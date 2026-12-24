@@ -23,7 +23,7 @@ presets, the share-code format and the plugin's quirks.
 
 | Check | Result |
 | --- | --- |
-| `cargo test --workspace` | 985 passed, 0 failing (2 ignored: live-network and the 5 000-track perf gate); mm-ui alone has 303 unit tests — measured 2026-12-24 for v0.3.0 |
+| `cargo test --workspace` | 986 passed, 0 failing (2 ignored: live-network and the 5 000-track perf gate); mm-ui alone has 303 unit tests — measured 2026-12-24 for v0.3.0 |
 | `cargo clippy --workspace --all-targets -D warnings` | clean |
 | `scripts/smoke.sh` | headless Linux/WSL with temporary ffmpeg/python shims (not in repo): all steps pass — selftest, scan (indexes 2 files), EQ JSON round-trip, `--list-devices`, reference capture (1024 bins @ 48 kHz) → `smoke test ok`; re-run with real ffmpeg/python on Windows/with audio as the release hand-check (see docs/parity.md §4) |
 | 31-band plugin parity | 5 golden tests against the plugin's own constants (frequencies, 35 presets, 23 effects, advanced defaults, JSON keys) |

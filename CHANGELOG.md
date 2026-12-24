@@ -89,6 +89,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Windows CI fixes** — `playlist_import::is_absolute_entry` now satisfies
+  `clippy::needless_bool` on the Windows cfg. `remove_under` had built the
+  backslash pattern as a single escaped `%` literal, so removed or renamed watched
+  folders never dropped their track rows on Windows (the three `features_it`
+  directory-watcher tests); it now escapes the `\\` separator correctly and has a
+  unit test covering both separator styles.
 - `history_entries` read `played_at` at the old fixed index 23, which collided with
   the new `audio_path` column after `TRACK_COLUMNS` grew; appended columns now start
   at `TRACK_COLUMN_COUNT`.
