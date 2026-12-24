@@ -181,21 +181,21 @@ fn normalise_separators(raw: &str) -> String {
 
 /// True when `raw` names an absolute path (Windows drive paths count on Unix).
 fn is_absolute_entry(raw: &str) -> bool {
-    if Path::new(raw).is_absolute() {
-        return true;
+    #[cfg(windows)]
+    {
+        Path::new(raw).is_absolute()
     }
     #[cfg(not(windows))]
     {
+        if Path::new(raw).is_absolute() {
+            return true;
+        }
         let bytes = raw.as_bytes();
-        if bytes.len() >= 3
+        bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
             && (bytes[2] == b'/' || bytes[2] == b'\\')
-        {
-            return true;
-        }
     }
-    false
 }
 
 /// Trim whitespace and strip matching surrounding single or double quotes.
