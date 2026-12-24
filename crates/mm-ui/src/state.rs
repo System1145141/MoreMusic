@@ -18,7 +18,10 @@ use mm_core::{
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
 
-use crate::action::{Action, LibraryAction, LoginAction, SettingsEdit, SettingsKey};
+use crate::action::{
+    Action, EditCover, EditLyrics, LibraryAction, LoginAction, SettingsEdit, SettingsKey,
+    TagEditSubmission,
+};
 use crate::mouse::MouseRuntime;
 use crate::theme::{THEME_KEYS, Theme};
 use crate::widgets::cover::CoverState;
@@ -513,8 +516,7 @@ impl LibraryView {
                 let folders = self.folders();
                 let folder = folders.get(clamp_index(self.selection, folders.len()))?;
                 self.filtered().find(|t| {
-                    t.path
-                        .as_deref()
+                    t.playback_path()
                         .and_then(|p| p.parent())
                         .map(|p| p.to_string_lossy() == folder.path)
                         .unwrap_or(false)
@@ -671,7 +673,7 @@ impl LibraryView {
     pub fn folders(&self) -> Vec<FolderRow> {
         let mut out: Vec<FolderRow> = Vec::new();
         for track in self.filtered() {
-            let Some(parent) = track.path.as_deref().and_then(|p| p.parent()) else {
+            let Some(parent) = track.playback_path().and_then(|p| p.parent()) else {
                 continue;
             };
             let path = parent.to_string_lossy().to_string();
@@ -696,8 +698,7 @@ impl LibraryView {
             // real files use their mtime, matching the DB query ordering.
             self.tracks.sort_by_cached_key(|track| {
                 track
-                    .path
-                    .as_deref()
+                    .playback_path()
                     .and_then(|path| std::fs::metadata(path).ok())
                     .and_then(|meta| meta.modified().ok())
                     .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
@@ -2332,22 +2333,25 @@ pub fn start_screen_choices() -> Vec<String> {
 
 /// Normalise the editable `library.extensions` text field.
 ///
-/// Lowercases, strips a leading dot, splits on whitespace / commas / semicolons
-/// and drops empties and duplicates. An empty result falls back to the default
-/// extension list so clearing the field never means "scan nothing".
+/// Lowercases, strips a leading dot, splits on whitespace / commas / semicolons,
+/// drops empties/duplicates and rejects extensions this build cannot decode
+/// (single source of truth: `mm_core::formats`). An empty result falls back to
+/// the default decodable extension list so clearing the field never means
+/// "scan nothing". Use [`parse_extensions_checked`] when the rejected tokens
+/// should be reported to the user.
 pub fn parse_extensions(value: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for part in value.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
-        let part = part.trim().trim_start_matches('.').to_ascii_lowercase();
-        if !part.is_empty() && !out.contains(&part) {
-            out.push(part);
-        }
+    parse_extensions_checked(value).0
+}
+
+/// [`parse_extensions`] plus the rejected (undecodable) tokens and a ready
+/// Chinese notice for the Settings toast.
+pub fn parse_extensions_checked(value: &str) -> (Vec<String>, Vec<String>, Option<String>) {
+    let (mut accepted, rejected) = mm_core::formats::split_extensions(value);
+    if accepted.is_empty() {
+        accepted = Config::default().library.extensions;
     }
-    if out.is_empty() {
-        Config::default().library.extensions
-    } else {
-        out
-    }
+    let notice = mm_core::formats::rejection_message(&rejected);
+    (accepted, rejected, notice)
 }
 
 /// Settings screen state: the active section and its rows.
@@ -2524,7 +2528,11 @@ pub fn build_section(
                 "独占模式",
                 SettingKind::Toggle,
                 on_off(config.audio.exclusive),
-                "当前仅共享输出（真独占见 v0.3.0）",
+                if cfg!(windows) {
+                    "Windows WASAPI 独占输出；设备被占用或不支持格式时自动回退共享并提示"
+                } else {
+                    "当前平台仅共享输出（Windows 支持 WASAPI 独占；Linux ALSA 独占见 v0.6.0）"
+                },
             );
             push(
                 SettingsKey::CrossfadeMs,
@@ -2573,7 +2581,7 @@ pub fn build_section(
                     step: 0.05,
                 },
                 format_number(f64::from(config.playback.speed)),
-                "当前变速会改变音高（v0.3.0 改为保调）",
+                "不变调变速（0.1–5.0×；1.0× 原样输出；暂停/恢复/停止内置 12ms 平滑淡入淡出）",
             );
             push(
                 SettingsKey::Repeat,
@@ -2707,6 +2715,13 @@ pub fn build_section(
                 "文件被删除后，下次扫描把它从资料库移除",
             );
             push(
+                SettingsKey::IndexEmbeddedLyrics,
+                "索引内嵌歌词",
+                SettingKind::Toggle,
+                on_off(config.library.index_embedded_lyrics),
+                "扫描时把 USLT/UNSYNCEDLYRICS 写入曲库缓存；关闭则按需读取文件",
+            );
+            push(
                 SettingsKey::Key("action.rescan".to_string()),
                 "立即扫描",
                 SettingKind::Action,
@@ -2718,14 +2733,14 @@ pub fn build_section(
                 "导出备份",
                 SettingKind::Action,
                 "▸".to_string(),
-                "Enter 导出用户资料 JSON（歌单/收藏/历史/评分）",
+                "Enter 导出备份 JSON（设置 + 扫描根目录 + 歌单/收藏/历史/评分；不含登录态与缓存）",
             );
             push(
                 SettingsKey::Key("action.backupImport".to_string()),
                 "恢复备份",
                 SettingKind::Action,
                 "▸".to_string(),
-                "Enter 输入备份文件路径",
+                "Enter 输入备份文件路径（兼容 v1；v2 含设置与扫描根目录）",
             );
         }
         SettingsSection::Ui => {
@@ -3039,6 +3054,8 @@ pub enum DialogKind {
     Logout,
     /// Import a backup archive (mm-app performs the file read).
     ImportBackup,
+    /// Import an .m3u / .m3u8 / .pls playlist file.
+    ImportPlaylist,
     /// Create a playlist from a typed name.
     CreatePlaylist,
     /// Ask for library folders to scan (also used on first run).
@@ -3212,10 +3229,23 @@ impl DialogState {
         let mut dialog = Self::new(
             DialogKind::ImportBackup,
             "导入备份",
-            "输入备份文件路径，歌单、收藏、历史与评分会合并到当前资料库（不含设置与曲库索引）。",
+            "输入备份文件路径。v2 备份含设置、扫描根目录、歌单、收藏、历史与评分：用户数据合并到当前资料库，设置与扫描根目录覆盖本机（登录态/Cookie/代理/输出设备/会话保持本机不变，不含曲库索引与封面缓存）；v1 备份只恢复用户数据。",
             vec!["取消".to_string(), "导入".to_string()],
         );
         dialog.input = Some(TextEdit::new(None, "备份文件", ""));
+        dialog.focus = 1;
+        dialog
+    }
+
+    /// Import an M3U/M3U8/PLS playlist file into a new local playlist.
+    pub fn import_playlist() -> Self {
+        let mut dialog = Self::new(
+            DialogKind::ImportPlaylist,
+            "导入歌单",
+            "输入 M3U / M3U8 / PLS 文件路径；相对路径按播放列表所在目录解析，缺失与重复条目会在结果中报告。",
+            vec!["取消".to_string(), "导入".to_string()],
+        );
+        dialog.input = Some(TextEdit::new(None, "歌单文件", ""));
         dialog.focus = 1;
         dialog
     }
@@ -3407,6 +3437,8 @@ pub enum DialogConfirm {
     Logout,
     /// Restore a backup from this path.
     ImportBackup(PathBuf),
+    /// Import this playlist file.
+    ImportPlaylist(PathBuf),
     /// Apply this `MEQ:2.0:` share code.
     ImportShareCode(String),
     /// Create a playlist with this name.
@@ -3451,6 +3483,9 @@ impl DialogConfirm {
             DialogConfirm::Logout => vec![Action::Login(LoginAction::Logout)],
             DialogConfirm::ImportBackup(path) => {
                 vec![Action::Library(LibraryAction::ImportBackup(path))]
+            }
+            DialogConfirm::ImportPlaylist(path) => {
+                vec![Action::Library(LibraryAction::ImportPlaylist(path))]
             }
             DialogConfirm::ImportShareCode(code) => vec![Action::ImportShareCode(code)],
             DialogConfirm::CreatePlaylist(name) => {
@@ -3640,6 +3675,298 @@ pub enum LyricsStatus {
     Failed(String),
 }
 
+/// Editable field of the single-file tag editor modal (v0.3.0 M3-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagEditorField {
+    /// 标题.
+    Title,
+    /// 歌手.
+    Artist,
+    /// 专辑.
+    Album,
+    /// 专辑艺术家.
+    AlbumArtist,
+    /// 音轨号.
+    TrackNo,
+    /// 年份.
+    Year,
+    /// 流派.
+    Genre,
+    /// 封面（留空保留 / "-" 移除 / 图片路径替换）.
+    Cover,
+    /// 内嵌歌词（留空保留 / "-" 清除 / 文本替换）.
+    Lyrics,
+}
+
+/// One editable row of the tag editor.
+#[derive(Debug, Clone)]
+pub struct TagEditorRow {
+    /// Which tag field this row edits.
+    pub field: TagEditorField,
+    /// Short Chinese label drawn in the modal.
+    pub label: &'static str,
+    /// Single-line editor holding the value (also the current edit buffer).
+    pub edit: TextEdit,
+    /// Hint shown while the row is focused.
+    pub hint: &'static str,
+}
+
+/// Modal state for editing one local file's tags (single file, no batch).
+#[derive(Debug, Clone)]
+pub struct TagEditorState {
+    /// Database id of the local track.
+    pub track_id: i64,
+    /// Original title, shown in the modal heading.
+    pub track_title: String,
+    /// Fields in display order.
+    pub rows: Vec<TagEditorRow>,
+    /// Focused row; `rows.len()` is 保存, `rows.len()+1` is 取消.
+    pub focus: usize,
+    /// True while the focused row captures printable characters.
+    pub editing: bool,
+    /// Buffer before [`TagEditorState::begin_edit`], restored by Esc.
+    pub before_edit: Option<String>,
+    /// Validation or backend error shown in the modal.
+    pub error: Option<String>,
+}
+
+impl TagEditorState {
+    /// Build the editor for a local track (prefilled from the library row).
+    ///
+    /// Cover and lyrics start empty, which means "keep" — the modal never
+    /// rewrites a tag the user did not touch.
+    pub fn for_track(track: &Track) -> Self {
+        let row = |field, label, hint, value: String| TagEditorRow {
+            field,
+            label,
+            edit: TextEdit::new(None, label, value),
+            hint,
+        };
+        Self {
+            track_id: track.id.0,
+            track_title: track.title.clone(),
+            rows: vec![
+                row(
+                    TagEditorField::Title,
+                    "标题",
+                    "必填；写入后刷新曲库索引与搜索",
+                    track.title.clone(),
+                ),
+                row(
+                    TagEditorField::Artist,
+                    "歌手",
+                    "留空则移除歌手标签",
+                    track.artist.clone(),
+                ),
+                row(
+                    TagEditorField::Album,
+                    "专辑",
+                    "留空则移除专辑标签",
+                    track.album.clone(),
+                ),
+                row(
+                    TagEditorField::AlbumArtist,
+                    "专辑艺术家",
+                    "留空时按扫描规则回退为歌手",
+                    track.album_artist.clone(),
+                ),
+                row(
+                    TagEditorField::TrackNo,
+                    "音轨号",
+                    "正整数或留空",
+                    track.track_no.map(|n| n.to_string()).unwrap_or_default(),
+                ),
+                row(
+                    TagEditorField::Year,
+                    "年份",
+                    "如 2024（1000–9999）或留空",
+                    track.year.map(|y| y.to_string()).unwrap_or_default(),
+                ),
+                row(
+                    TagEditorField::Genre,
+                    "流派",
+                    "留空则移除流派标签",
+                    track.genre.clone().unwrap_or_default(),
+                ),
+                row(
+                    TagEditorField::Cover,
+                    "封面",
+                    "留空保留 · 输入 - 移除 · 或输入本地 PNG/JPEG 路径替换",
+                    String::new(),
+                ),
+                row(
+                    TagEditorField::Lyrics,
+                    "内嵌歌词",
+                    "留空保留 · 输入 - 清除 · 或输入歌词文本覆盖",
+                    String::new(),
+                ),
+            ],
+            focus: 0,
+            editing: false,
+            before_edit: None,
+            error: None,
+        }
+    }
+
+    /// Index of the 保存 button row.
+    pub fn save_row(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Index of the 取消 button row.
+    pub fn cancel_row(&self) -> usize {
+        self.rows.len() + 1
+    }
+
+    /// Number of focusable rows (fields + two buttons).
+    pub fn total_rows(&self) -> usize {
+        self.rows.len() + 2
+    }
+
+    /// Currently focused field row, when the focus is on a field.
+    pub fn current_row(&self) -> Option<&TagEditorRow> {
+        self.rows.get(self.focus)
+    }
+
+    /// Start editing the focused field (caret at the end).
+    pub fn begin_edit(&mut self) {
+        if self.editing {
+            return;
+        }
+        if let Some(row) = self.rows.get_mut(self.focus) {
+            self.before_edit = Some(row.edit.buffer.clone());
+            row.edit.cursor = row.edit.buffer.chars().count();
+            self.editing = true;
+            self.error = None;
+        }
+    }
+
+    /// Finish editing the focused field, keeping the typed value.
+    pub fn commit_edit(&mut self) {
+        if self.editing {
+            self.editing = false;
+            self.before_edit = None;
+        }
+    }
+
+    /// Abandon the in-progress edit and restore the previous value.
+    pub fn cancel_edit(&mut self) {
+        if let Some(prev) = self.before_edit.take()
+            && let Some(row) = self.rows.get_mut(self.focus)
+        {
+            let label = row.label;
+            row.edit = TextEdit::new(None, label, prev);
+        }
+        self.editing = false;
+    }
+
+    /// Move the focus by `delta` rows, wrapping around fields and buttons.
+    pub fn move_focus(&mut self, delta: i32) {
+        let total = self.total_rows();
+        if total == 0 {
+            return;
+        }
+        let cur = self.focus.min(total - 1) as i32;
+        self.focus = (cur + delta).rem_euclid(total as i32) as usize;
+        self.error = None;
+    }
+
+    fn value(&self, field: TagEditorField) -> &str {
+        self.rows
+            .iter()
+            .find(|row| row.field == field)
+            .map(|row| row.edit.buffer.as_str())
+            .unwrap_or("")
+    }
+
+    /// Validate the fields and turn them into a [`TagEditSubmission`].
+    pub fn submission(&self) -> std::result::Result<TagEditSubmission, String> {
+        let title = self.value(TagEditorField::Title).trim().to_string();
+        if title.is_empty() {
+            return Err("标题不能为空".to_string());
+        }
+        let track_raw = self.value(TagEditorField::TrackNo).trim();
+        let track_no = if track_raw.is_empty() {
+            None
+        } else {
+            let n: u32 = track_raw
+                .parse()
+                .map_err(|_| "音轨号必须是正整数或留空".to_string())?;
+            if n == 0 {
+                return Err("音轨号必须是正整数或留空".to_string());
+            }
+            Some(n)
+        };
+        let year_raw = self.value(TagEditorField::Year).trim();
+        let year = if year_raw.is_empty() {
+            None
+        } else {
+            let y: i32 = year_raw
+                .parse()
+                .map_err(|_| "年份必须是 1000–9999 的数字或留空".to_string())?;
+            if !(1000..=9999).contains(&y) {
+                return Err("年份必须是 1000–9999 的数字或留空".to_string());
+            }
+            Some(y)
+        };
+        let cover_raw = self.value(TagEditorField::Cover).trim();
+        let cover = if cover_raw.is_empty() {
+            EditCover::Keep
+        } else if cover_raw == "-" {
+            EditCover::Remove
+        } else {
+            EditCover::File(PathBuf::from(cover_raw))
+        };
+        let lyrics_raw = self.value(TagEditorField::Lyrics);
+        let lyrics = if lyrics_raw.trim().is_empty() {
+            EditLyrics::Keep
+        } else if lyrics_raw.trim() == "-" {
+            EditLyrics::Clear
+        } else {
+            EditLyrics::Set(lyrics_raw.to_string())
+        };
+        Ok(TagEditSubmission {
+            track_id: self.track_id,
+            title,
+            artist: self.value(TagEditorField::Artist).trim().to_string(),
+            album: self.value(TagEditorField::Album).trim().to_string(),
+            album_artist: self.value(TagEditorField::AlbumArtist).trim().to_string(),
+            track_no,
+            year,
+            genre: self.value(TagEditorField::Genre).trim().to_string(),
+            cover,
+            lyrics,
+        })
+    }
+}
+
+/// Validate and emit [`Action::SubmitTagEdit`], or show the error in the modal.
+pub fn submit_tag_editor(state: &mut AppState) -> Vec<Action> {
+    let submission = match state.tag_editor.as_ref() {
+        Some(editor) => editor.submission(),
+        None => return vec![Action::None],
+    };
+    match submission {
+        Ok(submission) => vec![Action::SubmitTagEdit(Box::new(submission))],
+        Err(message) => {
+            if let Some(editor) = state.tag_editor.as_mut() {
+                editor.error = Some(message.clone());
+            }
+            state.set_toast(message);
+            vec![Action::None]
+        }
+    }
+}
+
+/// Replace every view copy of an edited track in place (after a tag save).
+fn replace_track(list: &mut [Track], updated: &Track) {
+    for track in list.iter_mut() {
+        if track.id == updated.id {
+            *track = updated.clone();
+        }
+    }
+}
+
 /// The whole user interface state.
 ///
 /// `Default` is written out by hand instead of derived so that
@@ -3719,6 +4046,8 @@ pub struct AppState {
     pub config: Config,
     /// Pending modal dialog.
     pub dialog: Option<DialogState>,
+    /// Single-file tag editor modal (v0.3.0 M3-05).
+    pub tag_editor: Option<TagEditorState>,
     /// Terminal image picker (owned here so mm-ui stays I/O free at render time).
     pub picker: Option<Picker>,
     /// Protocol the terminal reported at start-up, restored by `coverMode = auto`.
@@ -3796,6 +4125,7 @@ impl Default for AppState {
             provider_name: String::new(),
             config: Config::default(),
             dialog: None,
+            tag_editor: None,
             picker: None,
             detected_protocol: None,
             show_sidebar: false,
@@ -3889,8 +4219,8 @@ impl AppState {
     ///
     /// Only the rows [`build_section`] puts on screen for `section` are reset:
     /// `audio.volume` (controlled by the +/- keys and the player bar) and the
-    /// reserved, hidden fields `library.writeTags` / `library.indexEmbeddedLyrics`
-    /// have no settings row, so they keep their current value.
+    /// legacy `library.writeTags` key (removed in v0.3.0) have no settings row,
+    /// so they keep their current value.
     ///
     /// `About` is read-only and does nothing; `Keys` drops the binding overrides,
     /// which restores the built-in defaults — the caller has to rebuild its
@@ -3928,6 +4258,7 @@ impl AppState {
                 config.library.min_duration_secs = defaults.library.min_duration_secs;
                 config.library.extensions = defaults.library.extensions;
                 config.library.prune_missing = defaults.library.prune_missing;
+                config.library.index_embedded_lyrics = defaults.library.index_embedded_lyrics;
             }
             SettingsSection::Ui => {
                 config.ui.theme = defaults.ui.theme;
@@ -4387,6 +4718,25 @@ impl AppState {
         self.dialog = None;
     }
 
+    /// Replace every visible copy of `updated` after a successful tag edit.
+    ///
+    /// Keeps the current selection, filters and playback state untouched while
+    /// the library lists, open playlist, favourites, history, queue and the
+    /// now-playing header all show the freshly stored metadata.
+    pub fn refresh_track_metadata(&mut self, updated: &Track) {
+        replace_track(&mut self.library.tracks, updated);
+        if let Some(open) = self.library.playlist_open.as_mut() {
+            replace_track(&mut open.tracks, updated);
+        }
+        replace_track(&mut self.library.favorites, updated);
+        replace_track(&mut self.library.liked_tracks, updated);
+        replace_track(&mut self.library.history, updated);
+        replace_track(&mut self.queue, updated);
+        if self.now.track.as_ref().is_some_and(|t| t.id == updated.id) {
+            self.now.track = Some(updated.clone());
+        }
+    }
+
     /// Accept the open dialog: close it and return what `mm-app` must run.
     ///
     /// This is the single dialog state machine. The keyboard path calls it
@@ -4441,6 +4791,13 @@ impl AppState {
                     return None;
                 }
                 DialogConfirm::ImportBackup(PathBuf::from(value))
+            }
+            DialogKind::ImportPlaylist => {
+                if value.is_empty() {
+                    self.set_toast("请输入歌单文件路径");
+                    return None;
+                }
+                DialogConfirm::ImportPlaylist(PathBuf::from(value))
             }
             DialogKind::ShareCode => {
                 if value.is_empty() {
@@ -5723,7 +6080,6 @@ mod tests {
         config.playback.speed = 1.75;
         config.playback.sleep_stop_after_current = true;
         config.library.extensions = vec!["mp3".to_string()];
-        config.library.write_tags = true;
         config.library.index_embedded_lyrics = false;
         config.ui.theme = "moekoe".to_string();
         config.ui.sort = SortKey::Artist;
@@ -5752,10 +6108,9 @@ mod tests {
             Config::default().library.extensions,
             "the extensions row resets"
         );
-        assert!(config.library.write_tags, "reserved writeTags must survive");
         assert!(
-            !config.library.index_embedded_lyrics,
-            "hidden indexEmbeddedLyrics must survive a section reset"
+            config.library.index_embedded_lyrics,
+            "the visible 索引内嵌歌词 row resets to its default (on)"
         );
 
         AppState::reset_section(&mut config, SettingsSection::Ui);
@@ -5782,11 +6137,21 @@ mod tests {
             .iter()
             .find(|item| item.key == SettingsKey::Exclusive)
             .expect("exclusive row");
-        assert!(
-            exclusive.hint.contains("仅共享输出（真独占见 v0.3.0）"),
-            "hint must state the shared-only reality: {}",
-            exclusive.hint
-        );
+        if cfg!(windows) {
+            assert!(
+                exclusive.hint.contains("WASAPI 独占") && exclusive.hint.contains("回退共享"),
+                "Windows hint must describe real exclusive with shared fallback: {}",
+                exclusive.hint
+            );
+        } else {
+            assert!(
+                exclusive.hint.contains("仅共享输出")
+                    && exclusive.hint.contains("ALSA")
+                    && exclusive.hint.contains("v0.6.0"),
+                "non-Windows hint must state the platform limitation: {}",
+                exclusive.hint
+            );
+        }
 
         let playback = build_section(SettingsSection::Playback, &config, &config.keys);
         let speed = playback
@@ -5801,8 +6166,8 @@ mod tests {
             other => panic!("speed row must be numeric: {other:?}"),
         }
         assert!(
-            speed.hint.contains("当前变速会改变音高（v0.3.0 改为保调）"),
-            "pitch warning missing: {}",
+            speed.hint.contains("不变调变速") && speed.hint.contains("0.1–5.0×"),
+            "pitch-preserving hint missing: {}",
             speed.hint
         );
         let stop = playback
@@ -5822,11 +6187,16 @@ mod tests {
         assert_eq!(stop_on.value, "开启");
 
         let library = build_section(SettingsSection::Library, &config, &config.keys);
-        assert!(
-            !library
-                .iter()
-                .any(|item| item.key.as_str() == "library.indexEmbeddedLyrics"),
-            "unwired embedded-lyrics switch must stay hidden in 0.2.1"
+        let embedded = library
+            .iter()
+            .find(|item| item.key == SettingsKey::IndexEmbeddedLyrics)
+            .expect("embedded-lyrics index row (v0.3.0 M3-08)");
+        assert!(matches!(embedded.kind, SettingKind::Toggle));
+        assert_eq!(embedded.label, "索引内嵌歌词");
+        assert_eq!(embedded.value, "开启");
+        assert_eq!(
+            SettingsKey::IndexEmbeddedLyrics.as_str(),
+            "library.indexEmbeddedLyrics"
         );
         let extensions = library
             .iter()

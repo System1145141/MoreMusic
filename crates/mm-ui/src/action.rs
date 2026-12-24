@@ -12,6 +12,11 @@ use mm_core::{PlayerCommand, RemoteTrack, TrackId};
 use crate::state::{Screen, SettingsSection};
 
 /// Everything the UI asks the application to do.
+///
+/// `PlayerCommand::Load(Track)` makes this enum wide now that `Track` carries
+/// the CUE segment fields; boxing the player variant would allocate on every
+/// key press for no real benefit (one `Action` is built per key/tick).
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Action {
     /// Send a command to the player thread.
@@ -64,6 +69,8 @@ pub enum Action {
     /// [`EqPanel::current_custom_id`](crate::state::EqPanel::current_custom_id))
     /// to this name.
     RenameCustomPreset(String),
+    /// Save the tag editor's fields to one local file (single-file tag editing, v0.3.0 M3-05).
+    SubmitTagEdit(Box<TagEditSubmission>),
     /// Nothing to do (a view-only key was handled).
     None,
 }
@@ -79,6 +86,57 @@ impl From<PlayerCommand> for Action {
     fn from(cmd: PlayerCommand) -> Self {
         Action::Player(cmd)
     }
+}
+
+/// Where the tag editor's cover field points.
+///
+/// `Keep` leaves the embedded picture and cached cover untouched, `Remove`
+/// strips the picture, and `File` replaces it with a local PNG/JPEG (mm-app
+/// validates the image and converts it to the cached JPEG).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditCover {
+    /// Leave the existing cover in place.
+    Keep,
+    /// Remove the embedded cover.
+    Remove,
+    /// Replace the cover with this local image file.
+    File(PathBuf),
+}
+
+/// What the tag editor's embedded-lyrics field asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditLyrics {
+    /// Leave the existing lyrics tag untouched.
+    Keep,
+    /// Remove the embedded lyrics tag.
+    Clear,
+    /// Write this text as the embedded lyrics tag.
+    Set(String),
+}
+
+/// Validated values of the tag editor modal, handed to mm-app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagEditSubmission {
+    /// Database id of the local track being edited.
+    pub track_id: i64,
+    /// Title.
+    pub title: String,
+    /// Artist.
+    pub artist: String,
+    /// Album.
+    pub album: String,
+    /// Album artist.
+    pub album_artist: String,
+    /// Track number (validated positive integer, or empty).
+    pub track_no: Option<u32>,
+    /// Year (validated 1000–9999, or empty).
+    pub year: Option<i32>,
+    /// Genre.
+    pub genre: String,
+    /// Cover action.
+    pub cover: EditCover,
+    /// Embedded lyrics action.
+    pub lyrics: EditLyrics,
 }
 
 /// Concept-version (Kugou lite) account requests.
@@ -127,6 +185,8 @@ pub enum LibraryAction {
     RenamePlaylist { id: i64, name: String },
     /// Set the star rating, 0..=5.
     SetRating { track: TrackId, stars: u8 },
+    /// Import a .m3u / .m3u8 / .pls playlist file as a new local playlist.
+    ImportPlaylist(PathBuf),
     /// Write a JSON backup of the library.
     ExportBackup,
     /// Restore a JSON backup from this path.
@@ -201,6 +261,8 @@ pub enum SettingsKey {
     Extensions,
     /// Drop database rows whose file no longer exists after a scan.
     PruneMissing,
+    /// Cache embedded lyrics (USLT / UNSYNCEDLYRICS) during scans.
+    IndexEmbeddedLyrics,
     Theme,
     TickMs,
     Spectrum,
@@ -265,6 +327,7 @@ impl SettingsKey {
             SettingsKey::MinDurationSecs => "library.minDurationSecs",
             SettingsKey::Extensions => "library.extensions",
             SettingsKey::PruneMissing => "library.pruneMissing",
+            SettingsKey::IndexEmbeddedLyrics => "library.indexEmbeddedLyrics",
             SettingsKey::Theme => "ui.theme",
             SettingsKey::TickMs => "ui.tickMs",
             SettingsKey::Spectrum => "ui.spectrum",

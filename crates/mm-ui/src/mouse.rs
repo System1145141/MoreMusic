@@ -119,6 +119,10 @@ pub enum Target {
     DialogInput,
     /// The dialog background (blocks clicks through it).
     Dialog,
+    /// One field row of the tag editor modal.
+    TagEditorRow(usize),
+    /// A tag editor button: 0 = 保存, 1 = 取消.
+    TagEditorButton(usize),
     /// The help panel: the overlay itself, or the whole Help screen.
     HelpPanel,
     /// The status bar's info row (screen name, device, hints).
@@ -313,11 +317,20 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
     }
     // A modal owns the whole frame. Everything the modal does not claim lands on
     // this blocker instead of the screen (or status bar) underneath.
-    if state.dialog.is_some() || state.help_visible {
+    if state.dialog.is_some() || state.help_visible || state.tag_editor.is_some() {
         map.push((area, Target::Blocked));
     }
     if state.help_visible {
         map.push((help::overlay_rect(area), Target::HelpPanel));
+    }
+    if let Some(editor) = &state.tag_editor {
+        map.push((widgets::tag_editor::rect(area, editor), Target::Dialog));
+        for (index, rect) in widgets::tag_editor::row_rects(area, editor) {
+            map.push((rect, Target::TagEditorRow(index)));
+        }
+        for (index, rect) in widgets::tag_editor::button_rects(area, editor) {
+            map.push((rect, Target::TagEditorButton(index)));
+        }
     }
     if let Some(dialog) = &state.dialog {
         map.push((dialog::rect(area, dialog), Target::Dialog));
@@ -509,6 +522,41 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             state.mouse.drag = Some(Drag::OnlineSplit { area, grab_offset });
             vec![Action::None]
         }
+        Target::TagEditorRow(index) => {
+            let Some(editor) = state.tag_editor.as_mut() else {
+                return vec![Action::None];
+            };
+            if editor.editing && editor.focus != index {
+                editor.commit_edit();
+            }
+            editor.focus = index.min(editor.rows.len().saturating_sub(1));
+            let now = now_ms();
+            let double = state.mouse.last_click.is_some_and(|last| {
+                last.target == target
+                    && now.saturating_sub(last.at_ms) <= 400
+                    && last.column.abs_diff(event.column) <= 1
+                    && last.row.abs_diff(event.row) <= 1
+            });
+            state.mouse.last_click = Some(Click {
+                target,
+                column: event.column,
+                row: event.row,
+                at_ms: now,
+            });
+            if double {
+                state.mouse.last_click = None;
+                if let Some(editor) = state.tag_editor.as_mut() {
+                    editor.begin_edit();
+                }
+            }
+            vec![Action::None]
+        }
+        Target::TagEditorButton(0) => crate::state::submit_tag_editor(state),
+        Target::TagEditorButton(1) => {
+            state.tag_editor = None;
+            vec![Action::None]
+        }
+        Target::TagEditorButton(_) => vec![Action::None],
         Target::DialogButton(index) => dialog_button(state, index),
         Target::DialogOption(index) => {
             if let Some(dialog) = state.dialog.as_mut()
@@ -534,8 +582,11 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
         Target::Status | Target::DialogInput | Target::Dialog => vec![Action::None],
         Target::HelpPanel => help_click(state),
         Target::Blocked => {
-            // Under a dialog every stray click is swallowed; outside the help
+            // Under a modal every stray click is swallowed; outside the help
             // or EQ share overlay a click dismisses the overlay.
+            if state.tag_editor.is_some() {
+                return vec![Action::None];
+            }
             if state.dialog.is_none() && !state.help_visible && state.eq.share_buffer.is_some() {
                 state.eq.close_share();
             } else if state.help_visible && state.dialog.is_none() {
@@ -1705,6 +1756,38 @@ mod tests {
         let rect = rect_of(state, target);
         let event = down(rect.x + rect.width / 2, rect.y);
         handle_mouse(state, event)
+    }
+
+    #[test]
+    fn tag_editor_mouse_selects_rows_and_clicks_save_or_cancel() {
+        let mut state = AppState::demo();
+        let mut track = Track::local("/music/a.flac");
+        track.id = TrackId(9);
+        track.title = "旧标题".to_string();
+        track.artist = "歌手".to_string();
+        state.tag_editor = Some(crate::state::TagEditorState::for_track(&track));
+        draw(&mut state, 80, 24);
+
+        let actions = click(&mut state, Target::TagEditorRow(1));
+        assert!(actions.iter().all(Action::is_none));
+        assert_eq!(state.tag_editor.as_ref().unwrap().focus, 1);
+
+        let actions = click(&mut state, Target::TagEditorButton(0));
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::SubmitTagEdit(sub)] if sub.track_id == 9 && sub.title == "旧标题"
+            ),
+            "{actions:?}"
+        );
+        assert!(
+            state.tag_editor.is_some(),
+            "save keeps the modal until the app answers"
+        );
+
+        let actions = click(&mut state, Target::TagEditorButton(1));
+        assert!(actions.iter().all(Action::is_none));
+        assert!(state.tag_editor.is_none());
     }
 
     #[test]

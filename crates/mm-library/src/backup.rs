@@ -1,4 +1,5 @@
-//! JSON backup and restore of user data (playlists, favorites, history, ratings).
+//! JSON backup and restore of user data (playlists, favorites, history, ratings)
+//! plus, since schema version 2, the safe settings subset and library roots.
 //!
 //! The format is deliberately path-based: a backup survives a moved library folder
 //! as long as the file paths still resolve, and restoring into a different machine
@@ -6,21 +7,28 @@
 //!
 //! ```json
 //! {
-//!   "schemaVersion": 1,
-//!   "appVersion": "0.1.0",
+//!   "schemaVersion": 2,
+//!   "appVersion": "0.3.0",
 //!   "createdAt": "2026-11-29T00:00:00Z",
+//!   "settings": { "ui": { "theme": "default" } },
+//!   "libraryRoots": ["D:/m"],
 //!   "playlists": [{ "name": "夜跑", "description": "", "tracks": [{ "path": "D:/m/1.flac" }] }],
 //!   "favorites": [{ "path": "D:/m/2.flac", "addedAt": 1795 }],
 //!   "history":   [{ "path": "D:/m/2.flac", "playedAt": 1795 }],
 //!   "ratings":   [{ "path": "D:/m/3.mp3", "rating": 4 }]
 //! }
 //! ```
+//!
+//! Schema v1 files (no `settings`, no `libraryRoots`) still parse and restore;
+//! they leave the current configuration and roots untouched. Caches (track index,
+//! covers, scan history) are never part of a backup.
 
 use std::path::{Path, PathBuf};
 
-use mm_core::{MError, Result};
+use mm_core::{Config, MError, Result, config_export};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::HISTORY_CAP;
 use crate::library::{Library, track_id_by_path};
@@ -29,7 +37,7 @@ use crate::schema;
 use crate::time;
 
 /// Backup format version written by this build.
-pub const BACKUP_SCHEMA_VERSION: u32 = 1;
+pub const BACKUP_SCHEMA_VERSION: u32 = 2;
 
 /// File name prefix of every backup this crate writes.
 pub const BACKUP_PREFIX: &str = "moremusic-backup-";
@@ -58,6 +66,14 @@ pub struct Backup {
     /// Non-zero ratings.
     #[serde(default)]
     pub ratings: Vec<BackupRating>,
+    /// Safe settings snapshot (schema v2); absent in v1 files.
+    ///
+    /// `None` means "do not touch the current settings on restore".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Value>,
+    /// Library scan roots (schema v2); empty in v1 files.
+    #[serde(default)]
+    pub library_roots: Vec<String>,
 }
 
 /// One playlist inside a backup.
@@ -142,8 +158,44 @@ pub struct RestoreReport {
     pub history: usize,
 }
 
-/// Build a backup document from the current library state.
+/// Everything an import produced: the database report plus the settings and
+/// library roots the caller should apply to its configuration.
+///
+/// For a schema v1 backup `settings` is `None` and `roots` is empty, so a
+/// caller following the "only apply what is present" rule leaves the current
+/// configuration untouched.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImportOutcome {
+    /// What changed in the library database.
+    pub report: RestoreReport,
+    /// Exported safe settings from a schema v2 backup.
+    pub settings: Option<Value>,
+    /// Scan roots from a schema v2 backup (`libraryRoots`).
+    pub roots: Vec<String>,
+}
+
+/// Build a backup document from the current library state and the default
+/// configuration (for callers that have no config at hand).
 pub fn snapshot(lib: &Library) -> Result<Backup> {
+    snapshot_with_config(lib, &Config::default())
+}
+
+/// Build a schema v2 backup document: user data plus the safe `config` snapshot
+/// and its library roots.
+pub fn snapshot_with_config(lib: &Library, config: &Config) -> Result<Backup> {
+    let mut backup = snapshot_user_data(lib)?;
+    backup.settings = Some(config_export::export_settings(config));
+    backup.library_roots = config
+        .library
+        .roots
+        .iter()
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect();
+    Ok(backup)
+}
+
+/// Collect only the user-data tables (playlists, favorites, history, ratings).
+fn snapshot_user_data(lib: &Library) -> Result<Backup> {
     let conn = lib.conn();
     let mut playlists = Vec::new();
     {
@@ -252,12 +304,21 @@ pub fn snapshot(lib: &Library) -> Result<Backup> {
         favorites,
         history,
         ratings,
+        settings: None,
+        library_roots: Vec::new(),
     })
 }
 
-/// Write `moremusic-backup-YYYYMMDD-HHMMSS.json` into `dir`.
+/// Write `moremusic-backup-YYYYMMDD-HHMMSS.json` into `dir`, using the default
+/// configuration (kept for callers without a config).
 pub fn backup(lib: &Library, dir: &Path) -> Result<PathBuf> {
-    let snapshot = snapshot(lib)?;
+    backup_with(lib, dir, &Config::default())
+}
+
+/// Write a schema v2 backup into `dir`: user data, safe `config` settings and
+/// library roots. Track/cover caches and scan history are never included.
+pub fn backup_with(lib: &Library, dir: &Path, config: &Config) -> Result<PathBuf> {
+    let snapshot = snapshot_with_config(lib, config)?;
     let json = serde_json::to_string_pretty(&snapshot)
         .map_err(|e| MError::Other(format!("backup serialization failed: {e}")))?;
     std::fs::create_dir_all(dir)?;
@@ -270,6 +331,9 @@ pub fn backup(lib: &Library, dir: &Path) -> Result<PathBuf> {
 }
 
 /// Parse a backup document, validating the format version.
+///
+/// Schema v1 (no `settings`/`libraryRoots`) and v2 are accepted; anything newer
+/// than [BACKUP_SCHEMA_VERSION] is rejected. Unknown fields are ignored.
 pub fn parse(text: &str) -> Result<Backup> {
     let backup: Backup = serde_json::from_str(text)
         .map_err(|e| MError::Other(format!("backup file is not valid JSON: {e}")))?;
@@ -295,11 +359,34 @@ pub fn parse_file(file: &Path) -> Result<Backup> {
 /// damage the database). Existing local data wins where it would be lost — a
 /// merge only ever adds playlist membership, favourites and history rows.
 pub fn restore(lib: &mut Library, file: &Path) -> Result<RestoreReport> {
+    Ok(import(lib, file)?.report)
+}
+
+/// Merge a backup file into `lib` and also return the settings/roots a schema v2
+/// document carries, so the caller can apply them to its configuration.
+///
+/// For a v1 file the outcome has `settings: None` and no roots: nothing in the
+/// current configuration is touched.
+pub fn import(lib: &mut Library, file: &Path) -> Result<ImportOutcome> {
     let backup = parse_file(file)?;
-    restore_document(lib, &backup)
+    import_document(lib, &backup)
+}
+
+/// Merge an already-parsed document into `lib` (same atomic semantics) and
+/// return its settings/roots alongside the database report.
+pub fn import_document(lib: &mut Library, backup: &Backup) -> Result<ImportOutcome> {
+    let report = restore_document(lib, backup)?;
+    Ok(ImportOutcome {
+        report,
+        settings: backup.settings.clone(),
+        roots: backup.library_roots.clone(),
+    })
 }
 
 /// Merge an already-parsed document into `lib` (same atomic semantics).
+///
+/// Any `?` failure drops the rusqlite transaction, which rolls it back, so the
+/// database is left exactly as it was.
 pub fn restore_document(lib: &mut Library, backup: &Backup) -> Result<RestoreReport> {
     let now = time::now_ms();
     let mut report = RestoreReport::default();
@@ -425,4 +512,96 @@ fn map_track_ref(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRef> {
         title: row.get(1)?,
         artist: row.get(2)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm_core::{AppPaths, Track};
+
+    fn track(path: &Path, title: &str) -> Track {
+        let mut track = Track::local(path);
+        track.title = title.to_string();
+        track.artist = "Artist".to_string();
+        track.album_artist = "Artist".to_string();
+        track.album = "Album".to_string();
+        track.duration_ms = 60_000;
+        track.format = Some("flac".to_string());
+        track
+    }
+
+    fn temp_library() -> (tempfile::TempDir, Library) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::at(dir.path());
+        paths.ensure().expect("paths");
+        let lib = Library::open(&paths).expect("open library");
+        (dir, lib)
+    }
+
+    #[test]
+    fn failed_import_rolls_back_every_change() {
+        let (dir, mut lib) = temp_library();
+        let file = dir.path().join("song.flac");
+        std::fs::write(&file, b"x").expect("touch");
+        let mut t = track(&file, "Song");
+        let id = lib.upsert_track(&mut t).expect("insert");
+
+        // Fail the history insert, which runs after ratings and favorites have
+        // already been applied inside the same transaction.
+        lib.conn()
+            .execute_batch(
+                "CREATE TRIGGER backup_fail_history BEFORE INSERT ON history \
+                 BEGIN SELECT RAISE(ABORT, 'forced backup failure'); END;",
+            )
+            .expect("trigger");
+
+        let path = file.to_string_lossy().into_owned();
+        let backup = Backup {
+            schema_version: BACKUP_SCHEMA_VERSION,
+            app_version: "test".into(),
+            created_at: String::new(),
+            playlists: vec![BackupPlaylist {
+                name: "回滚歌单".into(),
+                description: String::new(),
+                created_at: 0,
+                tracks: vec![TrackRef {
+                    path: path.clone(),
+                    title: "Song".into(),
+                    artist: "Artist".into(),
+                }],
+            }],
+            favorites: vec![BackupFavorite {
+                path: path.clone(),
+                added_at: 1,
+            }],
+            history: vec![BackupHistory {
+                path: path.clone(),
+                played_at: 1,
+            }],
+            ratings: vec![BackupRating { path, rating: 5 }],
+            settings: None,
+            library_roots: Vec::new(),
+        };
+
+        let err = restore_document(&mut lib, &backup).expect_err("import must fail");
+        assert!(err.to_string().contains("forced backup failure"), "{err}");
+
+        // Nothing from the failed import survived.
+        assert!(!lib.is_favorite(id).expect("favorite"));
+        assert_eq!(lib.get_track(id).expect("get").expect("track").rating, 0);
+        assert!(lib.history(10).expect("history").is_empty());
+        assert!(lib.playlist_by_name("回滚歌单").expect("by name").is_none());
+
+        // Without the trigger the same document applies cleanly.
+        lib.conn()
+            .execute_batch("DROP TRIGGER backup_fail_history;")
+            .expect("drop trigger");
+        let report = restore_document(&mut lib, &backup).expect("retry import");
+        assert_eq!(report.playlists, 1);
+        assert_eq!(report.tracks_linked, 1);
+        assert_eq!(report.favorites, 1);
+        assert_eq!(report.ratings, 1);
+        assert_eq!(report.history, 1);
+        assert!(lib.is_favorite(id).expect("favorite"));
+    }
 }

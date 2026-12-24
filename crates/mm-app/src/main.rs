@@ -92,6 +92,10 @@ fn run() -> anyhow::Result<ExitCode> {
         return scan_only(&paths, &config, &cli);
     }
 
+    if !cli.import_playlists.is_empty() {
+        return import_playlists_only(&paths, &config, &cli.import_playlists);
+    }
+
     if cli.capture {
         return capture_only(&paths, &config, &cli);
     }
@@ -122,6 +126,36 @@ fn run() -> anyhow::Result<ExitCode> {
 
     app::run(cli)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// `--import-playlist FILE...`: import M3U/M3U8/PLS files as local playlists.
+///
+/// The headless counterpart of the 自建歌单 screen's `i` dialog. Every file is
+/// processed even when an earlier one fails; the exit code is nonzero when at
+/// least one import failed. Missing and duplicate entries are reported by the
+/// library's summary line.
+fn import_playlists_only(
+    paths: &AppPaths,
+    config: &Config,
+    files: &[std::path::PathBuf],
+) -> anyhow::Result<ExitCode> {
+    let mut lib = mm_library::Library::open(paths)?;
+    lib.set_settings(config.library.clone());
+    let mut failed = 0usize;
+    for file in files {
+        match lib.import_playlist_file(file) {
+            Ok(report) => println!("{}", report.summary()),
+            Err(err) => {
+                eprintln!("导入 {} 失败：{err}", file.display());
+                failed += 1;
+            }
+        }
+    }
+    Ok(if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn logout_only(paths: &AppPaths) -> anyhow::Result<ExitCode> {

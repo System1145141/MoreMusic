@@ -2,7 +2,7 @@
 
 > 制定日期：2026-12-24
 > 基准：MoreMusic 0.2.0（commit 741d380）/ EchoMusic 2.3.4-beta.3（commit e31b8bff）
-> 状态：三轮决策已确认；**v0.2.1（Phase 0）已于 2026-12-24 完成**（smoke 的 reference-capture 步骤需在具备音频输出的环境复验）；本文件是后续排期、验收与范围裁剪的基线
+> 状态：三轮决策已确认；**v0.2.1（Phase 0）与 v0.3.0（M3-01…M3-09）已于 2026-12-24 完成**（smoke 的 reference-capture 步骤需在具备音频输出的环境复验；Windows WASAPI 独占需真机手测；见 §6 完成记录）；本文件是后续排期、验收与范围裁剪的基线
 
 ## 0. 阅读说明
 
@@ -86,7 +86,7 @@
 | 版本 | 主题 | 范围摘要 | 发布要求 |
 | --- | --- | --- | --- |
 | **v0.2.1** | 可信基线（Phase 0） | 文档对齐、死设置接线/隐藏、文案与配置修正、基线验证 | ✅ 已完成（2026-12-24）：不加新功能；全门禁通过 |
-| **v0.3.0** | 播放正确性与本地数据 | 保调变速、WASAPI 独占、格式策略、暂停淡出、标签编辑、CUE 虚拟分轨、M3U/PLS、内嵌歌词索引、备份 v2 | 音频与格式 fixture 测试 + Windows 手测 |
+| **v0.3.0** | 播放正确性与本地数据 | ✅ 已完成（2026-12-24）：保调变速、WASAPI 独占、格式策略、暂停淡出、标签编辑、CUE 虚拟分轨、M3U/PLS、内嵌歌词索引、备份 v2（Windows 真机手测待复验） | 音频与格式 fixture 测试 + Windows 手测 |
 | **v0.4.0** | 在线发现 P0 | Provider 扩展与 spike、在线导航、分类搜索、歌手/专辑、推荐与每日、私人 FM、评论只读/MV、红心同步 | 每个接口有 fixture；未登录降级明确 |
 | **v0.5.0** | 歌词、播放体验与音效 | KRC 音译、OpenCC 5 档、歌词搜索/多版本、每曲偏移/正则、复制导出、自然衔接、缓冲恢复、多桶续播、IR 空间音效、DSP 加载器 | 歌词 fixture、DSP 等价测试、播放回归 |
 | **v0.6.0** | 在线 P1 与系统集成 | QQ/微信登录与兜底、多账号、听歌统计、外部歌单导入、Windows SMTC、Linux MPRIS、DLNA 投放、更新检查、Linux ALSA 独占 | 平台手测 + 缓存/凭据迁移测试 |
@@ -145,59 +145,104 @@
 
 ## 6. v0.3.0 —— 播放正确性与本地数据
 
-### M3-01 保调变速（Must · L）
+### M3-01 保调变速（Must · L）—— 已完成（2026-12-24）
 - **目标/行为**：把播放速度从重采样倍率中分离；新增纯 Rust 时间伸缩模块（常用区间 WSOLA、极端区间 spectral 相位声码器，覆盖 0.1–5.0×），rubato 重采样只负责采样率转换；seek、单曲循环、暂停恢复、设备重开后保持当前速度；UI 设置范围统一 0.1–5.0×，文案改为“不变调变速”。
 - **涉及/前置**：crates/mm-audio/src/resample.rs（拆分）、新增 tempo/时间伸缩模块、player.rs、crates/mm-audio/Cargo.toml；crates/mm-core/src/config.rs；crates/mm-ui/src/state.rs。需先做依赖选型 spike（质量/延迟/CPU/许可）。
 - **验收测试**：离线正弦与扫频 fixture 验证 0.5/2.0/5.0× 输出基频不变、时长按倍速变化；seek/重开/暂停恢复后速度不丢；伸缩模式切换与延迟补偿单测；真实设备手测无明显杂音。
 - **风险 · 规模 · 级别**：伸缩算法音质/延迟/CPU；引擎切换杂音；新依赖维护 · L · Must。
 
-### M3-02 Windows WASAPI 独占输出（Must · M）
+### M3-02 Windows WASAPI 独占输出（Must · M）—— 已完成（2026-12-24；真机手测待复验）
 - **目标/行为**：在 Windows 实现真正的 WASAPI 独占打开与采样率/格式协商；设备忙或不支持时明确提示并回退共享输出（设置/状态栏显示当前“独占/共享”）；audio.exclusive 真正生效；切换设备或采样率时安全重开并保留播放位置；非 Windows 保持共享并显示平台说明。
 - **涉及/前置**：新增平台适配 crate（如 mm-platform，唯一承载 WASAPI 的 unsafe/OS 调用并暴露安全封装）、crates/mm-audio/src/device.rs（安全抽象与回退）、Cargo target cfg windows、crates/mm-core/src/config.rs、crates/mm-ui/src/state.rs / 状态栏。前置：无；Linux ALSA 独占见 M6-09。
 - **验收测试**：Windows 手测共享/独占切换、被占用报错与回退；回退/重开路径单测；非 Windows 构建与 clippy 不回归；smoke 覆盖 --list-devices。
 - **风险 · 规模 · 级别**：WASAPI COM 与格式协商兼容性；静默回退误导用户 · M · Must。
 
-### M3-03 解码格式策略与扫描白名单一致（Must · M）
+### M3-03 解码格式策略与扫描白名单一致（Must · M）—— 已完成（2026-12-24）
 - **目标/行为**：定义“可解码格式”唯一事实源；评估并启用 symphonia 纯 Rust 可可靠支持的补齐（如 opus；aiff 视能力）；symphonia 不能可靠解码的 APE/DSF/WV 等从默认扫描 extensions 移除，自定义扩展被拒绝时给出明确提示；docs 记录格式支持矩阵（解码 / 扫描 / 播放）。
 - **涉及/前置**：crates/mm-audio/src/decode.rs、crates/mm-audio/Cargo.toml features、crates/mm-core/src/config.rs、crates/mm-library/src/scanner.rs、crates/mm-ui/src/state.rs、fixtures。前置：格式能力 spike。
 - **验收测试**：每种格式 fixture 的“可解码 / 被拒绝”行为一致；默认 extensions 不含不可解码项；自定义扩展被拒绝并提示；扫描相关测试更新。
 - **风险 · 规模 · 级别**：symphonia 特性可用性不确定；已有库含 APE 等文件的报错体验 · M · Must。
 
-### M3-04 暂停/恢复/停止淡入淡出（Must · S）
+### M3-04 暂停/恢复/停止淡入淡出（Must · S）—— 已完成（2026-12-24）
 - **目标/行为**：为 pause、resume、stop、play 加短淡出/淡入（音频线程平滑增益斜坡，避免爆音）；默认时长内置合理值（如 5–20 ms，需要时进 config）；不拖慢界面响应，不破坏现有 crossfade/gapless 状态机。
 - **涉及/前置**：crates/mm-audio/src/player.rs 与输出增益平滑；crates/mm-core/src/config.rs、mm-ui 设置（若可配）。前置：无。
 - **验收测试**：离线测试检查起止斜坡包络与非有限值保护；暂停→恢复无跳变；speed/seek/设备重开组合不产生 NaN 或爆音；现有 crossfade 测试回归。
 - **风险 · 规模 · 级别**：与过渡状态机交互 · S · Must。
 
-### M3-05 标签编辑（单文件）（Must · L）
+### M3-05 标签编辑（单文件）（Must · L）—— 已完成（2026-12-24）
 - **目标/行为**：本地曲库为选中曲目提供编辑弹层：标题、歌手、专辑、专辑艺术家、音轨号、年份、流派、封面、内嵌歌词；支持 MP3 / FLAC / M4A / OGG 写回（lofty）；原子写入（临时文件 + 替换），失败保留原文件并给出清晰错误；保存后刷新数据库索引与界面；不做批量编辑与批量重命名；用该能力取代 library.write_tags 配置。
 - **涉及/前置**：crates/mm-library/src（元数据/写标签模块、scanner.rs、library.rs）、crates/mm-core/src/types.rs、crates/mm-app/src/app.rs（worker 与 actions）、crates/mm-ui/src/screens/library.rs + 弹层组件、mouse.rs/keymap.rs。前置：无（与 M3-03 共享格式矩阵）。
 - **验收测试**：每个格式 fixture 读写 round-trip；只读文件/损坏文件失败且不破坏原文件；封面替换与数据库更新；弹层键鼠命中测试。
 - **风险 · 规模 · 级别**：lofty 各格式写回差异、封面尺寸限制；写坏文件风险（必须原子+备份策略）· L · Must。
 
-### M3-06 CUE 虚拟分轨（Must · L）
+### M3-06 CUE 虚拟分轨（Must · L）—— 已完成（2026-12-24）
 - **目标/行为**：解析 .cue（FILE / TRACK / TITLE / PERFORMER / INDEX 00/01、REM、PREGAP 基础支持）；扫描时识别同目录 CUE 与音频镜像并生成虚拟曲目（不切分文件，含起始偏移/结束边界、标题、歌手、专辑）；播放从虚拟曲目区间起播、seek 相对区间、结束后接下一轨，队列/gapless 正常工作；镜像整轨不再重复作为单曲展示（或提供明确规则）；不支持的镜像格式按 M3-03 提示。
 - **涉及/前置**：crates/mm-library/src（schema、scanner、cue 解析模块）、crates/mm-core/src/types.rs（Track 虚拟标识/边界字段）、crates/mm-audio/src/player.rs（起止区间）、crates/mm-app/src/app.rs、crates/mm-ui/src（track list 展示、详情/状态）。前置：M3-03。
 - **验收测试**：CUE fixture（FLAC + WAV）字段与偏移解析；虚拟轨起播/seek/结束/切歌单测；重扫不重复；无 CUE 行为回归；数据库迁移测试。
 - **风险 · 规模 · 级别**：CUE 方言多；虚拟轨对队列、续播、封面、外键影响面大 · L · Must。
 
-### M3-07 M3U / PLS 导入（Must · M）
+### M3-07 M3U / PLS 导入（Must · M）—— 已完成（2026-12-24）
 - **目标/行为**：从文件选择、路径或 CLI 导入 .m3u / .m3u8 / .pls 为本地歌单；支持相对/绝对路径、UTF-8 BOM、注释与扩展标签；缺失文件与重复条目报告；导入完成 toast 与结果摘要；不实现导出。
 - **涉及/前置**：crates/mm-library/src（新 playlist_import 模块 + playlists.rs）、crates/mm-app/src（action/CLI）、crates/mm-ui/src/screens（歌单页导入入口/弹层）、dialog。前置：无。
 - **验收测试**：m3u / m3u8 / pls fixture 解析（相对基准目录、BOM、缺失、重复）；导入结果数据库测试；UI 入口键鼠测试。
 - **风险 · 规模 · 级别**：编码与相对路径基准 · M · Must。
 
-### M3-08 内嵌歌词索引接线（Must · M）
+### M3-08 内嵌歌词索引接线（Must · M）—— 已完成（2026-12-24）
 - **目标/行为**：实现 library.index_embedded_lyrics：扫描时提取内嵌歌词（USLT / UNSYNCEDLYRICS 等）写入曲库缓存/表，歌词加载优先查库并在文件变化时更新；开关实时作用于后续扫描与读取；旧库迁移。
 - **涉及/前置**：crates/mm-library/src（schema、scanner、library）、crates/mm-lyrics/src（内嵌解析）、crates/mm-app/src（歌词加载）、crates/mm-ui/src/state.rs（设置行重新显示）。前置：无。
 - **验收测试**：带内嵌歌词 fixture 扫描后可查询；开关 off 不索引并回退按需读取；schema 迁移测试；歌词显示回归测试。
 - **风险 · 规模 · 级别**：schema 迁移与文件变化一致性 · M · Must。
 
-### M3-09 备份 v2（Must · M）
+### M3-09 备份 v2（Must · M）—— 已完成（2026-12-24）
 - **目标/行为**：备份格式升级 schemaVersion 2：设置（排除登录态、账号凭据、会话状态、窗口布局、设备身份等敏感/机器相关项）+ 本地用户数据（歌单、收藏、历史、评分）+ library.roots；不备份曲目索引缓存与封面缓存；保持读取 v1 备份并迁移；恢复保持现有合并语义并在 RestoreReport 中报告跳过/缺失。
 - **涉及/前置**：crates/mm-library/src/backup.rs、library.rs；crates/mm-core/src/config.rs（可导出的设置子集）；crates/mm-app/src（ExportBackup / ImportBackup / CLI）；crates/mm-ui/src/screens/settings.rs 文案。前置：无。
 - **验收测试**：v1 与 v2 读兼容；设置 round-trip 且断言不含 token/account/session；合并语义与报告单测；导入事务失败回滚。
 - **风险 · 规模 · 级别**：隐私字段遗漏；机器相关字段移植后无效 · M · Must。
+
+---
+
+### v0.3.0 完成记录（2026-12-24）
+
+- **落地范围（全部 Must）**：
+  - M3-01 保调变速：`mm-audio::tempo`（WSOLA 0.5–2.0× / 相位声码器 0.1–0.5× 与 2.0–5.0× /
+    1.0× bit-exact 旁路 / flush 与延迟补偿 / 模式切换 12ms 淡变）；`Resampler` 只做采样率转换；
+    seek/单曲循环/暂停恢复/设备重开保持速度；设置 0.1–5.0× 文案“不变调变速”。
+  - M3-02 WASAPI 独占：新增 `mm-platform`（unsafe 隔离 `windows.rs`），WASAPI 独占 PCM 16/24/32-bit
+    立体声协商，设备忙/格式不支持明确中文告警并回退共享；状态栏显示 `设备 · 独占/共享`；
+    非 Windows 共享并提示平台说明。交叉 `x86_64-pc-windows-gnu` check/clippy 通过。
+  - M3-03 格式矩阵：`mm_core::formats` 唯一事实源 `mp3/flac/m4a/aac/ogg/wav/aiff`；启用 symphonia
+    `aiff`（程序化 AIFF 解码测试）；APE/DSF/WV/Opus 移出默认、扫描时过滤、设置拒绝并 toast；
+    新增 `docs/formats.md`。（symphonia 0.6.1 无 Opus 解码器，按计划降级为不支持并记录。）
+  - M3-04 淡入淡出：内置 12ms（`FADE_MS`/`FadeEnvelope`）在回调门控路径处理
+    pause/resume/stop/play/新曲/reopen；暂停静音不消费 ring、不漂移时钟、不计 underrun；NaN 保护。
+  - M3-05 标签编辑：`E` 打开单文件弹层（键盘+鼠标），MP3/FLAC/M4A/OGG 原子写回（临时文件+替换，
+    Windows .bak 回滚；DB 失败恢复原文件），封面校验/JPEG 缓存、内嵌歌词写回；曲库/FTS/视图刷新；
+    `Library::edit_track_tags`；`library.writeTags` 配置删除（旧键仅未知键告警）；CUE 虚拟/在线曲目拒绝。
+  - M3-06 CUE 虚拟分轨：解析器（FILE/TRACK/TITLE/PERFORMER/INDEX 00/01/PREGAP/REM/CATALOG/ISRC、
+    多 FILE、BOM/CRLF、行号错误）；schema v6（`audio_path`/`cue_path`/`segment_start_ms`/
+    `segment_end_ms`）；扫描以 `image#cue=NN` 行替代镜像单曲，重扫/监听更新不重复并清理过期行；
+    Decoder/Player 按区间播放、相对 seek、到下一 INDEX 01 结束并保持预载/gapless；不支持镜像格式按
+    M3-03 提示；详情显示 `[CUE start–end]`。限制：PREGAP 仅记录不补静音、非 UTF-8 lossy。
+  - M3-07 M3U/PLS 导入：解析（BOM/CRLF、EXTINF/注释、相对路径、PLS 乱序、重复/缺失/非法统计）+
+    事务式 `Library::import_playlist_file`（重名生成 `name (2)`，失败回滚）；`i` 弹层 +
+    `--import-playlist FILE`；fixtures/playlist_import_it 覆盖。
+  - M3-08 内嵌歌词索引：schema v5 `track_lyrics`（级联删除）；扫描/监听提取 USLT/UNSYNCEDLYRICS
+    （空行表示“已索引无歌词”），未变文件按缺行回填，关闭时读取忽略缓存且变更文件删除旧行；
+    设置行恢复并可重置，开启入队后台重建；标签写回使缓存行失效，应用在开关开时刷新；真实 MP3
+    标签 fixture 测试覆盖。
+  - M3-09 备份 v2：schemaVersion 2 = 设置子集（去 session/cookie/proxy/audio.device）+
+    `libraryRoots` + 用户数据；v1 兼容；事务合并与回滚测试；应用恢复设置（保留本机敏感/机器字段）
+    与非空 roots 后 reapply/save；设置页/弹窗文案更新。
+- **门禁**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace` 与 changelog 版本段检查最终结果见 `docs/parity.md §4` / `CHANGELOG.md`。
+  `scripts/smoke.sh` 在本机（WSL，无系统 ffmpeg 与 `python` 别名）使用临时 shim（`ffmpeg` 经
+  Python wave + `flac` 生成 14s WAV / 6s FLAC；`python`→`python3`）后**全流程通过**（selftest、
+  scan indexed 2、EQ JSON 往返、`--list-devices`、reference capture 1024 bins @ 48 kHz，
+  `smoke test ok`）；真实 ffmpeg/python + 有声卡环境的复验仍是发布前手测项。
+- **未验证/顺延**：
+  - Windows 真机 WASAPI 独占（设备占用回退、格式协商、事件驱动渲染）与主观音质/淡变听感未真机验证；
+  - CUE `PREGAP` 虚拟静音未播；非 UTF-8 CUE 文本 lossy；
+  - 在线 `m4a`/`aac`/`aiff` 仍整文件下载（渐进策略未扩展）。
 
 ---
 

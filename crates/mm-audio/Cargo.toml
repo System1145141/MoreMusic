@@ -8,9 +8,11 @@ rust-version.workspace = true
 
 [dependencies]
 mm-core = { workspace = true }
+mm-platform = { workspace = true }
 cpal = { workspace = true }
 symphonia = { workspace = true }
 rubato = { workspace = true }
+rustfft = { workspace = true }
 lofty = { workspace = true }
 rtrb = { workspace = true }
 crossbeam-channel = { workspace = true }

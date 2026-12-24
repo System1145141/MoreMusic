@@ -12,18 +12,22 @@
 //!   the same image is stored once and two different covers of one album never
 //!   overwrite each other.
 
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use lofty::file::TaggedFileExt;
 use lofty::prelude::{Accessor, AudioFile};
 use lofty::tag::ItemKey;
-use mm_core::{LibrarySettings, Result, Track};
+use mm_core::{LibrarySettings, Result, Track, cue_track_key};
+use rusqlite::Connection;
 use rusqlite::params;
 use walkdir::WalkDir;
 
+use crate::cue::{CueSheet, parse_cue_file};
 use crate::hash::sha1_hex;
 use crate::library::{Library, stored_stat, upsert_conn};
+use crate::lyrics_index::{delete_lyrics_conn, ensure_lyrics_indexed_conn, index_lyrics_conn};
 use crate::schema;
 use crate::time;
 
@@ -34,9 +38,11 @@ pub const BATCH_SIZE: usize = 500;
 pub const PROGRESS_EVERY: u64 = 50;
 
 /// Extensions indexed when the settings list is empty.
-pub const DEFAULT_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wv", "ape", "dsf", "aiff",
-];
+///
+/// This is the decoder's single source of truth (`mm_core::formats`): every
+/// default extension is a format symphonia actually decodes, and APE/DSF/WV/
+/// Opus are rejected instead of being scanned into unplayable rows.
+pub const DEFAULT_EXTENSIONS: &[&str] = mm_core::formats::DECODABLE_EXTENSIONS;
 
 /// Live progress of a running scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -148,6 +154,23 @@ pub fn scan(
     };
     let extensions = normalised_extensions(settings);
 
+    // CUE sheets: discover them up front so (a) their image files are skipped as
+    // standalone tracks and (b) the virtual tracks can be (re)indexed after the
+    // audio walk. A broken sheet is reported like any other scan error and never
+    // aborts the scan.
+    let mut cue_plans: Vec<PlannedCue> = Vec::new();
+    let mut referenced_images: HashSet<PathBuf> = HashSet::new();
+    for cue_path in find_cue_files(&roots, settings) {
+        let outcome = plan_cue_file(&cue_path);
+        report.errors.extend(outcome.errors);
+        if let Some(plan) = outcome.plan {
+            for image in &plan.referenced_images {
+                referenced_images.insert(image.clone());
+            }
+            cue_plans.push(plan);
+        }
+    }
+
     // One transaction per batch; `unchecked_transaction` only needs &Connection.
     let mut tx = conn.unchecked_transaction().map_err(schema::db)?;
     let mut pending = 0usize;
@@ -193,6 +216,24 @@ pub fn scan(
                 continue;
             }
             let path = entry.path().to_path_buf();
+            // A CUE image is represented by its virtual tracks, never as a
+            // second whole-file row. Drop a standalone row left from before the
+            // sheet appeared so the image is not listed twice.
+            if referenced_images.contains(&normalized_path_key(&path)) {
+                report.seen += 1;
+                report.skipped += 1;
+                if let Err(err) = tx.execute(
+                    "DELETE FROM tracks WHERE path = ?1 AND cue_path IS NULL",
+                    params![path.to_string_lossy().as_ref()],
+                ) {
+                    report.errors.push(ScanError {
+                        path: path.clone(),
+                        message: format!("清理 CUE 镜像单曲行失败：{err}"),
+                    });
+                }
+                maybe_progress(progress, &report, &path);
+                continue;
+            }
             if !has_supported_extension(&path, &extensions) {
                 continue;
             }
@@ -216,6 +257,19 @@ pub fn scan(
             let key = path.to_string_lossy().to_string();
             match stored_stat(&tx, &key) {
                 Ok(Some(stat)) if stat.file_size == size && stat.mtime_ns == mtime => {
+                    // Embedded-lyrics index: a file skipped as unchanged may still
+                    // need its cache row after the setting was switched on (or
+                    // after an upgrade from schema v4). Only a missing row costs
+                    // a tag read; an already indexed file is a single lookup.
+                    if settings.index_embedded_lyrics
+                        && let Err(err) =
+                            ensure_lyrics_indexed_conn(&tx, &key, &path, time::now_ms())
+                    {
+                        report.errors.push(ScanError {
+                            path: path.clone(),
+                            message: format!("内嵌歌词索引失败：{err}"),
+                        });
+                    }
                     report.skipped += 1;
                     maybe_progress(progress, &report, &path);
                     continue;
@@ -248,10 +302,24 @@ pub fn scan(
                 continue;
             }
 
-            match upsert_conn(&tx, &mut track, time::now_ms()) {
-                Ok(_) => {
+            let now = time::now_ms();
+            match upsert_conn(&tx, &mut track, now) {
+                Ok(track_id) => {
                     report.indexed += 1;
                     pending += 1;
+                    // Changed/new file: refresh or drop the embedded-lyrics cache
+                    // so a file edit can never leave stale lyrics behind.
+                    let lyric_result = if settings.index_embedded_lyrics {
+                        index_lyrics_conn(&tx, track_id.0, &path, now)
+                    } else {
+                        delete_lyrics_conn(&tx, track_id.0)
+                    };
+                    if let Err(err) = lyric_result {
+                        report.errors.push(ScanError {
+                            path: path.clone(),
+                            message: format!("内嵌歌词索引失败：{err}"),
+                        });
+                    }
                 }
                 Err(err) => report.errors.push(ScanError {
                     path: path.clone(),
@@ -267,6 +335,19 @@ pub fn scan(
         }
     }
     tx.commit().map_err(schema::db)?;
+
+    // Index (or refresh) the virtual tracks of every discovered CUE sheet.
+    if !cue_plans.is_empty() {
+        let now = time::now_ms();
+        let tx = conn.unchecked_transaction().map_err(schema::db)?;
+        for plan in &cue_plans {
+            let outcome = index_planned_cue(&tx, plan, &covers_dir, now);
+            report.indexed += outcome.indexed as u64;
+            report.seen += outcome.indexed as u64;
+            report.errors.extend(outcome.errors);
+        }
+        tx.commit().map_err(schema::db)?;
+    }
 
     // Prune only inside the roots we actually walked: files deleted while the
     // library was closed leave the rows behind, and nothing else may be touched.
@@ -336,19 +417,30 @@ pub fn default_extensions() -> Vec<String> {
         .collect()
 }
 
-/// Lower-case extension whitelist from the settings (defaults when empty).
+/// Lower-case decodable extension whitelist from the settings (defaults when
+/// empty). Custom extensions that this build cannot decode are rejected with a
+/// warning (and reported by the Settings screen) instead of indexing files the
+/// player would fail to open.
 pub(crate) fn normalised_extensions(settings: &LibrarySettings) -> Vec<String> {
-    let mut list: Vec<String> = settings
-        .extensions
-        .iter()
-        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
-        .filter(|e| !e.is_empty())
-        .collect();
+    let mut list: Vec<String> = Vec::new();
+    let mut rejected: Vec<String> = Vec::new();
+    for raw in &settings.extensions {
+        let Some(ext) = mm_core::formats::normalise_extension(raw) else {
+            continue;
+        };
+        if mm_core::formats::is_decodable_extension(&ext) {
+            if !list.contains(&ext) {
+                list.push(ext);
+            }
+        } else if !rejected.contains(&ext) {
+            rejected.push(ext);
+        }
+    }
+    if let Some(message) = mm_core::formats::rejection_message(&rejected) {
+        tracing::warn!(%message, "ignoring unsupported scan extensions");
+    }
     if list.is_empty() {
-        list = DEFAULT_EXTENSIONS
-            .iter()
-            .map(|e| (*e).to_string())
-            .collect();
+        list = mm_core::formats::decodable_extensions();
     }
     list
 }
@@ -541,6 +633,393 @@ pub fn encode_cover(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// True when `path` names a CUE sheet (case-insensitive).
+pub fn is_cue_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cue"))
+}
+
+/// Absolute, lexically normalised path (never fails for missing files).
+fn lexical_abs(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::new())
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Stable comparison key for a filesystem path: canonical when it exists,
+/// otherwise the lexically absolute form.
+pub(crate) fn normalized_path_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| lexical_abs(path))
+}
+
+/// One CUE sheet with its resolvable audio tracks and referenced images.
+#[derive(Debug, Clone)]
+struct PlannedCue {
+    /// Absolute .cue path.
+    cue_path: PathBuf,
+    /// Parsed sheet (metadata fallbacks).
+    sheet: CueSheet,
+    /// Indices into `sheet.tracks` of playable audio tracks + their image.
+    items: Vec<(usize, PathBuf)>,
+    /// Normalised paths of every image the sheet references (valid or not).
+    referenced_images: Vec<PathBuf>,
+}
+
+/// Result of planning one CUE sheet: the plan (always present when the sheet
+/// parsed, even with zero playable tracks so stale rows can be dropped) plus
+/// per-track errors.
+struct CuePlanOutcome {
+    plan: Option<PlannedCue>,
+    errors: Vec<ScanError>,
+}
+
+/// Resolve one track's FILE relative to the sheet directory.
+fn resolve_cue_image(cue_path: &Path, file: &str) -> PathBuf {
+    let dir = cue_path.parent().unwrap_or_else(|| Path::new("."));
+    lexical_abs(&dir.join(file))
+}
+
+/// Walk `roots` for `.cue` files, honouring hidden/symlink settings.
+fn find_cue_files(roots: &[PathBuf], settings: &LibrarySettings) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for root in roots {
+        if !root.exists() {
+            continue;
+        }
+        let mut walker = WalkDir::new(root)
+            .follow_links(settings.follow_symlinks)
+            .into_iter();
+        while let Some(entry) = walker.next() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if entry.depth() == 0 {
+                continue;
+            }
+            if settings.ignore_hidden && is_hidden(&entry) {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                continue;
+            }
+            if entry.file_type().is_file() && is_cue_file(entry.path()) {
+                found.push(entry.path().to_path_buf());
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Parse one sheet and validate its image files (without touching the DB).
+fn plan_cue_file(cue_path: &Path) -> CuePlanOutcome {
+    let cue_abs = lexical_abs(cue_path);
+    let sheet = match parse_cue_file(cue_path) {
+        Ok(sheet) => sheet,
+        Err(err) => {
+            return CuePlanOutcome {
+                plan: None,
+                errors: vec![ScanError {
+                    path: cue_path.to_path_buf(),
+                    message: format!("CUE 解析失败：{err}"),
+                }],
+            };
+        }
+    };
+    let mut items = Vec::new();
+    let mut referenced_images = Vec::new();
+    let mut errors = Vec::new();
+    let mut reported_missing: HashSet<PathBuf> = HashSet::new();
+    for (index, track) in sheet.tracks.iter().enumerate() {
+        if !track.is_audio {
+            continue;
+        }
+        let image = resolve_cue_image(&cue_abs, &track.file);
+        let is_decodable = image
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(mm_core::formats::is_decodable_extension);
+        if !is_decodable {
+            let ext = image
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_else(|| "无扩展名".to_string());
+            let detail = mm_core::formats::unsupported_reason(&ext)
+                .map(|reason| format!("（{reason}）"))
+                .unwrap_or_default();
+            errors.push(ScanError {
+                path: cue_path.to_path_buf(),
+                message: format!(
+                    "CUE 第 {} 轨的镜像格式不支持解码：{}（{ext}）{detail}",
+                    track.number,
+                    image.display()
+                ),
+            });
+            continue;
+        }
+        if !image.is_file() {
+            if reported_missing.insert(image.clone()) {
+                errors.push(ScanError {
+                    path: cue_path.to_path_buf(),
+                    message: format!(
+                        "CUE 第 {} 轨的镜像文件不存在：{}",
+                        track.number,
+                        image.display()
+                    ),
+                });
+            }
+            continue;
+        }
+        let key = normalized_path_key(&image);
+        if !referenced_images.contains(&key) {
+            referenced_images.push(key);
+        }
+        items.push((index, image));
+    }
+    CuePlanOutcome {
+        plan: Some(PlannedCue {
+            cue_path: cue_abs,
+            sheet,
+            items,
+            referenced_images,
+        }),
+        errors,
+    }
+}
+
+/// Upsert the virtual tracks of one planned sheet and delete stale rows that
+/// came from the same sheet before (track removed/renumbered, image gone).
+fn index_planned_cue(
+    conn: &Connection,
+    plan: &PlannedCue,
+    covers_dir: &Path,
+    now: i64,
+) -> CueIndexOutcome {
+    let mut outcome = CueIndexOutcome::default();
+    let mut bases: HashMap<PathBuf, Option<Track>> = HashMap::new();
+    let mut failed_images: HashSet<PathBuf> = HashSet::new();
+    let mut keep_keys: HashSet<String> = HashSet::new();
+    let cue_text = plan.cue_path.to_string_lossy().to_string();
+    for (index, image) in &plan.items {
+        let track = &plan.sheet.tracks[*index];
+        if !bases.contains_key(image) {
+            let base = match read_track(image, covers_dir) {
+                Ok(track) => Some(track),
+                Err(message) => {
+                    if failed_images.insert(image.clone()) {
+                        outcome.errors.push(ScanError {
+                            path: plan.cue_path.clone(),
+                            message: format!("读取 CUE 镜像失败（{}）：{message}", image.display()),
+                        });
+                    }
+                    None
+                }
+            };
+            bases.insert(image.clone(), base);
+        }
+        let Some(base) = bases.get(image).and_then(|b| b.as_ref()) else {
+            continue;
+        };
+        let key = cue_track_key(image, track.number);
+        keep_keys.insert(key.clone());
+        let mut virtual_track = virtual_track_from_cue(base, plan, track, image);
+        virtual_track.path = Some(PathBuf::from(&key));
+        match upsert_conn(conn, &mut virtual_track, now) {
+            Ok(id) => {
+                if outcome.first_id.is_none() {
+                    outcome.first_id = Some(id);
+                }
+                outcome.indexed += 1;
+            }
+            Err(err) => outcome.errors.push(ScanError {
+                path: plan.cue_path.clone(),
+                message: format!("写入 CUE 虚拟曲目失败：{err}"),
+            }),
+        }
+    }
+    // Drop rows this sheet produced before that are no longer generated.
+    let existing: Vec<String> = {
+        let mut stmt = match conn.prepare("SELECT path FROM tracks WHERE cue_path = ?1") {
+            Ok(stmt) => stmt,
+            Err(err) => {
+                outcome.errors.push(ScanError {
+                    path: plan.cue_path.clone(),
+                    message: err.to_string(),
+                });
+                return outcome;
+            }
+        };
+        let rows = stmt.query_map(params![cue_text], |row| row.get::<_, String>(0));
+        match rows {
+            Ok(rows) => rows.filter_map(|row| row.ok()).collect(),
+            Err(err) => {
+                outcome.errors.push(ScanError {
+                    path: plan.cue_path.clone(),
+                    message: err.to_string(),
+                });
+                Vec::new()
+            }
+        }
+    };
+    for path in existing {
+        if !keep_keys.contains(&path)
+            && let Err(err) = conn.execute("DELETE FROM tracks WHERE path = ?1", params![path])
+        {
+            outcome.errors.push(ScanError {
+                path: plan.cue_path.clone(),
+                message: format!("清理过期 CUE 虚拟曲目失败：{err}"),
+            });
+        }
+    }
+    outcome
+}
+
+/// Metrics/errors of indexing one CUE sheet.
+#[derive(Debug, Default)]
+struct CueIndexOutcome {
+    indexed: usize,
+    first_id: Option<mm_core::TrackId>,
+    errors: Vec<ScanError>,
+}
+
+/// Build the `Track` row of one CUE virtual track from the image's base tags.
+fn virtual_track_from_cue(
+    base: &Track,
+    plan: &PlannedCue,
+    track: &crate::cue::CueTrack,
+    image: &Path,
+) -> Track {
+    let sheet = &plan.sheet;
+    let mut out = base.clone();
+    out.id = mm_core::TrackId::NONE;
+    out.source = mm_core::SourceKind::Local;
+    out.audio_path = Some(image.to_path_buf());
+    out.cue_path = Some(plan.cue_path.clone());
+    out.segment_start_ms = track.start_ms;
+    out.segment_end_ms = track.end_ms;
+    out.duration_ms = match track.end_ms {
+        Some(end) => end.saturating_sub(track.start_ms),
+        None if base.duration_ms > 0 => base.duration_ms.saturating_sub(track.start_ms),
+        None => 0,
+    };
+    out.title = track
+        .title
+        .clone()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| track.effective_title());
+    if let Some(performer) = track
+        .performer_or(sheet)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.artist = performer.to_string();
+    }
+    if let Some(album) = track
+        .album_or(sheet)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.album = album.to_string();
+    }
+    if let Some(sheet_performer) = sheet.performer.as_deref().map(str::trim)
+        && !sheet_performer.is_empty()
+    {
+        out.album_artist = sheet_performer.to_string();
+    } else if out.album_artist.is_empty() {
+        out.album_artist.clone_from(&out.artist);
+    }
+    out.track_no = Some(track.number);
+    if let Some(year) = sheet
+        .date
+        .as_deref()
+        .and_then(|date| date.get(..4))
+        .and_then(|year| year.parse::<i32>().ok())
+        .filter(|year| (1000..=9999).contains(year))
+    {
+        out.year = Some(year);
+    }
+    if let Some(genre) = sheet
+        .genre
+        .as_deref()
+        .map(str::trim)
+        .filter(|genre| !genre.is_empty())
+    {
+        out.genre = Some(genre.to_string());
+    }
+    out.format = image
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .or(out.format);
+    out
+}
+
+/// Index (or refresh) one `.cue` sheet into the library. Used by the watcher
+/// when a sheet or its image changes. Returns the first virtual track id.
+pub fn index_cue_file(lib: &mut Library, cue_path: &Path) -> Result<Option<mm_core::TrackId>> {
+    let outcome = plan_cue_file(cue_path);
+    let errors = outcome.errors;
+    let Some(plan) = outcome.plan else {
+        let message = errors
+            .first()
+            .map(|err| err.message.clone())
+            .unwrap_or_else(|| "CUE 解析失败".to_string());
+        return Err(mm_core::MError::Other(message));
+    };
+    let covers_dir = lib.paths().covers_dir();
+    std::fs::create_dir_all(&covers_dir)?;
+    let tx = lib.conn().unchecked_transaction().map_err(schema::db)?;
+    let result = index_planned_cue(&tx, &plan, &covers_dir, time::now_ms());
+    tx.commit().map_err(schema::db)?;
+    Ok(result.first_id)
+}
+
+/// If `image_path` is referenced by a `.cue` sheet in the same directory, return
+/// that sheet (used by the watcher to re-index the virtual tracks instead of
+/// creating a standalone row for the image).
+pub fn cue_referencing_image(image_path: &Path) -> Option<PathBuf> {
+    let parent = image_path.parent()?;
+    let target = normalized_path_key(image_path);
+    let entries = std::fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || !is_cue_file(&path) {
+            continue;
+        }
+        let Ok(sheet) = parse_cue_file(&path) else {
+            continue;
+        };
+        let cue_abs = lexical_abs(&path);
+        for track in &sheet.tracks {
+            if !track.is_audio {
+                continue;
+            }
+            let image = resolve_cue_image(&cue_abs, &track.file);
+            if normalized_path_key(&image) == target {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +1119,41 @@ mod tests {
         std::fs::write(&fake, b"definitely not an mp3").expect("write");
         let err = read_track(&fake, dir.path()).expect_err("garbage must fail");
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn default_extensions_match_the_decodable_format_matrix() {
+        let defaults = default_extensions();
+        assert_eq!(defaults, mm_core::formats::decodable_extensions());
+        for unsupported in ["ape", "dsf", "wv", "opus"] {
+            assert!(
+                !defaults.contains(&unsupported.to_string()),
+                "{unsupported} must not be scanned by default"
+            );
+        }
+        assert!(defaults.contains(&"aiff".to_string()));
+        assert!(defaults.contains(&"mp3".to_string()));
+    }
+
+    #[test]
+    fn custom_unplayable_extensions_are_rejected_at_scan_time() {
+        let mut settings = LibrarySettings {
+            extensions: vec![
+                "FLAC".to_string(),
+                ".ape".to_string(),
+                "opus".to_string(),
+                "wv".to_string(),
+                "flac".to_string(),
+            ],
+            ..LibrarySettings::default()
+        };
+        assert_eq!(normalised_extensions(&settings), vec!["flac".to_string()]);
+        // Rejecting everything falls back to defaults rather than scanning nothing.
+        settings.extensions = vec!["ape".to_string(), "dsf".to_string()];
+        assert_eq!(
+            normalised_extensions(&settings),
+            mm_core::formats::decodable_extensions()
+        );
     }
 
     #[test]

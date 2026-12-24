@@ -10,10 +10,11 @@ members = [
     "crates/mm-ui",
     "crates/mm-app",
     "crates/mm-secret",
+    "crates/mm-platform",
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.90"
@@ -23,6 +24,7 @@ repository = "https://github.com/System1145141/MoreMusic"
 [workspace.dependencies]
 mm-core = { path = "crates/mm-core" }
 mm-audio = { path = "crates/mm-audio" }
+mm-platform = { path = "crates/mm-platform" }
 mm-dsp = { path = "crates/mm-dsp" }
 mm-library = { path = "crates/mm-library" }
 mm-lyrics = { path = "crates/mm-lyrics" }
@@ -42,7 +44,7 @@ ratatui = "0.30"
 ratatui-image = { version = "12.0.0-rc.3", default-features = false }
 crossterm = "0.29"
 cpal = "0.18"
-symphonia = { version = "0.6", features = ["mp3", "flac", "vorbis", "isomp4", "aac", "alac", "ogg", "wav", "pcm"] }
+symphonia = { version = "0.6", features = ["mp3", "flac", "vorbis", "isomp4", "aac", "alac", "ogg", "wav", "pcm", "aiff"] }
 rubato = "5.1"
 lofty = "0.25"
 rusqlite = { version = "0.43", features = ["bundled"] }

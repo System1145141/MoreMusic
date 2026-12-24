@@ -1,0 +1,211 @@
+//! Integration tests for CUE virtual tracks (v0.3.0 M3-06).
+
+use std::path::Path;
+
+use mm_core::{AppPaths, LibrarySettings};
+use mm_library::Library;
+use mm_library::scanner;
+
+fn write_wav(path: &Path, seconds: u32) {
+    let rate: u32 = 44_100;
+    let frames = rate * seconds;
+    let data_len = frames * 2;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    bytes.resize(44 + data_len as usize, 0);
+    std::fs::write(path, bytes).expect("write wav");
+}
+
+const CUE: &str = "PERFORMER \"Test Artist\"
+TITLE \"Test Album\"
+REM GENRE \"Pop\"
+REM DATE \"2003\"
+FILE \"image.wav\" WAVE
+  TRACK 01 AUDIO
+    TITLE \"First\"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE \"Second\"
+    PERFORMER \"Guest\"
+    INDEX 01 00:01:00
+  TRACK 03 AUDIO
+    TITLE \"Third\"
+    INDEX 01 00:02:00
+";
+
+fn open_library(dir: &Path) -> Library {
+    let paths = AppPaths::at(dir);
+    paths.ensure().expect("paths");
+    Library::open_in_memory(paths).expect("library")
+}
+
+fn settings_for(music: &Path) -> LibrarySettings {
+    LibrarySettings {
+        roots: vec![music.to_path_buf()],
+        min_duration_secs: 0,
+        ..LibrarySettings::default()
+    }
+}
+
+#[test]
+fn cue_sheet_indexes_virtual_tracks_and_hides_the_image_as_a_single() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).expect("music");
+    let image = music.join("image.wav");
+    write_wav(&image, 3);
+    let cue = music.join("album.cue");
+    std::fs::write(&cue, CUE).expect("cue");
+
+    let mut lib = open_library(&dir.path().join("data"));
+    let settings = settings_for(&music);
+    let report =
+        scanner::scan(&mut lib, std::slice::from_ref(&music), &settings, &|_| {}).expect("scan");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let tracks = lib.tracks(&mm_library::TrackQuery::new()).expect("tracks");
+    assert_eq!(
+        tracks.len(),
+        3,
+        "one row per CUE track, image not duplicated"
+    );
+    assert!(
+        tracks
+            .iter()
+            .all(|t| t.path.as_deref() != Some(image.as_path())),
+        "the image must not be listed as a standalone track"
+    );
+    for track in &tracks {
+        assert!(track.is_virtual(), "{track:?}");
+        assert_eq!(track.album, "Test Album");
+        assert_eq!(track.album_artist, "Test Artist");
+        assert_eq!(track.playback_path(), Some(image.as_path()));
+        assert_eq!(track.cue_path.as_deref(), Some(cue.as_path()));
+        assert_eq!(track.year, Some(2003));
+        assert_eq!(track.genre.as_deref(), Some("Pop"));
+        assert_eq!(track.format.as_deref(), Some("wav"));
+        assert!(
+            (990..=1010).contains(&track.duration_ms),
+            "each track is about 1 s, got {}",
+            track.duration_ms
+        );
+    }
+    let mut by_no: Vec<_> = tracks
+        .iter()
+        .map(|t| t.track_no.expect("track_no"))
+        .collect();
+    by_no.sort();
+    assert_eq!(by_no, vec![1, 2, 3]);
+    let first = tracks.iter().find(|t| t.track_no == Some(1)).unwrap();
+    let second = tracks.iter().find(|t| t.track_no == Some(2)).unwrap();
+    let third = tracks.iter().find(|t| t.track_no == Some(3)).unwrap();
+    assert_eq!(first.title, "First");
+    assert_eq!(first.artist, "Test Artist");
+    assert_eq!(first.segment_start_ms, 0);
+    assert_eq!(first.segment_end_ms, Some(1000));
+    assert_eq!(second.title, "Second");
+    assert_eq!(second.artist, "Guest");
+    assert_eq!(second.segment_start_ms, 1000);
+    assert_eq!(second.segment_end_ms, Some(2000));
+    assert_eq!(third.title, "Third");
+    assert_eq!(third.artist, "Test Artist");
+    assert_eq!(third.segment_start_ms, 2000);
+    assert_eq!(third.segment_end_ms, None);
+
+    // Rescanning the unchanged folder must update in place, not duplicate rows
+    // or change the track ids playlists/history point at.
+    let before: Vec<i64> = tracks.iter().map(|t| t.id.0).collect();
+    let report =
+        scanner::scan(&mut lib, std::slice::from_ref(&music), &settings, &|_| {}).expect("rescan");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let tracks = lib.tracks(&mm_library::TrackQuery::new()).expect("tracks");
+    assert_eq!(tracks.len(), 3);
+    let mut after: Vec<i64> = tracks.iter().map(|t| t.id.0).collect();
+    after.sort();
+    let mut before_sorted = before;
+    before_sorted.sort();
+    assert_eq!(before_sorted, after, "virtual track rows keep their ids");
+
+    // Removing the sheet (and pruning) turns the image back into a normal track.
+    std::fs::remove_file(&cue).expect("remove cue");
+    let report = scanner::scan(&mut lib, std::slice::from_ref(&music), &settings, &|_| {})
+        .expect("scan after remove");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let tracks = lib.tracks(&mm_library::TrackQuery::new()).expect("tracks");
+    assert_eq!(tracks.len(), 1);
+    assert!(!tracks[0].is_virtual());
+    assert_eq!(tracks[0].path.as_deref(), Some(image.as_path()));
+}
+
+#[test]
+fn watched_cue_or_image_changes_reindex_the_sheet_without_creating_a_single() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).expect("music");
+    let image = music.join("image.wav");
+    write_wav(&image, 3);
+    let cue = music.join("album.cue");
+    std::fs::write(&cue, CUE).expect("cue");
+    let mut lib = open_library(&dir.path().join("data"));
+    let settings = settings_for(&music);
+    scanner::scan(&mut lib, std::slice::from_ref(&music), &settings, &|_| {}).expect("scan");
+    let ids: Vec<i64> = lib
+        .tracks(&mm_library::TrackQuery::new())
+        .expect("tracks")
+        .iter()
+        .map(|t| t.id.0)
+        .collect();
+
+    assert!(lib.ingest_path(&image).expect("ingest image").is_some());
+    assert!(lib.ingest_path(&cue).expect("ingest cue").is_some());
+    let tracks = lib.tracks(&mm_library::TrackQuery::new()).expect("tracks");
+    assert_eq!(tracks.len(), 3);
+    let mut new_ids: Vec<i64> = tracks.iter().map(|t| t.id.0).collect();
+    new_ids.sort();
+    let mut sorted_ids = ids;
+    sorted_ids.sort();
+    assert_eq!(sorted_ids, new_ids);
+}
+
+#[test]
+fn cue_with_an_unsupported_image_format_is_rejected_with_a_reason() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).expect("music");
+    std::fs::write(music.join("image.ape"), b"not really ape").expect("ape");
+    let cue = music.join("album.cue");
+    std::fs::write(
+        &cue,
+        "FILE \"image.ape\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n",
+    )
+    .expect("cue");
+    let mut lib = open_library(&dir.path().join("data"));
+    let settings = settings_for(&music);
+    let report =
+        scanner::scan(&mut lib, std::slice::from_ref(&music), &settings, &|_| {}).expect("scan");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|err| err.message.contains("不支持解码")),
+        "an unsupported image must be reported: {:?}",
+        report.errors
+    );
+    assert_eq!(
+        lib.tracks(&mm_library::TrackQuery::new())
+            .expect("tracks")
+            .len(),
+        0
+    );
+}

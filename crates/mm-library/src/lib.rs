@@ -10,25 +10,38 @@
 pub mod actor;
 pub mod backup;
 pub mod cjk;
+pub mod cue;
 pub mod hash;
 pub mod library;
+pub mod lyrics_index;
+pub mod playlist_import;
 pub mod playlists;
 pub mod query;
 pub mod scanner;
 pub mod schema;
+pub mod tags;
 pub mod time;
 pub mod watcher;
 
 pub use actor::{CALL_TIMEOUT, LibEvent, LibraryHandle, LibraryWorker, PING_TIMEOUT};
-pub use backup::{Backup, RestoreReport, backup, restore, snapshot};
+pub use backup::{Backup, ImportOutcome, RestoreReport, backup, restore, snapshot};
+pub use cue::{
+    CueError, CueSheet, CueTrack, parse_cue, parse_cue_bytes, parse_cue_file, timestamp_ms,
+};
 pub use hash::{sha1, sha1_hex};
 pub use library::{HISTORY_CAP, IncrementalReport, Library, PruneReport};
+pub use playlist_import::{
+    ImportReport, InvalidEntry, MissingEntry, ParsedEntries, ParsedEntry, PlaylistFormat,
+    normalize_lexical, parse_m3u, parse_playlist_file, parse_playlist_text, parse_pls,
+    resolve_entry_path,
+};
 pub use query::{AlbumEntry, ArtistEntry, HistoryEntry, LibraryStats, ScanRecord, TrackQuery};
 pub use scanner::{
     BATCH_SIZE, PROGRESS_EVERY, ScanError, ScanProgress, ScanReport, default_extensions,
     read_track, scan,
 };
 pub use schema::SCHEMA_VERSION;
+pub use tags::{CoverEdit, LyricsEdit, TagEdit};
 pub use time::{compact_timestamp, iso_timestamp, now_ms};
 pub use watcher::{
     ChangeSet, DEFAULT_DEBOUNCE, WatchEvent, Watcher, WatcherHandle, spawn_watcher,

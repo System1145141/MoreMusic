@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mm_core::{AppPaths, LibrarySettings, MError, Result, Track, TrackId};
+use mm_core::{AppPaths, Config, LibrarySettings, MError, Result, Track, TrackId};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::query::{
@@ -602,6 +602,16 @@ impl Library {
     /// Returns `None` when the path is not an audio file this library indexes or
     /// is shorter than `min_duration_secs`.
     pub fn ingest_path(&mut self, path: &Path) -> Result<Option<TrackId>> {
+        if self.settings.ignore_hidden && scanner::is_hidden_path(path, &self.settings.roots) {
+            return Ok(None);
+        }
+        // A .cue sheet (added/changed) indexes its virtual tracks directly.
+        if scanner::is_cue_file(path) {
+            if !path.is_file() {
+                return Ok(None);
+            }
+            return scanner::index_cue_file(self, path);
+        }
         let extensions = scanner::normalised_extensions(&self.settings);
         if !scanner::has_supported_extension(path, &extensions) {
             return Ok(None);
@@ -613,8 +623,16 @@ impl Library {
         // files (and the Windows hidden attribute) stay out when ignore_hidden
         // is on, otherwise a new `.hidden.mp3` appeared in the library even
         // though a scan never indexed it.
-        if self.settings.ignore_hidden && scanner::is_hidden_path(path, &self.settings.roots) {
-            return Ok(None);
+        // An image referenced by a sibling .cue is represented by that sheet:
+        // refresh the sheet's virtual tracks and never create a standalone row.
+        if let Some(cue) = scanner::cue_referencing_image(path) {
+            self.conn
+                .execute(
+                    "DELETE FROM tracks WHERE path = ?1 AND cue_path IS NULL",
+                    params![path.to_string_lossy().as_ref()],
+                )
+                .map_err(schema::db)?;
+            return scanner::index_cue_file(self, &cue);
         }
         let covers_dir = self.paths.covers_dir();
         std::fs::create_dir_all(&covers_dir)?;
@@ -624,15 +642,28 @@ impl Library {
         {
             return Ok(None);
         }
-        self.upsert_track(&mut track).map(Some)
+        let id = self.upsert_track(&mut track)?;
+        // Keep the embedded-lyrics cache in step for watched-path ingests too.
+        if self.settings.index_embedded_lyrics {
+            let text = crate::lyrics_index::extract_embedded_text(path);
+            self.cache_embedded_lyrics(id, &text)?;
+        } else {
+            let _ = crate::lyrics_index::delete_lyrics_conn(&self.conn, id.0);
+        }
+        Ok(Some(id))
     }
 
     /// Forget one path if the library knows it; returns true when a row went away.
     pub fn remove_path(&mut self, path: &Path) -> Result<bool> {
         let key = path.to_string_lossy();
+        // A removed audio image also removes its CUE virtual tracks, and a
+        // removed .cue sheet removes every track that came from it.
         let n = self
             .conn
-            .execute("DELETE FROM tracks WHERE path = ?1", params![key.as_ref()])
+            .execute(
+                "DELETE FROM tracks WHERE path = ?1 OR audio_path = ?1 OR cue_path = ?1",
+                params![key.as_ref()],
+            )
             .map_err(schema::db)?;
         Ok(n > 0)
     }
@@ -761,14 +792,24 @@ impl Library {
         scanner::scan(self, roots, &settings, progress)
     }
 
-    /// Write a JSON backup into `dir`; returns the file that was written.
+    /// Write a JSON backup (schema v2) into `dir` with default settings;
+    /// returns the file that was written.
     pub fn backup_to(&self, dir: &Path) -> Result<PathBuf> {
-        backup::backup(self, dir)
+        self.export_backup_with(dir, &Config::default())
     }
 
     /// Alias of [Library::backup_to], named from the user's point of view.
+    ///
+    /// Uses default settings; prefer [Library::export_backup_with] to include
+    /// the live configuration.
     pub fn export_backup(&self, dir: &Path) -> Result<PathBuf> {
-        backup::backup(self, dir)
+        self.export_backup_with(dir, &Config::default())
+    }
+
+    /// Write a schema v2 backup (user data + safe settings + library roots)
+    /// into `dir`; returns the file that was written.
+    pub fn export_backup_with(&self, dir: &Path, config: &Config) -> Result<PathBuf> {
+        backup::backup_with(self, dir, config)
     }
 
     /// Merge a backup file back into this library.
@@ -779,13 +820,27 @@ impl Library {
     /// has one. The whole import is one transaction, so a failure leaves the
     /// library untouched; tracks the file mentions but this library does not know
     /// are counted in [backup::RestoreReport::missing] and skipped.
+    ///
+    /// Only the database report is returned; use [Library::import_backup_with]
+    /// to also receive the v2 settings and library roots.
     pub fn import_backup(&mut self, file: &Path) -> Result<backup::RestoreReport> {
         backup::restore(self, file)
+    }
+
+    /// Merge a backup file and return the database report plus any settings and
+    /// library roots the document carries (v1 files yield neither).
+    pub fn import_backup_with(&mut self, file: &Path) -> Result<backup::ImportOutcome> {
+        backup::import(self, file)
     }
 
     /// Merge an already-parsed document (the UI can validate the file first).
     pub fn import_snapshot(&mut self, doc: &backup::Backup) -> Result<backup::RestoreReport> {
         backup::restore_document(self, doc)
+    }
+
+    /// Like [Library::import_snapshot], also returning settings/roots.
+    pub fn import_snapshot_with(&mut self, doc: &backup::Backup) -> Result<backup::ImportOutcome> {
+        backup::import_document(self, doc)
     }
 
     /// Read and validate a backup file without changing anything.
@@ -837,7 +892,8 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
                     duration_ms = ?6, track_no = ?7, disc_no = ?8, year = ?9, genre = ?10, \
                     sample_rate = ?11, channels = ?12, bitrate_kbps = ?13, format = ?14, \
                     cover_path = ?15, file_size = ?16, mtime_ns = ?17, \
-                    updated_at = ?18, source = ?19 \
+                    updated_at = ?18, source = ?19, audio_path = ?20, cue_path = ?21, \
+                    segment_start_ms = ?22, segment_end_ms = ?23 \
              WHERE id = ?1",
             params![
                 id,
@@ -859,6 +915,10 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
                 mtime_ns(track),
                 now,
                 source_label(track),
+                optional_path(track.audio_path.as_deref()),
+                optional_path(track.cue_path.as_deref()),
+                track.segment_start_ms as i64,
+                track.segment_end_ms.map(|ms| ms as i64),
             ],
         )
         .map_err(schema::db)?;
@@ -874,9 +934,10 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
     conn.execute(
         "INSERT INTO tracks (path, title, artist, album_artist, album, duration_ms, track_no, \
                 disc_no, year, genre, sample_rate, channels, bitrate_kbps, format, cover_path, \
-                file_size, mtime_ns, added_at, updated_at, play_count, rating, source) \
+                file_size, mtime_ns, added_at, updated_at, play_count, rating, source, \
+                audio_path, cue_path, segment_start_ms, segment_end_ms) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                ?18, ?18, ?19, ?20, ?21)",
+                ?18, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             key,
             track.title,
@@ -899,6 +960,10 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
             track.play_count as i64,
             track.rating.min(5) as i64,
             source_label(track),
+            optional_path(track.audio_path.as_deref()),
+            optional_path(track.cue_path.as_deref()),
+            track.segment_start_ms as i64,
+            track.segment_end_ms.map(|ms| ms as i64),
         ],
     )
     .map_err(schema::db)?;
@@ -974,8 +1039,7 @@ fn source_label(track: &Track) -> &'static str {
 /// File size as stored in the database (filled by the scanner).
 fn file_size(track: &Track) -> i64 {
     track
-        .path
-        .as_deref()
+        .playback_path()
         .and_then(|p| std::fs::metadata(p).ok())
         .map_or(0, |m| i64::try_from(m.len()).unwrap_or(0))
 }
@@ -983,12 +1047,16 @@ fn file_size(track: &Track) -> i64 {
 /// Modification time in nanoseconds as stored in the database.
 fn mtime_ns(track: &Track) -> i64 {
     track
-        .path
-        .as_deref()
+        .playback_path()
         .and_then(|p| std::fs::metadata(p).ok())
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos() as i64)
+}
+
+/// Optional path column as text.
+fn optional_path(path: Option<&Path>) -> Option<String> {
+    path.map(|p| p.to_string_lossy().to_string())
 }
 
 /// Stored `(file_size, mtime_ns)` for a path, used for incremental scans.
@@ -1017,12 +1085,18 @@ pub(crate) fn prune_missing_conn(conn: &Connection, roots: &[PathBuf]) -> Result
     if existing.is_empty() {
         return Ok(report);
     }
-    let candidates: Vec<(i64, String)> = {
+    type PruneCandidate = (i64, String, Option<String>, Option<String>);
+    let candidates: Vec<PruneCandidate> = {
         let mut stmt = conn
-            .prepare("SELECT id, path FROM tracks WHERE source = 'local' ORDER BY id")
+            .prepare(
+                "SELECT id, path, audio_path, cue_path FROM tracks \
+                 WHERE source = 'local' ORDER BY id",
+            )
             .map_err(schema::db)?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
             .map_err(schema::db)?;
         let mut out = Vec::new();
         for row in rows {
@@ -1032,11 +1106,22 @@ pub(crate) fn prune_missing_conn(conn: &Connection, roots: &[PathBuf]) -> Result
     };
     let missing: Vec<i64> = candidates
         .into_iter()
-        .filter(|(_, path)| {
-            let path = PathBuf::from(path);
-            path_within(&path, &existing) && !path.exists()
+        .filter(|(_, path, audio_path, cue_path)| {
+            let key = PathBuf::from(path);
+            // Virtual CUE tracks live at the synthetic key but exist while their
+            // image (and, when recorded, the .cue sheet) still does.
+            let in_roots = path_within(&key, &existing)
+                || cue_path
+                    .as_deref()
+                    .is_some_and(|cue| path_within(Path::new(cue), &existing));
+            let exists = match (audio_path.as_deref(), cue_path.as_deref()) {
+                (Some(audio), Some(cue)) => Path::new(audio).exists() && Path::new(cue).exists(),
+                (Some(audio), None) => Path::new(audio).exists(),
+                (None, _) => key.exists(),
+            };
+            in_roots && !exists
         })
-        .map(|(id, _)| id)
+        .map(|(id, _, _, _)| id)
         .collect();
 
     if !missing.is_empty() {

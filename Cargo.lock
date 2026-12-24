@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "mm-app"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1534,15 +1534,17 @@ dependencies = [
 
 [[package]]
 name = "mm-audio"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "crossbeam-channel",
  "lofty",
  "mm-core",
+ "mm-platform",
  "rand 0.9.5",
  "rtrb",
  "rubato",
+ "rustfft",
  "symphonia",
  "tempfile",
  "thiserror 2.0.21",
@@ -1551,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "mm-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "md-5",
  "mm-secret",
@@ -1566,7 +1568,7 @@ dependencies = [
 
 [[package]]
 name = "mm-dsp"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "mm-core",
  "rand 0.9.5",
@@ -1578,12 +1580,13 @@ dependencies = [
 
 [[package]]
 name = "mm-library"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "crossbeam-channel",
  "image",
  "lofty",
  "mm-core",
+ "mm-lyrics",
  "notify",
  "rusqlite",
  "serde",
@@ -1596,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "mm-lyrics"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "lofty",
@@ -1608,8 +1611,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-platform"
+version = "0.3.0"
+dependencies = [
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "mm-provider"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -1630,7 +1640,7 @@ dependencies = [
 
 [[package]]
 name = "mm-secret"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "thiserror 2.0.21",
  "windows 0.58.0",
@@ -1638,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "mm-ui"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "crossterm",
  "image",

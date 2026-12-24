@@ -6,7 +6,9 @@
 //!   ring-buffered, opened once and never restarted for gapless playback).
 //! - [`decode`] — Symphonia-backed decoding into interleaved f32 stereo, with
 //!   accurate seeking.
-//! - [`resample`] — Rubato-backed rate conversion, also used for playback speed.
+//! - [`tempo`] — pitch-preserving time stretching for playback speed (WSOLA for 0.5–2.0×,
+//!   phase vocoder for the extremes, bit-exact bypass at 1.0×).
+//! - [`resample`] — Rubato-backed sample-rate conversion only.
 //! - [`queue`] — pure queue/shuffle/repeat logic (no audio, fully unit tested).
 //! - [`player`] — the player thread that ties them together and serves
 //!   [`PlayerCommand`]s as [`PlayerEvent`]s.
@@ -53,6 +55,7 @@ pub mod queue;
 pub mod reference;
 pub mod resample;
 pub mod stream_source;
+pub mod tempo;
 
 /// Crate identity, useful in `--selftest` output.
 pub const CRATE: &str = "mm-audio";
@@ -66,8 +69,12 @@ pub use device::{
     list_output_devices, open_output_stream,
 };
 pub use dsp::{AudioChain, Meters, PassthroughChain, ReferenceSpectrum, SPECTRUM_BINS};
-pub use player::{PlayerHandle, crossfade_gains, frames_to_ms, spawn, spawn_with_chain};
+pub use player::{
+    FADE_MS, FadeEnvelope, PlayerHandle, crossfade_gains, fade_frames, frames_to_ms, spawn,
+    spawn_with_chain,
+};
 pub use queue::{DEFAULT_SEED, Queue, shuffle_order};
 pub use reference::{CAPTURE_FRAMES, MATCH_FRAMES, MatchError, SpectrumAverage, matched_gains};
 pub use resample::{MAX_SPEED, MIN_SPEED, Resampler};
 pub use stream_source::{GrowableFile, StreamProgress};
+pub use tempo::{StretchMode, TempoStretcher, mode_for_speed, normalize_speed};

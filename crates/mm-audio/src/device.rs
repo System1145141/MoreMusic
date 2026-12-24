@@ -17,10 +17,14 @@
 //!
 //! ## Exclusive mode
 //!
-//! CPAL 0.18 has no portable exclusive-mode switch (no WASAPI/ALSA exclusive API is exposed), so
-//! `AudioSettings::exclusive` cannot be honoured yet. The request produces a warning and the
-//! stream runs in shared mode; `DeviceInfo::is_exclusive_capable` therefore describes the
-//! *host* (WASAPI/ASIO/CoreAudio/ALSA can do exclusive mode in principle), not a negotiated stream.
+//! On Windows, `AudioSettings::exclusive` opens a real WASAPI exclusive stream through
+//! [`mm_platform::open_exclusive`] (stereo PCM 16/24/32-bit, event-driven, format negotiated
+//! from the requested rate / device mix rate / standard rates). When that fails (device busy,
+//! missing, or no supported format) a Chinese warning is added and the existing shared CPAL
+//! stream is opened instead. On other platforms the request adds a platform notice and stays
+//! shared (Linux ALSA exclusive is planned for v0.6.0). [`OutputStream::is_exclusive`] and
+//! [`OpenOutcome::is_exclusive`] report which backend actually opened the stream;
+//! `DeviceInfo::is_exclusive_capable` still describes the *host* in principle.
 //!
 //! ## Realtime discipline
 //!
@@ -122,10 +126,38 @@ impl OutputConfig {
     }
 }
 
+/// Which backend actually opened the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    /// Shared CPAL stream (every platform; the only real mode on non-Windows).
+    Shared,
+    /// Windows WASAPI exclusive stream from `mm-platform`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Exclusive,
+}
+
+impl OutputMode {
+    fn is_exclusive(self) -> bool {
+        matches!(self, Self::Exclusive)
+    }
+}
+
+/// The opened backend: shared CPAL or (on Windows) WASAPI exclusive.
+enum Backend {
+    Shared(cpal::Stream),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Exclusive(mm_platform::ExclusiveStream),
+}
+
 /// A successfully opened stereo f32 output stream.
+///
+/// The fill callback contract is always interleaved stereo `f32`; the exclusive WASAPI backend
+/// converts to the negotiated PCM format on its render thread. Use [`Self::is_exclusive`] to
+/// see which backend actually opened.
 pub struct OutputStream {
-    stream: cpal::Stream,
+    backend: Backend,
     info: DeviceInfo,
+    mode: OutputMode,
     sample_rate: u32,
     channels: u16,
     buffer_frames: u32,
@@ -139,6 +171,7 @@ impl std::fmt::Debug for OutputStream {
             .field("sample_rate", &self.sample_rate)
             .field("channels", &self.channels)
             .field("buffer_frames", &self.buffer_frames)
+            .field("exclusive", &self.is_exclusive())
             .field("paused", &self.paused.load(Ordering::Relaxed))
             .finish()
     }
@@ -176,32 +209,58 @@ impl OutputStream {
         self.paused.load(Ordering::Relaxed)
     }
 
+    /// Whether the stream opened in real exclusive mode (Windows WASAPI). Shared CPAL streams
+    /// and every non-Windows stream report `false`.
+    pub fn is_exclusive(&self) -> bool {
+        self.mode.is_exclusive()
+    }
+
     /// Start (or resume) the data callback. Returns `false` when the backend refused.
     pub fn resume(&self) -> bool {
-        match self.stream.play() {
-            Ok(()) => {
-                self.paused.store(false, Ordering::Relaxed);
-                true
+        let resumed = match &self.backend {
+            Backend::Shared(stream) => match stream.play() {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!("failed to resume output stream: {err}");
+                    false
+                }
+            },
+            Backend::Exclusive(stream) => {
+                let ok = stream.resume();
+                if !ok {
+                    tracing::warn!("failed to resume exclusive output stream");
+                }
+                ok
             }
-            Err(err) => {
-                tracing::warn!("failed to resume output stream: {err}");
-                false
-            }
+        };
+        if resumed {
+            self.paused.store(false, Ordering::Relaxed);
         }
+        resumed
     }
 
     /// Pause the data callback. Returns `false` when the backend refused.
     pub fn pause(&self) -> bool {
-        match self.stream.pause() {
-            Ok(()) => {
-                self.paused.store(true, Ordering::Relaxed);
-                true
+        let paused = match &self.backend {
+            Backend::Shared(stream) => match stream.pause() {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!("failed to pause output stream: {err}");
+                    false
+                }
+            },
+            Backend::Exclusive(stream) => {
+                let ok = stream.pause();
+                if !ok {
+                    tracing::warn!("failed to pause exclusive output stream");
+                }
+                ok
             }
-            Err(err) => {
-                tracing::warn!("failed to pause output stream: {err}");
-                false
-            }
+        };
+        if paused {
+            self.paused.store(true, Ordering::Relaxed);
         }
+        paused
     }
 }
 
@@ -210,13 +269,20 @@ impl OutputStream {
 pub struct OpenOutcome {
     /// The open stream.
     pub stream: OutputStream,
-    /// Non-fatal adjustments (buffer clamped, exclusive ignored, ...).
+    /// Non-fatal adjustments (buffer clamped, exclusive fallback, platform notice, ...).
     pub warnings: Vec<String>,
     /// Set when the requested device failed and the system default was used instead.
     ///
     /// The player turns this into a `PlayerEvent::Error` while continuing playback on the
     /// fallback device, as required by the device contract.
     pub fallback_error: Option<String>,
+}
+
+impl OpenOutcome {
+    /// Whether the opened stream is in exclusive mode (`false` = shared CPAL output).
+    pub fn is_exclusive(&self) -> bool {
+        self.stream.is_exclusive()
+    }
 }
 
 /// All output devices the current host reports, default device first.
@@ -271,15 +337,45 @@ pub fn find_output_device(name: &str) -> Option<cpal::Device> {
     Some(devices.swap_remove(pos).1)
 }
 
-/// Whether the active CPAL host can do exclusive mode in principle.
+/// Whether the active host can do exclusive mode in principle.
 ///
-/// CPAL 0.18 exposes no exclusive-mode request, so this is advisory only (see module docs).
+/// Advisory only: real exclusive output is implemented on Windows through `mm-platform`;
+/// other hosts still play shared (see module docs).
 pub fn exclusive_capable_host() -> bool {
     let id = format!("{:?}", cpal::default_host().id()).to_ascii_lowercase();
     matches!(
         id.as_str(),
         "wasapi" | "asio" | "coreaudio" | "alsa" | "jack"
     )
+}
+
+/// How `open_output_stream` should treat an `AudioSettings::exclusive` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExclusiveAttempt {
+    /// Exclusive mode was not requested; open the shared stream directly.
+    Shared,
+    /// Exclusive mode was requested but this platform has no exclusive backend.
+    PlatformUnsupported,
+    /// Try the Windows WASAPI exclusive backend first.
+    Try,
+}
+
+/// Decide the exclusive-mode path for a request on a platform (`is_windows` is a parameter so
+/// the rule is unit-testable without a real audio device).
+fn exclusive_attempt(exclusive: bool, is_windows: bool) -> ExclusiveAttempt {
+    if !exclusive {
+        ExclusiveAttempt::Shared
+    } else if is_windows {
+        ExclusiveAttempt::Try
+    } else {
+        ExclusiveAttempt::PlatformUnsupported
+    }
+}
+
+/// Chinese warning emitted when the Windows exclusive attempt fails and shared mode takes over.
+#[cfg(any(windows, test))]
+fn exclusive_fallback_warning(err: &mm_platform::ExclusiveError) -> String {
+    err.fallback_warning()
 }
 
 /// Open the configured output stream and fill it from `fill`.
@@ -303,6 +399,32 @@ where
     let on_error: Arc<dyn Fn(String) + Send + Sync> = Arc::new(on_error);
     let mut warnings = Vec::new();
     let mut fallback_error = None;
+
+    match exclusive_attempt(cfg.exclusive, cfg!(windows)) {
+        ExclusiveAttempt::Shared => {}
+        ExclusiveAttempt::PlatformUnsupported => {
+            warnings.push(mm_platform::PLATFORM_SHARED_NOTICE.to_string());
+        }
+        ExclusiveAttempt::Try => {
+            #[cfg(windows)]
+            match try_open_exclusive(cfg, &shared, &on_error) {
+                Ok((stream, exclusive_warnings)) => {
+                    warnings.extend(exclusive_warnings);
+                    return Ok(OpenOutcome {
+                        stream,
+                        warnings,
+                        fallback_error,
+                    });
+                }
+                Err(err) => warnings.push(exclusive_fallback_warning(&err)),
+            }
+            #[cfg(not(windows))]
+            {
+                // `exclusive_attempt` never returns `Try` on non-Windows; keep the arm total.
+                warnings.push(mm_platform::PLATFORM_SHARED_NOTICE.to_string());
+            }
+        }
+    }
 
     if let Some(name) = cfg
         .device
@@ -437,9 +559,6 @@ fn resolve_config(
     cfg: &OutputConfig,
     warnings: &mut Vec<String>,
 ) -> MResult<Resolved> {
-    if cfg.exclusive {
-        warnings.push("当前音频后端不提供独占模式接口，已使用共享模式播放".to_string());
-    }
     let default_config = device.default_output_config().ok();
     let device_default_rate = default_config.as_ref().map(|c| c.sample_rate());
     let desired = cfg
@@ -493,6 +612,88 @@ fn resolve_config(
     })
 }
 
+/// Try the Windows WASAPI exclusive backend and adapt it to [`OutputStream`].
+///
+/// The `fill` closure is wrapped so it only removes the caller's closure from `shared` on its
+/// first block: if opening fails before playback the closure stays available for the shared
+/// CPAL fallback.
+#[cfg(windows)]
+fn try_open_exclusive<F>(
+    cfg: &OutputConfig,
+    shared: &Arc<Mutex<Option<F>>>,
+    on_error: &Arc<dyn Fn(String) + Send + Sync>,
+) -> std::result::Result<(OutputStream, Vec<String>), mm_platform::ExclusiveError>
+where
+    F: FnMut(&mut [f32]) + Send + 'static,
+{
+    let request = mm_platform::ExclusiveRequest {
+        device_name: cfg
+            .device
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string),
+        sample_rate: cfg.sample_rate,
+        buffer_ms: cfg.buffer_ms_clamped(),
+    };
+    let requested_default = request.device_name.is_none();
+    let slot = Arc::clone(shared);
+    let mut local: Option<F> = None;
+    let fill = move |block: &mut [f32]| {
+        if local.is_none() {
+            let mut guard = match slot.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            local = guard.take();
+        }
+        if let Some(fill) = local.as_mut() {
+            fill(block);
+        } else {
+            block.fill(0.0);
+        }
+    };
+    let on_error = {
+        let callback = Arc::clone(on_error);
+        move |message: String| callback(message)
+    };
+    let stream = mm_platform::open_exclusive(request, fill, on_error)?;
+    let sample_rate = stream.sample_rate();
+    let channels = stream.channels();
+    let buffer_frames = stream.buffer_frames();
+    let mut warnings = Vec::new();
+    if let Some(requested) = cfg.sample_rate.filter(|rate| *rate != sample_rate) {
+        warnings.push(format!(
+            "独占模式设备不支持 {requested} Hz，已改用 {sample_rate} Hz"
+        ));
+    }
+    let requested_frames = cfg.buffer_frames(sample_rate);
+    if buffer_frames > 0 && buffer_frames != requested_frames {
+        warnings.push(format!(
+            "独占模式缓冲 {requested_frames} 帧已调整为 {buffer_frames} 帧"
+        ));
+    }
+    let name = stream.device_name().to_string();
+    let is_default = requested_default || default_device_name().as_deref() == Some(name.as_str());
+    let info = DeviceInfo {
+        name,
+        is_default,
+        channels,
+        sample_rates: vec![sample_rate],
+        is_exclusive_capable: exclusive_capable_host(),
+    };
+    let stream = OutputStream {
+        backend: Backend::Exclusive(stream),
+        info,
+        mode: OutputMode::Exclusive,
+        sample_rate,
+        channels,
+        buffer_frames,
+        paused: AtomicBool::new(true),
+    };
+    Ok((stream, warnings))
+}
+
 /// Open one device, retrying once with the backend buffer when a fixed buffer is rejected.
 fn try_open<F>(
     device: &cpal::Device,
@@ -544,7 +745,7 @@ where
     };
     let is_default = default_device_name().as_deref() == Some(name.as_str());
     Ok(OutputStream {
-        stream,
+        backend: Backend::Shared(stream),
         info: DeviceInfo {
             name,
             is_default,
@@ -552,6 +753,7 @@ where
             sample_rates: Vec::new(),
             is_exclusive_capable: exclusive_capable_host(),
         },
+        mode: OutputMode::Shared,
         sample_rate,
         channels,
         buffer_frames: resolved.buffer_frames.unwrap_or(0),
@@ -714,5 +916,45 @@ mod tests {
         };
         assert!(unknown.supports_rate(192_000));
         assert!(unknown.supports_stereo());
+    }
+
+    #[test]
+    fn exclusive_request_plan_depends_on_platform() {
+        assert_eq!(exclusive_attempt(false, true), ExclusiveAttempt::Shared);
+        assert_eq!(exclusive_attempt(false, false), ExclusiveAttempt::Shared);
+        assert_eq!(exclusive_attempt(true, true), ExclusiveAttempt::Try);
+        assert_eq!(
+            exclusive_attempt(true, false),
+            ExclusiveAttempt::PlatformUnsupported
+        );
+        assert!(mm_platform::PLATFORM_SHARED_NOTICE.contains("当前平台仅支持共享输出"));
+        assert!(mm_platform::PLATFORM_SHARED_NOTICE.contains("Windows 支持 WASAPI 独占"));
+        assert!(mm_platform::PLATFORM_SHARED_NOTICE.contains("v0.6.0"));
+    }
+
+    #[test]
+    fn shared_mode_is_never_reported_as_exclusive() {
+        assert!(!OutputMode::Shared.is_exclusive());
+        assert!(OutputMode::Exclusive.is_exclusive());
+    }
+
+    #[test]
+    fn exclusive_fallback_warning_names_reason_and_shared_fallback() {
+        let busy = mm_platform::ExclusiveError::new(
+            mm_platform::ExclusiveErrorKind::Busy,
+            "音频输出设备“USB DAC”被其他程序独占占用",
+        );
+        let line = exclusive_fallback_warning(&busy);
+        assert!(line.starts_with("独占模式不可用（"), "{line}");
+        assert!(line.contains("被其他程序独占占用"), "{line}");
+        assert!(line.ends_with("），已回退共享输出"), "{line}");
+
+        let format = mm_platform::ExclusiveError::new(
+            mm_platform::ExclusiveErrorKind::UnsupportedFormat,
+            "设备不支持独占格式",
+        );
+        let line = exclusive_fallback_warning(&format);
+        assert!(line.contains("设备不支持独占格式"), "{line}");
+        assert!(line.contains("已回退共享输出"), "{line}");
     }
 }

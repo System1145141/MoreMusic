@@ -20,7 +20,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui_image::picker::Picker;
 
-pub use action::{Action, LibraryAction, LoginAction, ProviderAction, SettingsEdit, SettingsKey};
+pub use action::{
+    Action, EditCover, EditLyrics, LibraryAction, LoginAction, ProviderAction, SettingsEdit,
+    SettingsKey, TagEditSubmission,
+};
 pub use keymap::{DEFAULT_BINDINGS, KeyChord, Keymap, handle_key};
 pub use mouse::{MouseRuntime, Pane, TabKind, Target, build_hit_map, handle_mouse};
 pub use state::{
@@ -91,6 +94,9 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     }
     // Help is a normal screen (`?` navigates to it), never an in-place overlay:
     // the old `help_visible` overlay path had no producer and is gone.
+    if let Some(editor) = state.tag_editor.as_ref() {
+        widgets::tag_editor::render(frame, area, editor, &theme);
+    }
     if let Some(dialog) = state.dialog.as_ref() {
         widgets::dialog::render(frame, area, dialog, &theme);
     }

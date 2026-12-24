@@ -25,9 +25,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use mm_core::{AppPaths, LibrarySettings, MError, Playlist, Result, Track, TrackId};
+use mm_core::{AppPaths, Config, LibrarySettings, MError, Playlist, Result, Track, TrackId};
 
-use crate::backup::RestoreReport;
+use crate::backup::{ImportOutcome, RestoreReport};
 use crate::library::{IncrementalReport, Library, PruneReport};
 use crate::query::{AlbumEntry, ArtistEntry, LibraryStats, TrackQuery};
 use crate::scanner::{ScanProgress, ScanReport};
@@ -264,6 +264,19 @@ impl LibraryHandle {
         self.request(move |lib| lib.move_playlist_item(playlist, from, to))
     }
 
+    /// Import a .m3u / .m3u8 / .pls file as a new local playlist.
+    pub fn import_playlist_file(
+        &self,
+        file: PathBuf,
+    ) -> Result<crate::playlist_import::ImportReport> {
+        self.request(move |lib| lib.import_playlist_file(&file))
+    }
+
+    /// Atomically write tags to one local file and refresh its library row.
+    pub fn edit_track_tags(&self, track: TrackId, edit: crate::tags::TagEdit) -> Result<Track> {
+        self.request(move |lib| lib.edit_track_tags(track, &edit))
+    }
+
     /// Toggle a favorite; returns the new state.
     pub fn toggle_favorite(&self, track: TrackId) -> Result<bool> {
         self.request(move |lib| lib.toggle_favorite(track))
@@ -302,7 +315,7 @@ impl LibraryHandle {
         self.request(move |lib| lib.delete_track(track).map(|_| ()))
     }
 
-    /// Write a JSON backup into `paths.backup_dir()`.
+    /// Write a JSON backup into `paths.backup_dir()` with default settings.
     pub fn backup(&self) -> Result<PathBuf> {
         let dir = self.inner.paths.backup_dir();
         self.request(move |lib| {
@@ -317,12 +330,30 @@ impl LibraryHandle {
         self.request(move |lib| lib.restore_from(&file))
     }
 
+    /// Merge a backup file and return its report plus the settings/roots the
+    /// document carries (schema v2), so the app can apply them.
+    pub fn import_backup_with(&self, file: PathBuf) -> Result<ImportOutcome> {
+        self.request(move |lib| lib.import_backup_with(&file))
+    }
+
     /// Same as [LibraryHandle::restore], named after the user-facing action.
     pub fn import_backup(&self, file: PathBuf) -> Result<RestoreReport> {
         self.request(move |lib| lib.import_backup(&file))
     }
 
-    /// Write a backup into `paths.backup_dir()` (alias of [LibraryHandle::backup]).
+    /// Write a schema v2 backup (user data + safe settings + library roots) into
+    /// `paths.backup_dir()`.
+    pub fn export_backup_with(&self, config: Config) -> Result<PathBuf> {
+        let dir = self.inner.paths.backup_dir();
+        self.request(move |lib| {
+            std::fs::create_dir_all(&dir)
+                .map_err(|err| MError::other(format!("无法创建备份目录：{err}")))?;
+            lib.export_backup_with(&dir, &config)
+        })
+    }
+
+    /// Write a backup into `paths.backup_dir()` with default settings (alias of
+    /// [LibraryHandle::backup]); prefer [LibraryHandle::export_backup_with].
     pub fn export_backup(&self) -> Result<PathBuf> {
         self.request(|lib| {
             let dir = lib.paths().backup_dir();
@@ -346,6 +377,38 @@ impl LibraryHandle {
     /// Index one debounced batch of filesystem changes.
     pub fn apply_changes(&self, changes: ChangeSet) -> Result<IncrementalReport> {
         self.request(move |lib| lib.apply_changes(&changes))
+    }
+
+    /// Cached embedded lyrics of a local track (`None` = not indexed,
+    /// `Some("")` = indexed with no embedded tag).
+    pub fn cached_embedded_lyrics(&self, track: TrackId) -> Result<Option<String>> {
+        self.request(move |lib| lib.cached_embedded_lyrics(track))
+    }
+
+    /// Store the extracted embedded lyric text (empty string = indexed none).
+    pub fn cache_embedded_lyrics(&self, track: TrackId, text: String) -> Result<()> {
+        self.request(move |lib| lib.cache_embedded_lyrics(track, &text))
+    }
+
+    /// Re-read every existing local track's embedded lyrics into the cache.
+    pub fn reindex_embedded_lyrics(&self) -> Result<usize> {
+        self.request(|lib| lib.reindex_embedded_lyrics())
+    }
+
+    /// Re-extract one track's embedded lyrics after its tag was edited.
+    pub fn refresh_embedded_lyrics(&self, track: TrackId) -> Result<()> {
+        self.request(move |lib| lib.refresh_embedded_lyrics(track))
+    }
+
+    /// Background variant of [`LibraryHandle::reindex_embedded_lyrics`]: the job
+    /// is queued behind the current worker task and the caller returns at once.
+    pub fn reindex_embedded_lyrics_async(&self) -> Result<()> {
+        self.fire(Cmd::Job(Box::new(|lib: &mut Library| {
+            match lib.reindex_embedded_lyrics() {
+                Ok(indexed) => tracing::info!(tracks = indexed, "embedded lyrics cache reindexed"),
+                Err(err) => tracing::warn!(error = %err, "embedded lyrics reindex failed"),
+            }
+        })))
     }
 
     /// Replace the worker's settings snapshot so changes made in the Settings

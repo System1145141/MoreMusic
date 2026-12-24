@@ -8,9 +8,11 @@
 pub mod account;
 pub mod command;
 pub mod config;
+pub mod config_export;
 pub mod eq;
 pub mod error;
 pub mod event;
+pub mod formats;
 pub mod lyrics;
 pub mod paths;
 pub mod presets;
@@ -40,7 +42,7 @@ pub use provider::{
 };
 pub use types::{
     NowPlaying, PlaybackState, Playlist, RepeatMode, ScriptVariant, SortKey, SourceKind, Track,
-    TrackId,
+    TrackId, cue_track_key, format_duration_ms,
 };
 
 /// Crate identity, reported by `moremusic --selftest`.

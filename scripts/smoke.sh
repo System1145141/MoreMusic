@@ -50,6 +50,9 @@ assert abs(doc["qValues"][17] - 2.0) < 1e-6, doc["qValues"][17]
 print("round-trip ok")
 PY
 
+step "list devices"
+"$BIN" --list-devices | head -5
+
 step "reference capture"
 "$BIN" --capture "$TMP/media/sine.wav" | tee "$TMP/capture.txt"
 grep -Eq "^captured [1-9][0-9]* bins" "$TMP/capture.txt" || fail "no reference profile captured"
@@ -60,9 +63,6 @@ profile = doc.get("referenceProfile") or doc.get("reference_profile")
 assert profile and len(profile["frequencyData"]) > 0, profile
 print("reference bins:", len(profile["frequencyData"]), "rate:", profile["sampleRate"])
 PY
-
-step "list devices"
-"$BIN" --list-devices | head -5
 
 echo
 echo "smoke test ok"

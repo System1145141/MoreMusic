@@ -108,8 +108,10 @@ pub struct AudioSettings {
     pub sample_rate: Option<u32>,
     /// Requested buffer size in milliseconds.
     pub buffer_ms: u32,
-    /// Request WASAPI/ALSA exclusive mode. Currently shared-only: the request
-    /// warns and falls back to shared output; true exclusive lands in v0.3.0.
+    /// Request exclusive output. Windows tries WASAPI exclusive first and
+    /// falls back to shared output with an explicit warning when the device is
+    /// busy or rejects every format; other platforms stay shared (Linux ALSA
+    /// exclusive is v0.6.0) and state the limitation.
     pub exclusive: bool,
     /// Startup volume, 0.0..=1.0.
     pub volume: f32,
@@ -143,7 +145,8 @@ impl Default for AudioSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PlaybackSettings {
-    /// Playback rate, 0.1..=5.0.
+    /// Pitch-preserving playback rate, 0.1..=5.0 (WSOLA for 0.5–2.0×,
+    /// phase vocoder outside that range; 1.0 is a bit-exact bypass).
     pub speed: f32,
     pub repeat: RepeatMode,
     pub shuffle: bool,
@@ -184,19 +187,17 @@ pub struct LibrarySettings {
     pub scan_on_start: bool,
     pub follow_symlinks: bool,
     pub ignore_hidden: bool,
-    /// Lowercase extensions to index.
+    /// Lowercase extensions to index. Only formats the decoder supports are
+    /// accepted (`mm_core::formats::DECODABLE_EXTENSIONS`); unknown or
+    /// unplayable entries are rejected with a notice and ignored by the scanner.
     pub extensions: Vec<String>,
     /// Minimum track length in seconds (skips SFX files).
     pub min_duration_secs: u32,
     /// Delete library rows whose file disappeared from a scanned root.
     pub prune_missing: bool,
-    /// Reserved: index embedded lyrics into the database. Not wired in 0.2.1
-    /// (embedded lyrics are read on demand); the scanner integration lands in
-    /// v0.3.0 (M3-08), so this field is hidden from Settings for now.
+    /// Index embedded lyrics (USLT / UNSYNCEDLYRICS) into the library cache
+    /// during scans; when off, lyrics are read from the file on demand.
     pub index_embedded_lyrics: bool,
-    /// Reserved: write scanned metadata back to files. Tag editing lands in
-    /// v0.3.0 (M3-05) and replaces this flag; unused and hidden in 0.2.1.
-    pub write_tags: bool,
 }
 
 impl Default for LibrarySettings {
@@ -207,16 +208,10 @@ impl Default for LibrarySettings {
             scan_on_start: true,
             follow_symlinks: false,
             ignore_hidden: true,
-            extensions: [
-                "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wv", "ape", "dsf", "aiff",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+            extensions: crate::formats::decodable_extensions(),
             min_duration_secs: 5,
             prune_missing: true,
             index_embedded_lyrics: true,
-            write_tags: false,
         }
     }
 }

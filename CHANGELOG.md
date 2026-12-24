@@ -7,6 +7,95 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
+### Added
+
+- **保调变速（M3-01）** — playback speed is now time-stretched instead of resampling
+  faster/slower: new pure-Rust `mm-audio::tempo` engine (WSOLA for 0.5–2.0×, phase
+  vocoder with `rustfft` for 0.1–0.5× and 2.0–5.0×, 1.0× bit-exact bypass, 12 ms
+  cross-faded mode/speed changes, arbitrary chunk sizes, flush/latency compensation).
+  `rubato` now only converts sample rates. Seek, repeat-one, pause/resume and device
+  reopen keep the current speed; sine/multi-tone fixtures verify the fundamental stays
+  at 440 Hz and duration scales by 1/speed at 0.5/2.0/5.0× (and 0.1× stays finite).
+  Settings range 0.1–5.0× with the hint 不变调变速.
+- **WASAPI 独占输出（M3-02）** — new `mm-platform` crate (the only other unsafe-code
+  exception, isolated to `src/windows.rs`) opens Windows WASAPI streams in exclusive
+  mode with PCM 16/24/32-bit stereo format negotiation. Busy/unsupported devices fall
+  back to shared output with an explicit warning; the status bar shows
+  `设备 · 独占/共享`; non-Windows stays shared with a platform notice (Linux ALSA
+  exclusive is v0.6.0). Cross-checked with `cargo check/clippy --target
+  x86_64-pc-windows-gnu`; **not verified on a real Windows audio device**.
+- **短淡入淡出（M3-04）** — pause, resume, stop and start apply a built-in 12 ms
+  smoothed fade (`FadeEnvelope` in the realtime callback) instead of hard cuts; a
+  paused gate stops consuming the ring without drifting the position clock and never
+  counts silence as an underrun. Non-finite samples/gains are sanitised.
+- **格式矩阵唯一事实源（M3-03）** — `mm_core::formats` defines
+  `DECODABLE_EXTENSIONS = mp3, flac, m4a, aac, ogg, wav, aiff` (symphonia `aiff`
+  feature enabled and covered by a generated-AIFF test). APE/DSF/WV/Opus are removed
+  from the default scan list, filtered at scan time and rejected in Settings with a
+  toast; `docs/formats.md` records the decode/scan/play matrix.
+- **单文件标签编辑（M3-05）** — `E` on a local track opens a modal editor (标题/歌手/
+  专辑/专辑艺术家/音轨号/年份/流派/封面/内嵌歌词) with keyboard and mouse navigation,
+  validation and inline errors. MP3/FLAC/M4A/OGG write back through lofty; the original
+  is kept until the DB commit succeeds (temp file + atomic replace, `.bak` rollback on
+  Windows), covers are validated/re-encoded into the JPEG cache, and title/artist/
+  album search, albums/artists and every view copy refresh immediately. Synthesised
+  fixture files cover all four formats; read-only/corrupt/DB-failure rollback tests
+  prove the original bytes stay intact. `library.writeTags` is removed (old config
+  key is ignored with the unknown-key warning).
+- **CUE 虚拟分轨（M3-06）** — `.cue` parser (`FILE/TRACK/TITLE/PERFORMER/INDEX 00/01/
+  PREGAP/REM/CATALOG/ISRC`, UTF-8 BOM/CRLF, multi-FILE, data-track skipping with
+  validation errors carrying line numbers). Schema **v6** adds `audio_path`,
+  `cue_path`, `segment_start_ms`, `segment_end_ms`; the scanner indexes virtual
+  tracks under synthetic `image#cue=NN` keys, hides the referenced image as a
+  standalone single, refreshes/cleans stale rows on rescan and on watched cue/image
+  changes, and rejects unsupported image formats with the M3-03 reason. `Decoder/
+  Player` play only the `[INDEX 01, next INDEX 01)` window, seek relative to the
+  segment, stop at its end and still preload/gapless into the next track; the library
+  detail pane shows `[CUE start–end]`.
+- **M3U / M3U8 / PLS 导入（M3-07）** — parser (BOM/CRLF, #EXTINF/comments, relative
+  paths resolved against the playlist directory, PLS `FileN/TitleN/LengthN`, Windows
+  separators) and a transactional `Library::import_playlist_file` that reuses or
+  ingests tracks, creates a uniquely named local playlist, skips nothing silently and
+  reports missing/duplicate entries. `i` on library/playlists screens opens a path
+  dialog; `--import-playlist FILE` (repeatable) is the headless counterpart.
+- **内嵌歌词索引（M3-08）** — schema **v5** adds `track_lyrics` (cascade delete).
+  With `library.indexEmbeddedLyrics` on, scans and watched-path ingests extract
+  USLT/UNSYNCEDLYRICS (empty marker records "indexed, none"), unchanged files are
+  backfilled once, and the lyrics pipeline reads the cache first and only re-reads the
+  file when no row exists. The Settings row 索引内嵌歌词 is visible again, toggling it
+  switches reads between cache and on-demand and queues a background reindex. Tag edits
+  invalidate the row so stale lyrics are never served.
+- **备份 v2（M3-09）** — backup `schemaVersion 2` now contains a scrubbed settings
+  snapshot (no login state, cookie, proxy, audio device or session/window layout),
+  `libraryRoots` and the user data (playlists, favourites, history, ratings); the
+  library index/cover cache are excluded. v1 backups still import (user data only),
+  restore keeps merge semantics inside a transaction with rollback tests, and the app
+  applies restored settings (machine/secret fields preserved) and non-empty roots, then
+  reapplies/saves config. Settings dialog/hints describe the new scope.
+- **文档与测试** — `docs/formats.md`, new fixtures (`fixtures/cue`, `fixtures/tags`,
+  `fixtures/playlists`), updated settings/parity/architecture/README.
+
+### Changed
+
+- `audio.exclusive` now means real exclusive on Windows (fallback warning) and stays
+  shared on other platforms with explicit copy; speed hint says 不变调变速.
+- Default `library.extensions` is the decodable matrix; `library.indexEmbeddedLyrics`
+  is wired and resettable in its section; schema version is **6** (v5 lyrics cache,
+  v6 CUE columns).
+- `scripts/smoke.sh` lists output devices before the audio-device-dependent reference
+  capture so the `--list-devices` check also runs on headless hosts.
+
+### Fixed
+
+- `history_entries` read `played_at` at the old fixed index 23, which collided with
+  the new `audio_path` column after `TRACK_COLUMNS` grew; appended columns now start
+  at `TRACK_COLUMN_COUNT`.
+- Editing an embedded-lyrics tag with the index off could leave a stale cache row that
+  would be served after re-enabling; tag saves drop the row and the app refreshes it
+  when indexing is on.
+
 ## [0.2.1] - 2026-12-24
 
 ### Changed
@@ -586,7 +675,8 @@ First public release: milestones M0–M5 are complete.
   tag-triggered release workflow with prebuilt Windows/Linux binaries, changelog-driven
   release notes, and architecture, contract, parity, mouse and login documentation.
 
-[Unreleased]: https://github.com/System1145141/MoreMusic/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/System1145141/MoreMusic/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.3.0
 [0.2.1]: https://github.com/System1145141/MoreMusic/releases/tag/v0.2.1
 [0.2.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.2.0
 [0.1.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.1.0

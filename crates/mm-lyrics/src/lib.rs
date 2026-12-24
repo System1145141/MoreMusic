@@ -25,7 +25,8 @@ pub use krc::{KRC_KEY, decrypt_krc, encrypt_krc, parse_krc, parse_krc_bytes};
 pub use lrc::{TRAILING_LINE_MS, parse_lrc};
 pub use script::{convert, to_simplified, to_traditional};
 pub use sidecar::{
-    LyricKind, LyricSource, embedded_lyrics, find_lyrics, load_lyrics, sidecar_lyrics,
+    LyricKind, LyricSource, choose_source, embedded_lyrics, find_lyrics, load_lyrics,
+    sidecar_lyrics, sidecar_source,
 };
 pub use view::{LyricsView, apply_settings, converted};
 

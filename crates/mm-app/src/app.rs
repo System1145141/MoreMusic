@@ -920,6 +920,51 @@ impl App {
         self.state.apply_event(event);
     }
 
+    /// Resolve a track's lyric source, preferring the library's embedded-lyrics
+    /// cache when `library.indexEmbeddedLyrics` is on.
+    ///
+    /// * cache row with text → use it without touching the audio file;
+    /// * cache row with empty text → indexed and has no embedded tag, skip the file;
+    /// * no cache row yet (flag just switched on / track not reindexed) → read the
+    ///   tag on demand and store the result so the next lookup hits the cache;
+    /// * flag off → behave exactly like v0.2.x (read embedded tags on demand).
+    ///
+    /// The sidecar-vs-embedded preference matrix still lives in
+    /// [`mm_lyrics::choose_source`].
+    fn local_lyric_source(&self, track: &Track) -> Option<mm_lyrics::LyricSource> {
+        let settings = &self.config.lyrics;
+        let embedded = if track.source == mm_core::SourceKind::Local {
+            let read_file = || track.playback_path().and_then(mm_lyrics::embedded_lyrics);
+            if self.config.library.index_embedded_lyrics && track.id.is_persisted() {
+                match self.library.cached_embedded_lyrics(track.id) {
+                    Ok(Some(text)) => (!text.trim().is_empty()).then_some(text),
+                    Ok(None) => {
+                        let text = read_file();
+                        let stored = text.clone().unwrap_or_default();
+                        if let Err(err) = self.library.cache_embedded_lyrics(track.id, stored) {
+                            tracing::warn!(error = %err, "cannot cache embedded lyrics");
+                        }
+                        text
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "cannot read embedded lyrics cache");
+                        read_file()
+                    }
+                }
+            } else {
+                read_file()
+            }
+        } else {
+            None
+        };
+        let sidecar = mm_lyrics::sidecar_source(track, settings);
+        mm_lyrics::choose_source(
+            embedded.map(mm_lyrics::LyricSource::Embedded),
+            sidecar,
+            settings,
+        )
+    }
+
     /// Fill the lyrics pane for a track that just started, first or again.
     ///
     /// The pane is cleared by the `Track` event before this runs, so this is
@@ -937,8 +982,7 @@ impl App {
             self.state.set_stream_quality(None);
             // Parse without applying settings: the untouched document is kept in
             // `lyrics_source` so script/offset changes re-derive a fresh view.
-            let local =
-                mm_lyrics::find_lyrics(track, &self.config.lyrics).map(|source| source.parse());
+            let local = self.local_lyric_source(track).map(|source| source.parse());
             let remembered = self.lyrics_documents.get(&key).cloned();
             let (raw, status) = lyric_state_for_track(local, remembered);
             let timed = matches!(status, mm_ui::LyricsStatus::Loaded { .. });
@@ -1121,7 +1165,7 @@ impl App {
         // Only a real local file gets a sidecar written next to it: a remote
         // track's `path` is the cache copy, which is not the user's music folder.
         let local_path = (track.source == mm_core::SourceKind::Local)
-            .then(|| track.path.clone())
+            .then(|| track.playback_path().map(std::path::Path::to_path_buf))
             .flatten();
         let lyrics_config = self.config.lyrics.clone();
         let tx = self.provider_tx.clone();
@@ -1812,6 +1856,7 @@ impl App {
             Action::ApplyCustomPreset(id) => self.apply_custom_preset(&id),
             Action::DeleteCustomPreset(id) => self.delete_custom_preset(&id),
             Action::RenameCustomPreset(name) => self.rename_custom_preset(&name),
+            Action::SubmitTagEdit(submission) => self.submit_tag_edit(*submission),
             Action::Login(action) => self.on_login_action(action),
             Action::Navigate(screen) => self.on_navigate(screen),
             // Mouse "取消" (and Esc the mouse never saw closed): the dialog is
@@ -1824,6 +1869,58 @@ impl App {
             Action::ClearReference => self.clear_reference(),
             Action::ToggleHelp | Action::None => {}
             Action::Quit => self.quit = true,
+        }
+    }
+
+    /// Execute the tag editor's validated submission (v0.3.0 M3-05).
+    ///
+    /// The modal stays open when the library rejects the edit so the typed
+    /// values (and the inline error) are not lost; on success every view copy of
+    /// the track is refreshed from the returned row and the library/playlists
+    /// reload so albums, artists and search results reflect the new tags.
+    fn submit_tag_edit(&mut self, submission: mm_ui::TagEditSubmission) {
+        let edit = mm_library::TagEdit {
+            title: submission.title,
+            artist: submission.artist,
+            album: submission.album,
+            album_artist: submission.album_artist,
+            track_no: submission.track_no,
+            year: submission.year,
+            genre: submission.genre,
+            cover: match submission.cover {
+                mm_ui::EditCover::Keep => mm_library::CoverEdit::Keep,
+                mm_ui::EditCover::Remove => mm_library::CoverEdit::Remove,
+                mm_ui::EditCover::File(path) => mm_library::CoverEdit::File(path),
+            },
+            lyrics: match submission.lyrics {
+                mm_ui::EditLyrics::Keep => mm_library::LyricsEdit::Keep,
+                mm_ui::EditLyrics::Clear => mm_library::LyricsEdit::Set(String::new()),
+                mm_ui::EditLyrics::Set(text) => mm_library::LyricsEdit::Set(text),
+            },
+        };
+        let id = mm_core::TrackId(submission.track_id);
+        match self.library.edit_track_tags(id, edit) {
+            Ok(updated) => {
+                self.state.tag_editor = None;
+                self.state.refresh_track_metadata(&updated);
+                self.reload_library();
+                self.reload_playlists();
+                // Reload once more after the worker refresh so the edited row
+                // (sort order, album groups, search) is the stored one.
+                self.state.refresh_track_metadata(&updated);
+                if self.config.library.index_embedded_lyrics {
+                    // Keep the embedded-lyrics cache in sync with the edited file.
+                    let _ = self.library.refresh_embedded_lyrics(updated.id);
+                }
+                self.toast(format!("标签已保存：{}", updated.title));
+            }
+            Err(err) => {
+                let message = format!("保存标签失败：{err}");
+                if let Some(editor) = self.state.tag_editor.as_mut() {
+                    editor.error = Some(message.clone());
+                }
+                self.toast(message);
+            }
         }
     }
 
@@ -2089,6 +2186,18 @@ impl App {
                     Err(err) => self.toast(format!("加入歌单失败：{err}")),
                 }
             }
+            LibraryAction::ImportPlaylist(path) => match self.library.import_playlist_file(path) {
+                Ok(report) => {
+                    self.toast(report.summary());
+                    for detail in report.missing_details.iter().take(3) {
+                        tracing::info!(entry = %detail.entry, reason = %detail.reason, "playlist import missing entry");
+                    }
+                    // New files may have been indexed and the new playlist must
+                    // appear in the sidebar / playlists tab at once.
+                    self.refresh();
+                }
+                Err(err) => self.toast(format!("导入歌单失败：{err}")),
+            },
             LibraryAction::RemoveFromPlaylist { track, playlist } => {
                 match self.library.remove_from_playlist(playlist, track) {
                     Ok(()) => {
@@ -2144,16 +2253,60 @@ impl App {
                     self.toast(format!("评分失败：{err}"));
                 }
             }
-            LibraryAction::ExportBackup => match self.library.export_backup() {
-                Ok(path) => self.toast(format!("备份已写入 {}", path.display())),
-                Err(err) => self.toast(format!("备份失败：{err}")),
-            },
-            LibraryAction::ImportBackup(path) => match self.library.import_backup(path) {
-                Ok(report) => {
-                    self.toast(format!(
-                        "恢复完成：{} 个歌单，{} 首关联，{} 首未找到",
-                        report.playlists, report.tracks_linked, report.missing
-                    ));
+            LibraryAction::ExportBackup => {
+                match self.library.export_backup_with(self.config.clone()) {
+                    Ok(path) => self.toast(format!("备份已写入 {}", path.display())),
+                    Err(err) => self.toast(format!("备份失败：{err}")),
+                }
+            }
+            LibraryAction::ImportBackup(path) => match self.library.import_backup_with(path) {
+                Ok(outcome) => {
+                    let report = outcome.report;
+                    let mut summary = format!(
+                        "恢复完成：{} 个歌单，{} 首关联，{} 首未找到，{} 个收藏，{} 条历史，{} 项评分",
+                        report.playlists,
+                        report.tracks_linked,
+                        report.missing,
+                        report.favorites,
+                        report.history,
+                        report.ratings
+                    );
+                    let mut config_changed = false;
+                    if let Some(settings) = &outcome.settings {
+                        match mm_core::config_export::import_settings(&mut self.config, settings) {
+                            Ok(()) => {
+                                config_changed = true;
+                                summary.push_str("；设置已恢复");
+                            }
+                            Err(err) => summary.push_str(&format!("；设置未恢复：{err}")),
+                        }
+                    }
+                    if !outcome.roots.is_empty() {
+                        let roots: Vec<PathBuf> = outcome
+                            .roots
+                            .iter()
+                            .map(|root| PathBuf::from(root.trim()))
+                            .filter(|root| !root.as_os_str().is_empty())
+                            .collect();
+                        if !roots.is_empty() {
+                            self.config.library.roots = roots;
+                            config_changed = true;
+                            summary.push_str(&format!(
+                                "；扫描根目录 {} 个",
+                                self.config.library.roots.len()
+                            ));
+                        }
+                    }
+                    if config_changed {
+                        // Push the restored settings/roots into the live
+                        // subsystems (theme, keymap, player, library worker,
+                        // watcher, settings rows) and persist config.toml.
+                        let watch = self.reapply_config();
+                        self.save_config();
+                        self.toast_with_note(&summary, watch);
+                    } else {
+                        self.toast(summary);
+                    }
                     // Playlists, favourites, ratings and history all moved.
                     self.refresh();
                 }
@@ -2407,13 +2560,37 @@ impl App {
                 self.sync_library();
             }
             SettingsKey::Extensions => {
-                self.config.library.extensions = mm_ui::state::parse_extensions(value);
+                let (extensions, rejected, notice) = mm_ui::state::parse_extensions_checked(value);
+                self.config.library.extensions = extensions;
+                if let Some(message) = notice {
+                    // The Settings editor normally filters rejected tokens before
+                    // they arrive here; this covers config/import paths too.
+                    tracing::warn!(
+                        rejected = ?rejected,
+                        "unsupported scan extensions rejected"
+                    );
+                    self.toast(message);
+                }
                 self.sync_library();
                 self.sync_watch();
             }
             SettingsKey::PruneMissing => {
                 self.config.library.prune_missing = truthy(value);
                 self.sync_library();
+            }
+            SettingsKey::IndexEmbeddedLyrics => {
+                let on = truthy(value);
+                self.config.library.index_embedded_lyrics = on;
+                self.state.config.library.index_embedded_lyrics = on;
+                self.sync_library();
+                if on {
+                    if let Err(err) = self.library.reindex_embedded_lyrics_async() {
+                        tracing::warn!(error = %err, "cannot queue embedded lyrics reindex");
+                    }
+                    self.toast("索引内嵌歌词：开（后台建立缓存，随后读取优先查库）");
+                } else {
+                    self.toast("索引内嵌歌词：关（改为按需读取文件）");
+                }
             }
             SettingsKey::Theme => {
                 self.state.set_theme(value);
@@ -2721,8 +2898,7 @@ impl App {
             return;
         };
         if track.source == mm_core::SourceKind::Local
-            && let Some(raw) =
-                mm_lyrics::find_lyrics(&track, &self.config.lyrics).map(|source| source.parse())
+            && let Some(raw) = self.local_lyric_source(&track).map(|source| source.parse())
             && mm_lyrics::has_timing(&raw)
         {
             let origin = local_origin(&raw);

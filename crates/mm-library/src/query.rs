@@ -231,6 +231,12 @@ pub(crate) fn map_track(row: &Row<'_>) -> rusqlite::Result<Track> {
         added_at: row.get(18)?,
         play_count: u32::try_from(unsigned(row.get(20)?)).unwrap_or(u32::MAX),
         rating: row.get::<_, i64>(21)?.clamp(0, 5) as u8,
+        audio_path: row.get::<_, Option<String>>(23)?.map(PathBuf::from),
+        cue_path: row.get::<_, Option<String>>(24)?.map(PathBuf::from),
+        segment_start_ms: unsigned(row.get(25)?),
+        segment_end_ms: row
+            .get::<_, Option<i64>>(26)?
+            .and_then(|value| u64::try_from(value).ok()),
     })
 }
 

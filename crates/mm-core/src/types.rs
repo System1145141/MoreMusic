@@ -43,7 +43,23 @@ pub struct Track {
     pub id: TrackId,
     pub source: SourceKind,
     /// Absolute path for local tracks.
+    ///
+    /// For a CUE virtual track this is the synthetic library key
+    /// `<image>#cue=<nn>` (so several rows can share one image file); the audio
+    /// bytes live at [`Track::playback_path`].
     pub path: Option<PathBuf>,
+    /// Real audio file of a CUE virtual track; `None` means `path` itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_path: Option<PathBuf>,
+    /// Source `.cue` sheet of a virtual track (v0.3.0 M3-06).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue_path: Option<PathBuf>,
+    /// Start offset inside the image file in milliseconds (0 for whole files).
+    #[serde(default)]
+    pub segment_start_ms: u64,
+    /// Exclusive end offset in milliseconds (`None` = until the end of the image).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_end_ms: Option<u64>,
     /// Provider name for remote tracks ("kugou").
     pub provider: Option<String>,
     /// Provider-side identifier/hash for remote tracks.
@@ -89,6 +105,31 @@ impl Track {
         }
     }
 
+    /// Path of the audio bytes to decode and to read tags/lyrics from.
+    ///
+    /// Whole files return their `path`; CUE virtual tracks return the sheet's
+    /// image file (`audio_path`).
+    pub fn playback_path(&self) -> Option<&std::path::Path> {
+        self.audio_path.as_deref().or(self.path.as_deref())
+    }
+
+    /// True when this row is a virtual track cut from a CUE image.
+    pub fn is_virtual(&self) -> bool {
+        self.cue_path.is_some() || self.segment_start_ms > 0 || self.segment_end_ms.is_some()
+    }
+
+    /// Length of this track's segment: the explicit end minus start when the
+    /// CUE gave one, otherwise the stored duration (whole file / last track).
+    pub fn segment_duration_ms(&self) -> u64 {
+        match self.segment_end_ms {
+            Some(end) => end.saturating_sub(self.segment_start_ms),
+            None if self.segment_start_ms > 0 => {
+                self.duration_ms.saturating_sub(self.segment_start_ms)
+            }
+            None => self.duration_ms,
+        }
+    }
+
     /// Human readable "Artist — Title".
     pub fn display_name(&self) -> String {
         if self.artist.is_empty() {
@@ -102,6 +143,15 @@ impl Track {
     pub fn duration_label(&self) -> String {
         format_duration_ms(self.duration_ms)
     }
+}
+
+/// Deterministic library key for the virtual track `track_no` of `image`.
+///
+/// Keeps the image path as a prefix so directory-scoped deletes and
+/// `prune_missing` keep working, and makes rescans of the same sheet update the
+/// same rows instead of duplicating them.
+pub fn cue_track_key(image: &std::path::Path, track_no: u32) -> String {
+    format!("{}#cue={track_no:02}", image.to_string_lossy())
 }
 
 /// Format milliseconds as `m:ss` / `h:mm:ss`.

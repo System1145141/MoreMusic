@@ -5,7 +5,7 @@
 ```
 main thread                     player thread (feeder)         audio thread
 -----------                     ----------------------         ------------
-crossterm event loop   --cmd-->  decode -> resample -> DSP     cpal output callback
+crossterm event loop   --cmd-->  decode -> time-stretch -> resample -> DSP   cpal / WASAPI-exclusive callback
 ratatui render loop    <--evt--  ring push (rtrb)         --->  ring pop + gain
 keymap -> Action                meters / spectrum events       (no DSP, no locks)
 
@@ -14,14 +14,21 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
 
 - `mm-app` owns the `PlayerHandle` (command sender) and drains a
   `crossbeam_channel` of `PlayerEvent` once per tick.
-- The cpal callback never allocates, never locks, never logs. It pops decoded
+- The output callback never allocates, never locks, never logs. It pops decoded
   frames from the lock-free ring (`rtrb`), applies the smoothed volume/mute
-  gain, counts underruns and acknowledges the flush epoch. Everything it reads
-  is a plain atomic (`AtomicU32` gain bits, `AtomicBool` mute/flush flags,
-  `AtomicU64` frame counter); there is no `arc-swap` snapshot.
+  gain and the 12 ms pause/resume/stop/play fade gate (`FadeEnvelope`), counts
+  underruns and acknowledges the flush epoch. Everything it reads is a plain
+  atomic (`AtomicU32` gain bits, `AtomicBool` mute/flush flags, `AtomicU64`
+  frame counter); there is no `arc-swap` snapshot. On Windows with
+  `audio.exclusive` on, the stream comes from `mm-platform`'s WASAPI exclusive
+  backend; a busy/unsupported device falls back to the cpal shared stream with
+  a warning, and the status bar shows 独占/共享.
 - The DSP chain (`mm_dsp::Chain`) runs on the player thread, about 200 ms ahead
   of the audible position, so the 31 cascaded biquads and the FFT analysers
-  never run in the callback. This is a deliberate deviation from the earlier
+  never run in the callback. Playback speed is time-stretched before sample-rate
+  conversion (`mm-audio::tempo`: WSOLA 0.5–2.0×, phase vocoder outside, 1.0×
+  bypass), so pitch is preserved; the segment window of CUE virtual tracks is
+  clipped at the decoder. This is a deliberate deviation from the earlier
   "chain inside the callback" wording: the audible result and the pre/post-EQ
   spectrum taps are identical.
 - Track loading (open file, probe metadata, resolve provider URL) happens on the
@@ -60,7 +67,7 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
 | `6` | 自建歌单 (Playlists) | local playlists and their tracks |
 | `7` | 播放队列 (Queue, floating window) | current queue, reorder, remove, jump |
 | `8` | 均衡器 (EQ, floating window) | tabs: 31-band / effects / advanced (mirrors the plugin panel) |
-| `9` | 设置 (Settings, floating window) | 8 sections: 音频 / 播放 / 音乐库 / 界面 / 歌词 / 在线服务 / 快捷键 / 关于; keymap editor; user-data backup/restore (playlists, favourites, history, ratings only — no settings or library index). The focused row's hint is drawn at the bottom of the pane; reserved config fields (`library.writeTags`, `library.indexEmbeddedLyrics`) are hidden until their milestones. See [settings.md](settings.md) |
+| `9` | 设置 (Settings, floating window) | 8 sections: 音频 / 播放 / 音乐库 / 界面 / 歌词 / 在线服务 / 快捷键 / 关于; keymap editor; backup v2 export/restore (scrubbed settings + `library.roots` + playlists/favourites/history/ratings; v1 still imports; no index/cover cache). The focused row's hint is drawn at the bottom of the pane; `library.indexEmbeddedLyrics` has its row back (M3-08), `library.writeTags` was removed in favour of the tag editor. See [settings.md](settings.md) |
 | `l` / bar | 正在播放 (NowPlaying) | square cover, lyrics, full-width spectrum |
 | `U` | 账号 (Account, floating window) | concept-version QR / phone login, profile and VIP panel |
 | `?` / `0` | 帮助 (Help, floating window) | keymap cheatsheet, about, licences |
@@ -127,7 +134,14 @@ Lists: `j/k` or `↑/↓` move, `g/G` top/bottom, `Ctrl-d/u` page (library),
 entry or an open-playlist track, `o` cycles the sort key (direction flips on the
 active key), `n` new playlist, `p` adds the selected track to a playlist chosen from
 the picker, `z`/`Z` rating up/down, `r` reloads playlists (on 我最喜爱 it reloads
-我喜欢), `y` exports a user-data JSON backup into `<config-dir>/backups/`.
+我喜欢), `y` exports a backup v2 JSON into `<config-dir>/backups/` (settings +
+library roots + user data), `i` opens the M3U/M3U8/PLS import dialog (library and
+playlists screens), `E` opens the single-file tag editor modal on a local track
+(↑↓/j/k or mouse rows, Enter edits/saves, Ctrl+S saves, Esc cancels; CUE virtual
+and remote tracks are rejected). CUE sheets found while scanning become virtual
+tracks right after their INDEX 01 and stop at the next track's INDEX 01; the
+image is not listed as a standalone single and the detail pane shows
+`[CUE start–end]`. See [formats.md](formats.md) for the decode/scan matrix.
 
 EQ screen: `Tab` tabs, `h/l` band, `H/L` band ±5, `u/d` gain ±0.5 dB,
 `y/t` Q ∓0.1, `p/P` preset, `x` reset band, `X` reset all, `b`/space bypass,

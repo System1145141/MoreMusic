@@ -1,47 +1,46 @@
-//! Sample-rate conversion and speed changes.
+//! Sample-rate conversion only (pitch-preserving speed lives in [`crate::tempo`]).
 //!
-//! One structure covers both jobs because the reference app does the same thing: changing the
-//! playback speed multiplies the resampling ratio, exactly like the HTML5 `Audio.playbackRate`
-//! property that MoeKoe Music and EchoMusic use. **Speed changes therefore alter pitch** (it is
-//! chipmunk-style time compression, not a pitch-preserving time stretch). At 2x a 1 kHz tone is
-//! heard as 2 kHz, which is what the reference apps do and what the tests pin down.
+//! The [`Resampler`] converts interleaved audio from the source sample rate to the device sample
+//! rate using [`rubato::Async`] with sinc interpolation. Playback speed is deliberately *not*
+//! accepted here: multiplying the resampling ratio by the speed changes pitch (chipmunk-style
+//! time compression), so the player applies a pitch-preserving [`crate::tempo::TempoStretcher`]
+//! at the source rate before this resampler. The effective ratio is therefore pure sample-rate
+//! conversion, `out_rate / in_rate`.
 //!
-//! The resampling itself is done by [`rubato::Async`] with sinc interpolation. The
-//! [`Resampler`] wrapper accepts input of *any* length: it buffers whatever does not fill a whole
-//! internal chunk and returns every output frame that is ready, so the player can hand it
+//! The [`Resampler`] wrapper accepts input of *any* length: it buffers whatever does not fill a
+//! whole internal chunk and returns every output frame that is ready, so the player can hand it
 //! arbitrary decode-block sizes.
 //!
-//! When the rates match and the speed is 1.0 the wrapper is a true bypass and copies the input,
-//! which makes gapless playback bit-exact for the common case (44.1/48 kHz source on a device
-//! running at the same rate).
+//! When the rates match the wrapper is a true bypass and copies the input, which makes gapless
+//! playback bit-exact for the common case (44.1/48 kHz source on a device running at the same
+//! rate), and keeps the 1.0x tempo bypass bit-exact end to end.
 
 use mm_core::{MError, Result as MResult};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{
-    Adjustable, Async, FixedAsync, Resampler as _Resampler, SincInterpolationParameters,
-    SincInterpolationType, WindowFunction,
+    Async, FixedAsync, Resampler as _Resampler, SincInterpolationParameters, SincInterpolationType,
+    WindowFunction,
 };
 
 /// Frames per internal resampling chunk. Small enough to keep latency low, large enough that the
 /// sinc filter stays efficient.
 const CHUNK_FRAMES: usize = 512;
 
-/// How far the ratio may move relative to the creation ratio. Speed 0.1 needs 10x, speed 5 needs
-/// 0.2x, so 32 leaves generous head-room for a source rate that is itself far from the device.
-const MAX_RELATIVE_RATIO: f64 = 32.0;
+/// Head-room around the creation ratio. The clamped rate range spans 8 kHz..384 kHz (ratio up
+/// to 48x), so 64 keeps every accepted rate pair inside rubato's adjustable window.
+const MAX_RELATIVE_RATIO: f64 = 64.0;
 
-/// Lowest playback speed accepted, matching `Audio.playbackRate` clamps in the reference app.
-pub const MIN_SPEED: f32 = 0.1;
-/// Highest playback speed accepted.
-pub const MAX_SPEED: f32 = 5.0;
+/// Lowest playback speed accepted by the tempo stage (re-exported for the `mm-audio` API).
+pub use crate::tempo::{MAX_SPEED, MIN_SPEED};
 
-/// A stereo (or n-channel) interleaved resampler from `in_rate` to `out_rate`, with an extra
-/// speed multiplier.
+/// A stereo (or n-channel) interleaved resampler from `in_rate` to `out_rate`.
+///
+/// This is pure sample-rate conversion: playback speed is handled upstream by
+/// [`crate::tempo::TempoStretcher`] and never changes the ratio here.
 pub struct Resampler {
     channels: usize,
     in_rate: u32,
     out_rate: u32,
-    speed: f32,
     base_ratio: f64,
     inner: Async<f32>,
     /// Interleaved input-rate samples not yet handed to the resampler.
@@ -59,7 +58,6 @@ impl std::fmt::Debug for Resampler {
             .field("channels", &self.channels)
             .field("in_rate", &self.in_rate)
             .field("out_rate", &self.out_rate)
-            .field("speed", &self.speed)
             .field("pending_frames", &self.pending_frames())
             .field("faulted", &self.faulted)
             .finish()
@@ -81,7 +79,6 @@ impl Resampler {
             channels,
             in_rate,
             out_rate,
-            speed: 1.0,
             base_ratio,
             inner,
             pending: Vec::with_capacity(CHUNK_FRAMES * channels * 2),
@@ -120,19 +117,17 @@ impl Resampler {
         self.channels
     }
 
-    /// Current speed multiplier.
-    pub fn speed(&self) -> f32 {
-        self.speed
-    }
-
-    /// Effective ratio (output frames per input frame including the speed factor).
+    /// Resampling ratio: output frames per input frame (`out_rate / in_rate`).
+    ///
+    /// Independent of playback speed; speed is applied upstream by
+    /// [`crate::tempo::TempoStretcher`].
     pub fn ratio(&self) -> f64 {
-        self.base_ratio / f64::from(self.speed)
+        self.base_ratio
     }
 
-    /// True when audio passes through untouched (same rates, speed 1.0).
+    /// True when audio passes through untouched (same rates).
     pub fn is_bypass(&self) -> bool {
-        !self.faulted && self.in_rate == self.out_rate && (self.speed - 1.0).abs() < f32::EPSILON
+        !self.faulted && self.in_rate == self.out_rate
     }
 
     /// Interleaved input frames currently buffered inside the wrapper.
@@ -142,50 +137,17 @@ impl Resampler {
 
     /// Approximate filter latency in device frames, useful for A/V sync reporting.
     pub fn latency_frames(&self) -> u32 {
-        if self.is_bypass() {
-            0
-        } else {
-            (64.0 / f64::from(self.speed)).round() as u32
-        }
-    }
-
-    /// Change the playback speed (clamped to [`MIN_SPEED`]..=[`MAX_SPEED`]).
-    ///
-    /// Like `Audio.playbackRate` a faster speed raises the pitch; the caller is responsible for
-    /// re-anchoring its position clock, which the player does.
-    pub fn set_speed(&mut self, speed: f32) -> MResult<()> {
-        let speed = if speed.is_finite() {
-            speed.clamp(MIN_SPEED, MAX_SPEED)
-        } else {
-            1.0
-        };
-        if (speed - self.speed).abs() < f32::EPSILON && !self.faulted {
-            return Ok(());
-        }
-        self.speed = speed;
-        if self.is_bypass() {
-            return Ok(());
-        }
-        self.inner
-            .set_resample_ratio(self.ratio(), false)
-            .map_err(|err| MError::Audio(format!("resampler ratio change failed: {err}")))
+        if self.is_bypass() { 0 } else { 64 }
     }
 
     /// Drop internal state (used on seek).
     ///
-    /// rubato's `reset()` also restores the resample ratio to the one the
-    /// resampler was built with, so a non-1.0 playback speed has to be pushed
-    /// back afterwards; otherwise audio silently returns to 1.0× after every
-    /// seek / reopen while `speed()` still reports the old value.
+    /// rubato's `reset()` restores the creation ratio, which is exactly this
+    /// resampler's fixed sample-rate ratio, so there is no speed ratio to push
+    /// back afterwards any more.
     pub fn reset(&mut self) {
         self.pending.clear();
         self.inner.reset();
-        if !self.is_bypass() {
-            let ratio = self.ratio();
-            if let Err(err) = self.inner.set_resample_ratio(ratio, false) {
-                tracing::warn!(error = %err, "cannot restore the resample ratio after reset");
-            }
-        }
     }
 
     /// Resample `input` (interleaved at [`Resampler::in_rate`]) and return every ready output frame
@@ -330,68 +292,68 @@ mod tests {
     }
 
     #[test]
-    fn reset_keeps_the_speed_ratio() {
-        let mut resampler = Resampler::new(48_000, 48_000, 2).expect("resampler");
-        resampler.set_speed(2.0).expect("speed");
-        let mono: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.01).sin()).collect();
-        let mut interleaved = Vec::with_capacity(mono.len() * 2);
-        for s in &mono {
-            interleaved.push(*s);
-            interleaved.push(*s);
-        }
-        let before = resampler.process(&interleaved).len();
+    fn ratio_is_pure_sample_rate_conversion() {
+        // The resampler has no speed control: its ratio only depends on the two rates. Playback
+        // speed is a pitch-preserving tempo change upstream (see crate::tempo).
+        let up = Resampler::new(44_100, 48_000, 2).expect("resampler");
+        assert!(!up.is_bypass());
+        assert!(
+            (up.ratio() - 48_000.0 / 44_100.0).abs() < 1e-9,
+            "ratio must be out/in, got {}",
+            up.ratio()
+        );
+        assert_eq!(up.latency_frames(), 64);
+        let same = Resampler::new(48_000, 48_000, 2).expect("same");
+        assert!(same.is_bypass());
+        assert_eq!(same.latency_frames(), 0);
+        assert!((same.ratio() - 1.0).abs() < 1e-9);
+        let down = Resampler::new(96_000, 48_000, 2).expect("down");
+        assert!((down.ratio() - 0.5).abs() < 1e-9);
+        assert_eq!(MIN_SPEED, 0.1);
+        assert_eq!(MAX_SPEED, 5.0);
+    }
+
+    #[test]
+    fn reset_clears_buffered_input_and_keeps_the_rate_ratio() {
+        let mut resampler = Resampler::new(44_100, 48_000, 2).expect("resampler");
+        let input = sine_interleaved(7_000, 44_100, 1_000.0);
+        // Feed a partial internal chunk so data is buffered inside the wrapper.
+        let _ = resampler.process(&input[..5_990]);
+        assert!(
+            resampler.pending_frames() > 0,
+            "partial chunks stay buffered until reset/flush"
+        );
+        let ratio = resampler.ratio();
         resampler.reset();
-        assert_eq!(resampler.speed(), 2.0);
+        assert_eq!(resampler.pending_frames(), 0, "reset drops buffered input");
         assert!(
-            (resampler.ratio() - 0.5).abs() < 1e-9,
-            "ratio() is out/in / speed = 0.5 at 2x, got {}",
-            resampler.ratio()
+            (resampler.ratio() - ratio).abs() < 1e-12,
+            "reset must keep the rate ratio"
         );
-        // After reset the output must still be produced at the 2x rate: about
-        // half the interleaved samples of a 1x resampler (4096 input frames ->
-        // ~2047 frames at 2x, i.e. ~4094 samples).
-        let after = resampler.process(&interleaved).len();
-        let mut plain = Resampler::new(48_000, 48_000, 2).expect("plain");
-        let samples_1x = plain.process(&interleaved).len();
-        assert!(after > 0 && samples_1x > 0);
+        let mut out = resampler.process(&input);
+        out.extend_from_slice(&resampler.flush());
+        let out_frames = out.len() / 2;
+        let expected = 7_000.0 * 48_000.0 / 44_100.0;
+        let error = (out_frames as f64 - expected).abs() / expected;
         assert!(
-            (after as f64) < (samples_1x as f64) * 0.7,
-            "after reset the ratio must not snap back to 1x (1x {samples_1x} samples, after {after})"
-        );
-        assert!(
-            (before as f64) < (samples_1x as f64) * 0.7,
-            "the pre-reset output is also at 2x (before {before}, 1x {samples_1x})"
+            error < 0.05,
+            "after reset the output must still be produced at 48k/44.1k: got {out_frames}, expected about {expected}"
         );
     }
 
     #[test]
-    fn speed_change_scales_the_frame_count() {
-        let mut resampler = Resampler::new(48_000, 48_000, 2).expect("resampler");
-        resampler.set_speed(2.0).expect("speed");
-        assert!(
-            !resampler.is_bypass(),
-            "speed change must engage the resampler"
-        );
-        assert!((resampler.ratio() - 0.5).abs() < 1e-9);
-        let input_frames = 8_192;
-        let input = sine_interleaved(input_frames, 48_000, 440.0);
+    fn downsampling_roughly_halves_the_frame_count() {
+        let mut resampler = Resampler::new(48_000, 24_000, 2).expect("resampler");
+        let input = sine_interleaved(8_192, 48_000, 440.0);
         let mut out = resampler.process(&input);
         out.extend_from_slice(&resampler.flush());
         let out_frames = out.len() / 2;
-        let expected = input_frames / 2;
+        let expected = 8_192 / 2;
         let error = (out_frames as f64 - expected as f64).abs() / expected as f64;
         assert!(
             error < 0.05,
-            "2x speed should halve the frame count, got {out_frames}"
+            "downsampling by 2 should halve the frame count, got {out_frames}"
         );
-
-        resampler.set_speed(0.0).expect("clamped");
-        assert!(
-            (resampler.speed() - MIN_SPEED).abs() < f32::EPSILON,
-            "speed is clamped"
-        );
-        resampler.set_speed(99.0).expect("clamped");
-        assert!((resampler.speed() - MAX_SPEED).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -419,9 +381,8 @@ mod tests {
 
     #[test]
     fn partial_input_is_buffered_across_calls() {
-        let mut resampler = Resampler::new(48_000, 48_000, 2).expect("resampler");
-        resampler.set_speed(1.5).expect("speed");
-        let input = sine_interleaved(3_000, 48_000, 500.0);
+        let mut resampler = Resampler::new(44_100, 48_000, 2).expect("resampler");
+        let input = sine_interleaved(3_000, 44_100, 500.0);
         let mut produced = 0;
         for chunk in input.chunks(2 * 100) {
             produced += resampler.process(chunk).len() / 2;
@@ -429,8 +390,8 @@ mod tests {
         produced += resampler.flush().len() / 2;
         assert!(produced > 0);
         assert_eq!(resampler.pending_frames(), 0, "flush drains the buffer");
-        let expected = (3_000.0 / 1.5) as usize;
-        let error = (produced as f64 - expected as f64).abs() / expected as f64;
+        let expected = 3_000.0 * 48_000.0 / 44_100.0;
+        let error = (produced as f64 - expected).abs() / expected;
         assert!(
             error < 0.1,
             "expected about {expected} frames, got {produced}"

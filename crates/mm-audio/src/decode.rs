@@ -1,7 +1,10 @@
 //! File decoding: every supported format is turned into interleaved stereo f32.
 //!
-//! Supported containers/codecs (the ones the reference app plays): MP3, FLAC, M4A (AAC and ALAC),
-//! Ogg Vorbis and WAV/PCM. The format is detected twice: first from the file extension (a cheap
+//! Supported containers/codecs: MP3, FLAC, M4A (AAC and ALAC), AAC (ADTS), Ogg Vorbis,
+//! WAV/PCM and AIFF/PCM. The extension whitelist is defined once in `mm_core::formats`
+//! (see `docs/formats.md`); formats symphonia cannot decode (APE, DSF, WavPack, Opus)
+//! are rejected by the scanner and fail here with an unsupported/decode error.
+//! The format is detected twice: first from the file extension (a cheap
 //! hint that lets the probe skip formats), then, if that fails, purely from the content, so a file
 //! with a wrong or missing extension still plays.
 //!
@@ -88,7 +91,12 @@ pub struct Decoder {
     sample_rate: u32,
     channels: usize,
     duration_ms: u64,
+    /// Absolute position in the container/milliseconds (not subtracting a CUE segment start).
     position_ms: f64,
+    /// Start of this decoder's playback window inside the file (0 for whole files).
+    range_start_ms: u64,
+    /// Exclusive end of the playback window (None = until the end of the file).
+    range_end_ms: Option<u64>,
     eof: bool,
     /// Stereo frames decoded ahead of the clock (spec discovery and seek trimming).
     pending: Vec<f32>,
@@ -133,12 +141,46 @@ impl Decoder {
     /// Open the local file behind `track` and fill in whatever the container does not provide
     /// (duration, sample rate, channel count) from the library row.
     pub fn open_track(track: &Track) -> MResult<Self> {
-        let path = track.path.as_deref().ok_or_else(|| {
+        let path = track.playback_path().ok_or_else(|| {
             MError::Unsupported(format!("track {} has no local file", track.title))
         })?;
         let mut decoder = Self::open(path)?;
         decoder.apply_track_hints(track);
+        decoder.apply_segment(
+            track.segment_start_ms,
+            track.segment_end_ms,
+            track.duration_ms,
+        )?;
         Ok(decoder)
+    }
+
+    /// Restrict playback to a CUE virtual track's segment of the opened file.
+    ///
+    /// `start_ms` is the INDEX 01 offset, `end_ms` the next track's INDEX 01
+    /// (`None` = until the end of the image) and `segment_duration_ms` the
+    /// library's duration for the last track when the container length is
+    /// unknown. Seeking afterwards is relative to the segment start.
+    pub fn apply_segment(
+        &mut self,
+        start_ms: u64,
+        end_ms: Option<u64>,
+        segment_duration_ms: u64,
+    ) -> MResult<()> {
+        if start_ms == 0 && end_ms.is_none() {
+            return Ok(());
+        }
+        let file_duration = self.duration_ms;
+        self.range_start_ms = start_ms;
+        self.range_end_ms = end_ms;
+        self.duration_ms = match end_ms {
+            Some(end) => end.saturating_sub(start_ms),
+            None if file_duration > 0 => file_duration.saturating_sub(start_ms),
+            None => segment_duration_ms,
+        };
+        if start_ms > 0 {
+            self.seek_absolute(start_ms)?;
+        }
+        Ok(())
     }
 
     /// Open a file that a download thread is still writing, using exactly the same probe/format/
@@ -277,6 +319,8 @@ impl Decoder {
             channels,
             duration_ms: 0,
             position_ms: 0.0,
+            range_start_ms: 0,
+            range_end_ms: None,
             eof: false,
             pending: Vec::new(),
             scratch: Vec::new(),
@@ -362,9 +406,9 @@ impl Decoder {
         self.duration_ms
     }
 
-    /// Milliseconds of audio handed out so far.
+    /// Milliseconds of audio handed out so far, relative to the playback segment.
     pub fn position_ms(&self) -> u64 {
-        self.position_ms.max(0.0) as u64
+        (self.position_ms.max(0.0) as u64).saturating_sub(self.range_start_ms)
     }
 
     /// True once the last packet was consumed.
@@ -372,14 +416,21 @@ impl Decoder {
         self.eof && self.pending.is_empty()
     }
 
-    /// Seek to `ms` using [`SeekMode::Accurate`] plus a short trim so the next sample really is the
-    /// requested one (accurate seeks land on a packet boundary at or before the target).
+    /// Seek to `ms` relative to the playback segment (or the whole file).
     pub fn seek(&mut self, ms: u64) -> MResult<()> {
-        let target = if self.duration_ms > 0 {
+        let relative = if self.duration_ms > 0 {
             ms.min(self.duration_ms)
         } else {
             ms
         };
+        let target = self.range_start_ms.saturating_add(relative);
+        self.seek_absolute(target)
+    }
+
+    /// Seek to an absolute position in the file using [`SeekMode::Accurate`] plus a short trim so
+    /// the next sample really is the requested one.
+    fn seek_absolute(&mut self, target: u64) -> MResult<()> {
+        let target = self.range_end_ms.map_or(target, |end| target.min(end));
         let time = Time::try_from_secs_f64(target as f64 / 1_000.0)
             .ok_or_else(|| MError::Decode(format!("seek target {target} ms is out of range")))?;
         let seeked = self
@@ -463,6 +514,12 @@ impl Decoder {
 
     /// Decode exactly one packet (skipping non-audio and undecodable ones).
     fn decode_block(&mut self, out: &mut Vec<f32>) -> MResult<usize> {
+        if let Some(end) = self.range_end_ms
+            && self.position_ms + 0.5 >= end as f64
+        {
+            self.eof = true;
+            return Ok(0);
+        }
         loop {
             let packet = match self.reader.next_packet() {
                 Ok(Some(packet)) => packet,
@@ -519,9 +576,33 @@ impl Decoder {
 
             self.scratch.clear();
             decoded.copy_to_vec_interleaved::<f32>(&mut self.scratch);
+            let before = out.len();
             let appended = to_stereo(&self.scratch, channels, out);
+            let rate = self.sample_rate.max(1);
+            if let Some(end) = self.range_end_ms {
+                let start_pos = self.position_ms;
+                let end_pos = end as f64;
+                if end_pos <= start_pos {
+                    out.truncate(before);
+                    self.position_ms = end_pos;
+                    self.eof = true;
+                    return Ok(0);
+                }
+                let projected = start_pos + appended as f64 * 1_000.0 / f64::from(rate);
+                if projected >= end_pos {
+                    // Trim the decoded block to the virtual track's exclusive end
+                    // and stop decoding: the next read reports end of stream.
+                    let allowed = (((end_pos - start_pos) * f64::from(rate) / 1_000.0).round()
+                        as usize)
+                        .min(appended);
+                    out.truncate(before + allowed * 2);
+                    self.position_ms = end_pos;
+                    self.eof = true;
+                    return Ok(allowed);
+                }
+            }
             if self.sample_rate > 0 {
-                self.position_ms += appended as f64 * 1_000.0 / f64::from(self.sample_rate.max(1));
+                self.position_ms += appended as f64 * 1_000.0 / f64::from(rate);
             }
             return Ok(appended);
         }
@@ -614,6 +695,185 @@ mod tests {
         );
         assert!(decoder.is_finished());
         assert!(decoder.position_ms() >= 900);
+    }
+
+    /// 80-bit IEEE extended sample rate used by AIFF COMM chunks.
+    fn aiff_extended_rate(rate: u32) -> [u8; 10] {
+        // 44100 is the only rate used by these helpers; 0x400E_AC44_0000_0000 is 44100.0.
+        assert_eq!(rate, 44_100, "helper only implements 44100 Hz");
+        [0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]
+    }
+
+    /// Big-endian 16-bit stereo PCM inside a canonical AIFF FORM.
+    fn write_sine_aiff(path: &Path, seconds: f32, rate: u32, hz: f32) {
+        let frames = (rate as f32 * seconds) as usize;
+        let mut data = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let phase = 2.0 * std::f32::consts::PI * hz * i as f32 / rate as f32;
+            let sample = (phase.sin() * 0.5 * f32::from(i16::MAX)) as i16;
+            data.extend_from_slice(&sample.to_be_bytes());
+            data.extend_from_slice(&sample.to_be_bytes());
+        }
+        let comm_size = 18u32;
+        let ssnd_size = (8 + data.len()) as u32;
+        let form_size = 4 + (8 + comm_size) + (8 + ssnd_size);
+        let mut file = Vec::new();
+        file.extend_from_slice(b"FORM");
+        file.extend_from_slice(&form_size.to_be_bytes());
+        file.extend_from_slice(b"AIFF");
+        file.extend_from_slice(b"COMM");
+        file.extend_from_slice(&comm_size.to_be_bytes());
+        file.extend_from_slice(&2u16.to_be_bytes());
+        file.extend_from_slice(&(frames as u32).to_be_bytes());
+        file.extend_from_slice(&16u16.to_be_bytes());
+        file.extend_from_slice(&aiff_extended_rate(rate));
+        file.extend_from_slice(b"SSND");
+        file.extend_from_slice(&ssnd_size.to_be_bytes());
+        file.extend_from_slice(&0u32.to_be_bytes());
+        file.extend_from_slice(&0u32.to_be_bytes());
+        file.extend_from_slice(&data);
+        std::fs::write(path, file).expect("write aiff");
+    }
+
+    #[test]
+    fn decodes_a_generated_aiff() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tone.aiff");
+        write_sine_aiff(&path, 0.5, 44_100, 440.0);
+
+        let mut decoder = Decoder::open(&path).expect("open aiff");
+        assert_eq!(decoder.sample_rate(), 44_100);
+        assert_eq!(decoder.source_channels(), 2);
+        assert_eq!(decoder.format_name(), "aiff");
+        let mut frames = 0usize;
+        let mut samples = Vec::new();
+        loop {
+            let mut block = Vec::new();
+            let decoded = decoder.read(&mut block).expect("read aiff");
+            if decoded == 0 {
+                break;
+            }
+            frames += decoded;
+            samples.extend_from_slice(&block);
+            assert!(frames < 44_100 * 4, "decoder did not stop");
+        }
+        assert!(
+            (20_000..=23_000).contains(&frames),
+            "expected about 22050 frames, got {frames}"
+        );
+        assert!(samples.iter().any(|sample| sample.abs() > 0.1));
+        assert!(decoder.is_finished());
+    }
+
+    #[test]
+    fn unplayable_formats_are_rejected() {
+        // A .ape with garbage bytes is not decodable; the error must be an error, not a panic.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lossless.ape");
+        std::fs::write(&path, b"MAC \x96\x0f not really an ape file").expect("write");
+        let err = Decoder::open(&path).expect_err("ape must not decode");
+        let message = err.to_string();
+        assert!(!message.is_empty());
+        assert!(
+            matches!(err, MError::Unsupported(_) | MError::Decode(_)),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[test]
+    fn cue_segment_reads_only_its_window_and_seeks_relative() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("image.wav");
+        write_sine_wav(&path, 3.0, 44_100, 220.0);
+
+        // Middle segment [1 s, 2 s) of a 3 s image.
+        let mut track = Track::local(&path);
+        track.audio_path = Some(path.clone());
+        track.path = Some(PathBuf::from(format!("{}#cue=02", path.display())));
+        track.segment_start_ms = 1_000;
+        track.segment_end_ms = Some(2_000);
+        track.duration_ms = 1_000;
+        let mut decoder = Decoder::open_track(&track).expect("open segment");
+        assert_eq!(decoder.path(), path.as_path(), "decodes the real image");
+        assert!(
+            (950..=1_050).contains(&decoder.duration_ms()),
+            "segment duration: {}",
+            decoder.duration_ms()
+        );
+        assert!(
+            decoder.position_ms() < 20,
+            "segment starts at 0: {}",
+            decoder.position_ms()
+        );
+
+        let mut frames = 0usize;
+        let mut samples = Vec::new();
+        loop {
+            let mut block = Vec::new();
+            let got = decoder.read(&mut block).expect("read segment");
+            if got == 0 {
+                break;
+            }
+            frames += got;
+            samples.extend_from_slice(&block);
+        }
+        assert!(
+            (43_000..=45_500).contains(&frames),
+            "1 s at 44.1 kHz should decode about 44100 frames, got {frames}"
+        );
+        assert!(
+            samples.iter().any(|s| s.abs() > 0.1),
+            "audio must be audible"
+        );
+        assert!(decoder.is_finished());
+        assert!(
+            (990..=1_010).contains(&decoder.position_ms()),
+            "end of segment: {}",
+            decoder.position_ms()
+        );
+
+        // Seek is relative to the segment start.
+        let mut decoder = Decoder::open_track(&track).expect("reopen segment");
+        decoder.seek(500).expect("seek within segment");
+        assert!(
+            (470..=530).contains(&decoder.position_ms()),
+            "relative seek position: {}",
+            decoder.position_ms()
+        );
+        let mut block = Vec::new();
+        let got = decoder.read(&mut block).expect("read after seek");
+        assert!(got > 0);
+        // Seeking past the segment clamps to its end instead of running into the next track.
+        decoder.seek(5_000).expect("clamped seek");
+        assert!((990..=1_010).contains(&decoder.position_ms()));
+        let mut end = Vec::new();
+        assert_eq!(decoder.read(&mut end).expect("read at end"), 0);
+
+        // Last track (end = None) plays from its INDEX 01 to the end of the image.
+        let mut last = Track::local(&path);
+        last.audio_path = Some(path.clone());
+        last.path = Some(PathBuf::from(format!("{}#cue=03", path.display())));
+        last.segment_start_ms = 2_000;
+        last.segment_end_ms = None;
+        let mut decoder = Decoder::open_track(&last).expect("open last segment");
+        assert!(
+            (950..=1_050).contains(&decoder.duration_ms()),
+            "last track duration: {}",
+            decoder.duration_ms()
+        );
+        let mut total = 0usize;
+        loop {
+            let mut block = Vec::new();
+            let got = decoder.read(&mut block).expect("read last segment");
+            if got == 0 {
+                break;
+            }
+            total += got;
+        }
+        assert!(
+            (43_000..=45_500).contains(&total),
+            "last track should still end at the image end, got {total} frames"
+        );
     }
 
     #[test]

@@ -129,8 +129,25 @@ pub fn find_lyrics(track: &Track, settings: &LyricsSettings) -> Option<LyricSour
     choose_source(embedded, sidecar, settings)
 }
 
+/// Sidecar source of a track when `lyrics.scanSidecar` is handled by the caller.
+///
+/// The app combines this with a cached embedded-lyrics text via
+/// [`choose_source`] so the database cache replaces the tag read while the
+/// preference matrix stays in one place.
+pub fn sidecar_source(track: &Track, settings: &LyricsSettings) -> Option<LyricSource> {
+    if !settings.scan_sidecar {
+        return None;
+    }
+    let path = track.path.as_deref()?;
+    sidecar_lyrics(path).map(|(path, kind, text)| LyricSource::Sidecar { path, kind, text })
+}
+
 /// Pure preference rule, split out so the matrix is testable without real files.
-pub(crate) fn choose_source(
+///
+/// `embedded` is what the caller found (a cached USLT text or an on-demand tag
+/// read); `sidecar` is from [`sidecar_source`]. Exposed for the app's
+/// embedded-lyrics cache path.
+pub fn choose_source(
     embedded: Option<LyricSource>,
     sidecar: Option<LyricSource>,
     settings: &LyricsSettings,

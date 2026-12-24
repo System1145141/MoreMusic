@@ -13,6 +13,7 @@ pub mod sidebar;
 pub mod spectrum;
 pub mod status_bar;
 pub mod tabs;
+pub mod tag_editor;
 pub mod text;
 pub mod track_list;
 pub mod window;

@@ -1,9 +1,11 @@
 # Settings ↔ config consumers (no dead settings)
 
-Checklist for v0.2.1 (Phase 0). Rule: every row shown in the Settings window is stored
-in `config.toml` and read by a live consumer; every config key without a Settings row
-is either an alternate control, a documented config-only option, or explicitly reserved
-and hidden for a later milestone.
+Checklist for v0.3.0 (updated from the v0.2.1 Phase 0 baseline). Rule: every row shown
+in the Settings window is stored in `config.toml` and read by a live consumer; every
+config key without a Settings row is either an alternate control or a documented
+config-only option. The two v0.2.1 reserved fields are resolved: `library.indexEmbeddedLyrics`
+is wired with a row again (M3-08), and `library.writeTags` was removed in favour of the
+tag editor (old config files with `writeTags` only get the unknown-key warning).
 
 - Rows are built in `crates/mm-ui/src/state.rs` (`build_section`), reset in
   `AppState::reset_section`, routed in `crates/mm-ui/src/keymap.rs` (`settings_action`),
@@ -22,7 +24,7 @@ and hidden for a later milestone.
 | `audio.device` | 输出设备 (Text) | `apply_setting` → `PlayerCommand::SetDevice`; startup `--device` /`restore_session`; "自动" maps to `None` | wired |
 | `audio.sampleRate` | 采样率 (Choice) | `apply_setting` ("自动" → `None`) → `SetAudioSettings` → player stream reopen | wired |
 | `audio.bufferMs` | 缓冲 (ms) | `apply_setting` (clamp 10–500) → `SetAudioSettings` | wired |
-| `audio.exclusive` | 独占模式 (Toggle) | `apply_setting` → `SetAudioSettings`; `mm-audio/src/device.rs` warns and runs shared output; hint states 当前仅共享输出（真独占见 v0.3.0） | partial — true exclusive: Windows WASAPI v0.3.0 (M3-02), Linux ALSA v0.6.0 (M6-09) |
+| `audio.exclusive` | 独占模式 (Toggle) | `apply_setting` → `SetAudioSettings` → `OutputStream` reopen; on Windows `mm-audio/src/device.rs` tries `mm-platform::open_exclusive` (WASAPI exclusive, PCM 16/24/32-bit negotiation) and falls back to shared with an explicit warning (`ExclusiveError::fallback_warning`); status bar shows `设备 · 独占/共享` (player `Device` label). Non-Windows hint states current platform is shared-only (Windows WASAPI exclusive, Linux ALSA planned v0.6.0) | wired on Windows (cross-checked `x86_64-pc-windows-gnu`, not verified on real hardware); shared-only else |
 | `audio.crossfadeMs` | 淡入淡出 (ms) | `apply_setting` (min 12 000) → `SetAudioSettings` → queue-level crossfade | wired |
 | `audio.gapless` | 无缝播放 (Toggle) | `apply_setting` → `SetAudioSettings` → gapless preload | wired |
 | `audio.ditherOutput` | 输出抖动 (Toggle) | `apply_setting` → `SetAudioSettings` → DSP chain dither | wired |
@@ -32,7 +34,7 @@ and hidden for a later milestone.
 
 | Config key | Row | Consumer | Status |
 | --- | --- | --- | --- |
-| `playback.speed` | 播放速度 (Number 0.1–5.0, step 0.05) | `apply_setting` clamp 0.1–5.0 → `SetSpeed` → `Resampler` | wired; **pitch changes with speed** (hint says so); pitch-preserving stretch is v0.3.0 (M3-01) |
+| `playback.speed` | 播放速度 (Number 0.1–5.0, step 0.05) | `apply_setting` clamp 0.1–5.0 → `SetSpeed` → `Player::set_speed` → `Source`/`TempoStretcher` (WSOLA 0.5–2.0×, phase vocoder outside, 1.0× bypass); hint 不变调变速（0.1–5.0×；1.0× 原样输出；暂停/恢复/停止内置 12ms 平滑淡入淡出） | wired — pitch-preserving (M3-01); speed survives seek/reopen/pause/resume |
 | `playback.repeat` | 循环模式 (Choice off/all/one/shuffle) | `apply_setting` → `SetRepeat`; `r` key cycle | wired |
 | `playback.shuffle` | 随机播放 (Toggle) | `apply_setting` → `SetShuffle`; `s` key | wired |
 | `playback.resumeOnStart` | 启动时继续 (Toggle) | `restore_plan` / `resume_session` (restore queue) | wired |
@@ -50,12 +52,13 @@ and hidden for a later milestone.
 | `library.scanOnStart` | 启动时扫描 (Toggle) | `restore_session` → `library.scan(roots)` | wired |
 | `library.followSymlinks` | 跟随符号链接 (Toggle) | `sync_library` → scanner / watcher settings | wired |
 | `library.ignoreHidden` | 忽略隐藏文件 (Toggle) | `sync_library` → scanner / watcher settings | wired |
-| `library.extensions` | 扫描扩展名 (Text, **added in v0.2.1**) | `parse_extensions` (lowercase, strip dot, split on whitespace/,/;, dedupe, empty → defaults) → `sync_library` + `sync_watch` → scanner/watch | wired (default list still includes ape/dsf/wv/aiff whose decode support is evaluated in v0.3.0 M3-03) |
+| `library.extensions` | 扫描扩展名 (Text) | `parse_extensions_checked` (lowercase, strip dot, whitespace/,/; split, dedupe, rejected undecodable tokens → toast/log notice, empty accepted list → decodable defaults) → `sync_library` + `sync_watch` → scanner/watch (`normalised_extensions` also filters old configs' ape/dsf/wv/opus) | wired — single source `mm_core::formats::DECODABLE_EXTENSIONS` = mp3/flac/m4a/aac/ogg/wav/aiff (`docs/formats.md`) |
 | `library.minDurationSecs` | 最短时长 (秒) | `sync_library` → scanner min-duration filter | wired |
-| `library.pruneMissing` | 扫描后清理缺失曲目 (Toggle) | `keymap` mirrors state snapshot; `sync_library` → scanner prune | wired |
+| `library.pruneMissing` | 扫描后清理缺失曲目 (Toggle) | `keymap` mirrors state snapshot; `sync_library` → scanner prune (virtual CUE rows survive while image + `.cue` exist; image/`.cue` existence drives pruning) | wired |
+| `library.indexEmbeddedLyrics` | 索引内嵌歌词 (Toggle) | `apply_setting` → config + `sync_library`; scanner/watched ingest extract USLT/UNSYNCEDLYRICS into `track_lyrics` (schema v5) and backfill unchanged files; app `local_lyric_source` reads the cache first when on and reads the tag on demand when off; enabling queues `reindex_embedded_lyrics_async`; reset_section resets the row | wired (M3-08) |
 | action.rescan | 立即扫描 (Action) | `Action::Rescan` → scan or first-run add-folder dialog | action row |
-| action.backupExport | 导出备份 (Action) | `LibraryAction::ExportBackup` → `Library::export_backup` writes `<config-dir>/backups/moremusic-backup-*.json` (playlists, favourites, history, ratings only) | action row (scope documented) |
-| action.backupImport | 恢复备份 (Action) | `DialogState::import_backup` → `LibraryAction::ImportBackup` → merge user data; dialog text states no settings/index | action row |
+| action.backupExport | 导出备份 (Action) | `LibraryAction::ExportBackup` → `Library::export_backup_with(&config)` writes schemaVersion 2 `<config-dir>/backups/moremusic-backup-*.json`: scrubbed settings (no session/cookie/proxy/audio device), `libraryRoots`, playlists, favourites, history, ratings; no index/cover cache/EQ | action row (v2; v1 read-compatible) |
+| action.backupImport | 恢复备份 (Action) | `DialogState::import_backup` → `LibraryAction::ImportBackup` → `import_backup_with` merges user data transactionally, returns settings/roots; app applies `import_settings` (secret/machine fields preserved), non-empty roots, `reapply_config` + `save_config`, toast counts | action row |
 
 ### 1.4 界面 (UI)
 
@@ -123,26 +126,27 @@ appears as an editable row).
 | `session.*` | legacy config placeholder (kept for `config.toml` schema compatibility) | nothing reads it; real sessions are saved/restored through `session.json` (`session.rs`, `persist_session` / `resume_session`) | legacy placeholder (unused) |
 | `eq_preset` | `persist_eq` | EQ preset identity mirror of `eq.json` | internal state |
 
-## 4. Reserved / hidden in v0.2.1 (stored-but-unwired)
+## 4. Removed legacy key (v0.3.0)
 
-| Config key | Default | UI | Reality | Planned |
-| --- | --- | --- | --- | --- |
-| `library.indexEmbeddedLyrics` | `true` | row **hidden** in v0.2.1 | scanner/schema/library never read it; embedded lyrics are read on demand via `mm-lyrics` | v0.3.0 M3-08 |
-| `library.writeTags` | `false` | no row | no consumer | replaced by the single-file tag editor, v0.3.0 M3-05 |
+| Config key | Default | UI | Reality |
+| --- | --- | --- | --- |
+| `library.writeTags` | (removed) | no row | Replaced by the single-file tag editor modal (`E` → `Library::edit_track_tags`, M3-05). Old `config.toml` files carrying `writeTags` load fine; the key is reported by `Config::unknown_keys` and ignored. |
 
-These two fields stay in `config.toml` for forward/backward compatibility and are
-excluded from `reset_section`, so a section reset cannot silently change a hidden
-switch. The hidden `indexEmbeddedLyrics` row was removed from `build_section` in
-v0.2.1.
+`library.indexEmbeddedLyrics` is no longer hidden: its Settings row is back and
+`reset_section(Library)` resets it to the default (`true`).
 
-## 5. Known limitations tracked elsewhere
+## 5. Known limitations tracked elsewhere (v0.3.0)
 
-- Speed is pitch-changing by resampling (M3-01); true pitch-preserving stretch is v0.3.0.
-- `audio.exclusive` is shared-only until v0.3.0 (M3-02); the row states this.
-- Default `library.extensions` and symphonia decode support disagree for some formats
-  (v0.3.0 M3-03).
-- No pause/resume/stop fades yet (v0.3.0 M3-04).
-- User-data backup excludes settings and the library index (v0.3.0 M3-09).
+- `audio.exclusive` is real WASAPI exclusive on Windows only (cross-checked, not
+  hardware-verified); Linux ALSA exclusive is v0.6.0, other platforms stay shared.
+- `library.extensions` accepts only `mm_core::formats::DECODABLE_EXTENSIONS`;
+  APE/DSF/WV/Opus tokens from old configs are ignored with a warning.
+- Backup v2 still excludes the library index, cover cache and EQ state; restored
+  settings keep the current session/cookie/proxy/audio device/roots-if-empty.
+- CUE virtual tracks cannot be tag-edited (edit the image or the `.cue` sheet);
+  `PREGAP` is recorded but not played as extra silence; non-UTF-8 cue text is lossy.
+- Tag editing is single-file only (no batch), MP3/FLAC/M4A/OGG, PNG/JPEG covers
+  ≤8 MB / ≤8192 px.
 
 See `docs/parity.md` ("Known deviations") for the full docs-vs-code list.
 
@@ -162,4 +166,15 @@ See `docs/parity.md` ("Known deviations") for the full docs-vs-code list.
 - `mm-core/src/config.rs`: `speed_bounds_roundtrip_through_toml`,
   `every_cover_mode_roundtrips_through_toml`.
 - `mm-audio/src/player.rs`: `stop_after_current_cancels_preload_and_stops_at_track_end`,
-  `stop_after_current_can_be_toggled_off_again`.
+  `stop_after_current_can_be_toggled_off_again`; v0.3.0 fade gate/FadeEnvelope tests,
+  `decode::tests::cue_segment_reads_only_its_window_and_seeks_relative`.
+- `mm-audio/src/tempo.rs`: 9 pitch-preserving stretch tests; `mm-platform` pure-logic
+  tests + `device::tests` exclusive/fallback decisions.
+- `mm-library`: `tags::tests` + `tests/tags_it.rs`, `cue::tests` + `tests/cue_it.rs` +
+  `tests/cue_library_it.rs`, `playlist_import::tests` + `tests/playlist_import_it.rs`,
+  `lyrics_index::tests`, `tests/backup_it.rs`, schema v4→v6 migration tests.
+- `mm-ui`: `widgets::tag_editor::tests`, `keymap::tests::tag_editor_*`,
+  `playlists_i_opens_import_dialog_and_confirm_emits_the_path`,
+  `mouse::tests::tag_editor_mouse_selects_rows_and_clicks_save_or_cancel`,
+  `state::tests::settings_rows_cover_previously_unwired_controls` (new copy, embedded
+  lyrics row, extensions rejection).

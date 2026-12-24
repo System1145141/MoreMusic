@@ -1,0 +1,16 @@
+#EXTM3U
+# a comment line
+#EXTINF:210,Jay Chou - Sunny Day
+songs/sunny-day.wav
+
+#EXTINF:-1,Unknown Duration
+"quoted song.wav"
+#EXT-X-VERSION:3
+../shared/theme.wav
+win\style\song-c.wav
+/music/absolute/absolute-song.wav
+#EXTINF:180.5,Fractional
+songs/sunny-day.wav
+#EXTINF:12,Missing Track
+songs/missing.wav
+http://example.com/stream.mp3

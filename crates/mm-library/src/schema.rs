@@ -11,13 +11,18 @@ use mm_core::{MError, Result};
 use rusqlite::Connection;
 
 /// Schema version this crate produces.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 6;
+
+/// Number of columns in [`TRACK_COLUMNS`]; queries that append extra columns
+/// (e.g. `h.played_at`) read them starting at this index.
+pub(crate) const TRACK_COLUMN_COUNT: usize = 27;
 
 /// Column list of `tracks`, in the order [crate::library] maps rows.
 pub(crate) const TRACK_COLUMNS: &str = "t.id, t.path, t.title, t.artist, t.album_artist, \
      t.album, t.duration_ms, t.track_no, t.disc_no, t.year, t.genre, t.sample_rate, \
      t.channels, t.bitrate_kbps, t.format, t.cover_path, t.file_size, t.mtime_ns, \
-     t.added_at, t.updated_at, t.play_count, t.rating, t.source";
+     t.added_at, t.updated_at, t.play_count, t.rating, t.source, \
+     t.audio_path, t.cue_path, t.segment_start_ms, t.segment_end_ms";
 
 /// Version 1: the whole domain model plus the FTS index.
 const V1: &str = "
@@ -185,8 +190,35 @@ WHERE t.album <> ''
 GROUP BY t.album, album_credit;
 ";
 
+/// Version 5: embedded-lyrics cache for `library.indexEmbeddedLyrics`.
+///
+/// One row per indexed local track (an empty `text` means "indexed, no USLT /
+/// UNSYNCEDLYRICS tag"). Keeping the cache out of `tracks` leaves the row
+/// mapping and FTS triggers untouched; `ON DELETE CASCADE` drops it with the
+/// track.
+const V5: &str = "
+CREATE TABLE IF NOT EXISTS track_lyrics (
+    track_id   INTEGER PRIMARY KEY REFERENCES tracks (id) ON DELETE CASCADE,
+    text       TEXT    NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+";
+
+/// Version 6: CUE virtual tracks (v0.3.0 M3-06).
+///
+/// `tracks.path` stays the unique library key; a virtual track stores the
+/// synthetic key `<image>#cue=<nn>` there and keeps the real audio image in
+/// `audio_path` plus its (`segment_start_ms`, `segment_end_ms`) playback window.
+/// Whole-file rows keep `audio_path` / `cue_path` NULL and both offsets 0/NULL.
+const V6: &str = "
+ALTER TABLE tracks ADD COLUMN audio_path TEXT;
+ALTER TABLE tracks ADD COLUMN cue_path TEXT;
+ALTER TABLE tracks ADD COLUMN segment_start_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN segment_end_ms INTEGER;
+";
+
 /// All migrations, in order. Index `i` upgrades version `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
 
 /// Open (creating if needed) the database at `path` and bring it up to date.
 pub fn open(path: &Path) -> Result<Connection> {
@@ -287,6 +319,7 @@ mod tests {
             "playlists",
             "scans",
             "tracks",
+            "track_lyrics",
         ] {
             assert!(tables.iter().any(|t| t == expected), "missing {expected}");
         }
@@ -298,6 +331,37 @@ mod tests {
             )
             .expect("fts count");
         assert_eq!(fts, 1, "tracks_fts must exist");
+    }
+
+    #[test]
+    fn upgrades_a_v4_database_to_the_lyrics_cache() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(V1).expect("v1");
+        conn.execute_batch(V2).expect("v2");
+        conn.execute_batch(V3).expect("v3");
+        conn.execute_batch(V4).expect("v4");
+        conn.execute_batch("PRAGMA user_version = 4;")
+            .expect("stamp");
+        assert_eq!(migrate(&conn).expect("migrate"), SCHEMA_VERSION);
+        let exists: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'track_lyrics'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(exists, 1);
+        // Cascade: deleting the track drops its cached lyrics.
+        conn.execute_batch(
+            "INSERT INTO tracks (id, path, title) VALUES (1, '/x/a.mp3', 'a');
+             INSERT INTO track_lyrics (track_id, text) VALUES (1, 'la');
+             DELETE FROM tracks WHERE id = 1;",
+        )
+        .expect("cascade");
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM track_lyrics", [], |row| row.get(0))
+            .expect("left");
+        assert_eq!(left, 0);
     }
 
     #[test]

@@ -216,6 +216,22 @@ fn render_detail(frame: &mut Frame, area: Rect, state: &AppState) {
         (None, Some(kbps)) => format!("{} kbps", kbps),
         (None, None) => "未知".to_string(),
     };
+    let displayed_path = match track.playback_path() {
+        Some(path) if track.is_virtual() => {
+            let end = track
+                .segment_end_ms
+                .map(mm_core::format_duration_ms)
+                .unwrap_or_else(|| "末尾".to_string());
+            format!(
+                "{} [CUE {}–{}]",
+                path.to_string_lossy(),
+                mm_core::format_duration_ms(track.segment_start_ms),
+                end
+            )
+        }
+        Some(path) => path.to_string_lossy().to_string(),
+        None => "（在线）".to_string(),
+    };
     let rows: Vec<(&str, String)> = vec![
         ("标题", text::truncate(&track.title, room)),
         ("艺术家", text::truncate(&track.artist, room)),
@@ -234,17 +250,7 @@ fn render_detail(frame: &mut Frame, area: Rect, state: &AppState) {
         ("格式", track.format.clone().unwrap_or_else(|| "—".into())),
         ("播放次数", track.play_count.to_string()),
         ("评分", stars),
-        (
-            "路径",
-            text::truncate(
-                &track
-                    .path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "（在线）".to_string()),
-                room,
-            ),
-        ),
+        ("路径", text::truncate(&displayed_path, room)),
     ];
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (label, value) in rows {

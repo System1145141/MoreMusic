@@ -17,9 +17,11 @@ crate, then everyone rebases.
 | `mm-ui` | ui | ratatui screens, widgets, keymap, theme, spectrum/curve drawing | `crates/mm-ui/**` |
 | `mm-app` | lead | wiring, CLI, event loop, persistence, SMTC, pipe, packaging | `crates/mm-app/**` |
 | `mm-secret` | lead | DPAPI (current user) secret protection; the only crate allowed to call Win32 | `crates/mm-secret/**` |
+| `mm-platform` | audio | Windows WASAPI exclusive output behind a safe API (unsafe isolated to `src/windows.rs`); non-Windows stub | `crates/mm-platform/**` |
 
-Rules: `#![forbid(unsafe_code)]` in every crate except `mm-secret`, which carries a
-crate-level `#![allow(unsafe_code)]` next to its single Win32 call site; no
+Rules: `#![forbid(unsafe_code)]` in every crate except `mm-secret` and
+`mm-platform` (added v0.3.0 M3-02; `#![allow(unsafe_code)]` lives next to its
+WASAPI call sites in `src/windows.rs` and the crate exposes only safe wrappers); no
 `unwrap`/`expect` on non-test paths; no blocking I/O on the audio thread; every
 crate keeps `cargo clippy --workspace -- -D warnings` clean.
 

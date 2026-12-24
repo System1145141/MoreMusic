@@ -61,13 +61,13 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | EchoMusic | MoreMusic |
 | --- | --- |
 | Play/pause/seek/next/prev, volume, mute | done — `PlayerCommand` + `mm-audio` queue |
-| Speed 0.1–5.0x | done — `Resampler` pitch-following speed: speed is a resampling ratio, so **pitch changes with speed** (like HTML5 `playbackRate`). The Settings row exposes the full 0.1–5.0 range and warns 当前变速会改变音高（v0.3.0 改为保调）. Pitch-preserving time-stretch is not done (planned v0.3.0, M3-01). |
+| Speed 0.1–5.0x | **done (v0.3.0 M3-01)** — pitch-preserving time stretch: `mm-audio::tempo::TempoStretcher` (WSOLA 0.5–2.0×, `rustfft` phase vocoder 0.1–0.5× / 2.0–5.0×, 1.0× bit-exact bypass, 12 ms cross-faded speed/mode changes, flush/latency compensation); `rubato` only converts sample rates. Speed survives seek, repeat-one, pause/resume and device reopen. Evidence: `tempo::tests` (440 Hz peak ±10 Hz and duration ≈ input/speed at 0.5/2.0/5.0×, 0.1× finite, multi-tone, mode switch click, arbitrary chunk sizes), `resample::tests`, `player::tests::speed_change_scales_the_source_resampler` (renamed pitch-preserving assertions), seek/reopen speed tests. Settings range 0.1–5.0×, hint 不变调变速. Not verified: subjective audio quality on real hardware. |
 | Repeat off/all/one/shuffle | done — `RepeatMode`, seeded Fisher–Yates |
 | Gapless + crossfade | done — preload next decoder, equal-power crossfade |
-| Fade on pause/resume/stop | not done — pause/stop pause or flush immediately; only track-to-track crossfade and volume smoothing exist. Short pause/resume/stop ramps are planned v0.3.0 (M3-04). |
+| Fade on pause/resume/stop | **done (v0.3.0 M3-04)** — built-in 12 ms fades (`FADE_MS`, `FadeEnvelope`, `fade_frames`) in the realtime callback gate for pause/resume/stop/play and new-source/reopen starts; paused silence does not consume the ring or advance `frames_played`, and does not count as underrun. Evidence: `FadeEnvelope` monotonicity/exact-frame/NaN tests, callback fade/pause-resume/non-finite tests; existing crossfade/gapless/stop-after-current tests still pass. |
 | ReplayGain-style normalisation | done — `SetNormalization` + `normalization_gain`, plus `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` tags |
 | Output device selection | done — cpal enumeration, `--list-devices`, settings row |
-| Exclusive/WASAPI mode | partial — `audio.exclusive` is stored and shown, but cpal 0.18 exposes no exclusive flag: `mm-audio/src/device.rs` warns and runs **shared output only**. The row hint states 当前仅共享输出（真独占见 v0.3.0）; true Windows WASAPI exclusive is planned v0.3.0 (M3-02), Linux ALSA v0.6.0 (M6-09). |
+| Exclusive/WASAPI mode | **done on Windows (v0.3.0 M3-02), platform-limited elsewhere** — new `mm-platform` crate (unsafe isolated to `src/windows.rs`) opens WASAPI exclusive streams with PCM 16/24/32-bit stereo negotiation; busy/unsupported devices fall back to shared with an explicit warning, and the status bar shows `设备 · 独占/共享`. Non-Windows stays shared with a platform notice (Linux ALSA exclusive is v0.6.0 M6-09). Evidence: `mm-platform` pure-logic tests (format candidates, HRESULT classification, PCM encoding), `device::tests` fallback decisions, `cargo check/clippy --target x86_64-pc-windows-gnu`; **not verified on a real Windows audio device**. |
 | Sleep timer, stop after queue | partial — sleep timer works (`SetSleepTimer`, `enforce_sleep_timer` pauses at deadline, status/player-bar label). `playback.stopAfterQueue` is implemented as a repeat-off guard plus a status-bar marker, not a separate engine stop. |
 | Stop after current track | done (v0.2.1) — Settings row 本首结束后停止 (`playback.sleepStopAfterCurrent`) → `PlayerCommand::SetStopAfterCurrent`: the player drops any preloaded next track/crossfade, ends the current track in every repeat mode, emits `Eof` once; the app clears the one-shot, toasts 已在曲末停止, saves config and shows 本首结束后停止 in the status bar. |
 | Resume last session/queue | done — `SessionState` + `--no-restore` |
@@ -80,11 +80,14 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Playlists CRUD | done — SQLite create/rename/delete and add/remove; the TUI's 自建歌单 screen creates (`n`), adds through the picker (`p`), renames (`F2`), deletes (`d`) and opens a playlist's tracks (`Enter` / double-click) to play, enqueue, remove or reorder them (`J` / `K` move the selected row down / up through `move_playlist_item`) |
 | Favorites, play history (cap 1000), ratings | done — `favorites`, `history`, `set_rating`, tabs 收藏/历史 |
 | Album/artist grouping | done — library tabs and online detail views |
+| CUE virtual tracks | **done (v0.3.0 M3-06)** — `mm-library::cue` parser (FILE/TRACK/TITLE/PERFORMER/INDEX 00/01/PREGAP/REM/CATALOG/ISRC, multi-FILE, BOM/CRLF, line-number errors, data-track skip); schema **v6** adds `audio_path`/`cue_path`/`segment_start_ms`/`segment_end_ms`; scanner indexes virtual rows under `image#cue=NN`, hides the referenced image single, refreshes/cleans rows on rescan and watcher changes and rejects unsupported image formats with the M3-03 reason. Decoder/Player play only the segment window, seek relative to INDEX 01, stop at the next INDEX 01 and keep preload/gapless; detail pane shows `[CUE start–end]`. Evidence: `cue::tests` + `tests/cue_it.rs` (parser), `tests/cue_library_it.rs` (scan/rescan/watcher/image-removal/unsupported format), `decode::tests::cue_segment_reads_only_its_window_and_seeks_relative`. Limitations: last track `end_ms=None`, `PREGAP` recorded but not rendered as extra silence, non-UTF-8 cue text is lossy. |
+| Playlist import M3U/PLS | **done (v0.3.0 M3-07)** — `playlist_import` parses .m3u/.m3u8/.pls (BOM/CRLF, #EXTINF/comments, relative-to-playlist paths, PLS FileN/TitleN/LengthN, Windows separators, duplicates/invalid lines) and `Library::import_playlist_file` creates a uniquely named playlist in one transaction, reusing/ingesting tracks and reporting `added/duplicates/missing`; `i` dialog on library/playlists screens, `--import-playlist FILE` repeatable CLI. Evidence: `playlist_import::tests` (12), `tests/playlist_import_it.rs` (6), fixtures `fixtures/playlists`, keymap dialog/modal tests. Limitation: import only (no export). |
+| Format matrix | **done (v0.3.0 M3-03)** — `mm_core::formats::DECODABLE_EXTENSIONS = mp3/flac/m4a/aac/ogg/wav/aiff` is the single source for config defaults, scanner whitelist, Settings validation and decode docs; symphonia `aiff` feature enabled (generated-AIFF decode test); APE/DSF/WV/Opus removed from defaults, filtered at scan time and rejected in Settings with a toast. `docs/formats.md` records decode/scan/progressive matrix. Evidence: `formats::tests`, scanner default/rejection tests, decode AIFF + unplayable-format tests. |
 | Cover art cache | done — content-addressed JPEG q85 cache (`sha1(jpeg)`) on disk plus online cover cache `covers/online-<sha1(url)>.jpg` |
-| Embedded lyrics | partial — embedded/sidecar lyrics are read **on demand** from the file through `mm-lyrics` (`find_lyrics`); the scanner does not index them. `library.indexEmbeddedLyrics` is stored-but-unwired and its Settings row is hidden in v0.2.1; scanner indexing is planned v0.3.0 (M3-08). |
+| Embedded lyrics | **done (v0.3.0 M3-08)** — schema v5 `track_lyrics` (cascade delete). With `library.indexEmbeddedLyrics` on, scans/watched ingests extract USLT/UNSYNCEDLYRICS (empty row = indexed none), unchanged files are backfilled, the lyrics pipeline reads the cache first via `local_lyric_source` and falls back to on-demand tag reading only when no row exists. Settings row 索引内嵌歌词 is visible and resettable; toggling queues `reindex_embedded_lyrics_async`, off ignores the cache and changed files drop stale rows; tag edits invalidate the row. Evidence: `lyrics_index::tests` (empty marker, flag-off stale drop, real MP3 lyrics tag edit→refresh→rescan, reindex/clear), schema v4→v5 migration test. |
 | Scan with progress, incremental rescan, folder watch | done — `--scan [DIR...]`, rescan dialog, progress in the player bar, `notify` watcher (the `Scan` screen variant is unused) |
-| Backup/restore | partial — `LibraryAction::{ExportBackup,ImportBackup}` (`y` on library lists / Music Library Settings actions) writes/merges a **user-data JSON** backup: playlists, favourites, history, ratings. It does **not** contain settings, library index, cover cache or EQ; `--export-eq` / `--import-eq` are the plugin's 21-key EQ JSON, not a backup. Settings + `library.roots` backup is planned v0.3.0 (M3-09). |
-| Tag editing | stored-but-unwired — `library.writeTags` has no consumer and no Settings row; single-file tag editing is planned v0.3.0 (M3-05) and will replace that flag. |
+| Backup/restore | **done (v0.3.0 M3-09)** — backup `schemaVersion 2`: scrubbed settings (`mm_core::config_export`: session/cookie/proxy/audio device excluded), `libraryRoots` and user data (playlists, favourites, history, ratings); no library index/cover cache/EQ. v1 backups still import (user data only); restore keeps merge semantics in a transaction with rollback tests; the app applies restored settings (machine/secret fields preserved) and non-empty roots, reapplies/saves config and reports counts. `--export-eq`/`--import-eq` remain the plugin EQ JSON. Evidence: `config_export::tests`, `backup::tests` incl. `failed_import_rolls_back_every_change`, `tests/backup_it.rs`, UI copy and app wiring. |
+| Tag editing | **done (v0.3.0 M3-05)** — `E` on a local track opens the tag editor modal (标题/歌手/专辑/专辑艺术家/音轨号/年份/流派/封面/内嵌歌词; keyboard + mouse hit targets). MP3/FLAC/M4A/OGG write back through lofty via temp file + atomic replace (`.bak` rollback path on Windows); read-only/corrupt/DB-failure leave original bytes intact; covers validated ≤8 MB / ≤8192 px and re-encoded into the JPEG cache; DB/FTS/CJK/albums/artists and view copies refresh. `Library::edit_track_tags` + `LibraryHandle::edit_track_tags`; tests `tags::tests` (4 format round-trips, cover replace/remove, rollback), `tests/tags_it.rs`, `widgets/tag_editor::tests`, keymap/mouse modal tests. LIMITATION: single file only (no batch), CUE virtual tracks and remote tracks rejected, cover source PNG/JPEG; `library.writeTags` removed (old key ignored with warning). |
 
 ### 2.3 Online (Kugou, same backend as EchoMusic)
 
@@ -114,74 +117,87 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Plugin market / plugin runtime | out of scope — no Electron plugin host |
 | Spectrum visualiser | done — 64 bars from the DSP post-EQ tap |
 
-## 3. Known deviations (docs previously more optimistic than code)
+## 3. Known deviations and resolutions (v0.3.0)
 
-Fixed in v0.2.1 documentation, or recorded here for later milestones:
+Resolved in v0.3.0 (kept for traceability):
 
-1. **Speed changes pitch.** The speed multiplier is applied to the resampling ratio
-   (`mm-audio/src/resample.rs`); it is not pitch-preserving. Any "不变调变速" wording was
-   removed from current docs; v0.3.0 M3-01 will replace it with time-stretching.
-2. **No pause/resume/stop fade.** Pause/stop act immediately; only track crossfade and
-   volume smoothing exist. Planned v0.3.0 M3-04.
-3. **Exclusive mode is shared-only.** `audio.exclusive` warns and falls back to shared
-   output (cpal 0.18 has no exclusive flag). Planned Windows WASAPI v0.3.0 M3-02, Linux ALSA
-   v0.6.0 M6-09.
-4. **Backup scope.** Backups contain user data only (playlists, favourites, history,
-   ratings) — not settings, library index, covers or EQ. The earlier Settings dialog text
-   ("播放列表与设置会合并") was corrected in v0.2.1; settings backup is v0.3.0 M3-09.
-5. **Embedded lyrics are read on demand, not indexed.** `library.indexEmbeddedLyrics` is
-   stored-but-unwired; its Settings row was removed in v0.2.1 and wiring is v0.3.0 M3-08.
-   `library.writeTags` is stored-but-unwired and has no row; v0.3.0 M3-05 replaces it.
-6. **Global shortcuts** in earlier parity meant the in-app keymap, not OS-wide hotkeys.
+1. **Speed changes pitch → resolved (M3-01).** Speed is now a separate time stretch before
+   sample-rate conversion (`mm-audio/src/tempo.rs`); pitch is preserved. Old
+   "变速会改变音高" copy was replaced by "不变调变速".
+2. **No pause/resume/stop fade → resolved (M3-04).** Built-in 12 ms fades in the callback
+   gate (`FADE_MS`, `FadeEnvelope`).
+3. **Exclusive mode shared-only → resolved on Windows (M3-02).** `mm-platform` opens WASAPI
+   exclusive with format negotiation and explicit shared fallback; non-Windows stays shared
+   with a platform notice (Linux ALSA v0.6.0 M6-09). Not verified on Windows hardware yet.
+4. **Backup scope → resolved (M3-09).** Backup schema v2 contains scrubbed settings +
+   `libraryRoots` + user data; v1 imports still work. Still excluded: library index, cover
+   cache, EQ state, session/window layout, login/cookie/proxy/audio device.
+5. **Embedded lyrics on demand → resolved (M3-08).** Schema v5 `track_lyrics`; scanner
+   extracts/backfills, pipeline reads cache first, setting row visible. `library.writeTags`
+   removed in favour of the tag editor (M3-05).
+6. **Format matrix mismatch → resolved (M3-03).** `mm_core::formats` is the single source;
+   APE/DSF/WV/Opus rejected; AIFF enabled; `docs/formats.md` records the matrix.
+
+Still open / limitations:
+
+7. **Global shortcuts** in earlier parity meant the in-app keymap, not OS-wide hotkeys.
    Only media keys through SMTC/MPRIS are planned (v0.6.0); arbitrary global chords are out
    of scope.
-7. **Stop after queue** (`playback.stopAfterQueue`) is implemented by switching repeat to
+8. **Stop after queue** (`playback.stopAfterQueue`) is implemented by switching repeat to
    Off plus a status-bar marker, not by a separate engine stop. "Stop after current track"
    (`playback.sleepStopAfterCurrent`) is a real one-shot engine action since v0.2.1.
-8. **Settings gaps closed in v0.2.1:** `ui.sort`, `ui.mouse` and `library.extensions` gained
-   wired Settings rows; `playback.sleepStopAfterCurrent` gained its row and behaviour;
-   Settings now draws the focused row's hint; `ui.startScreen` offers only restorable
-   full-page choices (+ `nowplaying`) instead of tool windows; `ui.sort`'s `modified` key
-   uses file mtime in both DB and in-memory sorts; Settings Repeat / StopAfterQueue keep
-   their mutual exclusion on both edit paths; sleep timer restores/clears with config
-   startup and resets; mouse capture re-applies on reset; `audio.volume` remains
-   intentionally keys/player-bar controlled; `provider.platform` is a documented
-   config-only option; `Config::session` is a documented legacy placeholder (real sessions
-   live in `session.json`); the Keys section edits overrides present in `[keys]` (defaults
-   live in `DEFAULT_BINDINGS`). See `docs/settings.md`.
-9. **Format matrix mismatch.** Default `library.extensions` contains `ape`, `dsf`, `wv`,
-   `aiff` while symphonia decode coverage differs; unifying the source of truth is v0.3.0
-   M3-03.
-10. **Unused/hidden surfaces.** `Screen::Scan` is unused; the online 专辑 tab is hidden
+9. **Settings/controls caveats:** `audio.volume` remains intentionally keys/player-bar
+   controlled; `provider.platform` is a documented config-only option; `Config::session` is
+   a documented legacy placeholder (real sessions live in `session.json`); the Keys section
+   edits overrides present in `[keys]` (defaults live in `DEFAULT_BINDINGS`); a backup v2
+   restore preserves the current session/cookie/proxy/audio device and leaves non-empty
+   roots only when the backup supplied roots. See `docs/settings.md`.
+10. **CUE limitations (M3-06):** `PREGAP` is parsed/recorded but not rendered as extra
+    silence; non-UTF-8 CUE text is decoded lossily; `end_ms` of a track stops at the next
+    track's INDEX 01 (includes that track's INDEX 00 gap); CUE virtual tracks cannot be
+    tag-edited from the UI (edit the image or the sheet); last track `end_ms = None`.
+11. **Tag editor limits (M3-05):** single file only (no batch/rename), MP3/FLAC/M4A/OGG
+    only, PNG/JPEG covers ≤8 MB / ≤8192 px, CUE virtual/online tracks rejected; Windows
+    `.bak` rollback branch is cfg-compiled only (not run on this Linux host).
+12. **Audio verification limits:** WSOLA/phase-vocoder quality is verified by synthetic
+    sine/multi-tone spectra, duration and discontinuity tests only (no subjective listening
+    on real hardware in this environment); WASAPI exclusive is cross-type-checked for
+    `x86_64-pc-windows-gnu` + Linux stub/pure-logic tests, not run on Windows hardware.
+13. **Unused/hidden surfaces.** `Screen::Scan` is unused; the online 专辑 tab is hidden
     until an album listing source exists; QQ/WeChat login, multi-account, FM, comments,
     MV and 红心同步 are not implemented (scheduled v0.4.0/v0.6.0).
-11. **Live-network claims are historical.** The end-to-end online/login figures in the
-    sections below were measured on earlier builds; v0.2.1 Phase 0 did not re-run live
-    network checks. Tests marked `ignored` (live-network and 5 000-track perf gate) were
-    not run.
-12. **Test counts unified.** Earlier README (723 / 238) and parity (819 / 260) numbers
-    conflicted; both now report the measured v0.2.1 run below.
+14. **Live-network claims are historical.** The end-to-end online/login figures in the
+    sections below were measured on earlier builds; v0.3.0 did not re-run live network
+    checks. Tests marked `ignored` (live-network and 5 000-track perf gate) were not run.
+15. **Test counts unified.** README/parity now report the measured v0.3.0 run below.
 
-## 4. Verification gates (v0.2.1, measured 2026-12-24)
+## 4. Verification gates (v0.3.0, measured 2026-12-24)
 
 `scripts/check.sh` runs `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`:
 
-- `cargo test --workspace`: **865 passed, 0 failed, 2 ignored** (live-network and the
-  5 000-track perf gate); **mm-ui alone has 296 unit tests**, including 35 hit-testing tests
-  in `mm-ui/src/mouse.rs` (counted 2026-12-24 for v0.2.1).
+- `cargo test --workspace`: **985 passed, 0 failed, 2 ignored** (live-network and the
+  5 000-track perf gate); **mm-ui alone has 303 unit tests**, including **36 hit-testing
+  tests** in `mm-ui/src/mouse.rs`. Per crate: mm-app 72, mm-audio 93 unit + 3 doctests,
+  mm-core 50 unit + 5 integration, mm-dsp 118, mm-library 89 unit + 53 integration + 2
+  doctests, mm-lyrics 61 unit + 1 doctest, mm-platform 11 unit + 1 doctest, mm-provider
+  120 unit (1 ignored), mm-secret 3, mm-ui 303 (978 unit/integration + 7 doctests = 985;
+  counted 2026-12-24 for v0.3.0).
 - `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
   exit 0.
-- `scripts/smoke.sh` on this headless Linux/WSL host (no system ffmpeg/python and no working
-  audio output device): with temporary generation shims for the test media, **selftest, scan
-  (indexes 2 files) and the EQ JSON export/import round-trip pass**; the **reference-capture
-  step fails with `no reference captured` because there is no usable audio output device
-  here** (ffmpeg and a working audio output are required to complete this gate; re-run
-  `scripts/smoke.sh` on a machine with audio, Windows being the primary target). The
-  device-listing step was not reached. This is an environment limitation, not a claim that
-  the gate passed.
+- `cargo check -p mm-platform -p mm-audio --target x86_64-pc-windows-gnu` and
+  `cargo clippy -p mm-platform --all-targets --target x86_64-pc-windows-gnu -- -D warnings`
+  exit 0 (Windows-only WASAPI path type-checked, **not run on hardware**).
+- `scripts/smoke.sh` on this headless Linux/WSL host (no system ffmpeg or `python` alias; no
+  physical sound card): with temporary shims (`ffmpeg` generating the 14 s WAV / 6 s FLAC via
+  Python `wave` + `flac`, and `python` → `python3`), **every step passed** — selftest, scan
+  (indexes 2 files), EQ JSON export/import round-trip, `--list-devices` (ALSA host lists
+  virtual devices) and reference capture (`captured 1024 bins at 48000 Hz`, profile written to
+  `eq.json`), ending with `smoke test ok`. The shims are NOT part of the repository; re-run
+  `scripts/smoke.sh` with real ffmpeg/python on Windows with audio as the release hand-check.
 - Python changelog check: `python3 scripts/changelog.py check` passes for workspace version
-  `0.2.1` (see `CHANGELOG.md`).
+  `0.3.0` and `python3 scripts/changelog.py notes v0.3.0` prints the release notes (see
+  `CHANGELOG.md`).
 
 ## 5. Online playback: quality tiers and trial clip
 

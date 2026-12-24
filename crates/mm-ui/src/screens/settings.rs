@@ -287,7 +287,7 @@ mod tests {
         // compare after dropping whitespace.
         let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            compact.contains("当前变速会改变音高"),
+            compact.contains("不变调变速"),
             "speed hint must be visible: {text}"
         );
 
@@ -308,12 +308,19 @@ mod tests {
             .expect("draw");
         let text = screen_text(&terminal, width, height);
         let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(
-            compact.contains("仅共享输出")
-                && compact.contains("真独占见")
-                && compact.contains("v0.3.0"),
-            "exclusive hint must state the shared-only reality: {text}"
-        );
+        if cfg!(windows) {
+            assert!(
+                compact.contains("WASAPI独占") && compact.contains("回退共享"),
+                "exclusive hint must describe the real exclusive mode: {text}"
+            );
+        } else {
+            assert!(
+                compact.contains("仅共享输出")
+                    && compact.contains("ALSA")
+                    && compact.contains("v0.6.0"),
+                "exclusive hint must state the shared-only reality: {text}"
+            );
+        }
     }
 
     #[test]

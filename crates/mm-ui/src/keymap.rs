@@ -17,7 +17,7 @@ use crate::action::{
 use crate::state::{
     AccountField, AccountTab, AccountView, AdvancedKey, AppState, DialogKind, EqTab, LibraryTab,
     LibraryView, OnlineTab, Screen, SearchTab, SettingsSection, clamp_index, now_ms,
-    parse_extensions, remote_track_of, scroll_window,
+    remote_track_of, scroll_window,
 };
 
 /// Action ids that may be rebound, with their default keys.
@@ -432,6 +432,9 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
     }
     if state.dialog.is_some() {
         return dialog_key(state, key);
+    }
+    if state.tag_editor.is_some() {
+        return tag_editor_key(state, key);
     }
     if state.help_visible {
         if matches!(key.code, KeyCode::Esc)
@@ -895,7 +898,10 @@ fn settings_action(state: &mut AppState, edit: SettingsEdit) -> Action {
             Action::Settings(edit)
         }
         SettingsEdit::Set(SettingsKey::Extensions, value) => {
-            let extensions = parse_extensions(value);
+            let (extensions, _rejected, notice) = crate::state::parse_extensions_checked(value);
+            if let Some(message) = notice {
+                state.set_toast(message);
+            }
             state.config.library.extensions = extensions.clone();
             rebuild_settings(state);
             Action::Settings(SettingsEdit::Set(
@@ -1025,6 +1031,123 @@ fn move_selection(selection: &mut usize, offset: &mut usize, delta: i32, len: us
     let next = (*selection as i64 + i64::from(delta)).max(0) as usize;
     *selection = clamp_index(next, len);
     *offset = scroll_window(*offset, *selection, 20, len);
+}
+
+/// Keys while the single-file tag editor modal owns the keyboard.
+///
+/// `Esc` in edit mode reverts the field; outside edit mode it closes the
+/// modal. `Enter` starts editing a field, commits the field, or activates the
+/// 保存 / 取消 button row. `Ctrl+S` saves from any row.
+fn tag_editor_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && matches!(key.code, KeyCode::Char('s' | 'S')) {
+        return crate::state::submit_tag_editor(state);
+    }
+    let editing = state
+        .tag_editor
+        .as_ref()
+        .is_some_and(|editor| editor.editing);
+    if editing {
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(editor) = state.tag_editor.as_mut() {
+                    editor.cancel_edit();
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(editor) = state.tag_editor.as_mut() {
+                    editor.commit_edit();
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(editor) = state.tag_editor.as_mut()
+                    && let Some(row) = editor.rows.get_mut(editor.focus)
+                {
+                    row.edit.backspace();
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(editor) = state.tag_editor.as_mut()
+                    && let Some(row) = editor.rows.get_mut(editor.focus)
+                {
+                    row.edit.delete();
+                }
+            }
+            KeyCode::Left => {
+                if let Some(editor) = state.tag_editor.as_mut()
+                    && let Some(row) = editor.rows.get_mut(editor.focus)
+                {
+                    row.edit.left();
+                }
+            }
+            KeyCode::Right => {
+                if let Some(editor) = state.tag_editor.as_mut()
+                    && let Some(row) = editor.rows.get_mut(editor.focus)
+                {
+                    row.edit.right();
+                }
+            }
+            KeyCode::Home => {
+                if let Some(editor) = state.tag_editor.as_mut()
+                    && let Some(row) = editor.rows.get_mut(editor.focus)
+                {
+                    row.edit.cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(editor) = state.tag_editor.as_mut()
+                    && let Some(row) = editor.rows.get_mut(editor.focus)
+                {
+                    row.edit.cursor = row.edit.buffer.chars().count();
+                }
+            }
+            KeyCode::Char(ch) if !ctrl => {
+                if let Some(editor) = state.tag_editor.as_mut()
+                    && let Some(row) = editor.rows.get_mut(editor.focus)
+                {
+                    row.edit.push(ch);
+                }
+            }
+            _ => {}
+        }
+        return vec![Action::None];
+    }
+    let (focus, save_row, cancel_row) = match state.tag_editor.as_ref() {
+        Some(editor) => (editor.focus, editor.save_row(), editor.cancel_row()),
+        None => return vec![Action::None],
+    };
+    match key.code {
+        KeyCode::Esc => {
+            state.tag_editor = None;
+            vec![Action::None]
+        }
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+            if let Some(editor) = state.tag_editor.as_mut() {
+                editor.move_focus(1);
+            }
+            vec![Action::None]
+        }
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+            if let Some(editor) = state.tag_editor.as_mut() {
+                editor.move_focus(-1);
+            }
+            vec![Action::None]
+        }
+        KeyCode::Enter => {
+            if focus == save_row {
+                crate::state::submit_tag_editor(state)
+            } else if focus == cancel_row {
+                state.tag_editor = None;
+                vec![Action::None]
+            } else {
+                if let Some(editor) = state.tag_editor.as_mut() {
+                    editor.begin_edit();
+                }
+                vec![Action::None]
+            }
+        }
+        _ => vec![Action::None],
+    }
 }
 
 fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
@@ -1229,6 +1352,29 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                         .collect();
                     state.open_dialog(crate::state::DialogState::pick_playlist(track, &options));
                 }
+            }
+            vec![Action::None]
+        }
+        KeyCode::Char('i') => {
+            state.open_dialog(crate::state::DialogState::import_playlist());
+            vec![Action::None]
+        }
+        KeyCode::Char('E') => {
+            let selected = state.library.selected_track().cloned();
+            match selected {
+                Some(track)
+                    if track.source == mm_core::SourceKind::Local
+                        && !track.is_virtual()
+                        && track.id.is_persisted()
+                        && track.path.is_some() =>
+                {
+                    state.tag_editor = Some(crate::state::TagEditorState::for_track(&track));
+                }
+                Some(track) if track.is_virtual() => {
+                    state.set_toast("CUE 虚拟曲目不支持标签编辑（请编辑镜像文件或 CUE 文本）");
+                }
+                Some(_) => state.set_toast("仅支持编辑本地曲目"),
+                None => state.set_toast("请先选择一个本地曲目"),
             }
             vec![Action::None]
         }
@@ -3427,6 +3573,92 @@ mod tests {
             offset_ms: 0,
             script: mm_core::ScriptVariant::Original,
         }
+    }
+
+    #[test]
+    fn tag_editor_opens_with_shift_e_edits_a_field_and_submits_with_ctrl_s() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Library);
+        let mut track = mm_core::Track::local("/music/a.flac");
+        track.id = mm_core::TrackId(7);
+        track.title = "旧标题".to_string();
+        track.artist = "歌手".to_string();
+        state.library.tracks = vec![track];
+        state.library.tab = LibraryTab::Tracks;
+        state.library.selection = 0;
+
+        let actions = handle_key(&mut state, key(KeyCode::Char('E')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        let editor = state.tag_editor.as_ref().expect("tag editor open");
+        assert_eq!(editor.track_id, 7);
+        assert_eq!(editor.rows[0].edit.buffer, "旧标题");
+
+        // Enter starts editing the focused field, typing appends, Enter commits.
+        handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(state.tag_editor.as_ref().unwrap().editing);
+        handle_key(&mut state, key(KeyCode::Char('!')), &keymap);
+        handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(!state.tag_editor.as_ref().unwrap().editing);
+        assert_eq!(
+            state.tag_editor.as_ref().unwrap().rows[0].edit.buffer,
+            "旧标题!"
+        );
+
+        // Esc while editing reverts only the field, not the modal.
+        handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        handle_key(&mut state, key(KeyCode::Char('x')), &keymap);
+        handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert_eq!(
+            state.tag_editor.as_ref().unwrap().rows[0].edit.buffer,
+            "旧标题!"
+        );
+        assert!(state.tag_editor.is_some());
+
+        // Ctrl+S submits from any row with the typed values.
+        let actions = handle_key(
+            &mut state,
+            key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            &keymap,
+        );
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::SubmitTagEdit(sub)]
+                    if sub.track_id == 7 && sub.title == "旧标题!" && sub.artist == "歌手"
+            ),
+            "{actions:?}"
+        );
+
+        // Esc outside edit mode closes the modal.
+        let _ = handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert!(state.tag_editor.is_none());
+    }
+
+    #[test]
+    fn playlists_i_opens_import_dialog_and_confirm_emits_the_path() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Playlists);
+        let actions = handle_key(&mut state, key(KeyCode::Char('i')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        let dialog = state.dialog().expect("import dialog");
+        assert_eq!(dialog.kind, DialogKind::ImportPlaylist);
+        assert!(dialog.input.is_some(), "the dialog asks for a file path");
+        for ch in "/music/夜跑.m3u".chars() {
+            handle_key(&mut state, key(KeyCode::Char(ch)), &keymap);
+        }
+        // Esc would cancel; Enter on the focused confirm button emits the action.
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Library(LibraryAction::ImportPlaylist(path))]
+                    if path == std::path::Path::new("/music/夜跑.m3u")
+            ),
+            "{actions:?}"
+        );
+        assert!(state.dialog().is_none());
     }
 
     #[test]

@@ -56,8 +56,9 @@ use crate::device::{self, OutputConfig, OutputStream};
 use crate::dsp::{AudioChain, PassthroughChain, SPECTRUM_BINS};
 use crate::queue::Queue;
 use crate::reference::{self, SpectrumAverage};
-use crate::resample::{MAX_SPEED, MIN_SPEED, Resampler};
+use crate::resample::Resampler;
 use crate::stream_source::StreamProgress;
+use crate::tempo::{MAX_SPEED, MIN_SPEED, TempoStretcher};
 
 /// Stereo frames the ring buffer holds (about 1 s at 96 kHz, 0.5 s at 192 kHz).
 const RING_FRAMES: usize = 96_000;
@@ -79,6 +80,11 @@ const GAIN_SMOOTHING: f32 = 0.002;
 const MIN_TARGET_FRAMES: usize = 1_024;
 /// How long to wait for the callback to acknowledge a flush before assuming it is dead.
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+/// Length of the built-in pause / resume / play / stop fade in milliseconds.
+pub const FADE_MS: u32 = 12;
+/// How long the player thread waits for the callback to finish a fade-out before pausing or
+/// flushing the stream anyway.
+const FADE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Equal-power crossfade gains for fade progress `t` (`0.0..=1.0`).
 ///
@@ -96,8 +102,9 @@ pub fn crossfade_gains(t: f32) -> (f32, f32) {
 
 /// Convert device frames into elapsed track milliseconds at playback `speed`.
 ///
-/// At `speed = 2.0` a track advances twice as fast as the device clock, because the resampler
-/// consumes source frames twice as quickly.
+/// At `speed = 2.0` a track advances twice as fast as the device clock, because the
+/// pitch-preserving tempo stage consumes source frames twice as quickly (the output device clock
+/// itself stays at real time, so output frames per track millisecond shrink with 1 / speed).
 pub fn frames_to_ms(frames: u64, sample_rate: u32, speed: f32) -> f64 {
     if sample_rate == 0 {
         return 0.0;
@@ -122,6 +129,123 @@ fn speed_anchor_ms(
     (position_ms + old_queued - new_queued).max(0.0)
 }
 
+/// Length in frames of a full 0.0→1.0 fade at `sample_rate` (at least one frame).
+pub fn fade_frames(sample_rate: u32) -> u32 {
+    ((u64::from(sample_rate) * u64::from(FADE_MS)) / 1_000).max(1) as u32
+}
+
+/// Offline-testable linear gain envelope for the realtime callback.
+///
+/// The envelope moves from its current value toward [`FadeEnvelope::target`] by `1 / frames` per
+/// frame, so a full 0→1 or 1→0 ramp takes exactly `frames` calls to [`FadeEnvelope::next_value`].
+/// It is used for the short fade-in/fade-out around play, resume, pause and stop, and can also be
+/// stepped offline in unit tests. Non-finite targets or envelope values fall back to safe values
+/// (0.0 for a bad target, immediate full ramp to the target for an envelope reset), and the value
+/// is always clamped to `0.0..=1.0`.
+#[derive(Debug, Clone, Copy)]
+pub struct FadeEnvelope {
+    // The ramp is accumulated in f64 so that adding 1/frames exactly frames times really lands
+    // on the target (f32 accumulation could fall a few ulps short and need an extra frame).
+    value: f64,
+    target: f64,
+    frames: u32,
+}
+
+impl FadeEnvelope {
+    /// A new envelope at 0.0 heading for 1.0 over `frames` frames (`0` means immediate).
+    pub fn new(frames: u32) -> Self {
+        Self {
+            value: 0.0,
+            target: 1.0,
+            frames,
+        }
+    }
+
+    /// Change the ramp length in frames (`0` means a single step reaches the target).
+    pub fn set_frames(&mut self, frames: u32) {
+        self.frames = frames;
+    }
+
+    /// Ramp length in frames.
+    pub fn frames(&self) -> u32 {
+        self.frames
+    }
+
+    /// Aim for `target` (clamped to `0.0..=1.0`; non-finite values fall back to 0.0).
+    pub fn set_target(&mut self, target: f32) {
+        self.target = if target.is_finite() {
+            f64::from(target.clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
+    }
+
+    /// Current target.
+    pub fn target(&self) -> f32 {
+        self.target as f32
+    }
+
+    /// Jump the envelope to `value` (clamped to `0.0..=1.0`; non-finite values become 0.0).
+    pub fn reset(&mut self, value: f32) {
+        self.value = if value.is_finite() {
+            f64::from(value.clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
+    }
+
+    /// Current envelope value.
+    pub fn value(&self) -> f32 {
+        if self.value.is_finite() {
+            self.value.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// True once the envelope has reached its target.
+    pub fn is_at_target(&self) -> bool {
+        if !self.value.is_finite() || !self.target.is_finite() {
+            return true;
+        }
+        (self.value - self.target).abs() <= 1e-9
+    }
+
+    /// Advance one frame and return the new envelope value.
+    ///
+    /// The step is monotonic toward the target, never overshoots and always lands exactly on the
+    /// target after `frames` steps (or one step when `frames == 0`).
+    pub fn next_value(&mut self) -> f32 {
+        if !self.value.is_finite() {
+            self.value = 0.0;
+        }
+        if !self.target.is_finite() {
+            self.target = 0.0;
+        }
+        let step = if self.frames == 0 {
+            1.0
+        } else {
+            1.0 / f64::from(self.frames)
+        };
+        if self.value < self.target {
+            let next = self.value + step;
+            self.value = if next >= self.target - 1e-9 {
+                self.target
+            } else {
+                next
+            };
+        } else if self.value > self.target {
+            let next = self.value - step;
+            self.value = if next <= self.target + 1e-9 {
+                self.target
+            } else {
+                next
+            };
+        }
+        self.value()
+    }
+}
+
 /// State shared with the realtime callback.
 #[derive(Debug)]
 struct SharedOutput {
@@ -144,6 +268,18 @@ struct SharedOutput {
     flush_ack: AtomicU64,
     /// Set by the CPAL error callback when the stream breaks (device unplugged, exclusive grab).
     stream_lost: AtomicBool,
+    /// Fade gate target: 1.0 = play at full gain (fading in if needed), 0.0 = fade out and hold
+    /// silence without consuming the ring.
+    fade_target_bits: AtomicU32,
+    /// Incremented whenever a new segment must restart its fade-in from zero (new track/stream).
+    fade_reset_seq: AtomicU64,
+    /// Incremented on every close-gate request; the callback acknowledges it when silence is
+    /// reached in [`SharedOutput::fade_zero_epoch`].
+    fade_close_seq: AtomicU64,
+    /// Highest close epoch the callback has faded down to zero for.
+    fade_zero_epoch: AtomicU64,
+    /// Device sample rate, used by the callback to size the fade in frames.
+    sample_rate: AtomicU32,
 }
 
 impl SharedOutput {
@@ -157,6 +293,11 @@ impl SharedOutput {
             flush_seq: AtomicU64::new(0),
             flush_ack: AtomicU64::new(0),
             stream_lost: AtomicBool::new(false),
+            fade_target_bits: AtomicU32::new(1.0_f32.to_bits()),
+            fade_reset_seq: AtomicU64::new(0),
+            fade_close_seq: AtomicU64::new(0),
+            fade_zero_epoch: AtomicU64::new(0),
+            sample_rate: AtomicU32::new(device::FALLBACK_RATE),
         }
     }
 
@@ -175,6 +316,58 @@ impl SharedOutput {
 
     fn played(&self) -> u64 {
         self.frames_played.load(Ordering::Relaxed)
+    }
+
+    fn set_sample_rate(&self, rate: u32) {
+        self.sample_rate.store(rate.max(8_000), Ordering::Relaxed);
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Relaxed).max(8_000)
+    }
+
+    fn reset_gate_ack(&self) {
+        let seq = self.fade_close_seq.load(Ordering::Acquire);
+        self.fade_zero_epoch.store(seq, Ordering::Release);
+    }
+
+    fn set_fade_target(&self, target: f32) {
+        let target = if target.is_finite() {
+            target.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.fade_target_bits
+            .store(target.to_bits(), Ordering::SeqCst);
+    }
+
+    fn fade_target(&self) -> f32 {
+        let target = f32::from_bits(self.fade_target_bits.load(Ordering::SeqCst));
+        if target.is_finite() {
+            target.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Open the gate and fade back to full gain. `reset_ramp` restarts the envelope at zero
+    /// (new track, fresh stream, replay after end); a plain resume continues from silence.
+    fn open_gate(&self, reset_ramp: bool) {
+        if reset_ramp {
+            self.fade_reset_seq.fetch_add(1, Ordering::SeqCst);
+        }
+        self.set_fade_target(1.0);
+    }
+
+    /// Close the gate: the callback ramps to silence, then stops consuming the ring. Returns the
+    /// epoch to wait for with [`SharedOutput::gate_closed`].
+    fn close_gate(&self) -> u64 {
+        self.set_fade_target(0.0);
+        self.fade_close_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn gate_closed(&self, epoch: u64) -> bool {
+        self.fade_zero_epoch.load(Ordering::Acquire) >= epoch
     }
 }
 
@@ -337,7 +530,7 @@ impl PlayerHandle {
         ))
     }
 
-    /// Set the playback rate (0.1..=5.0, changes pitch like the reference app).
+    /// Set the playback speed (0.1..=5.0, pitch-preserving; non-finite falls back to 1.0).
     pub fn set_speed(&self, speed: f32) -> bool {
         self.send(PlayerCommand::SetSpeed(speed))
     }
@@ -455,9 +648,13 @@ pub fn spawn_with_chain(
     (handle, event_rx)
 }
 
-/// One playable file: a decoder feeding a resampler into device-rate stereo frames.
+/// One playable file: decoder → pitch-preserving tempo stage (source rate) → sample-rate
+/// resampler → device-rate stereo frames.
 struct Source {
     decoder: Decoder,
+    /// Pitch-preserving playback-speed stage at the decoded source rate.
+    tempo: TempoStretcher,
+    /// Pure sample-rate conversion from the source rate to the device rate.
     resampler: Resampler,
     /// Device-rate interleaved stereo frames produced but not yet queued.
     pending: Vec<f32>,
@@ -467,7 +664,7 @@ struct Source {
     raw: Vec<f32>,
     /// True once the decoder reported end of stream.
     eof: bool,
-    /// True once [`Resampler::flush`] has handed over the filter tail.
+    /// True once [`TempoStretcher::flush`] and [`Resampler::flush`] have handed over the tails.
     tail_flushed: bool,
     /// Track duration in milliseconds (container value, else the queue entry's).
     duration_ms: u64,
@@ -493,7 +690,7 @@ impl Source {
         speed: f32,
         progress: Arc<StreamProgress>,
     ) -> MResult<Self> {
-        let path = track.path.as_deref().ok_or_else(|| {
+        let path = track.playback_path().ok_or_else(|| {
             MError::Unsupported(format!("track {} has no local file", track.title))
         })?;
         let mut decoder = Decoder::open_stream(path, Arc::clone(&progress))?;
@@ -509,11 +706,12 @@ impl Source {
         decoder: Decoder,
         stream: Option<Arc<StreamProgress>>,
     ) -> MResult<Self> {
-        let in_rate = decoder.sample_rate().max(8_000);
-        let mut resampler = Resampler::new(in_rate, device_rate, 2)?;
-        if (speed - 1.0).abs() > f32::EPSILON {
-            resampler.set_speed(speed)?;
-        }
+        let in_rate = decoder.sample_rate().clamp(8_000, 384_000);
+        // The tempo stage operates at the source rate and keeps the pitch; rubato only converts
+        // the rate to the device afterwards. Speed 1.0 (or a non-finite value) is a bit-exact
+        // bypass in the stretcher, so same-rate playback stays bit-exact end to end.
+        let tempo = TempoStretcher::new(in_rate, 2, speed);
+        let resampler = Resampler::new(in_rate, device_rate, 2)?;
         let duration_ms = if decoder.duration_ms() > 0 {
             decoder.duration_ms()
         } else {
@@ -526,6 +724,7 @@ impl Source {
             .unwrap_or(0.0);
         Ok(Self {
             decoder,
+            tempo,
             resampler,
             pending: Vec::new(),
             offset: 0,
@@ -535,7 +734,10 @@ impl Source {
             duration_ms,
             replay_gain_db,
             stream,
-            path: track.path.clone().unwrap_or_default(),
+            path: track
+                .playback_path()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
         })
     }
 
@@ -566,7 +768,8 @@ impl Source {
         self.eof && self.buffered_frames() == 0
     }
 
-    /// Decode and resample until `frames` frames are buffered or the file ends.
+    /// Decode, time-stretch and resample until `frames` device frames are buffered or the file
+    /// ends.
     fn ensure(&mut self, frames: usize) -> MResult<()> {
         let target = frames.max(DECODE_FRAMES);
         let mut guard = 0;
@@ -582,22 +785,33 @@ impl Source {
                 self.flush_tail();
                 break;
             }
-            let produced = self.resampler.process(&self.raw);
-            self.pending.extend_from_slice(&produced);
+            let stretched = self.tempo.process(&self.raw);
+            if !stretched.is_empty() {
+                let produced = self.resampler.process(&stretched);
+                self.pending.extend_from_slice(&produced);
+            }
         }
         Ok(())
     }
 
-    /// Hand over the resampler's buffered tail once the decoder hit end of stream.
+    /// Hand over the tempo stage's and then the resampler's buffered tails once the decoder hit
+    /// end of stream.
     ///
-    /// `rubato` keeps the last partial chunk (up to one `CHUNK_FRAMES` of source
-    /// audio, about 10.7 ms at 44.1 → 48 kHz); without this the end of every
-    /// resampled track is cut short and gapless playback loses that slice.
+    /// The stretcher holds up to its grain/FFT latency and emits its exact duration-compensated
+    /// tail at flush; that tail is fed through the resampler, whose own last partial chunk
+    /// (up to one `CHUNK_FRAMES`, about 10.7 ms at 44.1 → 48 kHz) is then flushed as well.
+    /// Without this the end of every track is cut short (and gapless playback loses that slice),
+    /// and the stretched output would be shorter than `input / speed`.
     fn flush_tail(&mut self) {
         if self.tail_flushed {
             return;
         }
         self.tail_flushed = true;
+        let stretched_tail = self.tempo.flush();
+        if !stretched_tail.is_empty() {
+            let resampled = self.resampler.process(&stretched_tail);
+            self.pending.extend_from_slice(&resampled);
+        }
         let tail = self.resampler.flush();
         if !tail.is_empty() {
             self.pending.extend_from_slice(&tail);
@@ -626,9 +840,10 @@ impl Source {
         Ok(n)
     }
 
-    /// Seek to `ms` of the source.
+    /// Seek to `ms` of the source. The tempo stage resets its buffers but keeps its speed.
     fn seek(&mut self, ms: u64) -> MResult<()> {
         self.decoder.seek(ms)?;
+        self.tempo.reset();
         self.resampler.reset();
         self.pending.clear();
         self.offset = 0;
@@ -637,9 +852,16 @@ impl Source {
         Ok(())
     }
 
-    /// Apply a new playback speed.
+    /// Apply a new playback speed (pitch-preserving, clamped to `MIN_SPEED`..=`MAX_SPEED`).
     fn set_speed(&mut self, speed: f32) -> MResult<()> {
-        self.resampler.set_speed(speed)
+        self.tempo.set_speed(speed);
+        Ok(())
+    }
+
+    /// Current playback speed of this source.
+    #[cfg(test)]
+    fn speed(&self) -> f32 {
+        self.tempo.speed()
     }
 }
 
@@ -728,6 +950,7 @@ impl Player {
         let device_rate = settings.sample_rate.unwrap_or(device::FALLBACK_RATE);
         let gain = gain_for(&settings);
         shared.set_gain(gain);
+        shared.set_sample_rate(device_rate);
         shared.muted.store(false, Ordering::Relaxed);
         Self {
             paths,
@@ -836,6 +1059,7 @@ impl Player {
     /// stopped, and Play re-entered the same erroring source.
     fn fail(&mut self, err: &MError) {
         self.state = PlaybackState::Stopped;
+        let _ = self.shared.close_gate();
         self.request_flush();
         if let Some(out) = &self.out {
             out.pause();
@@ -859,6 +1083,7 @@ impl Player {
     /// Stop the stream and release the device.
     fn finish(&mut self) {
         self.state = PlaybackState::Stopped;
+        let _ = self.shared.close_gate();
         if let Some(out) = self.out.take() {
             out.pause();
         }
@@ -1339,6 +1564,7 @@ impl Player {
         self.base_ms = duration as f64;
         self.base_played = self.shared.played() + self.queued_frames() as u64;
         self.state = PlaybackState::Stopped;
+        let _ = self.shared.close_gate();
         if let Some(out) = &self.out {
             out.pause();
         }
@@ -1386,6 +1612,7 @@ impl Player {
                 // later Play resume the previous song while the queue and UI
                 // point at the one that just failed.
                 self.state = PlaybackState::Stopped;
+                let _ = self.shared.close_gate();
                 self.request_flush();
                 if let Some(out) = &self.out {
                     out.pause();
@@ -1430,6 +1657,8 @@ impl Player {
         self.base_ms = 0.0;
         self.base_played = self.shared.played();
         self.state = PlaybackState::Playing;
+        // A new track starts from silence and fades in (never a hard step from the previous one).
+        self.shared.open_gate(true);
         self.emit(PlayerEvent::Track(Some(track.clone())));
         self.emit(PlayerEvent::Position {
             position_ms: 0,
@@ -1467,8 +1696,14 @@ impl Player {
         } else {
             PlaybackState::Paused
         };
-        if !resume && let Some(out) = &self.out {
-            out.pause();
+        if resume {
+            // A re-opened/resumed stream fades in from silence instead of clicking on.
+            self.shared.open_gate(true);
+        } else {
+            let _ = self.shared.close_gate();
+            if let Some(out) = &self.out {
+                out.pause();
+            }
         }
         self.emit(PlayerEvent::Track(Some(track)));
         self.emit(PlayerEvent::State(self.state));
@@ -1487,6 +1722,24 @@ impl Player {
             .unwrap_or(0.0);
         self.shared
             .set_gain(gain_for_with(&self.settings, track_db));
+    }
+
+    /// Start a fade-out toward silence and wait (bounded) for the realtime callback to confirm.
+    ///
+    /// Only a running stream is waited for: a paused stream cannot run its callback, so the fade
+    /// target is simply closed and the caller pauses/flushes as usual. The wait happens on the
+    /// player thread (never on the UI thread) and is bounded by [`FADE_TIMEOUT`] so a dead device
+    /// cannot stall playback.
+    fn close_gate_and_wait(&mut self) {
+        let running = self.out.as_ref().is_some_and(|out| !out.is_paused());
+        let epoch = self.shared.close_gate();
+        if !running {
+            return;
+        }
+        let deadline = Instant::now() + FADE_TIMEOUT;
+        while !self.shared.gate_closed(epoch) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(200));
+        }
     }
 
     /// Ask the callback to drop everything queued before the next frame.
@@ -1645,6 +1898,8 @@ impl Player {
                 }
                 self.device = Some(outcome.stream.device_name().to_string());
                 self.device_rate = rate.max(8_000);
+                self.shared.set_sample_rate(self.device_rate);
+                self.shared.reset_gate_ack();
                 self.shared.flush_ack.store(
                     self.shared.flush_seq.load(Ordering::Relaxed),
                     Ordering::Relaxed,
@@ -1652,9 +1907,19 @@ impl Player {
                 // Streams are created stopped. The feeder resumes after preroll so the callback
                 // never runs on an empty ring right after a (re)open.
                 outcome.stream.pause();
+                let mode = if outcome.stream.is_exclusive() {
+                    "独占"
+                } else {
+                    "共享"
+                };
+                let device_label =
+                    format!("{} · {mode}", self.device.as_deref().unwrap_or("默认设备"));
                 self.out = Some(outcome.stream);
                 self.producer = Some(producer);
-                self.emit(PlayerEvent::Device(self.device.clone()));
+                // The status bar shows the negotiated mode ("设备 · 独占/共享");
+                // a failed exclusive attempt has already arrived as a warning and
+                // reports "共享" here, so a silent fallback cannot mislead.
+                self.emit(PlayerEvent::Device(Some(device_label)));
                 true
             }
             Err(err) => {
@@ -1821,6 +2086,10 @@ impl Player {
         self.refresh_gain();
         self.base_ms = position;
         self.base_played = self.shared.played();
+        if self.state == PlaybackState::Playing {
+            // The replacement audio fades in so swapping files mid-playback does not click.
+            self.shared.open_gate(true);
+        }
         self.emit(PlayerEvent::Track(Some(track)));
         self.emit(PlayerEvent::Position {
             position_ms: position as u64,
@@ -2074,6 +2343,7 @@ impl Player {
         if self.state == PlaybackState::Playing {
             return Ok(());
         }
+        let resuming_from_pause = self.state == PlaybackState::Paused;
         if self
             .src
             .as_ref()
@@ -2083,16 +2353,20 @@ impl Player {
             self.seek_ms(0)?;
         }
         self.state = PlaybackState::Playing;
+        // Resuming from pause starts from the silent envelope the pause fade-out left behind; any
+        // other start (replay after EOF/stop) restarts the ramp from zero.
+        self.shared.open_gate(!resuming_from_pause);
         self.emit(PlayerEvent::State(PlaybackState::Playing));
         self.resume_when_prerolled();
         Ok(())
     }
 
-    /// Pause playback.
+    /// Pause playback: fade out to silence, then stop consuming the ring so the position holds.
     fn pause(&mut self) {
         if self.state != PlaybackState::Playing {
             return;
         }
+        self.close_gate_and_wait();
         self.state = PlaybackState::Paused;
         if let Some(out) = &self.out {
             out.pause();
@@ -2101,14 +2375,15 @@ impl Player {
         self.emit_position();
     }
 
-    /// Stop and unload the current source.
+    /// Stop and unload the current source: fade out first, then flush and pause the stream.
     fn stop(&mut self) {
         let duration = self.duration_ms();
         self.state = PlaybackState::Stopped;
-        self.request_flush();
+        self.close_gate_and_wait();
         if let Some(out) = &self.out {
             out.pause();
         }
+        self.request_flush();
         self.src = None;
         self.next = None;
         self.next_index = None;
@@ -2215,6 +2490,7 @@ impl Player {
                 None => {
                     self.src = None;
                     self.state = PlaybackState::Stopped;
+                    let _ = self.shared.close_gate();
                     if let Some(out) = &self.out {
                         out.pause();
                     }
@@ -2234,7 +2510,7 @@ impl Player {
         self.crossfade = None;
     }
 
-    /// Apply a new playback rate.
+    /// Apply a new pitch-preserving playback speed (clamped to 0.1..=5.0, non-finite -> 1.0).
     fn set_speed(&mut self, speed: f32) -> MResult<()> {
         let speed = if speed.is_finite() {
             speed.clamp(MIN_SPEED, MAX_SPEED)
@@ -2416,44 +2692,119 @@ fn read_into(source: &mut Option<Source>, want: usize, out: &mut [f32]) -> MResu
     }
 }
 
-/// The realtime callback: pop stereo frames, apply gain, count frames.
+/// The realtime callback: pop stereo frames, apply gain and the fade envelope, count frames.
 ///
-/// Everything it touches is pre-allocated. The flush epoch lets the player thread discard stale
-/// audio (seek, stop, track switch) without ever locking: the callback drains the ring itself and
-/// acknowledges the epoch, and the feeder refuses to push until the acknowledgement arrives.
+/// Everything it touches is pre-allocated (no locks, no allocation, no logging). The flush epoch
+/// lets the player thread discard stale audio (seek, stop, track switch) without ever locking:
+/// the callback drains the ring itself and acknowledges the epoch, and the feeder refuses to push
+/// until the acknowledgement arrives.
+///
+/// The fade gate in [`SharedOutput`] makes pause/resume/stop/play click-free: the callback ramps
+/// a per-frame [`FadeEnvelope`] toward the gate target. While the gate is closed (target 0 and
+/// envelope 0, i.e. paused or stopped) the callback outputs silence and does *not* pop the ring or
+/// advance [`SharedOutput::frames_played`], so the position clock holds still; when the gate
+/// re-opens it fades in from zero and resumes exactly where it stopped. A mode switch tail and
+/// any non-finite sample/gain are sanitised to silence so the device never receives NaN/Inf.
 fn build_callback(
     mut consumer: rtrb::Consumer<f32>,
     shared: Arc<SharedOutput>,
 ) -> impl FnMut(&mut [f32]) + Send + 'static {
     let mut gain = shared.gain();
+    if !gain.is_finite() {
+        gain = 1.0;
+    }
+    let mut fade = FadeEnvelope::new(fade_frames(shared.sample_rate()));
+    let mut applied_reset = shared.fade_reset_seq.load(Ordering::SeqCst);
     move |buffer: &mut [f32]| {
         let epoch = shared.flush_seq.load(Ordering::Relaxed);
         if epoch != shared.flush_ack.load(Ordering::Relaxed) {
             while consumer.pop().is_ok() {}
-            shared.flush_ack.store(epoch, Ordering::Relaxed);
+            shared.flush_ack.store(epoch, Ordering::Release);
         }
+        let frames_per_fade = fade_frames(shared.sample_rate());
+        if fade.frames() != frames_per_fade {
+            fade.set_frames(frames_per_fade);
+        }
+        let reset_seq = shared.fade_reset_seq.load(Ordering::SeqCst);
+        if reset_seq != applied_reset {
+            applied_reset = reset_seq;
+            fade.reset(0.0);
+        }
+        let gate_target = shared.fade_target();
+        fade.set_target(gate_target);
         let frames = buffer.len() / 2;
-        let target = if shared.muted.load(Ordering::Relaxed) {
+        // Fully closed gate: silence without touching the ring, so position and queue stay put.
+        if gate_target <= 0.0 && fade.value() <= 0.0 {
+            buffer.fill(0.0);
+            shared.fade_zero_epoch.store(
+                shared.fade_close_seq.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            return;
+        }
+        let gain_target = if shared.muted.load(Ordering::Relaxed) {
             0.0
         } else {
             shared.gain()
         };
-        let mut produced = 0;
+        let gain_target = if gain_target.is_finite() {
+            gain_target.clamp(0.0, 4.0)
+        } else {
+            1.0
+        };
+        let mut produced = 0usize;
+        let mut short = false;
+        let mut gated = false;
         for frame in 0..frames {
-            gain += (target - gain) * GAIN_SMOOTHING;
+            let env = fade.next_value();
+            if gate_target <= 0.0 && env <= 0.0 {
+                gated = true;
+                break;
+            }
+            gain += (gain_target - gain) * GAIN_SMOOTHING;
+            if !gain.is_finite() {
+                gain = gain_target;
+            }
             let left = match consumer.pop() {
                 Ok(sample) => sample,
-                Err(_) => break,
+                Err(_) => {
+                    short = true;
+                    break;
+                }
             };
             let right = match consumer.pop() {
                 Ok(sample) => sample,
-                Err(_) => break,
+                Err(_) => {
+                    short = true;
+                    break;
+                }
             };
-            buffer[frame * 2] = left * gain;
-            buffer[frame * 2 + 1] = right * gain;
+            let l = left * gain * env;
+            let r = right * gain * env;
+            buffer[frame * 2] = if l.is_finite() { l } else { 0.0 };
+            buffer[frame * 2 + 1] = if r.is_finite() { r } else { 0.0 };
             produced += 1;
         }
-        if produced < frames {
+        if short && gate_target <= 0.0 {
+            // The ring ran dry while fading out: silence is already reached, no click and no
+            // underrun (the pause/stop is deliberate).
+            fade.reset(0.0);
+            gated = true;
+        }
+        if gated {
+            buffer[produced * 2..].fill(0.0);
+            if produced > 0 {
+                shared
+                    .frames_played
+                    .fetch_add(produced as u64, Ordering::Relaxed);
+            }
+            shared.fade_zero_epoch.store(
+                shared.fade_close_seq.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            return;
+        }
+        if short {
             if !shared.waiting_for_data.load(Ordering::Relaxed) {
                 shared.underruns.fetch_add(1, Ordering::Relaxed);
             }
@@ -2469,6 +2820,12 @@ fn build_callback(
             shared
                 .frames_played
                 .fetch_add(produced as u64, Ordering::Relaxed);
+        }
+        if gate_target <= 0.0 && fade.value() <= 0.0 {
+            shared.fade_zero_epoch.store(
+                shared.fade_close_seq.load(Ordering::Acquire),
+                Ordering::Release,
+            );
         }
     }
 }
@@ -2613,6 +2970,52 @@ mod tests {
             out.extend_from_slice(&sample.to_le_bytes());
         }
         std::fs::write(path, out).expect("write wav");
+    }
+
+    /// Dominant frequency in the search range (Hz), using a zero-padded Hann FFT for a precise
+    /// main-peak estimate.
+    fn dominant_hz(signal: &[f32], rate: u32, search: std::ops::Range<f32>) -> f32 {
+        use rustfft::FftPlanner;
+        use rustfft::num_complex::Complex;
+
+        let take = signal
+            .len()
+            .min(32_768)
+            .min(signal.len() * 3 / 4)
+            .max(1_024);
+        let start = (signal.len() - take) / 2;
+        let seg = &signal[start..start + take];
+        let nfft = (take * 4).next_power_of_two().max(65_536);
+        let mut buf = vec![Complex::new(0.0_f32, 0.0_f32); nfft];
+        for (i, sample) in seg.iter().enumerate() {
+            let w = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / take as f32).cos());
+            buf[i] = Complex::new(*sample * w, 0.0);
+        }
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(nfft);
+        fft.process(&mut buf);
+        let lo = ((search.start as f64 * nfft as f64 / f64::from(rate)).floor() as usize).max(1);
+        let hi =
+            ((search.end as f64 * nfft as f64 / f64::from(rate)).ceil() as usize).min(nfft / 2 - 1);
+        let mut best = lo;
+        let mut best_mag = -1.0_f32;
+        for (k, bin) in buf.iter().enumerate().take(hi + 1).skip(lo) {
+            let mag = bin.norm_sqr();
+            if mag > best_mag {
+                best_mag = mag;
+                best = k;
+            }
+        }
+        let m0 = buf[best - 1].norm();
+        let m1 = buf[best].norm();
+        let m2 = buf[best + 1].norm();
+        let denom = m0 - 2.0 * m1 + m2;
+        let offset = if denom.abs() > 1e-12 {
+            (0.5 * (m0 - m2) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        ((best as f64 + f64::from(offset)) * f64::from(rate) / nfft as f64) as f32
     }
 
     #[test]
@@ -2814,25 +3217,216 @@ mod tests {
     }
 
     #[test]
-    fn speed_change_scales_the_source_resampler() {
+    fn speed_change_scales_the_source_frame_count() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("tone.wav");
         write_wav(&path, 1.0, 44_100, 330.0);
         let track = Track::local(path);
         let mut source = Source::new(&track, 44_100, 1.0).expect("source");
         source.set_speed(2.0).expect("speed");
+        assert_eq!(source.speed(), 2.0);
         let mut buffer = vec![0.0_f32; 1024 * 2];
         let mut frames = 0;
+        let mut all = Vec::new();
         for _ in 0..512 {
             let got = source.read(1024, &mut buffer).expect("read");
             if got == 0 {
                 break;
             }
             frames += got;
+            all.extend_from_slice(&buffer[..got * 2]);
         }
+        assert!(all.iter().all(|s| s.is_finite()));
         // Twice as fast means roughly half the device frames for the same source.
-        assert!(frames > 8_000, "decoded {frames} frames at 2x");
-        assert!(frames < 30_000, "decoded {frames} frames at 2x");
+        let expected = 44_100.0 / 2.0;
+        let error = (frames as f64 - expected).abs() / expected;
+        assert!(
+            error < 0.05,
+            "2x should halve the frame count: {frames} frames vs {expected}"
+        );
+    }
+
+    #[test]
+    fn source_speed_is_pitch_preserving() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tone.wav");
+        write_wav(&path, 1.0, 44_100, 330.0);
+        let track = Track::local(path);
+        let mut source = Source::new(&track, 44_100, 2.0).expect("source");
+        assert_eq!(source.speed(), 2.0);
+        let mut buffer = vec![0.0_f32; 1024 * 2];
+        let mut all = Vec::new();
+        for _ in 0..2_048 {
+            let got = source.read(1024, &mut buffer).expect("read");
+            if got == 0 {
+                break;
+            }
+            all.extend_from_slice(&buffer[..got * 2]);
+        }
+        assert!(source.exhausted());
+        let frames = all.len() / 2;
+        let expected = 44_100.0 / 2.0;
+        let error = (frames as f64 - expected).abs() / expected;
+        assert!(
+            error < 0.05,
+            "2x source should last half as long: {frames} frames vs {expected}"
+        );
+        assert!(all.iter().all(|s| s.is_finite()));
+        let mono: Vec<f32> = all
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| 0.5 * (p[0] + p[1]))
+            .collect();
+        let hz = dominant_hz(&mono, 44_100, 150.0..700.0);
+        assert!(
+            (hz - 330.0).abs() <= 10.0,
+            "2x speed must keep the 330 Hz pitch, got {hz} Hz"
+        );
+    }
+
+    #[test]
+    fn source_seek_keeps_speed_while_the_tempo_state_resets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tone.wav");
+        write_wav(&path, 2.0, 44_100, 220.0);
+        let track = Track::local(path);
+        let mut source = Source::new(&track, 44_100, 1.5).expect("source");
+        assert_eq!(source.speed(), 1.5);
+        let mut buffer = vec![0.0_f32; 1024 * 2];
+        for _ in 0..10 {
+            let _ = source.read(1024, &mut buffer).expect("read");
+        }
+        source.seek(1_000).expect("seek");
+        assert_eq!(source.speed(), 1.5, "seek must keep the playback speed");
+        assert_eq!(source.buffered_frames(), 0);
+        assert!(!source.eof);
+        let mut frames = 0usize;
+        let mut tail = Vec::new();
+        for _ in 0..2_048 {
+            let got = source.read(1024, &mut buffer).expect("read after seek");
+            if got == 0 {
+                break;
+            }
+            frames += got;
+            tail.extend_from_slice(&buffer[..got * 2]);
+        }
+        assert!(!tail.is_empty());
+        assert!(tail.iter().all(|s| s.is_finite()));
+        // About 1 s of source remains after seeking to 1 s; at 1.5x that is ~29 400 frames.
+        let expected = 44_100.0 / 1.5;
+        let error = (frames as f64 - expected).abs() / expected;
+        assert!(
+            error < 0.05,
+            "after seek audio must still play at 1.5x: {frames} frames vs {expected}"
+        );
+    }
+
+    #[test]
+    fn player_seek_pause_resume_reopen_and_load_keep_speed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tone.wav");
+        write_wav(&path, 2.0, 44_100, 440.0);
+        let (mut player, _events) = player_for_test(dir.path());
+        player.queue.replace(vec![Track::local(path)]);
+        player.queue.jump(0);
+        player.set_speed(1.5).expect("set speed");
+        player.start_current().expect("start");
+        assert_eq!(player.speed, 1.5);
+        assert_eq!(player.src.as_ref().expect("src").speed(), 1.5);
+        assert_eq!(player.state, PlaybackState::Playing);
+
+        // Pause / resume keep the speed and the source's tempo state.
+        assert!(!player.handle(Control::Command(PlayerCommand::Pause)));
+        assert_eq!(player.state, PlaybackState::Paused);
+        assert_eq!(player.speed, 1.5);
+        assert_eq!(player.src.as_ref().expect("src").speed(), 1.5);
+        assert!(!player.handle(Control::Command(PlayerCommand::Play)));
+        assert_eq!(player.state, PlaybackState::Playing);
+        assert_eq!(player.speed, 1.5);
+        assert_eq!(player.src.as_ref().expect("src").speed(), 1.5);
+
+        // Seek resets the source's stretcher but not its speed.
+        assert!(!player.handle(Control::Command(PlayerCommand::Seek(
+            Duration::from_millis(800)
+        ))));
+        assert_eq!(player.speed, 1.5);
+        assert_eq!(player.src.as_ref().expect("src").speed(), 1.5);
+        assert!((player.base_ms - 800.0).abs() < 1e-9);
+        let mut buffer = vec![0.0_f32; 512 * 2];
+        let got = player
+            .src
+            .as_mut()
+            .expect("src")
+            .read(512, &mut buffer)
+            .expect("read");
+        assert!(got > 0);
+        assert!(buffer[..got * 2].iter().all(|s| s.is_finite()));
+
+        // Device reopen / source switch preserve the speed (playing and paused).
+        player.reopen_current(500.0, true).expect("reopen playing");
+        assert_eq!(player.state, PlaybackState::Playing);
+        assert_eq!(player.speed, 1.5);
+        assert_eq!(player.src.as_ref().expect("src").speed(), 1.5);
+        player.reopen_current(500.0, false).expect("reopen paused");
+        assert_eq!(player.state, PlaybackState::Paused);
+        assert_eq!(player.speed, 1.5);
+        assert_eq!(player.src.as_ref().expect("src").speed(), 1.5);
+
+        // Loading another track builds its source with the current player speed.
+        let second = dir.path().join("second.wav");
+        write_wav(&second, 1.0, 44_100, 660.0);
+        assert!(!player.handle(Control::Command(PlayerCommand::Load(Track::local(second)))));
+        assert_eq!(player.state, PlaybackState::Playing);
+        assert_eq!(player.speed, 1.5);
+        assert_eq!(player.src.as_ref().expect("src").speed(), 1.5);
+    }
+
+    #[test]
+    fn source_speed_seek_and_reopen_switches_stay_finite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tone.wav");
+        write_wav(&path, 1.2, 44_100, 440.0);
+        let track = Track::local(path);
+        let mut source = Source::new(&track, 48_000, 0.35).expect("source");
+        let mut buffer = vec![0.0_f32; 1024 * 2];
+        let mut collected = Vec::new();
+        for _ in 0..8 {
+            let got = source.read(1024, &mut buffer).expect("read 0.35x");
+            collected.extend_from_slice(&buffer[..got * 2]);
+        }
+        source.set_speed(4.5).expect("speed 4.5");
+        for _ in 0..4 {
+            let got = source.read(1024, &mut buffer).expect("read 4.5x");
+            collected.extend_from_slice(&buffer[..got * 2]);
+        }
+        source.seek(250).expect("seek");
+        source.set_speed(0.1).expect("speed 0.1");
+        for _ in 0..8 {
+            let got = source.read(1024, &mut buffer).expect("read 0.1x");
+            collected.extend_from_slice(&buffer[..got * 2]);
+        }
+        source.set_speed(1.0).expect("speed 1.0");
+        source.seek(600).expect("seek at 1x");
+        for _ in 0..32 {
+            let got = source.read(1024, &mut buffer).expect("read 1x");
+            if got == 0 {
+                break;
+            }
+            collected.extend_from_slice(&buffer[..got * 2]);
+        }
+        assert!(collected.len() > 2048);
+        assert!(
+            collected.iter().all(|s| s.is_finite()),
+            "speed/seek/source switches must stay finite"
+        );
+        // Non-finite and out-of-range speeds are sanitised by the tempo stage.
+        source.set_speed(f32::NAN).expect("nan");
+        assert_eq!(source.speed(), 1.0);
+        source.set_speed(0.0).expect("clamp low");
+        assert_eq!(source.speed(), MIN_SPEED);
+        source.set_speed(99.0).expect("clamp high");
+        assert_eq!(source.speed(), MAX_SPEED);
     }
 
     #[test]
@@ -2880,6 +3474,283 @@ mod tests {
             "the padded tail must be silence, loudest {:.4}",
             tail.iter().fold(0.0_f32, |max, s| max.max(s.abs()))
         );
+    }
+
+    #[test]
+    fn fade_envelope_ramps_monotonically_and_reaches_target_in_exact_frames() {
+        let frames = fade_frames(48_000);
+        assert_eq!(frames, 576, "12 ms at 48 kHz");
+        assert_eq!(fade_frames(0), 1, "zero rate still has a one-frame ramp");
+        assert_eq!(fade_frames(44_100), 529);
+        assert_eq!(fade_frames(8_000), 96);
+
+        let mut env = FadeEnvelope::new(frames);
+        assert_eq!(env.value(), 0.0);
+        assert_eq!(env.target(), 1.0);
+        assert!(!env.is_at_target());
+        let step = 1.0 / frames as f32;
+        let mut previous = 0.0_f32;
+        for i in 0..frames {
+            let value = env.next_value();
+            assert!(value.is_finite());
+            assert!(value >= previous, "fade-in step {i} went backwards");
+            assert!(
+                value - previous <= step + 1e-5,
+                "fade-in step {i} jumped: {previous} -> {value}"
+            );
+            previous = value;
+        }
+        assert!(
+            env.is_at_target(),
+            "must reach 1.0 in exactly {frames} frames"
+        );
+        assert_eq!(env.value(), 1.0);
+        assert_eq!(env.next_value(), 1.0, "holds at target without overshoot");
+
+        env.set_target(0.0);
+        let mut previous = 1.0_f32;
+        for i in 0..frames {
+            let value = env.next_value();
+            assert!(value <= previous, "fade-out step {i} went backwards");
+            assert!(
+                previous - value <= step + 1e-5,
+                "fade-out step {i} jumped: {previous} -> {value}"
+            );
+            previous = value;
+        }
+        assert!(
+            env.is_at_target(),
+            "must reach 0.0 in exactly {frames} frames"
+        );
+        assert_eq!(env.value(), 0.0);
+        assert_eq!(env.next_value(), 0.0, "holds at target without undershoot");
+    }
+
+    #[test]
+    fn fade_envelope_pause_resume_reverses_without_a_jump() {
+        let frames = 576u32;
+        let step = 1.0 / frames as f32;
+        let mut env = FadeEnvelope::new(frames);
+        for _ in 0..frames {
+            env.next_value();
+        }
+        // Pause half way, then resume before the fade-out finished.
+        env.set_target(0.0);
+        for _ in 0..200 {
+            env.next_value();
+        }
+        let mid = env.value();
+        assert!(mid > 0.3 && mid < 0.9, "expected a partial fade, got {mid}");
+        env.set_target(1.0);
+        let mut previous = mid;
+        for _ in 0..100 {
+            let value = env.next_value();
+            assert!(value >= previous);
+            assert!(
+                value - previous <= step + 1e-5,
+                "pause->resume reversed with a jump: {previous} -> {value}"
+            );
+            previous = value;
+        }
+        assert!(previous > mid, "resuming must ramp back up");
+
+        // Full pause then resume: the first sample after resume starts from silence gently.
+        env.set_target(0.0);
+        for _ in 0..frames {
+            env.next_value();
+        }
+        assert_eq!(env.value(), 0.0);
+        env.set_target(1.0);
+        let first = env.next_value();
+        assert!(
+            first > 0.0 && first <= step + 1e-6,
+            "resume starts gently from zero, got {first}"
+        );
+    }
+
+    #[test]
+    fn fade_envelope_guards_zero_frames_and_non_finite_inputs() {
+        let mut env = FadeEnvelope::new(0);
+        assert_eq!(env.next_value(), 1.0, "0 frames means immediate");
+        env.set_target(0.0);
+        assert_eq!(env.next_value(), 0.0);
+
+        env.set_target(f32::NAN);
+        assert_eq!(env.target(), 0.0, "NaN target falls back to silence");
+        env.set_target(f32::INFINITY);
+        assert_eq!(env.target(), 0.0);
+        env.set_target(f32::NEG_INFINITY);
+        assert_eq!(env.target(), 0.0);
+        env.set_target(-3.0);
+        assert_eq!(env.target(), 0.0);
+        env.set_target(9.0);
+        assert_eq!(env.target(), 1.0);
+
+        env.reset(f32::NAN);
+        assert_eq!(env.value(), 0.0);
+        env.reset(f32::INFINITY);
+        assert_eq!(env.value(), 0.0);
+        env.reset(2.0);
+        assert_eq!(env.value(), 1.0);
+        env.reset(-2.0);
+        assert_eq!(env.value(), 0.0);
+
+        env.set_frames(4);
+        env.reset(0.0);
+        env.set_target(1.0);
+        let mut last = 0.0_f32;
+        for _ in 0..4 {
+            let value = env.next_value();
+            assert!(value.is_finite());
+            assert!(value >= last);
+            last = value;
+        }
+        assert!(env.is_at_target(), "4-frame ramp lands on target");
+        assert_eq!(last, 1.0);
+
+        env.set_frames(0);
+        env.reset(0.25);
+        env.set_target(1.0);
+        assert_eq!(env.next_value(), 1.0);
+
+        // SharedOutput's atomic target has the same non-finite guard as the envelope.
+        let shared = SharedOutput::new();
+        shared.set_fade_target(f32::NAN);
+        assert_eq!(shared.fade_target(), 0.0);
+        shared.set_fade_target(7.0);
+        assert_eq!(shared.fade_target(), 1.0);
+        shared.set_fade_target(-1.0);
+        assert_eq!(shared.fade_target(), 0.0);
+    }
+
+    #[test]
+    fn callback_fades_pause_resume_and_holds_position_while_gated() {
+        let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(4_096);
+        for _ in 0..2_000 {
+            producer.push(0.5).expect("push L");
+            producer.push(0.5).expect("push R");
+        }
+        let shared = Arc::new(SharedOutput::new());
+        shared.set_sample_rate(48_000);
+        shared.set_gain(1.0);
+        let mut fill = build_callback(consumer, Arc::clone(&shared));
+        let mut block = vec![9.9_f32; 128 * 2];
+
+        // Fade-in: the very first sample starts near zero and rises smoothly.
+        fill(&mut block);
+        let first = block[0];
+        assert!(
+            first > 0.0 && first < 0.05,
+            "first sample after play must start near silence, got {first}"
+        );
+        assert!(block[2] > first, "fade-in must rise");
+        assert!(block.iter().all(|s| s.is_finite()));
+        // 12 ms at 48 kHz is 576 frames: five 128-frame callbacks (640 frames) reach full gain.
+        for _ in 0..4 {
+            fill(&mut block);
+        }
+        let last = block[(128 - 1) * 2];
+        assert!(
+            (last - 0.5).abs() < 0.01,
+            "after the fade-in the sample plays at full gain, got {last}"
+        );
+        assert_eq!(shared.played(), 640);
+
+        // Pause: the gate closes, the callback fades out over ~576 frames then holds silence.
+        let epoch = shared.close_gate();
+        let mut previous_level = 0.5_f32;
+        let mut saw_silence = false;
+        for _ in 0..10 {
+            block.fill(9.9);
+            fill(&mut block);
+            assert!(block.iter().all(|s| s.is_finite()));
+            let peak = block.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+            assert!(
+                peak <= previous_level + 0.01,
+                "fade-out must not spike: {peak} after {previous_level}"
+            );
+            assert!(peak <= 0.5 + 1e-3);
+            previous_level = peak;
+            if block.iter().all(|s| *s == 0.0) {
+                saw_silence = true;
+                break;
+            }
+        }
+        assert!(saw_silence, "pause fade-out must reach silence");
+        assert!(
+            shared.gate_closed(epoch),
+            "callback must acknowledge the closed gate"
+        );
+        let held = shared.played();
+        assert_eq!(
+            held,
+            640 + 575,
+            "fade-out consumes the faded frames, then holds"
+        );
+        let underruns = shared.underruns.load(Ordering::Relaxed);
+        for _ in 0..4 {
+            block.fill(9.9);
+            fill(&mut block);
+            assert!(
+                block.iter().all(|s| *s == 0.0),
+                "a paused stream outputs silence"
+            );
+        }
+        assert_eq!(
+            shared.played(),
+            held,
+            "paused callback must not advance the position clock"
+        );
+        assert_eq!(
+            shared.underruns.load(Ordering::Relaxed),
+            underruns,
+            "gated silence must not count as an underrun"
+        );
+
+        // Resume: fade back in from zero without a step, and position advances again.
+        shared.open_gate(false);
+        block.fill(9.9);
+        fill(&mut block);
+        let resumed = block[0];
+        assert!(
+            resumed > 0.0 && resumed < 0.05,
+            "resume must start from near silence, got {resumed}"
+        );
+        assert!(block[2] > resumed, "resume fade-in must rise");
+        assert!(shared.played() > held);
+
+        // A new track restarts the ramp at zero even if the envelope was not at zero.
+        shared.open_gate(true);
+        block.fill(9.9);
+        fill(&mut block);
+        let restarted = block[0];
+        assert!(
+            restarted > 0.0 && restarted < 0.05,
+            "a new track must restart the fade-in, got {restarted}"
+        );
+    }
+
+    #[test]
+    fn callback_sanitises_non_finite_samples_and_gain() {
+        let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(64);
+        producer.push(f32::NAN).expect("push NaN");
+        producer.push(f32::INFINITY).expect("push Inf");
+        producer.push(0.25).expect("push L");
+        producer.push(-0.25).expect("push R");
+        let shared = Arc::new(SharedOutput::new());
+        shared.set_sample_rate(48_000);
+        shared.set_gain(f32::NAN);
+        assert_eq!(shared.gain(), 1.0, "non-finite gain falls back to unity");
+        let mut fill = build_callback(consumer, Arc::clone(&shared));
+        let mut block = vec![9.9_f32; 8];
+        fill(&mut block);
+        assert!(
+            block.iter().all(|s| s.is_finite()),
+            "device output must never see NaN/Inf: {block:?}"
+        );
+        assert_eq!(block[0], 0.0, "NaN input is silenced");
+        assert_eq!(block[1], 0.0, "Inf input is silenced");
+        assert_eq!(shared.played(), 2, "both sanitised frames still count");
     }
 
     #[test]

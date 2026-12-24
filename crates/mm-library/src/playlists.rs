@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::HISTORY_CAP;
 use crate::library::Library;
 use crate::query::{HistoryEntry, map_track};
-use crate::schema::{self, TRACK_COLUMNS};
+use crate::schema::{self, TRACK_COLUMN_COUNT, TRACK_COLUMNS};
 use crate::time;
 
 impl Library {
@@ -370,7 +370,7 @@ impl Library {
             .query_map(params![limit as i64], |row| {
                 Ok(HistoryEntry {
                     track: map_track(row)?,
-                    played_at: row.get(23)?,
+                    played_at: row.get(TRACK_COLUMN_COUNT)?,
                 })
             })
             .map_err(schema::db)?;

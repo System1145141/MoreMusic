@@ -45,6 +45,8 @@ pub struct Cli {
     pub user_playlists: bool,
     /// Print the songs of one account playlist (1-based index or id), then exit.
     pub playlist_songs: Option<String>,
+    /// Import M3U/M3U8/PLS playlist files into the local library, then exit.
+    pub import_playlists: Vec<PathBuf>,
     /// Seconds to keep the headless online probe running (default 8).
     pub seconds: Option<u32>,
     /// Log level (error|warn|info|debug|trace).
@@ -141,6 +143,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
             "--playlist-songs" => {
                 cli.playlist_songs = Some(value(&mut it, "--playlist-songs")?);
             }
+            "--import-playlist" => {
+                cli.import_playlists
+                    .push(PathBuf::from(value(&mut it, "--import-playlist")?));
+            }
             "--play-online" => {
                 cli.play_online = Some(value(&mut it, "--play-online")?);
             }
@@ -218,6 +224,8 @@ OPTIONS:
         --logout            forget the stored account, then exit
         --user-playlists    print the account's playlists (云歌单), then exit
         --playlist-songs N  print the songs of account playlist N (1-based) or ID, then exit
+        --import-playlist FILE  import an .m3u/.m3u8/.pls playlist as a local playlist, then exit
+                            (repeatable; missing and duplicate entries are reported)
         --no-mouse          do not capture the mouse (text selection still works)
         --log-level LEVEL   error|warn|info|debug|trace (default: warn; logs/moremusic.log)
 
@@ -316,6 +324,20 @@ mod tests {
         );
         // The help table documents it.
         assert!(HELP.contains("--fetch-lyric"));
+    }
+
+    #[test]
+    fn import_playlist_is_repeatable_and_documented() {
+        let c = p(&["--import-playlist", "a.m3u", "--import-playlist", "b.pls"]).unwrap();
+        assert_eq!(
+            c.import_playlists,
+            vec![PathBuf::from("a.m3u"), PathBuf::from("b.pls")]
+        );
+        assert_eq!(
+            p(&["--import-playlist"]).unwrap_err(),
+            CliError::MissingValue("--import-playlist".into())
+        );
+        assert!(HELP.contains("--import-playlist"));
     }
 
     #[test]

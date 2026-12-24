@@ -19,7 +19,8 @@ the terminal keeps its native text selection. Keys keep working in both modes.
    `OnlineDivider` (the draggable divider between the online list and detail panes),
    `EqSlider { band }`, `EqEffect { index }`, `AdvancedRow(AdvancedKey)`, `Progress`,
    `NowPlaying`, `SidebarPlaylist(index)`, `QuickAction(index)`, `DialogButton(index)`,
-   `DialogOption(index)`, `DialogInput`, `Dialog`, `HelpPanel`, `Status`, `Transport`,
+   `DialogOption(index)`, `DialogInput`, `Dialog`, `TagEditorRow(index)`,
+   `TagEditorButton(index)` (0 = 保存, 1 = 取消), `HelpPanel`, `Status`, `Transport`,
    `Volume`, `Blocked`.
 3. `handle_mouse` applies the target's behaviour and returns the same `Action` values the keyboard
    would produce; `mm-app` dispatches them through the normal action handler.
@@ -29,8 +30,9 @@ Terminals smaller than 30x8 produce an empty hit map.
 
 ### Modality
 
-A dialog or the in-place help overlay owns every click and wheel event while it is open. When
-either is open the map ends with a full-frame `Target::Blocked` beneath the overlay's own targets,
+A dialog, the tag editor modal or the in-place help overlay owns every click and wheel event
+while it is open. When any is open the map ends with a full-frame `Target::Blocked` beneath the
+overlay's own targets,
 so anything the modal does not claim itself (sidebar rows, tabs, lists, the status bar) lands on
 the blocker and is ignored — it can never reach the screen underneath.
 
@@ -65,6 +67,8 @@ the blocker and is ignored — it can never reach the screen underneath.
 | click anywhere outside a dialog | ignored (the dialog is modal; nothing below receives it) |
 | click outside the in-place help overlay | closes the overlay without clicking through |
 | click a dialog's text input | ignored (the field is always the keyboard focus while a dialog is open) |
+| click a tag editor row / double-click it | select that field row / start editing it (Enter commits; typing edits) |
+| click tag editor 保存 / 取消 | emit `Action::SubmitTagEdit(Box<TagEditSubmission>)` (the modal stays open until the app answers) / close the modal |
 | click anywhere on the Help screen | closes it (`Esc`-like `back()`); the in-place overlay instead stays open on a click on its panel |
 
 ## Deliberately not covered
@@ -87,4 +91,5 @@ and activate, player-bar progress seek (and the no-duration guard plus a stable 
 the position label grows), the bar split into cover / transport / loop / progress / volume targets
 with volume click, drag and wheel, the loop button cycling every repeat mode with a fixed rect, the online divider
 dragging with minimum/maximum clamping and updated detail-row hit targets, Home quick-action clicks, playlist-chooser option selection + confirm, dialog buttons, modal dialog and help swallowing outside clicks and
-wheel events, now-playing lyric click-to-seek with follow/unfollow and footer-row exclusion.
+wheel events, now-playing lyric click-to-seek with follow/unfollow and footer-row exclusion,
+and the tag editor modal's row selection + 保存/取消 buttons.
