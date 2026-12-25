@@ -1610,11 +1610,18 @@ pub enum EqTab {
     Effects,
     /// Advanced routing options.
     Advanced,
+    /// Local IR convolution spatial effect (M5-09).
+    Spatial,
 }
 
 impl EqTab {
     /// All tabs in display order.
-    pub const ALL: [EqTab; 3] = [EqTab::Bands, EqTab::Effects, EqTab::Advanced];
+    pub const ALL: [EqTab; 4] = [
+        EqTab::Bands,
+        EqTab::Effects,
+        EqTab::Advanced,
+        EqTab::Spatial,
+    ];
 
     /// Tab title.
     pub const fn title(self) -> &'static str {
@@ -1622,10 +1629,11 @@ impl EqTab {
             EqTab::Bands => "均衡器",
             EqTab::Effects => "音效增强",
             EqTab::Advanced => "高级功能",
+            EqTab::Spatial => "空间音效",
         }
     }
 
-    /// Tab for a digit 1..=3.
+    /// Tab for a digit 1..=3 (digit 4 stays a screen shortcut).
     pub fn from_digit(d: u8) -> Option<Self> {
         match d {
             1 => Some(EqTab::Bands),
@@ -2682,14 +2690,22 @@ pub fn script_str(script: ScriptVariant) -> &'static str {
         ScriptVariant::Original => "original",
         ScriptVariant::Simplified => "simplified",
         ScriptVariant::Traditional => "traditional",
+        ScriptVariant::TraditionalVariants => "traditionalvariants",
+        ScriptVariant::TraditionalTw => "traditionaltw",
+        ScriptVariant::TraditionalHk => "traditionalhk",
     }
 }
 
 /// Parse a script variant config string.
 pub fn script_from_str(value: &str) -> ScriptVariant {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "simplified" | "zh-cn" | "cn" => ScriptVariant::Simplified,
-        "traditional" | "zh-tw" | "tw" | "hk" => ScriptVariant::Traditional,
+    match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "simplified" | "zh-cn" | "cn" | "s" => ScriptVariant::Simplified,
+        "traditional" | "zh-tw" | "tw" | "t" => ScriptVariant::Traditional,
+        "traditional-variants" | "traditionalvariants" | "variants" | "variant" => {
+            ScriptVariant::TraditionalVariants
+        }
+        "traditional-tw" | "traditionaltw" | "twp" => ScriptVariant::TraditionalTw,
+        "traditional-hk" | "traditionalhk" | "hkp" => ScriptVariant::TraditionalHk,
         _ => ScriptVariant::Original,
     }
 }
@@ -2700,6 +2716,9 @@ pub fn script_label(script: ScriptVariant) -> &'static str {
         ScriptVariant::Original => "原始",
         ScriptVariant::Simplified => "简体",
         ScriptVariant::Traditional => "繁体",
+        ScriptVariant::TraditionalVariants => "异体繁体",
+        ScriptVariant::TraditionalTw => "台湾正体",
+        ScriptVariant::TraditionalHk => "香港正体",
     }
 }
 
@@ -2939,6 +2958,120 @@ pub fn build_section(
                 SettingKind::Toggle,
                 on_off(config.audio.gapless),
                 "专辑内曲目连续播放",
+            );
+            push(
+                SettingsKey::NaturalTransition,
+                "自然衔接",
+                SettingKind::Toggle,
+                on_off(config.audio.natural_transition),
+                "按尾部/首部能量包络重叠过渡（不依赖节拍分析）；开启后在曲末替代普通交叉淡化",
+            );
+            push(
+                SettingsKey::NaturalTransitionMs,
+                "自然衔接重叠 (ms)",
+                SettingKind::Number {
+                    min: 0.0,
+                    max: 12000.0,
+                    step: 100.0,
+                },
+                config.audio.natural_transition_ms.to_string(),
+                "淡入淡出为 0 时自然衔接使用的重叠时长（0 回退 2000 ms）",
+            );
+            push(
+                SettingsKey::StartFadeMs,
+                "起播淡入 (ms)",
+                SettingKind::Number {
+                    min: 0.0,
+                    max: 2000.0,
+                    step: 5.0,
+                },
+                config.audio.start_fade_ms.to_string(),
+                "新曲/新流从静音淡入的时长，0 关闭",
+            );
+            push(
+                SettingsKey::PauseFadeMs,
+                "暂停淡变 (ms)",
+                SettingKind::Number {
+                    min: 0.0,
+                    max: 500.0,
+                    step: 5.0,
+                },
+                config.audio.pause_fade_ms.to_string(),
+                "暂停/恢复/停止的淡出淡入时长，0 关闭",
+            );
+            push(
+                SettingsKey::AutoNextOnStreamError,
+                "缓冲失败自动下一首",
+                SettingKind::Toggle,
+                on_off(config.audio.auto_next_on_stream_error),
+                "流式重取多次失败后自动切歌；关闭则停在该曲并显示错误",
+            );
+            push(
+                SettingsKey::SpatialEnabled,
+                "空间音效 (IR 卷积)",
+                SettingKind::Toggle,
+                on_off(config.spatial.enabled),
+                "本地 WAV/IRS 脉冲响应卷积；关闭时与内置 MoeKoe 链逐位等价",
+            );
+            push(
+                SettingsKey::SpatialWetPercent,
+                "空间干湿比 (%)",
+                SettingKind::Number {
+                    min: 0.0,
+                    max: 100.0,
+                    step: 5.0,
+                },
+                format_number(f64::from(config.spatial.wet_percent)),
+                "0 = 纯干声直通，100 = 纯卷积湿声",
+            );
+            let mut spatial_choices = vec!["无".to_string()];
+            spatial_choices.extend(config.spatial.presets.iter().map(|p| p.name.clone()));
+            let spatial_value = if config.spatial.selected.trim().is_empty() {
+                "无".to_string()
+            } else {
+                config.spatial.selected.clone()
+            };
+            push(
+                SettingsKey::SpatialPreset,
+                "空间预置",
+                SettingKind::Choice(spatial_choices),
+                spatial_value,
+                "导入的 IR 预置（≤ 8 秒单声道/立体声/真立体声 WAV/IRS）",
+            );
+            push(
+                SettingsKey::SpatialImportPath,
+                "导入 IR 文件",
+                SettingKind::Text,
+                String::new(),
+                "输入本地 WAV/IRS 路径并回车导入为空间预置",
+            );
+            push(
+                SettingsKey::SpatialRename,
+                "重命名空间预置",
+                SettingKind::Text,
+                String::new(),
+                "输入新名称并回车，重命名当前选中的空间预置",
+            );
+            push(
+                SettingsKey::SpatialDelete,
+                "删除当前空间预置",
+                SettingKind::Toggle,
+                on_off(false),
+                "切换为开即删除当前选中的空间预置（文件与配置项）",
+            );
+            push(
+                SettingsKey::DspEnabled,
+                "外部 DSP 引擎",
+                SettingKind::Toggle,
+                on_off(config.dsp.enabled),
+                "加载 dsp-providers/ 中 C ABI 动态库替代内置主链（保留限幅/真峰值/抖动尾链）；失败自动回退",
+            );
+            push(
+                SettingsKey::DspProvider,
+                "DSP 插件",
+                SettingKind::Text,
+                config.dsp.provider.clone(),
+                "dsp-providers/ 下的库文件名或路径（moremusic --list-dsp-providers 查看）",
             );
             push(
                 SettingsKey::DitherOutput,
@@ -3250,13 +3383,14 @@ pub fn build_section(
             push(
                 SettingsKey::LyricsScript,
                 "歌词字形",
-                SettingKind::Choice(vec![
-                    "original".to_string(),
-                    "simplified".to_string(),
-                    "traditional".to_string(),
-                ]),
+                SettingKind::Choice(
+                    ScriptVariant::ALL
+                        .iter()
+                        .map(|variant| script_str(*variant).to_string())
+                        .collect(),
+                ),
                 script_str(config.lyrics.script).to_string(),
-                "原始 / 简体 / 繁体 · 立即生效",
+                "原始 / 简体 / 繁体 / 异体繁体 / 台湾正体 / 香港正体（OpenCC）· 立即生效",
             );
             push(
                 SettingsKey::ShowTranslation,
@@ -3264,6 +3398,32 @@ pub fn build_section(
                 SettingKind::Toggle,
                 on_off(config.lyrics.show_translation),
                 "双语歌词第二行",
+            );
+            push(
+                SettingsKey::ShowRomanization,
+                "显示音译",
+                SettingKind::Toggle,
+                on_off(config.lyrics.show_romanization),
+                "KRC 音译 / 增强 LRC 逐字副行（歌词页与正在播放页一致）",
+            );
+            push(
+                SettingsKey::FilterRegex,
+                "歌词过滤正则",
+                SettingKind::Text,
+                config.lyrics.filter_regex.clone(),
+                "隐藏匹配行（如 作词|作曲|版权）；留空关闭，非法正则会在保存时提示",
+            );
+            push(
+                SettingsKey::LyricsTheme,
+                "歌词配色",
+                SettingKind::Choice(vec![
+                    "theme".to_string(),
+                    "high-contrast".to_string(),
+                    "warm".to_string(),
+                    "mono".to_string(),
+                ]),
+                config.lyrics.theme.clone(),
+                "跟随主题 / 高对比 / 暖色 / 单色",
             );
             push(
                 SettingsKey::Karaoke,
@@ -4359,6 +4519,98 @@ fn replace_track(list: &mut [Track], updated: &Track) {
 ///
 /// `Default` is written out by hand instead of derived so that
 /// [`lyrics_follow`](AppState::lyrics_follow) starts enabled.
+/// Focus inside the manual lyrics-search modal (M5-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LyricsSearchFocus {
+    /// Title text field.
+    #[default]
+    Title,
+    /// Artist text field.
+    Artist,
+    /// Candidate list / apply button.
+    Candidates,
+}
+
+/// Manual lyric search modal state: query fields, candidate list and live
+/// preview of the currently highlighted candidate.
+#[derive(Debug, Clone, Default)]
+pub struct LyricsSearchModal {
+    /// Editable title query (starts from the current track title).
+    pub title: String,
+    /// Editable artist query (starts from the current track artist).
+    pub artist: String,
+    /// Focused field.
+    pub focus: LyricsSearchFocus,
+    /// Search candidates, newest response first.
+    pub candidates: Vec<mm_core::LyricSearchCandidate>,
+    /// Highlighted candidate index.
+    pub selected: usize,
+    /// True while a search request is in flight.
+    pub loading: bool,
+    /// Last search error or empty-result notice.
+    pub error: Option<String>,
+    /// Live preview document of the highlighted candidate.
+    pub preview: Option<mm_core::Lyrics>,
+    /// True while the preview download is in flight.
+    pub preview_loading: bool,
+    /// Preview failure text (shown next to the list, does not hide candidates).
+    pub preview_error: Option<String>,
+    /// Request sequence of the latest search/preview, for dropping stale answers.
+    pub seq: u64,
+    /// True when the current track already has a remembered manual choice
+    /// (so the modal can offer 恢复自动匹配).
+    pub has_saved_choice: bool,
+    /// Current track duration in ms, for the candidate duration-delta column.
+    pub track_duration_ms: u64,
+}
+
+impl LyricsSearchModal {
+    /// Open a fresh modal pre-filled with the current track's tags.
+    pub fn for_track(title: &str, artist: &str, has_saved_choice: bool) -> Self {
+        Self {
+            title: title.to_string(),
+            artist: artist.to_string(),
+            has_saved_choice,
+            ..Self::default()
+        }
+    }
+
+    /// Highlighted candidate, if any.
+    pub fn current_candidate(&self) -> Option<&mm_core::LyricSearchCandidate> {
+        self.candidates.get(self.selected)
+    }
+}
+
+/// Saved multi-bucket resume hint shown on a detail page (M5-08).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumeHint {
+    /// Bucket storage key (identifies the context).
+    pub context_key: String,
+    /// Context label (album / playlist / artist name).
+    pub display_name: String,
+    /// Saved track identifier.
+    pub track_key: String,
+    /// Saved track index inside the context list.
+    pub track_index: usize,
+    /// Saved resume position in milliseconds.
+    pub position_ms: u64,
+    /// Track title for the hint line (when known).
+    pub track_title: String,
+}
+
+impl ResumeHint {
+    /// One-line hint text for a detail header, e.g. `继续播放：晴天 03:12`.
+    pub fn label(&self) -> String {
+        let title = if self.track_title.trim().is_empty() {
+            format!("第 {} 首", self.track_index + 1)
+        } else {
+            self.track_title.clone()
+        };
+        let secs = self.position_ms / 1_000;
+        format!("继续播放：{} {:02}:{:02}", title, secs / 60, secs % 60)
+    }
+}
+
 pub struct AppState {
     /// Active screen.
     pub screen: Screen,
@@ -4388,6 +4640,16 @@ pub struct AppState {
     pub lyrics_status: LyricsStatus,
     /// Show the translation line.
     pub show_translation: bool,
+    /// Show romanization (音译) sub-lines when the document has them.
+    pub show_romanization: bool,
+    /// Per-track lyric offset in milliseconds (combined with the global offset).
+    pub lyrics_track_offset_ms: i32,
+    /// Manual lyric search modal, when open (M5-03).
+    pub lyrics_search: Option<LyricsSearchModal>,
+    /// Saved resume hint for the open detail page, when one exists (M5-08).
+    pub resume_hint: Option<ResumeHint>,
+    /// True when the current track has a manually remembered lyric choice.
+    pub lyrics_has_saved_choice: bool,
     /// Equalizer panel.
     pub eq: EqPanel,
     /// Online provider browser.
@@ -4490,6 +4752,11 @@ impl Default for AppState {
             help_offset: 0,
             lyrics_status: LyricsStatus::default(),
             show_translation: false,
+            show_romanization: false,
+            lyrics_track_offset_ms: 0,
+            lyrics_search: None,
+            resume_hint: None,
+            lyrics_has_saved_choice: false,
             eq: EqPanel::default(),
             online: OnlineView::default(),
             account: AccountView::default(),
@@ -4580,7 +4847,11 @@ impl AppState {
         self.library.sort_desc = false;
         self.library.apply_sort();
         self.show_translation = config.lyrics.show_translation;
-        self.lyrics.offset_ms = config.lyrics.offset_ms;
+        self.show_romanization = config.lyrics.show_romanization;
+        self.lyrics.offset_ms = config
+            .lyrics
+            .offset_ms
+            .saturating_add(self.lyrics_track_offset_ms);
         self.lyrics.script = config.lyrics.script;
         self.eq.settings.preset = config.eq_preset.clone().unwrap_or_default();
         self.settings.rebuild(&self.config, &self.config.keys);
@@ -4625,6 +4896,15 @@ impl AppState {
                 config.audio.gapless = defaults.audio.gapless;
                 config.audio.dither_output = defaults.audio.dither_output;
                 config.audio.normalization_gain = defaults.audio.normalization_gain;
+                config.audio.natural_transition = defaults.audio.natural_transition;
+                config.audio.natural_transition_ms = defaults.audio.natural_transition_ms;
+                config.audio.start_fade_ms = defaults.audio.start_fade_ms;
+                config.audio.pause_fade_ms = defaults.audio.pause_fade_ms;
+                config.audio.auto_next_on_stream_error = defaults.audio.auto_next_on_stream_error;
+                config.spatial.enabled = defaults.spatial.enabled;
+                config.spatial.wet_percent = defaults.spatial.wet_percent;
+                config.spatial.selected = defaults.spatial.selected;
+                config.dsp = defaults.dsp;
             }
             SettingsSection::Playback => {
                 config.playback.speed = defaults.playback.speed;
@@ -5620,6 +5900,14 @@ impl AppState {
                 self.status = message.clone();
                 self.set_toast(message);
             }
+            PlayerEvent::StreamStalled { position_ms, .. } => {
+                self.status = format!(
+                    "缓冲不足，正在等待/重试 ({}:{:02})",
+                    position_ms / 60_000,
+                    (position_ms / 1_000) % 60
+                );
+                self.set_toast("流式缓冲不足，等待恢复或自动重取");
+            }
             PlayerEvent::Error(message) => {
                 self.status = message.clone();
                 self.last_error = Some(message.clone());
@@ -5751,6 +6039,7 @@ pub fn sample_lyrics() -> Lyrics {
             text: (*text).to_string(),
             words,
             translation: Some((*translation).to_string()),
+            romanization: None,
         });
     }
     Lyrics {
@@ -7064,5 +7353,84 @@ mod tests {
         let tiny = state.content_area();
         let forced = state.window_rect(Screen::Queue);
         assert_eq!(forced, tiny);
+    }
+}
+
+#[cfg(test)]
+mod v050_settings_tests {
+    use super::*;
+
+    #[test]
+    fn new_v050_settings_rows_exist_and_script_choices_cover_six_profiles() {
+        let config = Config::default();
+        let keys = std::collections::BTreeMap::new();
+        let audio = build_section(SettingsSection::Audio, &config, &keys);
+        for wanted in [
+            SettingsKey::NaturalTransition,
+            SettingsKey::NaturalTransitionMs,
+            SettingsKey::StartFadeMs,
+            SettingsKey::PauseFadeMs,
+            SettingsKey::AutoNextOnStreamError,
+            SettingsKey::SpatialEnabled,
+            SettingsKey::SpatialWetPercent,
+            SettingsKey::SpatialPreset,
+            SettingsKey::SpatialImportPath,
+            SettingsKey::SpatialRename,
+            SettingsKey::SpatialDelete,
+            SettingsKey::DspEnabled,
+            SettingsKey::DspProvider,
+        ] {
+            assert!(
+                audio.iter().any(|row| row.key == wanted),
+                "missing audio row {wanted:?}"
+            );
+            assert!(!wanted.as_str().is_empty());
+        }
+        let lyrics = build_section(SettingsSection::Lyrics, &config, &keys);
+        for wanted in [
+            SettingsKey::ShowRomanization,
+            SettingsKey::FilterRegex,
+            SettingsKey::LyricsTheme,
+        ] {
+            assert!(
+                lyrics.iter().any(|row| row.key == wanted),
+                "missing lyrics row {wanted:?}"
+            );
+        }
+        let script_row = lyrics
+            .iter()
+            .find(|row| row.key == SettingsKey::LyricsScript)
+            .expect("script row");
+        match &script_row.kind {
+            SettingKind::Choice(options) => {
+                assert_eq!(
+                    options.len(),
+                    6,
+                    "all six OpenCC profiles offered: {options:?}"
+                );
+                for variant in ScriptVariant::ALL {
+                    assert!(options.contains(&script_str(variant).to_string()));
+                }
+            }
+            other => panic!("script row kind changed: {other:?}"),
+        }
+        let theme_row = lyrics
+            .iter()
+            .find(|row| row.key == SettingsKey::LyricsTheme)
+            .expect("theme row");
+        match &theme_row.kind {
+            SettingKind::Choice(options) => {
+                assert_eq!(
+                    options,
+                    &vec![
+                        "theme".to_string(),
+                        "high-contrast".to_string(),
+                        "warm".to_string(),
+                        "mono".to_string()
+                    ]
+                );
+            }
+            other => panic!("theme row kind changed: {other:?}"),
+        }
     }
 }

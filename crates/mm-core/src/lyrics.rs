@@ -18,6 +18,8 @@ pub struct LyricLine {
     pub text: String,
     pub words: Vec<LyricWord>,
     pub translation: Option<String>,
+    /// Romanization / 音译 sub-line (KRC language type 0 or enhanced LRC).
+    pub romanization: Option<String>,
 }
 
 impl LyricLine {

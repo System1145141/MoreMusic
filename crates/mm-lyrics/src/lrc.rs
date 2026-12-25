@@ -31,6 +31,7 @@ pub(crate) struct RawLine {
     pub(crate) text: String,
     pub(crate) words: Vec<LyricWord>,
     pub(crate) translation: Option<String>,
+    pub(crate) romanization: Option<String>,
 }
 
 /// Parse an LRC document. Never fails: unknown tags and malformed stamps are skipped.
@@ -62,6 +63,7 @@ pub fn parse_lrc(text: &str) -> Lyrics {
                 text: body.clone(),
                 words: words.clone(),
                 translation: None,
+                romanization: None,
             });
         }
     }
@@ -108,6 +110,7 @@ pub(crate) fn merge_and_finish(mut raw: Vec<RawLine>) -> Vec<LyricLine> {
             end_ms: raw.end_ms.unwrap_or(raw.start_ms).max(raw.start_ms),
             text: raw.text,
             words: raw.words,
+            romanization: raw.romanization,
             translation: raw.translation,
         });
     }
@@ -434,6 +437,31 @@ mod tests {
         assert_eq!(covered, line.text.chars().count());
         assert_eq!(line.highlight_chars(1_600), "Hello world".chars().count());
         assert_eq!(line.highlight_chars(2_100), line.text.chars().count());
+    }
+
+    #[test]
+    fn enhanced_lrc_word_timings_coexist_with_translations() {
+        let doc = "[00:01.000]<00:01.000>我<00:01.250>们<00:01.500>好\n\
+                   [00:01.000]Hello there\n\
+                   [00:01.000]ni men hao\n\
+                   [00:04.000]<00:04.000>下<00:04.500>句\n";
+        let lyrics = parse_lrc(doc);
+        assert_eq!(lyrics.lines.len(), 2);
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "我们好");
+        assert_eq!(
+            line.translation.as_deref(),
+            Some("Hello there / ni men hao")
+        );
+        assert_eq!(line.romanization, None);
+        assert_eq!(line.words.len(), 3);
+        assert_eq!(line.words[1].start_ms, 1_250);
+        assert_eq!(line.words[1].end_ms, 1_500);
+        assert_eq!(line.highlight_chars(1_300), 2);
+        let second = &lyrics.lines[1];
+        assert_eq!(second.text, "下句");
+        assert_eq!(second.words.len(), 2);
+        assert_eq!(second.words[1].start_ms, 4_500);
     }
 
     #[test]

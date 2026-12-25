@@ -21,12 +21,13 @@ use mm_core::provider::LyricRequest;
 use mm_core::{
     AccountFile, AlbumDetail, AlbumSummary, AppPaths, ArtistDetail, ArtistSummary, AudioQuality,
     AuthMaterial, CategorySearchPage, CategorySearchRequest, Config, DeviceIdentity, EqSettings,
-    FmFeedback, Lyrics, LyricsSettings, MvDetail, MvSummary, PlayerCommand, PlayerEvent,
-    PlaylistDetail, ProviderAccount, RankList, RemoteTrack, RepeatMode, SearchCategory,
-    SessionState, Track,
+    FmFeedback, LyricSearchCandidate, Lyrics, LyricsSettings, MvDetail, MvSummary, PlayerCommand,
+    PlayerEvent, PlaylistDetail, ProviderAccount, RankList, RemoteTrack, RepeatMode,
+    SearchCategory, SessionState, StreamInfo, Track,
 };
 use mm_library::TrackQuery;
 use mm_library::actor::{LibEvent, LibraryHandle, LibraryWorker};
+use mm_library::{LyricChoiceRecord, lyric_identity_key};
 use mm_provider::KugouProvider;
 use mm_ui::state::{
     CommentsModal, DetailFocus, DetailKind, DialogState, MvModal, OnlineDetail, OnlineTab,
@@ -40,8 +41,10 @@ use crate::cli::Cli;
 use crate::fm::FmState;
 use crate::ipc::{IpcReply, IpcRequest, IpcServer, try_send};
 use crate::login::{LoginEvent, LoginService};
+use crate::resume_buckets::{ResumeContext, ResumeContextKind, ResumeTracker};
 use crate::session;
 use crate::stream_cache::{FetchEvent, StreamCache, spawn_fetch, stream_label, streaming_enabled};
+use crate::stream_recovery::{RecoveryAction, RecoveryConfig, StreamRecovery};
 
 use crate::term::TermGuard;
 /// Adapter that plugs the DSP chain into the audio feeder thread.
@@ -55,6 +58,11 @@ pub(crate) struct DspAdapter {
     settings: EqSettings,
     /// Settings 输出抖动 override, replayed after a sample-rate rebuild.
     dither_output: Option<bool>,
+    /// External C-ABI DSP provider instance (M5-10), when enabled and loaded.
+    host: Option<mm_dsp_host::DspHost>,
+    /// True while `host` replaces the built-in main EQ/effects chain; the
+    /// limiter/true-peak/dither safety tail still runs through `chain`.
+    external_active: bool,
 }
 
 impl DspAdapter {
@@ -63,7 +71,34 @@ impl DspAdapter {
             chain: mm_dsp::Chain::new(sample_rate),
             settings: EqSettings::default(),
             dither_output: None,
+            host: None,
+            external_active: false,
         }
+    }
+
+    /// EQ snapshot that bypasses the built-in main chain while keeping the
+    /// master limiter / true-peak / dither safety tail (used with external DSP).
+    fn bypass_main_chain_eq(&self) -> EqSettings {
+        let mut eq = self.settings.clone();
+        eq.enabled = false;
+        eq.plugin_disabled = true;
+        eq.effects_enabled = false;
+        eq.effects = None;
+        eq.dynamic_eq = None;
+        eq.linear_phase_enabled = false;
+        eq.mid_side_enabled = false;
+        eq
+    }
+
+    /// Push the active EQ snapshot (user chain, or the bypass snapshot when an
+    /// external provider is replacing the main chain).
+    fn apply_active_eq(&mut self) {
+        let eq = if self.external_active {
+            self.bypass_main_chain_eq()
+        } else {
+            self.settings.clone()
+        };
+        self.chain.set_settings(&eq);
     }
 }
 
@@ -133,13 +168,35 @@ impl AudioChain for DspAdapter {
         } else {
             sample_rate
         };
+        // M5-10: an external provider replaces the main chain; any processing
+        // failure disables it and falls back to the built-in chain for this and
+        // subsequent blocks (the app surfaces the warning via a log + toast).
+        if self.external_active {
+            let result = match self.host.as_mut() {
+                Some(host) => host.process(buffer),
+                None => Ok(()),
+            };
+            match result {
+                Ok(()) if self.host.is_some() => {}
+                Ok(()) => {
+                    self.external_active = false;
+                    self.apply_active_eq();
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "external DSP provider failed; falling back to built-in chain");
+                    self.external_active = false;
+                    self.host = None;
+                    self.apply_active_eq();
+                }
+            }
+        }
         if self.chain.sample_rate() != rate {
             // Filters, delays and envelopes are built for a fixed rate; a
             // device running at 44.1/96 kHz would otherwise run the whole chain
             // at the wrong time base. Rebuild at the real rate and replay the
             // current EQ settings.
             self.chain = mm_dsp::Chain::new(rate);
-            self.chain.set_settings(&self.settings);
+            self.apply_active_eq();
             if let Some(enabled) = self.dither_output {
                 self.chain.set_dither_output(enabled);
             }
@@ -149,7 +206,50 @@ impl AudioChain for DspAdapter {
 
     fn set_settings(&mut self, eq: &EqSettings) {
         self.settings = eq.clone();
-        self.chain.set_settings(eq);
+        self.apply_active_eq();
+    }
+
+    fn apply_spatial(
+        &mut self,
+        settings: &mm_core::SpatialSettings,
+        ir_path: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        self.chain.set_spatial(settings);
+        match ir_path {
+            Some(path) => self
+                .chain
+                .load_spatial_ir(path)
+                .map_err(|err| err.to_string()),
+            None => {
+                self.chain.clear_spatial_ir();
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_external_dsp(&mut self, path: Option<&std::path::Path>) -> Result<(), String> {
+        match path {
+            Some(path) => {
+                let host = mm_dsp_host::DspHost::load(path, self.chain.sample_rate(), 2)
+                    .map_err(|err| err.to_string())?;
+                tracing::info!(
+                    plugin = host.name(),
+                    version = host.version(),
+                    path = %host.path().display(),
+                    "external DSP provider loaded"
+                );
+                self.host = Some(host);
+                self.external_active = true;
+                self.apply_active_eq();
+                Ok(())
+            }
+            None => {
+                self.host = None;
+                self.external_active = false;
+                self.apply_active_eq();
+                Ok(())
+            }
+        }
     }
 
     fn set_dither_output(&mut self, enabled: bool) {
@@ -180,10 +280,23 @@ impl AudioChain for DspAdapter {
 
     fn reset(&mut self) {
         self.chain.reset();
+        if let Some(host) = self.host.as_mut() {
+            host.reset();
+        }
     }
 
     fn latency_frames(&self, sample_rate: u32) -> u32 {
-        self.chain.latency_frames(sample_rate)
+        let host_latency = if self.external_active {
+            self.host
+                .as_ref()
+                .map(|host| host.latency_frames())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.chain
+            .latency_frames(sample_rate)
+            .saturating_add(host_latency)
     }
 }
 
@@ -278,6 +391,23 @@ enum ProviderEvent {
     Account(Box<ProviderAccount>),
     /// An online lyric lookup finished (see [`LyricsResult`]).
     Lyrics(Box<LyricsResult>),
+    /// Manual lyric search candidates (M5-03); `seq` drops stale answers.
+    LyricSearch {
+        seq: u64,
+        result: Result<Vec<LyricSearchCandidate>, String>,
+    },
+    /// Live preview of the highlighted lyric candidate.
+    LyricPreview {
+        seq: u64,
+        result: Result<Option<Lyrics>, String>,
+    },
+    /// Stream URL re-resolve for stall recovery (M5-07).
+    StreamRecovery {
+        key: String,
+        attempt: u32,
+        position_ms: u64,
+        result: Result<StreamInfo, String>,
+    },
     /// Delivery quality of the stream that just resolved (`stream_label`).
     ///
     /// Keyed by the resolving track so a late answer for a track the user left
@@ -352,6 +482,14 @@ enum ProviderEvent {
     /// The refresh failed; the stored token is still installed and usable.
     AuthRefreshFailed(String),
     Error(String),
+}
+
+/// Playback context currently feeding the multi-bucket resume tracker (M5-08).
+#[derive(Debug, Clone)]
+struct ResumePlaybackContext {
+    context: ResumeContext,
+    display_name: String,
+    track_keys: Vec<String>,
 }
 
 /// Everything the application owns.
@@ -455,6 +593,28 @@ pub struct App {
     /// changing 歌词字形 or 歌词偏移 can re-derive the text instead of converting
     /// an already-converted document in place (which lost the original).
     lyrics_source: Option<Lyrics>,
+    /// Per-track lyric offset loaded from / persisted to the library kv store (M5-04).
+    lyrics_track_offset_ms: i32,
+    /// Sequence of the latest manual lyric-search request (M5-03).
+    lyrics_search_seq: u64,
+    /// Sequence of the latest lyric preview request.
+    lyrics_preview_seq: u64,
+    /// Streaming stall / refetch recovery state machine (M5-07).
+    stream_recovery: StreamRecovery,
+    /// True while a recovery refetch resolve thread is in flight.
+    recovery_inflight: bool,
+    /// Position to seek to once a refetched stream becomes ready.
+    recovery_resume_ms: Option<u64>,
+    /// Position to seek to once a stream started from a resume bucket is ready (M5-08).
+    pending_play_seek_ms: Option<u64>,
+    /// Wire id of the online track being resolved/played (for refetch).
+    current_remote_id: Option<String>,
+    /// Multi-bucket resume tracker (M5-08).
+    resume_tracker: ResumeTracker,
+    resume_context: Option<ResumePlaybackContext>,
+    resume_last_saved: (String, u64),
+    /// Resume context of the online detail currently shown (album/playlist/artist).
+    detail_resume_context: Option<(ResumeContext, String)>,
     /// Wall-clock instant ([`now_ms`]) at which the toast on screen dies, see
     /// [`adopt_toast`]. `None` when no toast is showing.
     toast_deadline_ms: Option<u64>,
@@ -586,6 +746,18 @@ impl App {
             lyrics_documents: HashMap::new(),
             lyrics_document_order: VecDeque::new(),
             lyrics_source: None,
+            lyrics_track_offset_ms: 0,
+            lyrics_search_seq: 0,
+            lyrics_preview_seq: 0,
+            stream_recovery: StreamRecovery::new(RecoveryConfig::default()),
+            recovery_inflight: false,
+            recovery_resume_ms: None,
+            pending_play_seek_ms: None,
+            current_remote_id: None,
+            resume_tracker: ResumeTracker::default(),
+            resume_context: None,
+            resume_last_saved: (String::new(), 0),
+            detail_resume_context: None,
             toast_deadline_ms: None,
             initial_paths: cli.paths.clone(),
             scan_started: None,
@@ -624,6 +796,8 @@ impl App {
                 }
             }
             self.pump();
+            self.tick_stream_recovery();
+            self.tick_resume_tracker();
             self.state.tick();
             self.expire_toast();
         }
@@ -666,6 +840,10 @@ impl App {
         self.player.apply_eq(self.eq.clone());
         self.player
             .set_normalization(self.config.audio.normalization_gain);
+        self.stream_recovery = StreamRecovery::new(self.recovery_config());
+        self.apply_spatial_to_player();
+        let _ = self.apply_external_dsp();
+        self.prune_resume_buckets();
         if self.config.library.watch
             && !self.config.library.roots.is_empty()
             && let Err(err) = self.library.start_watch(self.config.library.roots.clone())
@@ -928,6 +1106,7 @@ impl App {
                 self.state
                     .apply_event(PlayerEvent::Track(Some(remote.clone())));
                 self.after_track_change(&remote);
+                self.begin_resume_tracking(&remote);
                 return;
             }
             self.remote_now = None;
@@ -939,6 +1118,19 @@ impl App {
             self.state
                 .apply_event(PlayerEvent::Track(Some(track.clone())));
             self.after_track_change(&track);
+            self.begin_resume_tracking(&track);
+            return;
+        }
+        if let PlayerEvent::StreamStalled {
+            position_ms,
+            duration_ms,
+        } = event
+        {
+            self.state.apply_event(PlayerEvent::StreamStalled {
+                position_ms,
+                duration_ms,
+            });
+            self.on_stream_stalled(position_ms);
             return;
         }
         if let PlayerEvent::Position {
@@ -1055,6 +1247,21 @@ impl App {
         // The new track's document (if any) replaces the old one; a track with
         // no lyrics must not let a later settings change resurrect the old ones.
         self.lyrics_source = None;
+        // M5-04/M5-03: load per-track offset and remembered manual lyric choice.
+        let pref_key = lyric_pref_key(track);
+        self.lyrics_track_offset_ms = self
+            .library
+            .get_track_lyric_offset(&pref_key)
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        self.state.lyrics_track_offset_ms = self.lyrics_track_offset_ms;
+        self.state.lyrics_has_saved_choice = self
+            .library
+            .get_lyric_choice(&pref_key)
+            .ok()
+            .flatten()
+            .is_some();
         if track.source == mm_core::SourceKind::Local {
             // Local files have no delivery quality: clear the label a previous
             // online track left in the status bar.
@@ -1068,7 +1275,7 @@ impl App {
             if !raw.is_empty() {
                 self.lyrics_source = Some(raw.clone());
             }
-            let lyrics = lyric_view(raw, &self.config.lyrics);
+            let lyrics = lyric_view(raw, &self.config.lyrics, self.lyrics_track_offset_ms);
             self.state.set_lyrics(lyrics);
             self.state.set_lyrics_status(status);
             if timed {
@@ -1093,7 +1300,7 @@ impl App {
             // Online track: no local file to read, so the remembered document
             // is the only way back to the words after a loop.
             self.lyrics_source = Some(raw.clone());
-            let lyrics = lyric_view(raw, &self.config.lyrics);
+            let lyrics = lyric_view(raw, &self.config.lyrics, self.lyrics_track_offset_ms);
             self.state.set_lyrics(lyrics);
             self.state.set_lyrics_status(status);
             // An in-flight answer for a different track must not replace this
@@ -1209,6 +1416,10 @@ impl App {
             return;
         };
         let key = track_lyric_key(track);
+        // M5-03: a manually remembered lyric choice always wins over automatic
+        // matching; changing the setting re-derives views but never drops it.
+        let pref_key = lyric_pref_key(track);
+        let saved_choice = self.library.get_lyric_choice(&pref_key).ok().flatten();
         // `Some(true)` remembers a document, `Some(false)` a failure: only the
         // failure forbids an automatic retry, so a list wrap whose document the
         // cache had to evict can ask again instead of staying blank.
@@ -1216,7 +1427,21 @@ impl App {
         // A `Loaded` pane already holds a document for this track — timed local
         // lyrics or a remembered online one — and that is the answer itself.
         let documented = matches!(self.state.lyrics_status, mm_ui::LyricsStatus::Loaded { .. });
-        if !online_fetch_wanted(force, documented, attempt) {
+        let pane_online = matches!(
+            self.state.lyrics_status,
+            mm_ui::LyricsStatus::Loaded {
+                origin: mm_ui::LyricOrigin::Online,
+                ..
+            }
+        );
+        let wanted = if saved_choice.is_some() {
+            // Fetch the chosen version unless the pane already shows an online
+            // document (or the user pressed `r` to force a refresh).
+            force || !pane_online
+        } else {
+            online_fetch_wanted(force, documented, attempt)
+        };
+        if !wanted {
             return;
         }
         if self.lyrics_pending.as_deref() == Some(key.as_str()) {
@@ -1248,8 +1473,15 @@ impl App {
             .flatten();
         let lyrics_config = self.config.lyrics.clone();
         let tx = self.provider_tx.clone();
+        let choice = saved_choice.clone();
         std::thread::spawn(move || {
-            let result = authed_call(&provider, &tx, || provider.lyric_for(&request));
+            let result = if let Some(choice) = choice.as_ref() {
+                authed_call(&provider, &tx, || {
+                    provider.lyric_by_candidate(&choice.id, &choice.accesskey, &choice.format)
+                })
+            } else {
+                authed_call(&provider, &tx, || provider.lyric_for(&request))
+            };
             let outcome = match result {
                 Ok(remote) => {
                     match mm_lyrics::parse_online(remote.krc.as_deref(), remote.lrc.as_deref()) {
@@ -1259,7 +1491,16 @@ impl App {
                             // document stays untouched here: the UI view is
                             // derived from it under the settings in force when
                             // it arrives, and re-derived when they change.
-                            let detail = online_detail(&remote, &lyrics.format);
+                            let mut detail = online_detail(&remote, &lyrics.format);
+                            if let Some(choice) = choice.as_ref()
+                                && remote.matched_title.is_none()
+                            {
+                                detail = format!(
+                                    "手动选择 · {} · {}",
+                                    choice.title,
+                                    lyrics.format.to_uppercase()
+                                );
+                            }
                             if lyrics_config.save_online
                                 && let Some(path) = local_path.as_deref()
                             {
@@ -1295,6 +1536,551 @@ impl App {
             };
             let _ = tx.send(ProviderEvent::Lyrics(Box::new(outcome)));
         });
+    }
+
+    /// Start a manual lyric search for the open modal (M5-03).
+    fn search_lyrics_candidates(&mut self, title: &str, artist: &str) {
+        let keyword = match (title.trim(), artist.trim()) {
+            ("", "") => {
+                if let Some(modal) = self.state.lyrics_search.as_mut() {
+                    modal.loading = false;
+                    modal.error = Some("请输入歌名或歌手".to_string());
+                }
+                return;
+            }
+            (t, "") => t.to_string(),
+            ("", a) => a.to_string(),
+            (t, a) => format!("{t} {a}"),
+        };
+        let Some(provider) = self.provider.clone() else {
+            if let Some(modal) = self.state.lyrics_search.as_mut() {
+                modal.loading = false;
+                modal.error = Some("在线音乐未启用".to_string());
+            }
+            return;
+        };
+        let duration = self.state.now.duration_ms;
+        self.lyrics_search_seq = self.lyrics_search_seq.wrapping_add(1);
+        let seq = self.lyrics_search_seq;
+        if let Some(modal) = self.state.lyrics_search.as_mut() {
+            modal.loading = true;
+            modal.error = None;
+            modal.candidates.clear();
+            modal.selected = 0;
+            modal.preview = None;
+            modal.preview_error = None;
+        }
+        let tx = self.provider_tx.clone();
+        std::thread::spawn(move || {
+            let result = authed_call(&provider, &tx, || {
+                provider.search_lyrics(&keyword, duration)
+            })
+            .map_err(|err| err.to_string());
+            let _ = tx.send(ProviderEvent::LyricSearch { seq, result });
+        });
+    }
+
+    /// Download a live preview of one lyric candidate (M5-03).
+    fn preview_lyric_candidate(&mut self, id: &str, accesskey: &str, format: &str) {
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        self.lyrics_preview_seq = self.lyrics_preview_seq.wrapping_add(1);
+        let seq = self.lyrics_preview_seq;
+        if let Some(modal) = self.state.lyrics_search.as_mut() {
+            modal.preview_loading = true;
+            modal.preview_error = None;
+        }
+        let id = id.to_string();
+        let accesskey = accesskey.to_string();
+        let format = format.to_string();
+        let tx = self.provider_tx.clone();
+        std::thread::spawn(move || {
+            let result = authed_call(&provider, &tx, || {
+                provider.lyric_by_candidate(&id, &accesskey, &format)
+            })
+            .map_err(|err| err.to_string())
+            .and_then(|remote| {
+                mm_lyrics::parse_online(remote.krc.as_deref(), remote.lrc.as_deref())
+                    .ok_or_else(|| "候选歌词内容为空".to_string())
+            });
+            let _ = tx.send(ProviderEvent::LyricPreview {
+                seq,
+                result: result.map(Some),
+            });
+        });
+    }
+
+    /// Auto-preview the highlighted candidate after search results arrive.
+    fn request_selected_lyric_preview(&mut self) {
+        let Some(candidate) = self
+            .state
+            .lyrics_search
+            .as_ref()
+            .and_then(|modal| modal.current_candidate().cloned())
+        else {
+            return;
+        };
+        self.preview_lyric_candidate(&candidate.id, &candidate.accesskey, &candidate.format);
+    }
+
+    /// Apply a manually chosen lyric candidate to the current track and persist
+    /// the choice by track identity (M5-03).
+    fn apply_lyric_choice(
+        &mut self,
+        id: &str,
+        accesskey: &str,
+        format: &str,
+        title: &str,
+        artist: &str,
+        duration_ms: u64,
+    ) {
+        let Some(track) = self.state.now.track.clone() else {
+            self.toast("当前没有正在播放的曲目");
+            return;
+        };
+        let Some(provider) = self.provider.clone() else {
+            self.toast("在线音乐未启用");
+            return;
+        };
+        let pref_key = lyric_pref_key(&track);
+        let record = LyricChoiceRecord {
+            id: id.to_string(),
+            accesskey: accesskey.to_string(),
+            format: format.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            duration_ms,
+            chosen_at: (now_ms() / 1_000) as i64,
+        };
+        if let Err(err) = self.library.set_lyric_choice(&pref_key, &record) {
+            self.toast(format!("保存歌词版本选择失败：{err}"));
+            return;
+        }
+        self.state.lyrics_has_saved_choice = true;
+        let key = track_lyric_key(&track);
+        self.lyrics_pending = Some(key.clone());
+        self.state.set_lyrics_status(mm_ui::LyricsStatus::Loading);
+        let lyrics_config = self.config.lyrics.clone();
+        let local_path = (track.source == mm_core::SourceKind::Local)
+            .then(|| track.playback_path().map(std::path::Path::to_path_buf))
+            .flatten();
+        let id = record.id.clone();
+        let accesskey = record.accesskey.clone();
+        let format = record.format.clone();
+        let choice_title = record.title.clone();
+        let tx = self.provider_tx.clone();
+        std::thread::spawn(move || {
+            let result = authed_call(&provider, &tx, || {
+                provider.lyric_by_candidate(&id, &accesskey, &format)
+            });
+            let outcome = match result {
+                Ok(remote) => {
+                    match mm_lyrics::parse_online(remote.krc.as_deref(), remote.lrc.as_deref()) {
+                        Some(lyrics) => {
+                            let mut detail = online_detail(&remote, &lyrics.format);
+                            if remote.matched_title.is_none() {
+                                detail = format!(
+                                    "手动选择 · {} · {}",
+                                    choice_title,
+                                    lyrics.format.to_uppercase()
+                                );
+                            }
+                            if lyrics_config.save_online
+                                && let Some(path) = local_path.as_deref()
+                            {
+                                let _ = mm_lyrics::save_alongside(
+                                    path,
+                                    remote.krc.as_deref(),
+                                    remote.lrc.as_deref(),
+                                );
+                            }
+                            LyricsResult {
+                                lyrics: Some(lyrics),
+                                detail,
+                                error: None,
+                                key: key.clone(),
+                            }
+                        }
+                        None => LyricsResult {
+                            lyrics: None,
+                            detail: String::new(),
+                            error: Some("歌词内容为空".to_string()),
+                            key: key.clone(),
+                        },
+                    }
+                }
+                Err(err) => LyricsResult {
+                    lyrics: None,
+                    detail: String::new(),
+                    error: Some(err.to_string()),
+                    key: key.clone(),
+                },
+            };
+            let _ = tx.send(ProviderEvent::Lyrics(Box::new(outcome)));
+        });
+        self.toast("正在应用所选歌词版本…");
+    }
+
+    /// Forget the manual choice and return to automatic lyric matching (M5-03).
+    fn restore_auto_lyrics(&mut self) {
+        let Some(track) = self.state.now.track.clone() else {
+            self.toast("当前没有正在播放的曲目");
+            return;
+        };
+        let pref_key = lyric_pref_key(&track);
+        if let Err(err) = self.library.clear_lyric_choice(&pref_key) {
+            self.toast(format!("清除歌词版本选择失败：{err}"));
+            return;
+        }
+        self.state.lyrics_has_saved_choice = false;
+        let key = track_lyric_key(&track);
+        self.lyrics_attempted.remove(&key);
+        self.lyrics_pending = None;
+        self.lyrics_documents.remove(&key);
+        self.lyrics_document_order.retain(|item| item != &key);
+        self.after_track_change(&track);
+        self.toast("已恢复自动匹配歌词");
+    }
+
+    /// Handle a PlayerEvent::StreamStalled episode (M5-07).
+    fn on_stream_stalled(&mut self, position_ms: u64) {
+        if self.stream_key.is_none() && self.remote_now.is_none() {
+            return;
+        }
+        let now = now_ms() as i64;
+        let action = self
+            .stream_recovery
+            .on_stall(now, position_ms, "流式缓冲停滞");
+        self.handle_recovery_action(action, position_ms);
+    }
+
+    /// React to the recovery state machine's action.
+    fn handle_recovery_action(&mut self, action: RecoveryAction, position_ms: u64) {
+        match action {
+            RecoveryAction::None => {}
+            RecoveryAction::Wait => {
+                let note = "缓冲不足：等待恢复/重试…";
+                self.state.status = note.to_string();
+                self.state.online.message = Some(note.to_string());
+            }
+            RecoveryAction::Refetch {
+                attempt,
+                position_ms: stalled_at,
+                ..
+            } => {
+                if self.recovery_inflight {
+                    return;
+                }
+                self.state.status = format!("缓冲停滞，重新解析播放地址（第 {attempt} 次）…");
+                self.start_stream_refetch(attempt, stalled_at.max(position_ms));
+            }
+            RecoveryAction::EnterError { reason } => {
+                tracing::warn!(%reason, "stream recovery entered error state");
+                self.state.status = reason.clone();
+                self.state.online.message = Some(reason.clone());
+                self.toast(reason);
+                self.player.pause();
+                self.recovery_inflight = false;
+            }
+            RecoveryAction::SkipNextTrack => {
+                self.toast("流缓冲失败，自动切换到下一首");
+                self.recovery_inflight = false;
+                self.on_player_command(PlayerCommand::Next);
+            }
+        }
+    }
+
+    /// Kick off a background URL re-resolve bypassing the provider URL cache.
+    fn start_stream_refetch(&mut self, attempt: u32, position_ms: u64) {
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        let Some(remote_id) = self.current_remote_id.clone() else {
+            self.toast("流式重取缺少在线曲目 id");
+            return;
+        };
+        let key = self
+            .pending_remote
+            .as_ref()
+            .map(|(key, _, _)| key.clone())
+            .or_else(|| self.stream_key.clone())
+            .unwrap_or_default();
+        if key.is_empty() {
+            return;
+        }
+        self.recovery_inflight = true;
+        let quality = parse_quality(&self.config.provider.quality);
+        let tx = self.provider_tx.clone();
+        std::thread::spawn(move || {
+            let result = authed_call(&provider, &tx, || {
+                provider.stream_fresh(&remote_id, quality)
+            })
+            .map_err(|err| err.to_string());
+            let _ = tx.send(ProviderEvent::StreamRecovery {
+                key,
+                attempt,
+                position_ms,
+                result,
+            });
+        });
+    }
+
+    /// Result of a stall-recovery URL re-resolve. On success a fresh download
+    /// (new attempt / new `.part` file) starts and playback seeks back.
+    fn on_stream_recovery_result(
+        &mut self,
+        key: String,
+        _attempt: u32,
+        position_ms: u64,
+        result: Result<StreamInfo, String>,
+    ) {
+        self.recovery_inflight = false;
+        let now = now_ms() as i64;
+        match result {
+            Ok(info) => {
+                let Some((_, track, _)) = self.pending_remote.clone() else {
+                    self.toast("流式重取时曲目已切换");
+                    return;
+                };
+                self.next_fetch = self.next_fetch.wrapping_add(1);
+                let attempt = self.next_fetch;
+                self.pending_remote = Some((key.clone(), track, attempt));
+                self.stream_key = None;
+                self.stream_attempt = None;
+                self.stream_progress = None;
+                self.recovery_resume_ms = Some(position_ms);
+                let action = self
+                    .stream_recovery
+                    .on_refetch_result(now, true, None, position_ms);
+                self.handle_recovery_action(action, position_ms);
+                let cache = self.cache.clone();
+                let fetch_tx = self.fetch_tx.clone();
+                let streaming = streaming_enabled();
+                if let Err(err) = spawn_fetch(cache, key, attempt, info, fetch_tx, streaming) {
+                    let message = err.to_string();
+                    let action = self.stream_recovery.on_refetch_result(
+                        now,
+                        false,
+                        Some(message.as_str()),
+                        position_ms,
+                    );
+                    self.handle_recovery_action(action, position_ms);
+                } else {
+                    self.state.status = format!("已重新解析播放地址，从 {} ms 恢复…", position_ms);
+                }
+            }
+            Err(message) => {
+                let action =
+                    self.stream_recovery
+                        .on_refetch_result(now, false, Some(&message), position_ms);
+                self.handle_recovery_action(action, position_ms);
+            }
+        }
+    }
+
+    /// Periodic recovery tick (backoff timers) and progress sampling.
+    fn tick_stream_recovery(&mut self) {
+        if self.state.now.state != mm_core::PlaybackState::Playing {
+            return;
+        }
+        let now = now_ms() as i64;
+        let position = self.state.now.position_ms;
+        let duration = self.state.now.duration_ms;
+        // Near the end of the track a stalled position is the normal end, not a
+        // network stall.
+        if duration > 0 && position.saturating_add(1_500) >= duration {
+            return;
+        }
+        let active = self.stream_key.is_some() || self.remote_now.is_some();
+        if active {
+            let bytes = self
+                .stream_progress
+                .as_ref()
+                .map(|progress| progress.len())
+                .unwrap_or(0);
+            let action = self.stream_recovery.observe_progress(now, position, bytes);
+            if !matches!(action, RecoveryAction::None) {
+                self.handle_recovery_action(action, position);
+            }
+        }
+        let action = self.stream_recovery.tick(now);
+        if !matches!(action, RecoveryAction::None) {
+            self.handle_recovery_action(action, position);
+        }
+    }
+
+    /// Continue playback from the saved bucket of the currently open detail page.
+    fn resume_current_bucket(&mut self) {
+        let Some(hint) = self.state.resume_hint.clone() else {
+            self.toast("当前页面没有可继续的播放记录");
+            return;
+        };
+        if let Some(detail) = self.state.online.detail.clone() {
+            let current_key = self
+                .detail_resume_context
+                .as_ref()
+                .map(|(ctx, _)| ctx.storage_key());
+            if current_key.as_deref() == Some(hint.context_key.as_str())
+                && !detail.tracks.is_empty()
+            {
+                let index = hint.track_index.min(detail.tracks.len() - 1);
+                self.play_remote_queue(detail.tracks.clone(), index);
+                if hint.position_ms > 0 {
+                    // The stream resolves asynchronously; on_stream_ready applies this
+                    // seek once the growing part file is ready.
+                    self.pending_play_seek_ms = Some(hint.position_ms);
+                }
+                self.toast(format!(
+                    "{} · 从 {} ms 继续",
+                    hint.label(),
+                    hint.position_ms
+                ));
+                return;
+            }
+        }
+        if let Some(open) = self.state.library.playlist_open.clone()
+            && !open.tracks.is_empty()
+        {
+            let index = hint.track_index.min(open.tracks.len() - 1);
+            self.stop_fm_silent();
+            self.leave_remote_playback();
+            self.state.set_queue(open.tracks.clone());
+            self.state.queue_selection = index;
+            self.player.play_queue(open.tracks.clone(), index);
+            if hint.position_ms > 0 {
+                self.player.seek(Duration::from_millis(hint.position_ms));
+            }
+            self.toast(format!(
+                "{} · 从 {} ms 继续",
+                hint.label(),
+                hint.position_ms
+            ));
+            return;
+        }
+        self.toast("当前详情页的曲目列表不可用，无法继续播放");
+    }
+
+    /// Account scope for online resume buckets (empty for guests).
+    fn account_scope(&self) -> String {
+        self.state
+            .account
+            .account
+            .as_ref()
+            .map(|auth| format!("uid:{}", auth.userid))
+            .unwrap_or_default()
+    }
+
+    /// Remember the open online detail's resume context and show its hint.
+    fn register_detail_resume(
+        &mut self,
+        context: ResumeContext,
+        display_name: String,
+        tracks: &[RemoteTrack],
+    ) {
+        let keys: Vec<String> = tracks.iter().map(resume_key_for_remote).collect();
+        let titles: Vec<String> = tracks.iter().map(|track| track.title.clone()).collect();
+        let hint = self.bucket_hint(&context, &display_name, &keys, &titles, None);
+        self.detail_resume_context = Some((context, display_name));
+        self.state.resume_hint = hint;
+    }
+
+    /// Look up the saved bucket for `context` and build the UI hint.
+    fn bucket_hint(
+        &self,
+        context: &ResumeContext,
+        display_name: &str,
+        keys: &[String],
+        titles: &[String],
+        _local_playlist: Option<i64>,
+    ) -> Option<mm_ui::ResumeHint> {
+        let key = context.storage_key();
+        let buckets = self.library.get_resume_buckets().ok()?;
+        let bucket = ResumeTracker::find_bucket(&buckets, context)?;
+        let mut index = bucket
+            .track_index_in_context
+            .min(keys.len().saturating_sub(1));
+        if let Some(found) = keys.iter().position(|item| item == &bucket.track_id_or_key) {
+            index = found;
+        }
+        let track_title = titles.get(index).cloned().unwrap_or_default();
+        Some(mm_ui::ResumeHint {
+            context_key: key,
+            display_name: display_name.to_string(),
+            track_key: bucket.track_id_or_key.clone(),
+            track_index: index,
+            position_ms: bucket.position_ms,
+            track_title,
+        })
+    }
+
+    /// Start tracking the current context when the player starts a track.
+    fn begin_resume_tracking(&mut self, track: &Track) {
+        let Some(ctx) = self.resume_context.clone() else {
+            self.resume_tracker.clear();
+            return;
+        };
+        let key = resume_track_key(track);
+        let Some(index) = ctx.track_keys.iter().position(|item| item == &key) else {
+            self.resume_tracker.clear();
+            return;
+        };
+        self.resume_tracker.begin_track(
+            ctx.context.clone(),
+            &ctx.display_name,
+            &key,
+            index,
+            now_ms() as i64,
+        );
+        self.state.resume_hint = None;
+    }
+
+    /// Accumulate real playback time and persist the bucket after 30 s (M5-08).
+    fn tick_resume_tracker(&mut self) {
+        if self.resume_context.is_none() {
+            return;
+        }
+        let playing = self.state.now.state == mm_core::PlaybackState::Playing;
+        let now = now_ms() as i64;
+        let position = self.state.now.position_ms;
+        if let Some(bucket) = self.resume_tracker.on_tick(now, position, playing) {
+            let changed = self.resume_last_saved.0 != bucket.context_key
+                || position.abs_diff(self.resume_last_saved.1) >= 1_000;
+            if changed {
+                match self.library.save_resume_bucket(&bucket) {
+                    Ok(()) => {
+                        self.resume_last_saved = (bucket.context_key.clone(), position);
+                        // Refresh a hint on the still-open detail page so its
+                        // time label follows the saved position.
+                        if let Some(hint) = self.state.resume_hint.as_mut()
+                            && hint.context_key == bucket.context_key
+                        {
+                            hint.position_ms = bucket.position_ms;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "cannot save resume bucket");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Prune resume buckets untouched for more than 90 days (M5-08).
+    fn prune_resume_buckets(&mut self) {
+        let Ok(buckets) = self.library.get_resume_buckets() else {
+            return;
+        };
+        let expired = ResumeTracker::expired_keys(
+            &buckets,
+            (now_ms() / 1_000) as i64,
+            crate::resume_buckets::RESUME_MAX_AGE_DAYS,
+        );
+        for key in expired {
+            if let Err(err) = self.library.delete_resume_bucket(&key) {
+                tracing::warn!(%key, error = %err, "cannot prune resume bucket");
+            }
+        }
     }
 
     fn on_library_event(&mut self, event: LibEvent) {
@@ -1402,6 +2188,12 @@ impl App {
                 view.description = detail.release_date.clone().unwrap_or_default();
                 view.tracks = detail.tracks.clone();
                 self.state.online.detail = Some(view);
+                let ctx = ResumeContext::online(
+                    ResumeContextKind::OnlineAlbum,
+                    detail.id.clone(),
+                    self.account_scope(),
+                );
+                self.register_detail_resume(ctx, detail.name.clone(), &detail.tracks);
             }
             ProviderEvent::Playlist { seq, detail } => {
                 if seq != self.detail_seq {
@@ -1429,6 +2221,12 @@ impl App {
                 view.description = detail.description.clone();
                 view.tracks = detail.tracks.clone();
                 self.state.online.detail = Some(view);
+                let ctx = ResumeContext::online(
+                    ResumeContextKind::OnlinePlaylist,
+                    detail.id.clone(),
+                    self.account_scope(),
+                );
+                self.register_detail_resume(ctx, detail.name.clone(), &detail.tracks);
                 if empty {
                     self.toast("歌单暂无可用歌曲");
                 }
@@ -1464,6 +2262,8 @@ impl App {
                 let mut view = OnlineDetail::new(DetailKind::Rank, title, meta);
                 view.tracks = tracks;
                 self.state.online.detail = Some(view);
+                self.detail_resume_context = None;
+                self.state.resume_hint = None;
                 if empty {
                     self.toast("榜单暂无可用歌曲");
                 }
@@ -1494,9 +2294,17 @@ impl App {
                 view.description = info.description.clone();
                 view.tracks = detail.hot_songs.clone();
                 view.albums = detail.albums.clone();
+                let artist_id = info.id.clone();
+                let artist_name = info.name.clone();
                 view.artist = Some(info);
                 view.focus = DetailFocus::Tracks;
                 self.state.online.detail = Some(view);
+                let ctx = ResumeContext::online(
+                    ResumeContextKind::OnlineArtist,
+                    artist_id,
+                    self.account_scope(),
+                );
+                self.register_detail_resume(ctx, artist_name, &detail.hot_songs);
             }
             ProviderEvent::Artists(artists) => {
                 self.state.online.artists = artists;
@@ -1751,12 +2559,74 @@ impl App {
                     // Keep the untouched document and show the view derived
                     // from it under the current 歌词字形 / 偏移 settings.
                     self.lyrics_source = Some(applied.lyrics.clone());
-                    let view = lyric_view(applied.lyrics.clone(), &self.config.lyrics);
+                    let view = self.view_for_lyrics(applied.lyrics.clone());
                     self.state.set_lyrics(view);
                     self.state.set_lyrics_status(applied.status.clone());
                     self.remember_lyrics(applied);
                 }
             }
+            ProviderEvent::LyricSearch { seq, result } => {
+                if self.lyrics_search_seq != seq {
+                    return;
+                }
+                let Some(modal) = self.state.lyrics_search.as_mut() else {
+                    return;
+                };
+                modal.loading = false;
+                match result {
+                    Ok(candidates) if candidates.is_empty() => {
+                        modal.candidates.clear();
+                        modal.selected = 0;
+                        modal.preview = None;
+                        modal.preview_error = None;
+                        modal.error = Some("未找到歌词候选，请调整歌名/歌手".to_string());
+                    }
+                    Ok(candidates) => {
+                        modal.candidates = candidates;
+                        modal.selected = 0;
+                        modal.error = None;
+                        modal.preview = None;
+                        modal.preview_error = None;
+                        self.request_selected_lyric_preview();
+                    }
+                    Err(message) => {
+                        modal.candidates.clear();
+                        modal.selected = 0;
+                        modal.preview = None;
+                        modal.preview_error = None;
+                        modal.error = Some(format!("搜索失败：{message}"));
+                    }
+                }
+            }
+            ProviderEvent::LyricPreview { seq, result } => {
+                if self.lyrics_preview_seq != seq {
+                    return;
+                }
+                let Some(modal) = self.state.lyrics_search.as_mut() else {
+                    return;
+                };
+                modal.preview_loading = false;
+                match result {
+                    Ok(Some(document)) => {
+                        modal.preview = Some(document);
+                        modal.preview_error = None;
+                    }
+                    Ok(None) => {
+                        modal.preview = None;
+                        modal.preview_error = Some("该候选没有可用歌词内容".to_string());
+                    }
+                    Err(message) => {
+                        modal.preview = None;
+                        modal.preview_error = Some(message);
+                    }
+                }
+            }
+            ProviderEvent::StreamRecovery {
+                key,
+                attempt,
+                position_ms,
+                result,
+            } => self.on_stream_recovery_result(key, attempt, position_ms, result),
             ProviderEvent::Quality {
                 key,
                 attempt,
@@ -1959,7 +2829,19 @@ impl App {
         self.player.load_stream(track.clone(), progress);
         self.player.play();
         self.state.set_now_track(Some(track));
-        self.toast("正在缓冲播放");
+        if let Some(position_ms) = self.recovery_resume_ms.take() {
+            if position_ms > 0 {
+                self.player.seek(Duration::from_millis(position_ms));
+            }
+            self.toast(format!("缓冲恢复，从 {} ms 继续播放", position_ms));
+        } else if let Some(position_ms) = self.pending_play_seek_ms.take() {
+            if position_ms > 0 {
+                self.player.seek(Duration::from_millis(position_ms));
+            }
+            self.toast(format!("继续播放：从 {} ms 恢复", position_ms));
+        } else {
+            self.toast("正在缓冲播放");
+        }
     }
 
     /// The cache file is complete and renamed.
@@ -2156,6 +3038,8 @@ impl App {
             Action::DeleteCustomPreset(id) => self.delete_custom_preset(&id),
             Action::RenameCustomPreset(name) => self.rename_custom_preset(&name),
             Action::SubmitTagEdit(submission) => self.submit_tag_edit(*submission),
+            Action::LyricsTrackOffset { delta_ms } => self.adjust_lyrics_track_offset(delta_ms),
+            Action::ExportLyrics => self.export_current_lyrics(),
             Action::Login(action) => self.on_login_action(action),
             Action::Navigate(screen) => self.on_navigate(screen),
             // Mouse "取消" (and Esc the mouse never saw closed): the dialog is
@@ -2723,6 +3607,25 @@ impl App {
             ProviderAction::LoadMvDetail(id) => self.load_mv_detail(id),
             ProviderAction::OpenUrl(url) => self.open_url(&url),
             ProviderAction::CopyText(text) => self.copy_text(&text),
+            ProviderAction::LyricsSearchClosed => {}
+            ProviderAction::SearchLyrics { title, artist } => {
+                self.search_lyrics_candidates(&title, &artist);
+            }
+            ProviderAction::PreviewLyrics {
+                id,
+                accesskey,
+                format,
+            } => self.preview_lyric_candidate(&id, &accesskey, &format),
+            ProviderAction::ApplyLyricChoice {
+                id,
+                accesskey,
+                format,
+                title,
+                artist,
+                duration_ms,
+            } => self.apply_lyric_choice(&id, &accesskey, &format, &title, &artist, duration_ms),
+            ProviderAction::RestoreAutoLyrics => self.restore_auto_lyrics(),
+            ProviderAction::ResumeBucket => self.resume_current_bucket(),
             ProviderAction::NextPage => {
                 if !self.state.search.loading
                     && self.state.search.has_more
@@ -2773,6 +3676,64 @@ impl App {
         }
     }
 
+    /// Recovery policy derived from the current audio settings.
+    fn recovery_config(&self) -> RecoveryConfig {
+        RecoveryConfig {
+            auto_next_on_stream_error: self.config.audio.auto_next_on_stream_error,
+            ..RecoveryConfig::default()
+        }
+    }
+
+    /// Path of the selected spatial IR preset, when one is selected.
+    fn selected_spatial_ir(&self) -> Option<PathBuf> {
+        let selected = self.config.spatial.selected.trim();
+        if selected.is_empty() {
+            return None;
+        }
+        self.config
+            .spatial
+            .presets
+            .iter()
+            .find(|preset| preset.name == selected)
+            .map(|preset| preset.path.clone())
+    }
+
+    /// Push spatial-effect settings (and the selected IR path) to the player.
+    fn apply_spatial_to_player(&mut self) {
+        let ir_path = self.selected_spatial_ir();
+        self.player
+            .apply_spatial(self.config.spatial.clone(), ir_path);
+    }
+
+    /// Validate and load (or unload) the configured external DSP provider.
+    /// Returns false when validation failed (the caller disables the setting).
+    fn apply_external_dsp(&mut self) -> bool {
+        if !self.config.dsp.enabled || self.config.dsp.provider.trim().is_empty() {
+            self.player.apply_external_dsp(None);
+            return true;
+        }
+        let path = mm_dsp_host::resolve_provider_path(self.paths.root(), &self.config.dsp.provider);
+        let inspection = mm_dsp_host::inspect_provider(&path);
+        if !inspection.ok {
+            let message = inspection.error.unwrap_or_else(|| "未知错误".to_string());
+            self.toast(format!("外部 DSP 插件不可用：{message}"));
+            self.player.apply_external_dsp(None);
+            return false;
+        }
+        self.player.apply_external_dsp(Some(path));
+        self.toast(format!(
+            "外部 DSP：{} {}（{}）",
+            inspection.name,
+            inspection.version,
+            if inspection.flags & mm_dsp_host::FLAG_REPLACES_MAIN_CHAIN != 0 {
+                "替代内置主链"
+            } else {
+                "附加诊断"
+            }
+        ));
+        true
+    }
+
     /// Push `self.config` into every live subsystem, which is what makes a
     /// reset (or a section reset) take effect instead of only being written out.
     ///
@@ -2816,6 +3777,8 @@ impl App {
         // have been reset too; the device row is re-applied last so it wins.
         self.player.set_audio_settings(self.config.audio.clone());
         self.player.set_device(self.config.audio.device.clone());
+        self.apply_spatial_to_player();
+        let _ = self.apply_external_dsp();
         // library.* (filters, symlinks, prune, ...) is reset with its section.
         self.sync_library();
         self.restart_watch()
@@ -3063,6 +4026,187 @@ impl App {
             SettingsKey::ScanSidecar => self.config.lyrics.scan_sidecar = truthy(value),
             SettingsKey::FetchOnlineLyrics => self.config.lyrics.fetch_online = truthy(value),
             SettingsKey::SaveOnlineLyrics => self.config.lyrics.save_online = truthy(value),
+            SettingsKey::NaturalTransition => {
+                self.config.audio.natural_transition = truthy(value);
+                self.player.set_audio_settings(self.config.audio.clone());
+            }
+            SettingsKey::NaturalTransitionMs => {
+                self.config.audio.natural_transition_ms =
+                    num_u32(value, self.config.audio.natural_transition_ms).min(12_000);
+                self.player.set_audio_settings(self.config.audio.clone());
+            }
+            SettingsKey::StartFadeMs => {
+                self.config.audio.start_fade_ms =
+                    num_u32(value, self.config.audio.start_fade_ms).min(2_000);
+                self.player.set_audio_settings(self.config.audio.clone());
+            }
+            SettingsKey::PauseFadeMs => {
+                self.config.audio.pause_fade_ms =
+                    num_u32(value, self.config.audio.pause_fade_ms).min(500);
+                self.player.set_audio_settings(self.config.audio.clone());
+            }
+            SettingsKey::AutoNextOnStreamError => {
+                self.config.audio.auto_next_on_stream_error = truthy(value);
+                self.stream_recovery = StreamRecovery::new(self.recovery_config());
+                self.player.set_audio_settings(self.config.audio.clone());
+                self.toast(if self.config.audio.auto_next_on_stream_error {
+                    "流缓冲失败后自动下一首：开"
+                } else {
+                    "流缓冲失败后自动下一首：关"
+                });
+            }
+            SettingsKey::ShowRomanization => {
+                self.config.lyrics.show_romanization = truthy(value);
+                self.state.show_romanization = self.config.lyrics.show_romanization;
+            }
+            SettingsKey::FilterRegex => match mm_lyrics::compile_filter_regex(value) {
+                Ok(regex) => {
+                    self.config.lyrics.filter_regex = value.trim().to_string();
+                    self.apply_lyrics_settings();
+                    if regex.is_some() {
+                        self.toast("歌词过滤正则已更新".to_string());
+                    } else {
+                        self.toast("已关闭歌词过滤".to_string());
+                    }
+                }
+                Err(message) => {
+                    self.toast(format!("保存失败：{message}"));
+                    self.state.refresh_settings_rows();
+                    return;
+                }
+            },
+            SettingsKey::LyricsTheme => {
+                let theme = match value.trim() {
+                    "high-contrast" | "warm" | "mono" => value.trim(),
+                    "theme" => "theme",
+                    _ => "theme",
+                };
+                self.config.lyrics.theme = theme.to_string();
+                self.toast(format!("歌词配色：{theme}"));
+            }
+            SettingsKey::SpatialEnabled => {
+                self.config.spatial.enabled = truthy(value);
+                self.apply_spatial_to_player();
+                self.toast(if self.config.spatial.enabled {
+                    "空间音效：开（本地 IR 卷积）"
+                } else {
+                    "空间音效：关（与内置 31 段链逐位等价）"
+                });
+            }
+            SettingsKey::SpatialWetPercent => {
+                self.config.spatial.wet_percent =
+                    num_f32(value, self.config.spatial.wet_percent).clamp(0.0, 100.0);
+                self.apply_spatial_to_player();
+            }
+            SettingsKey::SpatialPreset => {
+                let selection = value.trim();
+                if selection.is_empty() || selection == "无" {
+                    self.config.spatial.selected.clear();
+                } else if self
+                    .config
+                    .spatial
+                    .presets
+                    .iter()
+                    .any(|preset| preset.name == selection)
+                {
+                    self.config.spatial.selected = selection.to_string();
+                } else {
+                    self.toast(format!("空间预置不存在：{selection}"));
+                    self.state.refresh_settings_rows();
+                    return;
+                }
+                self.apply_spatial_to_player();
+            }
+            SettingsKey::SpatialImportPath => {
+                let source = value.trim();
+                if source.is_empty() {
+                    return;
+                }
+                match mm_dsp::import_spatial_preset(self.paths.root(), Path::new(source), None) {
+                    Ok(preset) => {
+                        let name = preset.name.clone();
+                        self.config.spatial.presets.retain(|item| item.name != name);
+                        self.config.spatial.presets.push(preset);
+                        self.config.spatial.selected = name.clone();
+                        self.apply_spatial_to_player();
+                        self.toast(format!("已导入空间预置：{name}"));
+                    }
+                    Err(err) => {
+                        self.toast(format!("导入 IR 失败：{err}"));
+                        self.state.refresh_settings_rows();
+                        return;
+                    }
+                }
+            }
+            SettingsKey::SpatialRename => {
+                let new_name = value.trim().to_string();
+                if new_name.is_empty() {
+                    self.toast("空间预置名称不能为空");
+                    self.state.refresh_settings_rows();
+                    return;
+                }
+                let selected = self.config.spatial.selected.clone();
+                let Some(preset) = self
+                    .config
+                    .spatial
+                    .presets
+                    .iter_mut()
+                    .find(|preset| preset.name == selected)
+                else {
+                    self.toast("请先选择一个空间预置");
+                    self.state.refresh_settings_rows();
+                    return;
+                };
+                match mm_dsp::rename_spatial_preset(preset, &new_name) {
+                    Ok(()) => {
+                        let renamed = preset.name.clone();
+                        self.config.spatial.selected = renamed.clone();
+                        self.apply_spatial_to_player();
+                        self.toast(format!("空间预置已重命名：{renamed}"));
+                    }
+                    Err(err) => {
+                        self.toast(format!("重命名空间预置失败：{err}"));
+                        self.state.refresh_settings_rows();
+                        return;
+                    }
+                }
+            }
+            SettingsKey::SpatialDelete => {
+                if truthy(value) {
+                    let selected = self.config.spatial.selected.clone();
+                    if let Some(index) = self
+                        .config
+                        .spatial
+                        .presets
+                        .iter()
+                        .position(|preset| preset.name == selected)
+                    {
+                        let preset = self.config.spatial.presets.remove(index);
+                        if let Err(err) = mm_dsp::delete_spatial_preset(&preset) {
+                            tracing::warn!(error = %err, "cannot delete spatial preset file");
+                        }
+                        self.config.spatial.selected.clear();
+                        self.apply_spatial_to_player();
+                        self.toast(format!("已删除空间预置：{}", preset.name));
+                    } else {
+                        self.toast("没有选中的空间预置");
+                        self.state.refresh_settings_rows();
+                        return;
+                    }
+                }
+            }
+            SettingsKey::DspEnabled => {
+                self.config.dsp.enabled = truthy(value);
+                if !self.apply_external_dsp() {
+                    self.config.dsp.enabled = false;
+                }
+            }
+            SettingsKey::DspProvider => {
+                self.config.dsp.provider = value.trim().to_string();
+                if self.config.dsp.enabled && !self.apply_external_dsp() {
+                    self.config.dsp.enabled = false;
+                }
+            }
             SettingsKey::ProviderEnabled => {
                 self.config.provider.enabled = truthy(value);
                 // Take effect now: disabling drops the provider (calls report
@@ -3147,13 +4291,18 @@ impl App {
     /// Re-derive the visible lyrics from `lyrics.*` (`script` conversion and the
     /// global offset) without waiting for the next track.
     fn apply_lyrics_settings(&mut self) {
+        self.state.lyrics_track_offset_ms = self.lyrics_track_offset_ms;
         let Some(source) = self.lyrics_source.clone() else {
             // No document yet (or an untimed placeholder): nothing to convert,
             // but the offset is still installed on the (empty) pane.
-            self.state.lyrics.offset_ms = self.config.lyrics.offset_ms;
+            self.state.lyrics.offset_ms = self
+                .config
+                .lyrics
+                .offset_ms
+                .saturating_add(self.lyrics_track_offset_ms);
             return;
         };
-        let view = lyric_view(source, &self.config.lyrics);
+        let view = lyric_view(source, &self.config.lyrics, self.lyrics_track_offset_ms);
         let selection = self.state.lyrics_selection;
         let follow = self.state.lyrics_follow;
         let status = self.state.lyrics_status.clone();
@@ -3165,6 +4314,12 @@ impl App {
         self.state.lyrics_selection = selection.min(lines.saturating_sub(1));
         self.state.lyrics_follow = follow;
         self.state.set_lyrics_status(status);
+    }
+
+    /// Derive the visible lyric view from an untouched document using the
+    /// current settings (script, global + per-track offset, filter regex).
+    fn view_for_lyrics(&self, raw: Lyrics) -> Lyrics {
+        lyric_view(raw, &self.config.lyrics, self.lyrics_track_offset_ms)
     }
 
     /// Push the current `library.*` settings to the worker so changes made in
@@ -3302,7 +4457,7 @@ impl App {
             let origin = local_origin(&raw);
             let detail = format!("本地 {}", raw.format.to_uppercase());
             self.lyrics_source = Some(raw.clone());
-            let lyrics = lyric_view(raw, &self.config.lyrics);
+            let lyrics = lyric_view(raw, &self.config.lyrics, self.lyrics_track_offset_ms);
             self.state.set_lyrics(lyrics);
             self.state
                 .set_lyrics_status(mm_ui::LyricsStatus::Loaded { origin, detail });
@@ -3438,10 +4593,31 @@ impl App {
             .position(|playlist| playlist.id == id)
             .unwrap_or(0);
         match self.library.playlist_tracks(id) {
-            Ok(tracks) => self
-                .state
-                .library
-                .open_playlist(id, name, tracks, return_selection),
+            Ok(tracks) => {
+                let keys: Vec<String> = tracks.iter().map(resume_track_key).collect();
+                let titles: Vec<String> = tracks.iter().map(|track| track.title.clone()).collect();
+                self.state
+                    .library
+                    .open_playlist(id, name.clone(), tracks, return_selection);
+                let ctx = ResumeContext::local(ResumeContextKind::Playlist, id.to_string());
+                self.resume_context = Some(ResumePlaybackContext {
+                    context: ctx.clone(),
+                    display_name: name.clone(),
+                    track_keys: keys.clone(),
+                });
+                self.detail_resume_context = None;
+                self.state.resume_hint = self.bucket_hint(
+                    &ctx,
+                    &name,
+                    &keys,
+                    &titles,
+                    self.state
+                        .library
+                        .playlist_open
+                        .as_ref()
+                        .map(|open| open.id),
+                );
+            }
             Err(err) => self.toast(format!("读取歌单歌曲失败：{err}")),
         }
     }
@@ -3514,6 +4690,11 @@ impl App {
         }
         let mut track = provider.to_track(&remote);
         track.source = mm_core::SourceKind::Remote;
+        self.current_remote_id = Some(remote.id.clone());
+        self.recovery_inflight = false;
+        self.recovery_resume_ms = None;
+        self.pending_play_seek_ms = None;
+        self.stream_recovery = StreamRecovery::new(self.recovery_config());
         self.next_fetch = self.next_fetch.wrapping_add(1);
         let attempt = self.next_fetch;
         self.pending_remote = Some((key.clone(), track, attempt));
@@ -4061,6 +5242,29 @@ impl App {
         if self.fm.is_active() {
             self.stop_fm_silent();
         }
+        // M5-08: playing a detail's list adopts that detail's resume bucket.
+        let matches_detail = match (&self.detail_resume_context, &self.state.online.detail) {
+            (Some((_, _)), Some(detail)) => {
+                detail.tracks.len() == tracks.len()
+                    && detail
+                        .tracks
+                        .iter()
+                        .zip(tracks.iter())
+                        .all(|(a, b)| a.id == b.id)
+            }
+            _ => false,
+        };
+        if matches_detail && let Some((ctx, name)) = self.detail_resume_context.clone() {
+            let keys: Vec<String> = tracks.iter().map(resume_key_for_remote).collect();
+            self.resume_context = Some(ResumePlaybackContext {
+                context: ctx,
+                display_name: name,
+                track_keys: keys,
+            });
+        } else {
+            self.resume_context = None;
+            self.resume_tracker.clear();
+        }
         self.remote_queue = tracks;
         let start = start.min(self.remote_queue.len().saturating_sub(1));
         self.remote_queue_index = start;
@@ -4436,20 +5640,94 @@ impl App {
 
     /// Copy text using the terminal clipboard escape (OSC 52).
     fn copy_text(&mut self, text: &str) {
-        use base64::Engine as _;
         use std::io::Write as _;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-        let sequence = format!("\x1b]52;c;{encoded}\x07");
+        let sequence = osc52_sequence(text);
         let mut stdout = std::io::stdout();
         if let Err(err) = stdout
             .write_all(sequence.as_bytes())
             .and_then(|_| stdout.flush())
         {
-            self.toast(format!("复制到终端剪贴板失败：{err}"));
+            let fallback = self.paths.root().join("clipboard-fallback.txt");
+            match std::fs::write(&fallback, text.as_bytes()) {
+                Ok(()) => self.toast(format!(
+                    "终端剪贴板不可用（{err}），已写入文件：{}",
+                    fallback.display()
+                )),
+                Err(write_err) => self.toast(format!(
+                    "复制到终端剪贴板失败：{err}；写入文件也失败：{write_err}"
+                )),
+            }
             return;
         }
         let preview: String = text.chars().take(24).collect();
         self.toast(format!("已复制：{preview}"));
+    }
+
+    /// Nudge or reset the current track's own lyric offset (M5-04).
+    fn adjust_lyrics_track_offset(&mut self, delta_ms: Option<i32>) {
+        let Some(track) = self.state.now.track.clone() else {
+            self.toast("当前没有正在播放的曲目");
+            return;
+        };
+        let pref_key = lyric_pref_key(&track);
+        let new_offset = match delta_ms {
+            None => 0,
+            Some(delta) => self.lyrics_track_offset_ms.saturating_add(delta).clamp(
+                -mm_library::MAX_TRACK_LYRIC_OFFSET_MS,
+                mm_library::MAX_TRACK_LYRIC_OFFSET_MS,
+            ),
+        };
+        let result = if delta_ms.is_none() || new_offset == 0 {
+            self.library.clear_track_lyric_offset(&pref_key)
+        } else {
+            self.library.set_track_lyric_offset(&pref_key, new_offset)
+        };
+        if let Err(err) = result {
+            self.toast(format!("保存单曲歌词偏移失败：{err}"));
+            return;
+        }
+        self.lyrics_track_offset_ms = new_offset;
+        self.state.lyrics_track_offset_ms = new_offset;
+        self.apply_lyrics_settings();
+        if new_offset == 0 {
+            self.toast("已重置本曲歌词偏移（仍应用全局偏移）".to_string());
+        } else {
+            let total = self.config.lyrics.offset_ms.saturating_add(new_offset);
+            self.toast(format!(
+                "本曲歌词偏移：{new_offset:+} ms（合计 {total:+} ms）"
+            ));
+        }
+    }
+
+    /// Export the visible lyrics as `.lrc` and `.txt` under `<root>/lyrics-export/` (M5-05).
+    fn export_current_lyrics(&mut self) {
+        if self.state.lyrics.lines.is_empty() {
+            self.toast("当前没有可导出的歌词");
+            return;
+        }
+        let title = self
+            .state
+            .now
+            .track
+            .as_ref()
+            .map(|track| track.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "lyrics".to_string());
+        let dir = self.paths.root().join("lyrics-export");
+        match write_lyrics_exports(
+            &dir,
+            &title,
+            &self.state.lyrics,
+            self.config.lyrics.show_translation,
+            self.config.lyrics.show_romanization,
+        ) {
+            Ok((lrc_path, txt_path)) => self.toast(format!(
+                "已导出歌词：{} / {}",
+                lrc_path.display(),
+                txt_path.display()
+            )),
+            Err(err) => self.toast(format!("导出歌词失败：{err}")),
+        }
     }
 
     fn enqueue_paths(&mut self, paths: Vec<PathBuf>, play: bool) {
@@ -5207,10 +6485,81 @@ fn online_fetch_wanted(force: bool, pane_documented: bool, attempt: Option<bool>
 ///
 /// Never convert in place: the raw document is kept so switching 原始 -> 繁体 ->
 /// 原始 restores the exact source characters.
-fn lyric_view(mut raw: Lyrics, settings: &LyricsSettings) -> Lyrics {
+fn lyric_view(mut raw: Lyrics, settings: &LyricsSettings, track_offset_ms: i32) -> Lyrics {
     raw.script = mm_core::ScriptVariant::Original;
-    mm_lyrics::apply_settings(&mut raw, settings);
-    raw
+    let mut effective = settings.clone();
+    effective.offset_ms = settings.offset_ms.saturating_add(track_offset_ms);
+    mm_lyrics::apply_settings(&mut raw, &effective);
+    // M5-04: hide lines matching the user's filter regex (invalid patterns are
+    // validated when saved and left unchanged here rather than hiding lyrics).
+    mm_lyrics::filter_lyrics(&raw, &settings.filter_regex)
+}
+
+/// Stable per-track key for lyric preferences (offset + manual version choice).
+fn lyric_pref_key(track: &Track) -> String {
+    lyric_identity_key(track)
+}
+
+/// OSC 52 clipboard escape sequence carrying `text` base64-encoded (M5-05).
+///
+/// Pure helper so the terminal-clipboard sequence format is unit-testable
+/// without touching stdout; [`App::copy_text`] writes it and falls back to a
+/// file when the terminal rejects it.
+pub(crate) fn osc52_sequence(text: &str) -> String {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    format!("\x1b]52;c;{encoded}\x07")
+}
+
+/// Filesystem-safe base name for exported lyrics (M5-05).
+fn sanitize_export_name(title: &str) -> String {
+    let base: String = title
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let base: String = base.trim().trim_matches('_').chars().take(80).collect();
+    if base.is_empty() {
+        "lyrics".to_string()
+    } else {
+        base
+    }
+}
+
+/// Write `.lrc` and `.txt` exports into `dir`; returns the two paths.
+fn write_lyrics_exports(
+    dir: &Path,
+    title: &str,
+    lyrics: &Lyrics,
+    include_translation: bool,
+    include_romanization: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    std::fs::create_dir_all(dir).map_err(|err| format!("创建导出目录失败：{err}"))?;
+    let base = sanitize_export_name(title);
+    let lrc = mm_lyrics::export_lrc_text(lyrics, include_translation, include_romanization);
+    let txt = mm_lyrics::format_plain_text_with(lyrics, include_translation, include_romanization);
+    let lrc_path = dir.join(format!("{base}.lrc"));
+    let txt_path = dir.join(format!("{base}.txt"));
+    std::fs::write(&lrc_path, lrc)
+        .and_then(|()| std::fs::write(&txt_path, txt))
+        .map_err(|err| format!("写入歌词文件失败：{err}"))?;
+    Ok((lrc_path, txt_path))
+}
+
+/// Stable key identifying a track inside a resume bucket.
+fn resume_track_key(track: &Track) -> String {
+    lyric_identity_key(track)
+}
+
+/// Stable key identifying an online track inside a resume bucket (matches
+/// [`resume_track_key`] for a `to_track`-built remote `Track`).
+fn resume_key_for_remote(remote: &RemoteTrack) -> String {
+    format!("online:kugou:{}", remote.id)
 }
 
 /// What the lyrics pane should hold for a track that just (re)started.
@@ -5384,9 +6733,18 @@ fn quality_key(quality: AudioQuality) -> &'static str {
 }
 
 fn parse_script(value: &str) -> mm_core::ScriptVariant {
-    match value.trim().to_ascii_lowercase().as_str() {
+    match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
         "simplified" | "简体" => mm_core::ScriptVariant::Simplified,
         "traditional" | "繁体" => mm_core::ScriptVariant::Traditional,
+        "traditionalvariants" | "traditional-variants" | "variant" | "variants" | "异体繁体" => {
+            mm_core::ScriptVariant::TraditionalVariants
+        }
+        "traditionaltw" | "traditional-tw" | "台湾正体" => {
+            mm_core::ScriptVariant::TraditionalTw
+        }
+        "traditionalhk" | "traditional-hk" | "香港正体" => {
+            mm_core::ScriptVariant::TraditionalHk
+        }
         _ => mm_core::ScriptVariant::Original,
     }
 }
@@ -6084,13 +7442,14 @@ mod tests {
                 script: mm_core::ScriptVariant::Traditional,
                 ..Default::default()
             },
+            0,
         );
         assert_eq!(traditional.lines[0].text, "我們都說國語");
         assert_eq!(traditional.script, mm_core::ScriptVariant::Traditional);
 
         // ...and going back to 原始 restores the exact source characters,
         // because the view is always derived from the untouched document.
-        let original = lyric_view(source.clone(), &LyricsSettings::default());
+        let original = lyric_view(source.clone(), &LyricsSettings::default(), 0);
         assert_eq!(original.lines[0].text, "我们都说国语");
         assert_eq!(original.script, mm_core::ScriptVariant::Original);
 
@@ -6101,6 +7460,7 @@ mod tests {
                 offset_ms: 500,
                 ..Default::default()
             },
+            0,
         );
         assert_eq!(shifted.offset_ms, 500);
         assert_eq!(shifted.lines[0].start_ms, 1_000, "timestamps never move");
@@ -6113,6 +7473,7 @@ mod tests {
                 script: mm_core::ScriptVariant::Simplified,
                 ..Default::default()
             },
+            0,
         );
         assert_eq!(simplified.lines[0].text, "我们都说国语");
         assert_eq!(simplified.script, mm_core::ScriptVariant::Simplified);
@@ -6641,5 +8002,147 @@ mod tests {
             ..PlaylistDetail::default()
         };
         assert!(!is_liked_playlist(&other));
+    }
+}
+
+#[cfg(test)]
+mod v050_app_tests {
+    use super::*;
+    use mm_core::ScriptVariant;
+
+    #[test]
+    fn parse_script_accepts_all_six_variants_and_aliases() {
+        assert_eq!(parse_script("original"), ScriptVariant::Original);
+        assert_eq!(parse_script("simplified"), ScriptVariant::Simplified);
+        assert_eq!(parse_script("traditional"), ScriptVariant::Traditional);
+        assert_eq!(
+            parse_script("traditionalvariants"),
+            ScriptVariant::TraditionalVariants
+        );
+        assert_eq!(
+            parse_script("traditional-variants"),
+            ScriptVariant::TraditionalVariants
+        );
+        assert_eq!(parse_script("traditionaltw"), ScriptVariant::TraditionalTw);
+        assert_eq!(parse_script("traditional-tw"), ScriptVariant::TraditionalTw);
+        assert_eq!(parse_script("traditionalhk"), ScriptVariant::TraditionalHk);
+        assert_eq!(parse_script("traditional_hk"), ScriptVariant::TraditionalHk);
+        assert_eq!(parse_script("异体繁体"), ScriptVariant::TraditionalVariants);
+        assert_eq!(parse_script("台湾正体"), ScriptVariant::TraditionalTw);
+        assert_eq!(parse_script("香港正体"), ScriptVariant::TraditionalHk);
+    }
+
+    #[test]
+    fn lyric_view_adds_per_track_offset_and_applies_filter_regex() {
+        let source = mm_lyrics::parse_lrc(
+            "[00:01.00]作词：张三\n[00:02.00]第一句歌词\n[00:03.00]版权：某某唱片\n[00:04.00]第二句歌词\n",
+        );
+        let settings = LyricsSettings {
+            offset_ms: 250,
+            filter_regex: "^(作词|版权)".to_string(),
+            ..LyricsSettings::default()
+        };
+        let view = lyric_view(source.clone(), &settings, 400);
+        // Filtered out credits lines; surviving lines preserve order/timing.
+        assert_eq!(view.lines.len(), 2);
+        assert_eq!(view.lines[0].text, "第一句歌词");
+        assert_eq!(view.lines[1].text, "第二句歌词");
+        // Global (250) + per-track (400) offset stacks for lookup.
+        assert_eq!(view.offset_ms, 650);
+        assert_eq!(view.lines[0].start_ms, 2_000, "timestamps never move");
+        assert_eq!(view.active_index(1_350), Some(0));
+        assert_eq!(view.active_index(1_349), None);
+        // Original source document is not mutated.
+        assert_eq!(source.lines.len(), 4);
+        assert_eq!(source.offset_ms, 0);
+    }
+
+    #[test]
+    fn osc52_sequence_is_the_expected_base64_escape() {
+        let seq = osc52_sequence("你好");
+        assert!(seq.starts_with("\u{1b}]52;c;"), "prefix: {seq:?}");
+        assert!(seq.ends_with('\u{7}'), "terminator: {seq:?}");
+        let encoded = &seq[7..seq.len() - 1];
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("valid base64");
+        assert_eq!(String::from_utf8(decoded).unwrap(), "你好");
+        // Pure: same input -> same sequence.
+        assert_eq!(osc52_sequence("你好"), seq);
+    }
+
+    #[test]
+    fn export_lyrics_files_round_trip_lrc_and_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut lyrics = mm_lyrics::parse_lrc("[00:01.00]第一句\n[00:04.50]第二句\n");
+        lyrics.lines[0].translation = Some("line one".to_string());
+        lyrics.lines[0].romanization = Some("di yi ju".to_string());
+        let (lrc_path, txt_path) =
+            write_lyrics_exports(dir.path(), "晴天 / 周杰伦", &lyrics, true, true).expect("export");
+        assert_eq!(
+            lrc_path.file_name().and_then(|n| n.to_str()),
+            Some("晴天 _ 周杰伦.lrc")
+        );
+        assert_eq!(txt_path.extension().and_then(|e| e.to_str()), Some("txt"));
+        assert!(lrc_path.is_file() && txt_path.is_file());
+        let lrc_text = std::fs::read_to_string(&lrc_path).expect("read lrc");
+        let parsed = mm_lyrics::parse_lrc(&lrc_text);
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].text, "第一句");
+        assert!(
+            parsed.lines[0]
+                .translation
+                .as_deref()
+                .unwrap_or_default()
+                .contains("line one")
+        );
+        let txt = std::fs::read_to_string(&txt_path).expect("read txt");
+        assert!(txt.contains("第一句") && txt.contains("line one") && txt.contains("di yi ju"));
+        // Transliteration/romanization excluded when toggles off.
+        let (l2, t2) = write_lyrics_exports(
+            dir.path().join("plain").as_path(),
+            "",
+            &lyrics,
+            false,
+            false,
+        )
+        .expect("export main only");
+        assert!(l2.is_file() && t2.is_file());
+        assert_eq!(l2.file_name().and_then(|n| n.to_str()), Some("lyrics.lrc"));
+        let plain = std::fs::read_to_string(&t2).unwrap();
+        assert_eq!(plain, "第一句\n第二句");
+    }
+
+    #[test]
+    fn remote_resume_key_matches_the_converted_track_identity() {
+        let provider = mm_provider::KugouProvider::new(&mm_core::ProviderSettings::default());
+        let remote = RemoteTrack {
+            id: "571077544|29294B7326C96E05706E02D6979E82FB|BBB112675FE99E09B59C90AB4B0BDEDC|||80495694"
+                .to_string(),
+            title: "晴天".to_string(),
+            ..RemoteTrack::default()
+        };
+        let track = provider.to_track(&remote);
+        assert_eq!(track.remote_id.as_deref(), Some(remote.id.as_str()));
+        assert_eq!(resume_key_for_remote(&remote), resume_track_key(&track));
+        assert_eq!(
+            resume_key_for_remote(&remote),
+            format!("online:kugou:{}", remote.id)
+        );
+    }
+
+    #[test]
+    fn recovery_config_follows_auto_next_setting_and_retry_defaults() {
+        let cfg = RecoveryConfig::default();
+        assert_eq!(cfg.max_retries, 3);
+        assert_eq!(cfg.base_backoff_ms, 500);
+        assert_eq!(cfg.stall_timeout_ms, 10_000);
+        assert!(!cfg.auto_next_on_stream_error);
+        assert_eq!(cfg.backoff_ms(1), 500);
+        assert_eq!(cfg.backoff_ms(2), 1_000);
+        assert_eq!(cfg.backoff_ms(3), 2_000);
+        assert_eq!(cfg.backoff_ms(4), 4_000);
+        assert_eq!(cfg.backoff_ms(5), 5_000);
     }
 }

@@ -1,6 +1,6 @@
 # Settings ↔ config consumers (no dead settings)
 
-Checklist for v0.3.0 (updated from the v0.2.1 Phase 0 baseline). Rule: every row shown
+Checklist for v0.5.0 (updated from the v0.2.1 Phase 0 baseline). Rule: every row shown
 in the Settings window is stored in `config.toml` and read by a live consumer; every
 config key without a Settings row is either an alternate control or a documented
 config-only option. The two v0.2.1 reserved fields are resolved: `library.indexEmbeddedLyrics`
@@ -29,6 +29,20 @@ tag editor (old config files with `writeTags` only get the unknown-key warning).
 | `audio.gapless` | 无缝播放 (Toggle) | `apply_setting` → `SetAudioSettings` → gapless preload | wired |
 | `audio.ditherOutput` | 输出抖动 (Toggle) | `apply_setting` → `SetAudioSettings` → DSP chain dither | wired |
 | `audio.normalizationGain` | 音量归一 (dB) | `apply_setting` → `SetNormalization` + ReplayGain tag gain | wired |
+| `audio.naturalTransition` | 自然衔接 (Toggle, **v0.5.0 M5-06**) | `apply_setting` → `SetAudioSettings` → `Player::set_audio_settings` → `transition_overlap_ms`/`mix_natural_frame` (energy-envelope guided overlap; repeat-one/stop-after-current take priority; no BPM analysis) | wired |
+| `audio.naturalTransitionMs` | 自然衔接重叠 (ms, 0–12000) | `apply_setting` clamp 12 000 → `SetAudioSettings`; used when `naturalTransition` is on and `crossfadeMs` is 0 | wired |
+| `audio.startFadeMs` | 起播淡入 (ms, 0–2000) | `apply_setting` → `SetAudioSettings` → shared callback `start_fade_ms` (`fade_frames_ms`, 0 = immediate) for new track/stream/replay | wired |
+| `audio.pauseFadeMs` | 暂停淡变 (ms, 0–500) | `apply_setting` → `SetAudioSettings` → callback `pause_fade_ms` for pause/resume/stop (replaces built-in 12 ms default) | wired |
+| `audio.autoNextOnStreamError` | 缓冲失败自动下一首 (Toggle, **v0.5.0 M5-07**) | `apply_setting` rebuilds `StreamRecovery` config + `SetAudioSettings`; `StreamRecovery::on_stall/on_refetch_result` choose `SkipNextTrack` vs `EnterError` after retries exhausted | wired |
+| `spatial.enabled` | 空间音效 (IR 卷积) (Toggle, **v0.5.0 M5-09**) | `apply_setting` → `App::apply_spatial_to_player` → `PlayerCommand::ApplySpatial` → `DspAdapter::apply_spatial` → `Chain::set_spatial`; EQ 「空间音效」tab Enter also toggles it | wired |
+| `spatial.wetPercent` | 空间干湿比 (%) | `apply_setting` clamp 0–100 → `ApplySpatial` → `Chain::set_spatial`; EQ tab h/l ±5% | wired |
+| `spatial.selected` | 空间预置 (Choice 无 + names) | `apply_setting` resolves selected preset path → `ApplySpatial`; EQ tab j/k cycles it; missing selection falls back to 无 | wired |
+| `spatial.import` | 导入 IR 文件 (Text) | `apply_setting` → `mm_dsp::import_spatial_preset(root)` validates WAV/IRS (≤8 s, mono/stereo/4ch), copies to `<root>/spatial-presets/` with collision suffix, appends to `spatial.presets` and selects it; invalid path/file toasts the error | action row (text) |
+| `spatial.rename` | 重命名空间预置 (Text) | `apply_setting` → `mm_dsp::rename_spatial_preset` moves file + renames preset + updates selected | action row (text) |
+| `spatial.delete` | 删除当前空间预置 (Toggle→action) | `apply_setting` on true → `mm_dsp::delete_spatial_preset` removes file + config entry + clears selected | action row (toggle) |
+| `spatial.presets` | — (list managed by rows above) | persisted in `config.toml` `[spatial] presets`; reset audio section resets enabled/wet/selected but keeps user preset files/entries | wired (config storage) |
+| `dsp.enabled` | 外部 DSP 引擎 (Toggle, **v0.5.0 M5-10**) | `apply_setting` → `App::apply_external_dsp`: `mm_dsp_host::resolve_provider_path` + `inspect_provider` validation (invalid → toast + auto-disable) → `PlayerCommand::SetExternalDsp` → `DspAdapter` loads `DspHost` and bypasses built-in main-chain EQ/effects while keeping limiter/true-peak/dither; process failure disables and falls back | wired (Linux loader integration tested; Windows/macOS hand-test pending) |
+| `dsp.provider` | DSP 插件 (Text) | `apply_setting` trims + resolves name/path inside `<root>/dsp-providers/` → same validation/load path; `--list-dsp-providers` / `--inspect-dsp` diagnose | wired |
 
 ### 1.2 播放 (Playback)
 
@@ -82,8 +96,11 @@ tag editor (old config files with `writeTags` only get the unknown-key warning).
 | Config key | Row | Consumer | Status |
 | --- | --- | --- | --- |
 | `lyrics.offsetMs` | 歌词偏移 (ms) | `settings_action` + `apply_setting` → `apply_lyrics_settings` re-derives view | wired |
-| `lyrics.script` | 歌词字形 (Choice original/simplified/traditional) | `apply_setting` → `apply_lyrics_settings` re-derives from untouched source | wired (3 variants; OpenCC 5-tier conversion is v0.5.0 M5-02) |
+| `lyrics.script` | 歌词字形 (Choice original/simplified/traditional/traditionalvariants/traditionaltw/traditionalhk) | `apply_setting` → `parse_script` → `apply_lyrics_settings` re-derives from untouched source via OpenCC 6 profiles (原文/简体/繁体/异体繁体/台湾正体/香港正体) | wired (v0.5.0 M5-02 OpenCC) |
 | `lyrics.showTranslation` | 显示翻译 (Toggle) | `apply_setting` → `state.show_translation`; `t` key on lyrics page | wired |
+| `lyrics.showRomanization` | 显示音译 (Toggle, **v0.5.0 M5-01**) | `apply_setting` → `state.show_romanization`; lyrics pane (incl. merged now-playing) and legacy player karaoke render `LyricLine.romanization` rows when present | wired |
+| `lyrics.filterRegex` | 歌词过滤正则 (Text, **v0.5.0 M5-04**) | `apply_setting` validates with `mm_lyrics::compile_filter_regex` (empty = off, ≤256 chars, invalid rejected with toast + old kept) → `apply_lyrics_settings` → `lyric_view` applies `filter_lyrics` | wired |
+| `lyrics.theme` | 歌词配色 (Choice theme/high-contrast/warm/mono, **v0.5.0 M5-05**) | `apply_setting` → `config.lyrics.theme`; `screens/lyrics.rs` `LyricPalette::for_key` colours active/cursor/inactive/translation/romanization rows | wired |
 | `lyrics.karaoke` | 逐字高亮 (Toggle) | lyrics/player screens read `config.lyrics.karaoke` | wired |
 | `lyrics.preferEmbedded` | 优先内嵌歌词 (Toggle) | `mm_lyrics::find_lyrics` selection order | wired |
 | `lyrics.scanSidecar` | 扫描同目录歌词 (Toggle) | `mm_lyrics::find_lyrics` sidecar lookup | wired |
@@ -116,6 +133,8 @@ appears as an editable row).
 | Config key | Control | Consumer | Status |
 | --- | --- | --- | --- |
 | `audio.volume` | `+`/`-` keys, player-bar volume drag; saved in config/session | `on_player_command(SetVolume)` updates config + `PlayerCommand::SetVolume`; `restore_session` restores | wired (not duplicated as a Settings row) |
+| per-track lyric offset & manual choice | Lyrics/NowPlaying: `,`/`.` nudge ±100 ms, `0` reset; modal `s` search/apply, `Ctrl+R` restore auto; `Shift+C` resume detail bucket | `Action::LyricsTrackOffset` → `LibraryHandle::{set,clear}_track_lyric_offset` kv `lyrics:offset:` + `apply_lyrics_settings`; `ProviderAction::{SearchLyrics,PreviewLyrics,ApplyLyricChoice,RestoreAutoLyrics}` → provider + kv `lyrics:choice:`; `ProviderAction::ResumeBucket` → `play_remote_queue`/`PlayQueue` + seek | wired (v0.5.0 M5-03/M5-04/M5-08) |
+| lyric copy/export & EQ spatial tab | Lyrics/NowPlaying `y`/`Y` copy (OSC52, file fallback), `e` export `.lrc`/`.txt`; EQ 「空间音效」tab Enter/j/k/h/l | `ProviderAction::CopyText` → `App::copy_text`; `Action::ExportLyrics` → `write_lyrics_exports`; `eq_spatial_key` → `SettingsEdit::Set(SpatialEnabled/SpatialPreset/SpatialWetPercent)` | wired (v0.5.0 M5-05/M5-09) |
 
 ## 3. Config-only / internal (documented, no Settings row by design)
 

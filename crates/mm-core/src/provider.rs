@@ -1,6 +1,7 @@
 //! Online music provider contract (Kugou today, others possible later).
 
 use crate::types::{SourceKind, Track};
+use serde::{Deserialize, Serialize};
 
 /// Failure modes shared by all providers.
 #[derive(Debug, thiserror::Error)]
@@ -676,6 +677,19 @@ impl ProviderAccount {
 }
 
 /// An online music source.
+/// One entry returned by [`MusicProvider::search_lyrics`] for manual lyric picking.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LyricSearchCandidate {
+    pub id: String,
+    pub accesskey: String,
+    pub title: String,
+    pub artist: String,
+    pub duration_ms: u64,
+    /// e.g. "krc", "lrc" or "krc+lrc".
+    pub format: String,
+}
+
 pub trait MusicProvider: Send + Sync {
     /// Stable provider key ("kugou").
     fn id(&self) -> &'static str;
@@ -689,6 +703,12 @@ pub trait MusicProvider: Send + Sync {
     /// Resolve a playable URL.
     fn stream(&self, id: &str, quality: AudioQuality) -> Result<StreamInfo, ProviderError>;
 
+    /// Resolve a playable URL bypassing any provider-side URL cache (M5-07
+    /// stream recovery). Providers without a URL cache use [`Self::stream`].
+    fn stream_fresh(&self, id: &str, quality: AudioQuality) -> Result<StreamInfo, ProviderError> {
+        self.stream(id, quality)
+    }
+
     /// Fetch lyrics.
     fn lyric(&self, id: &str) -> Result<RemoteLyric, ProviderError>;
 
@@ -696,6 +716,29 @@ pub trait MusicProvider: Send + Sync {
     fn lyric_for(&self, request: &LyricRequest) -> Result<RemoteLyric, ProviderError> {
         let _ = request;
         Err(ProviderError::Unsupported("lyric_for".to_string()))
+    }
+
+    /// Search lyric candidates by free-form keyword ("title artist"), returning
+    /// duration and identifiers for a manual picker. Default: Unsupported.
+    fn search_lyrics(
+        &self,
+        keyword: &str,
+        duration_ms: u64,
+    ) -> Result<Vec<LyricSearchCandidate>, ProviderError> {
+        let _ = (keyword, duration_ms);
+        Err(ProviderError::Unsupported("search_lyrics".to_string()))
+    }
+
+    /// Download a specific lyric candidate chosen from [`MusicProvider::search_lyrics`].
+    /// `format` is `"krc"` or `"lrc"`. Default: Unsupported.
+    fn lyric_by_candidate(
+        &self,
+        id: &str,
+        accesskey: &str,
+        format: &str,
+    ) -> Result<RemoteLyric, ProviderError> {
+        let _ = (id, accesskey, format);
+        Err(ProviderError::Unsupported("lyric_by_candidate".to_string()))
     }
 
     /// Album detail.

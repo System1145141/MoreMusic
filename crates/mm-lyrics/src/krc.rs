@@ -16,9 +16,11 @@
 //! Every word segment carries an offset from the line start plus its duration, both
 //! in milliseconds. The optional `[language:...]` header holds base64-encoded JSON of
 //! the shape `{"content":[{"type":1,"lyricContent":[[...],...]},{"type":0,...}]}`
-//! where `type` 1 is the translation and 0 the romanization, each row indexed by the
-//! timed line in source order. A legacy shape (`{"lyricContent":[[...]]}`) is also
-//! accepted.
+//! where `type` 1 is the translation ([`LyricLine::translation`]) and 0 the
+//! romanization ([`LyricLine::romanization`]), each row indexed by the timed line
+//! in source order regardless of section order. Other `type` values are ignored.
+//! A legacy shape (`{"lyricContent":[[...]]}`) is also accepted and treated as
+//! translation(s). When `type: 0` is absent, `romanization` stays `None`.
 
 use std::io::{Read, Write};
 
@@ -122,14 +124,26 @@ fn parse_krc_stamp(head: &str) -> Option<(u64, Option<u64>)> {
     parse_stamp(head).map(|ms| (ms, None))
 }
 
-/// Translation rows from a KRC `[language:]` section, one entry per timed line.
+/// One parsed `[language:]` track group (one target field per line).
+struct KrcLanguageGroup {
+    kind: LanguageKind,
+    rows: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LanguageKind {
+    Translation,
+    Romanization,
+}
+
+/// Parse KRC `[language:]` base64 JSON into ordered translation/romanization groups.
 ///
-/// The real payload is `{"content":[{"type":1,"lyricContent":[["Hello"],…]},…]}`
-/// where `type: 1` is the translation and `type: 0` the romanization (which
-/// [`Lyrics`] has no field for and is ignored). The legacy hand-written form
-/// `{"lyricContent":[["line one","line two"]]}` is kept working: there each inner
-/// array is a language's full list of lines, so the groups are zipped by index.
-fn krc_translations(value: &str) -> Vec<Vec<String>> {
+/// Real payload: `{"content":[{"type":1,"lyricContent":[...]},{"type":0,"lyricContent":[...]}]}`.
+/// `type` is dispatched per entry (never by position): 1 -> translation, 0 -> romanization,
+/// other types (e.g. 2) are safely ignored. Multiple entries of the same type are kept in
+/// their array order and merged per line with `" / "`. The legacy shape
+/// `{"lyricContent":[[...],...]}` is still treated as translation groups.
+fn krc_language_groups(value: &str) -> Vec<KrcLanguageGroup> {
     let Some(bytes) = base64::decode(value.trim()) else {
         return Vec::new();
     };
@@ -137,76 +151,106 @@ fn krc_translations(value: &str) -> Vec<Vec<String>> {
         return Vec::new();
     };
     if let Some(sections) = json.get("content").and_then(|v| v.as_array()) {
-        // Real format: each section is one language; its lyricContent array is
-        // indexed by the timed line in document order.
-        let mut groups: Vec<Vec<String>> = Vec::new();
+        let mut groups: Vec<KrcLanguageGroup> = Vec::new();
         for section in sections {
-            let kind = section.get("type").and_then(|v| v.as_i64()).unwrap_or(1);
-            if kind != 1 {
-                continue; // 0 = romanization; no field for it in Lyrics
-            }
+            let kind = match section.get("type").and_then(|v| v.as_i64()).unwrap_or(1) {
+                1 => LanguageKind::Translation,
+                0 => LanguageKind::Romanization,
+                _ => continue,
+            };
             let Some(lines) = section.get("lyricContent").and_then(|v| v.as_array()) else {
                 continue;
             };
-            let group: Vec<String> = lines
-                .iter()
-                .map(|row| {
-                    row.as_array()
-                        .and_then(|items| {
-                            let joined = items
-                                .iter()
-                                .filter_map(|item| item.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                                .join("");
-                            (!joined.is_empty()).then_some(joined)
-                        })
-                        .or_else(|| {
-                            row.as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                        })
-                        .unwrap_or_default()
-                })
-                .collect();
+            let group = parse_language_rows(lines);
             if group.iter().any(|line| !line.is_empty()) {
-                groups.push(group);
+                groups.push(KrcLanguageGroup { kind, rows: group });
             }
         }
         return groups;
     }
-    // Legacy format: top-level lyricContent is a list of language groups.
+    // Legacy format: top-level lyricContent is a list of translation language groups.
     let Some(content) = json.get("lyricContent") else {
         return Vec::new();
     };
+    let mut out = Vec::new();
     match content {
         serde_json::Value::Array(groups) => {
-            let mut out = Vec::new();
             for group in groups {
                 match group {
-                    serde_json::Value::Array(items) => out.push(
-                        items
+                    serde_json::Value::Array(items) => out.push(KrcLanguageGroup {
+                        kind: LanguageKind::Translation,
+                        rows: items
                             .iter()
-                            .map(|item| item.as_str().unwrap_or("").to_string())
+                            .map(|item| {
+                                if let Some(items) = item.as_array() {
+                                    join_tokens(items)
+                                } else {
+                                    item.as_str().unwrap_or("").to_string()
+                                }
+                            })
                             .collect(),
-                    ),
-                    serde_json::Value::String(single) => out.push(vec![single.clone()]),
+                    }),
+                    serde_json::Value::String(single) => out.push(KrcLanguageGroup {
+                        kind: LanguageKind::Translation,
+                        rows: vec![single.clone()],
+                    }),
                     _ => {}
                 }
             }
-            out
         }
-        serde_json::Value::String(single) => vec![vec![single.clone()]],
-        _ => Vec::new(),
+        serde_json::Value::String(single) => out.push(KrcLanguageGroup {
+            kind: LanguageKind::Translation,
+            rows: vec![single.clone()],
+        }),
+        _ => {}
     }
+    out
+}
+
+fn parse_language_rows(lines: &[serde_json::Value]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|row| {
+            row.as_array()
+                .map(|items| join_tokens(items))
+                .or_else(|| row.as_str().map(str::trim).map(str::to_string))
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Join a KRC lyricContent row. Romanization syllables may be separate array items
+/// (e.g. ["ni", "hao"]); CJK syllables join directly while multi-letter words are
+/// separated by spaces when adjacent items are ASCII alphabetic words.
+fn join_tokens(items: &[serde_json::Value]) -> String {
+    let tokens: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut joined = String::new();
+    for token in tokens {
+        let prev_ascii_word = joined
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphabetic());
+        let next_ascii_word = token
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic());
+        if prev_ascii_word && next_ascii_word {
+            joined.push(' ');
+        }
+        joined.push_str(token);
+    }
+    joined
 }
 
 /// Parse a decrypted KRC document.
 pub fn parse_krc(text: &str) -> Lyrics {
     let mut raw: Vec<RawLine> = Vec::new();
-    let mut translations: Vec<Vec<String>> = Vec::new();
+    let mut groups: Vec<KrcLanguageGroup> = Vec::new();
     // Every timed line consumes one `[language:]` row, including blank-body
     // lines that produce no visible lyric. Record (start_ms, row index) for
     // the lines that survive so a dropped instrumental/pause line cannot shift
@@ -225,7 +269,7 @@ pub fn parse_krc(text: &str) -> Lyrics {
         }
         if let Some(rest) = line.strip_prefix("[language:") {
             if let Some(value) = rest.strip_suffix(']') {
-                translations = krc_translations(value);
+                groups = krc_language_groups(value);
             }
             continue;
         }
@@ -250,12 +294,13 @@ pub fn parse_krc(text: &str) -> Lyrics {
             text: body,
             words,
             translation: None,
+            romanization: None,
         });
         source_starts.push((start_ms, row));
     }
 
     // `[language:]` rows are indexed by the timed line in *document* order;
-    // `merge_and_finish` sorts and merges lines, so attach each translation to
+    // `merge_and_finish` sorts and merges lines, so attach each group to
     // the resulting line by its start time (same index as the source line).
     let mut lines = merge_and_finish(raw);
     for line in &mut lines {
@@ -264,19 +309,28 @@ pub fn parse_krc(text: &str) -> Lyrics {
             .filter(|(start, _)| *start == line.start_ms)
             .map(|(_, index)| *index)
             .collect();
-        let mut parts: Vec<&str> = Vec::new();
+        let mut translations: Vec<&str> = Vec::new();
+        let mut romanizations: Vec<&str> = Vec::new();
         for source_index in matches {
-            for group in &translations {
-                if let Some(value) = group.get(source_index)
+            for group in &groups {
+                if let Some(value) = group.rows.get(source_index)
                     && !value.trim().is_empty()
-                    && !parts.contains(&value.trim())
                 {
-                    parts.push(value.trim());
+                    let target = match group.kind {
+                        LanguageKind::Translation => &mut translations,
+                        LanguageKind::Romanization => &mut romanizations,
+                    };
+                    if !target.contains(&value.trim()) {
+                        target.push(value.trim());
+                    }
                 }
             }
         }
-        if !parts.is_empty() && line.translation.is_none() {
-            line.translation = Some(parts.join(" / "));
+        if line.translation.is_none() && !translations.is_empty() {
+            line.translation = Some(translations.join(" / "));
+        }
+        if line.romanization.is_none() && !romanizations.is_empty() {
+            line.romanization = Some(romanizations.join(" / "));
         }
     }
     // KRC documents can carry the same `[offset:...]` tag as LRC; apply it
@@ -465,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn real_language_sections_map_type_one_and_skip_romanization() {
+    fn real_language_sections_map_type_one_and_zero() {
         let payload = serde_json::json!({
             "content": [
                 { "type": 1, "lyricContent": [["Hello"], ["Goodbye"]] },
@@ -479,6 +533,8 @@ mod tests {
         assert_eq!(lyrics.lines.len(), 2);
         assert_eq!(lyrics.lines[0].translation.as_deref(), Some("Hello"));
         assert_eq!(lyrics.lines[1].translation.as_deref(), Some("Goodbye"));
+        assert_eq!(lyrics.lines[0].romanization.as_deref(), Some("ni hao"));
+        assert_eq!(lyrics.lines[1].romanization.as_deref(), Some("bye"));
     }
 
     #[test]

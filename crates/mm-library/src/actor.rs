@@ -29,7 +29,9 @@ use mm_core::{AppPaths, Config, LibrarySettings, MError, Playlist, Result, Track
 
 use crate::backup::{ImportOutcome, RestoreReport};
 use crate::library::{IncrementalReport, Library, PruneReport};
+use crate::lyric_prefs::LyricChoiceRecord;
 use crate::query::{AlbumEntry, ArtistEntry, LibraryStats, TrackQuery};
+use crate::resume::ResumeBucket;
 use crate::scanner::{ScanProgress, ScanReport};
 use crate::time;
 use crate::watcher::{ChangeSet, WatchEvent, Watcher};
@@ -388,6 +390,60 @@ impl LibraryHandle {
     /// Store the extracted embedded lyric text (empty string = indexed none).
     pub fn cache_embedded_lyrics(&self, track: TrackId, text: String) -> Result<()> {
         self.request(move |lib| lib.cache_embedded_lyrics(track, &text))
+    }
+
+    /// Per-track lyric offset for `track_key` (lyric preference kv, M5-04).
+    pub fn get_track_lyric_offset(&self, track_key: &str) -> Result<Option<i32>> {
+        let key = track_key.to_string();
+        self.request(move |lib| lib.get_track_lyric_offset(&key))
+    }
+
+    /// Persist a per-track lyric offset.
+    pub fn set_track_lyric_offset(&self, track_key: &str, offset_ms: i32) -> Result<()> {
+        let key = track_key.to_string();
+        self.request(move |lib| lib.set_track_lyric_offset(&key, offset_ms))
+    }
+
+    /// Clear a per-track lyric offset.
+    pub fn clear_track_lyric_offset(&self, track_key: &str) -> Result<()> {
+        let key = track_key.to_string();
+        self.request(move |lib| lib.clear_track_lyric_offset(&key))
+    }
+
+    /// Remembered manual lyric choice for `track_key` (M5-03).
+    pub fn get_lyric_choice(&self, track_key: &str) -> Result<Option<LyricChoiceRecord>> {
+        let key = track_key.to_string();
+        self.request(move |lib| lib.get_lyric_choice(&key))
+    }
+
+    /// Persist a manual lyric choice for `track_key`.
+    pub fn set_lyric_choice(&self, track_key: &str, choice: &LyricChoiceRecord) -> Result<()> {
+        let key = track_key.to_string();
+        let choice = choice.clone();
+        self.request(move |lib| lib.set_lyric_choice(&key, &choice))
+    }
+
+    /// Forget the manual lyric choice for `track_key` (restore auto matching).
+    pub fn clear_lyric_choice(&self, track_key: &str) -> Result<()> {
+        let key = track_key.to_string();
+        self.request(move |lib| lib.clear_lyric_choice(&key))
+    }
+
+    /// All saved multi-bucket resume positions, newest first (M5-08).
+    pub fn get_resume_buckets(&self) -> Result<Vec<ResumeBucket>> {
+        self.request(|lib| lib.get_resume_buckets())
+    }
+
+    /// Insert or update one resume bucket.
+    pub fn save_resume_bucket(&self, bucket: &ResumeBucket) -> Result<()> {
+        let bucket = bucket.clone();
+        self.request(move |lib| lib.save_resume_bucket(&bucket))
+    }
+
+    /// Delete one resume bucket by context storage key.
+    pub fn delete_resume_bucket(&self, context_storage_key: &str) -> Result<()> {
+        let key = context_storage_key.to_string();
+        self.request(move |lib| lib.delete_resume_bucket(&key))
     }
 
     /// Re-read every existing local track's embedded lyrics into the cache.

@@ -55,6 +55,13 @@ pub enum PlayerEvent {
     Eof,
     /// Non-fatal error to surface in the status bar.
     Warning(String),
+    /// Streaming playback ran dry and is waiting for buffering/re-fetch (M5-07).
+    StreamStalled {
+        /// Position in milliseconds when the stall was detected.
+        position_ms: u64,
+        /// Track duration in milliseconds (0 when unknown).
+        duration_ms: u64,
+    },
     /// Fatal error; the player thread is going away.
     Error(String),
 }

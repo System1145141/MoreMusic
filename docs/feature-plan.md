@@ -2,7 +2,7 @@
 
 > 制定日期：2026-12-24
 > 基准：MoreMusic 0.2.0（commit 741d380）/ EchoMusic 2.3.4-beta.3（commit e31b8bff）
-> 状态：三轮决策已确认；**v0.2.1（Phase 0）、v0.3.0（M3-01…M3-09）与 v0.4.0（M4-01…M4-08）已于 2026-12-24 完成**（v0.4.0 的游客态在线接口已实测，登录态红心写接口未在真实账号验证；smoke 的 reference-capture 步骤需在具备音频输出的环境复验；Windows WASAPI 独占需真机手测；见 §6、§7 完成记录）；本文件是后续排期、验收与范围裁剪的基线
+> 状态：三轮决策已确认；**v0.2.1（Phase 0）、v0.3.0（M3-01…M3-09）与 v0.4.0（M4-01…M4-08）已于 2026-12-24 完成，v0.5.0（M5-01…M5-10）已于 2026-12-25 完成**（v0.4.0 的游客态在线接口已实测，登录态红心写接口未在真实账号验证；v0.5.0 的歌词/音效/播放回归均以离线 fixture 与单元/界面测试覆盖，KRC 在线搜索与真实音频设备听感未在本环境手测；smoke 的 reference-capture 步骤需在具备音频输出的环境复验；Windows WASAPI 独占与 Windows/macOS 动态库加载需真机手测；见 §6、§7、§8 完成记录）；本文件是后续排期、验收与范围裁剪的基线
 
 ## 0. 阅读说明
 
@@ -88,7 +88,7 @@
 | **v0.2.1** | 可信基线（Phase 0） | 文档对齐、死设置接线/隐藏、文案与配置修正、基线验证 | ✅ 已完成（2026-12-24）：不加新功能；全门禁通过 |
 | **v0.3.0** | 播放正确性与本地数据 | ✅ 已完成（2026-12-24）：保调变速、WASAPI 独占、格式策略、暂停淡出、标签编辑、CUE 虚拟分轨、M3U/PLS、内嵌歌词索引、备份 v2（Windows 真机手测待复验） | 音频与格式 fixture 测试 + Windows 手测 |
 | **v0.4.0** | 在线发现 P0 | ✅ 已完成（2026-12-24）：Provider 扩展与 spike、在线导航、分类搜索、歌手/专辑、推荐与每日、私人 FM、评论只读/MV、红心同步（游客态接口实测通过；登录态红心写接口未真机验证；综合搜索降级为分类合并） | 每个接口有 fixture；未登录降级明确 |
-| **v0.5.0** | 歌词、播放体验与音效 | KRC 音译、OpenCC 5 档、歌词搜索/多版本、每曲偏移/正则、复制导出、自然衔接、缓冲恢复、多桶续播、IR 空间音效、DSP 加载器 | 歌词 fixture、DSP 等价测试、播放回归 |
+| **v0.5.0** | 歌词、播放体验与音效 | ✅ 已完成（2026-12-25）：KRC 音译与增强 LRC、OpenCC 6 档（原文+5 转换档）、歌词搜索/多版本记忆、每曲偏移/过滤正则、复制导出/歌词配色、自然衔接、缓冲恢复与自动重取、多桶续播、IR 空间音效、DSP C ABI 加载器（离线测试通过；真机听感/KRC 在线搜索待手测） | 歌词 fixture、DSP 等价测试、播放回归 |
 | **v0.6.0** | 在线 P1 与系统集成 | QQ/微信登录与兜底、多账号、听歌统计、外部歌单导入、Windows SMTC、Linux MPRIS、DLNA 投放、更新检查、Linux ALSA 独占 | 平台手测 + 缓存/凭据迁移测试 |
 | **v0.7**（可选 stretch） | P2-light | 云盘列表播放、已购、免费听、刷歌 | 每个能力先 spike；不阻塞 v0.6 发布 |
 
@@ -337,65 +337,86 @@
 
 ## 8. v0.5.0 —— 歌词、播放体验与音效
 
-### M5-01 KRC 音译与增强 LRC（Must · M）
+### M5-01 KRC 音译与增强 LRC（Must · M） —— 已完成（2026-12-25）
 - **目标/行为**：解析并显示 KRC language type 0 音译（与翻译并存/切换），保留增强 LRC 行内逐字时间与翻译；新增设置“显示音译”；歌词数据模型支持副行多轨；歌词页与合并正在播放页一致显示。
 - **涉及/前置**：crates/mm-lyrics/src（krc.rs、lrc.rs、view.rs）、crates/mm-core/src/lyrics.rs + config.rs、crates/mm-app/src、crates/mm-ui/src/screens/lyrics.rs + now_playing.rs + state.rs。前置：无。
 - **验收测试**：KRC fixture 音译配对/语言字段顺序测试；无音译回退；开关渲染测试。
 - **风险 · 规模 · 级别**：KRC 变体与语言字段顺序 · M · Must。
 
-### M5-02 OpenCC 5 档简繁转换（Must · M）
+### M5-02 OpenCC 5 档简繁转换（Must · M） —— 已完成（2026-12-25）
 - **目标/行为**：ScriptVariant 扩展为原文 / 简体 / 繁体 / 异体繁体 / 台湾正体 / 香港正体；引入 OpenCC 字典数据或纯 Rust 转换实现，替换/适配现有简繁表；歌词页、在线歌词缓存、复制/导出均按设置转换且不丢原文；文档注明二进制体积影响。
 - **涉及/前置**：crates/mm-lyrics/src/script.rs（新 converter）、crates/mm-core/src/lyrics.rs + config.rs、crates/mm-ui/src/screens（歌词/设置）、Cargo 依赖。前置：无。
 - **验收测试**：每档转换 fixture 对照（常用字/异体/台湾/香港用词）；切换后恢复原文；转换性能与内存粗测。
 - **风险 · 规模 · 级别**：OpenCC 数据许可/体积；转换性能 · M · Must。
 
-### M5-03 歌词手动搜索与多版本记忆（Must · M）
+### M5-03 歌词手动搜索与多版本记忆（Must · M） —— 已完成（2026-12-25）
 - **目标/行为**：歌词页/正在播放页提供搜索歌词弹层：可改歌名/歌手搜索、候选列表（格式、时长差、来源）、实时预览、应用并记住当前曲选择；无结果/失败提示；可恢复自动匹配；按曲身份持久化（在线 hash；本地文件路径 + size/mtime 或内容哈希），切歌不串。
 - **涉及/前置**：crates/mm-provider（歌词搜索候选，内部方法 trait 化）、crates/mm-app/src、crates/mm-library（kv 或新表）、crates/mm-ui/src（弹层 + lyrics screen + mouse/keymap）。前置：M4-01 的 trait 扩展可复用；无强依赖。
 - **验收测试**：候选解析 fixture；选择持久化/恢复自动；预览与取消不改变当前；切歌后过期响应不覆盖。
 - **风险 · 规模 · 级别**：候选字段/接口变化；持久化键冲突 · M · Must。
 
-### M5-04 每曲偏移微调与过滤正则（Must · M）
+### M5-04 每曲偏移微调与过滤正则（Must · M） —— 已完成（2026-12-25）
 - **目标/行为**：在全局 lyrics.offset_ms 之外新增每曲偏移（毫秒步进，可在歌词界面调节并持久化，可重置）；支持歌词过滤正则（隐藏制作/版权等行），设置内校验正则并显示错误；全局与单曲偏移叠加用于显示和歌词行跳转。
 - **涉及/前置**：crates/mm-core/src/lyrics.rs + config.rs、crates/mm-lyrics/src（view/filter）、crates/mm-library（kv 存储）、crates/mm-app/src、crates/mm-ui/src。前置：无。
 - **验收测试**：偏移叠加与边界测试；正则校验与过滤行数测试；持久化/重置；损坏数据回退。
 - **风险 · 规模 · 级别**：正则性能/回溯（限长度与复杂度）· M · Must。
 
-### M5-05 歌词复制/导出与终端主题（Must · S；配色主题可顺延）
+### M5-05 歌词复制/导出与终端主题（Must · S；配色主题可顺延） —— 已完成（2026-12-25）
 - **目标/行为**：复制当前行/全文（按开关包含翻译、音译）到剪贴板：优先终端 OSC52，失败则写入文件并提示路径；导出 .lrc / .txt 到指定文件；提供少量歌词页终端配色选项（跟随主题/高对比/自定义），不做皮肤系统与动画。
 - **涉及/前置**：crates/mm-ui/src/screens/lyrics.rs、theme.rs；crates/mm-app/src（导出/CLI）。前置：无。
 - **验收测试**：OSC52 序列生成单测、文件导出 round-trip；主题渲染快照；80×24 布局不回归。
 - **风险 · 规模 · 级别**：终端剪贴板兼容 · S · Must（配色主题为 Nice）。
 
-### M5-06 自然衔接与参数化淡入淡出（Must · M）
+### M5-06 自然衔接与参数化淡入淡出（Must · M） —— 已完成（2026-12-25）
 - **目标/行为**：在 gapless / crossfade 之上新增“自然衔接”（利用尾部/首部能量包络重叠或交叉淡化，不依赖 BPM/节拍分析）；淡入淡出时长可配（含 0 与上限），新增起播淡入；明确与 gapless、单曲循环、自然结束的优先级；设置项与说明；不承诺节拍对齐/节奏融合。
 - **涉及/前置**：crates/mm-audio/src（queue.rs、player.rs 过渡状态机）、crates/mm-core/src/config.rs、crates/mm-ui/src/state.rs。前置：M3-01、M3-04。
 - **验收测试**：离线双轨 fixture 验证重叠/包络无削波、顺序正确、总时长合理；gapless 回归；设置即时生效测试。
 - **风险 · 规模 · 级别**：过渡状态机复杂、与预载源竞争 · M · Must。
 
-### M5-07 缓冲耗尽恢复与卡死自动重取（Must · M）
+### M5-07 缓冲耗尽恢复与卡死自动重取（Must · M） —— 已完成（2026-12-25）
 - **目标/行为**：流式播放缓冲耗尽时暂停等待恢复（而非跳帧/直接报错），恢复后从准确位置继续；检测“位置长时间不前进/下载停滞”触发自动重取（绕过 URL 缓存重新解析并重试，最大次数与退避），失败后进入明确错误态并可自动下一首（可配/默认行为写文档）；记录日志。
 - **涉及/前置**：crates/mm-app/src/stream_cache.rs、app.rs；crates/mm-audio/src/stream_source.rs、player.rs；crates/mm-provider/src/kugou.rs（过期 URL 刷新）。前置：无强依赖；与 M3-01/03 同期测试。
 - **验收测试**：模拟慢/断 reader 与停滞计时单测；重试次数与缓存 key 隔离；成功恢复后位置连续；现有渐进播放测试回归。
 - **风险 · 规模 · 级别**：重试风暴/状态机死锁 · M · Must。
 
-### M5-08 多桶续播（Must · M）
+### M5-08 多桶续播（Must · M） —— 已完成（2026-12-25）
 - **目标/行为**：为专辑 / 歌单 / 歌手（及后续有声，若存在）上下文记录独立续播位置（播放 ≥30 秒才记录，回退少量秒），同曲不同上下文互不影响；打开对应详情页时提供“继续播放”入口/提示，不自动抢占当前播放；在线上下文按账号 scope 预留隔离键；与全局会话恢复共存。
 - **涉及/前置**：crates/mm-library（新表/kv）、crates/mm-core 模型、crates/mm-app/src（详情动作与播放启动）、crates/mm-ui/src（详情页提示）。前置：M4-04（歌手/专辑详情）；M3-06 虚拟轨兼容。
 - **验收测试**：多桶独立/优先级/阈值/过期清理单测；详情页续播动作；会话恢复回归。
 - **风险 · 规模 · 级别**：键设计与数据膨胀 · M · Must。
 
-### M5-09 本地 IR 卷积空间音效（Must · M）
+### M5-09 本地 IR 卷积空间音效（Must · M） —— 已完成（2026-12-25）
 - **目标/行为**：导入本地 WAV / IRS 脉冲响应（单声道/立体声/真立体声，时长≤8 秒，超限拒绝）；空间音效开关、干湿比、预置管理（导入/重命名/删除）；未启用时 DSP 链必须与现有 MoeKoe 31 段链 bit-exact 等价，启用时在定义位置插入卷积 stage 并保持限幅/防爆音；UI 放在 EQ 窗口新增“空间” tab 或 Effects 内。
 - **涉及/前置**：crates/mm-dsp/src（convolver.rs、chain.rs、新 spatial 模块）、crates/mm-core/src/eq/config（设置/预置）、mm-app 文件导入、crates/mm-ui/src/widgets/eq_panel.rs + state.rs、fixtures/audio。前置：无强依赖。
 - **验收测试**：IR fixture 卷积能量/干湿比/声道测试；disabled 时与旧链输出 bit-exact；非法/过长 IR 拒绝；UI 与持久化测试。
 - **风险 · 规模 · 级别**：链序影响插件 parity（禁用时必须等价）、CPU · M · Must。
 
-### M5-10 DSP 扩展接口与加载器（Must · L）
+### M5-10 DSP 扩展接口与加载器（Must · L） —— 已完成（2026-12-25）
 - **目标/行为**：定义并文档化 MoreMusic 极简 C ABI（版本、init/destroy、process、参数读写、延迟查询；头文件 + 示例）；新增隔离 crate 作为唯一允许 unsafe 的 DSP 宿主，从配置目录 dsp-providers/ 加载 .dll/.so/.dylib，校验版本/元数据；设置中可选择/启用/停用；启用外部引擎时按约定替代内置 EQ/效果链（保留主限制/抖动/真峰值安全尾链），加载或处理失败自动禁用并 toast + 日志；提供 --list-dsp-providers / --inspect-dsp 诊断。
 - **涉及/前置**：新增 crate（如 mm-dsp-host）、workspace Cargo.toml、crates/mm-audio + mm-dsp 接入、crates/mm-core（provider 记录/配置）、crates/mm-app/src（CLI/设置接线）、crates/mm-ui/src/state.rs、docs/dsp-provider-abi.md、fixtures 测试 cdylib。前置：M5-09 的链插入点设计。
 - **验收测试**：测试用动态库在 CI 可构建平台加载/参数/处理/卸载；错误版本/坏库/处理失败回退；禁用时主链等价测试；#![forbid(unsafe_code)] 仅该 crate 例外。
 - **风险 · 规模 · 级别**：进程内动态库崩溃不可恢复、ABI 兼容、跨平台加载；若 CI 动态库测试不稳定可降为 Nice 并后置文档 ABI · L · Must。
+
+---
+
+### v0.5.0 完成记录（2026-12-25）
+
+- **落地范围（M5-01…M5-10 全部 Must）**：
+  - M5-01 KRC 音译与增强 LRC：`mm-lyrics::krc` 按 `[language:]` 的 `type` 字段分发翻译（type 1）与音译（type 0）到 `LyricLine.romanization`（兼容旧结构与缺失语言块）；`lrc.rs` 覆盖增强逐字与翻译副行合并；`set_script`/`LyricsView` 同步转换 text/words/translation/romanization，字符数变化时清空 words 防错位；新增 `lyrics.showRomanization` 设置行与歌词页/合并正在播放页音译副行（`lyrics_key` 的 `t` 切换翻译，设置控制音译；Player 旧页 karaoke 同步显示）。测试：`mm-lyrics` KRC/增强 LRC/视图转回原文；`screens::lyrics::v050_*`。
+  - M5-02 OpenCC 6 档（原文+5 转换档）：`mm-lyrics::script` 接入 `opencc-fmmseg 0.12`（`set_parallel(false)` 惰性单例，词典加载失败回退旧字表），以 OpenCC 上游 Apache-2.0 反向异体词典覆盖 `TWVariantsRev`/`TWVariantsRevPhrases` slot（`crates/mm-lyrics/data/`，附许可）实现 异体繁体（s2t→tw2t）、台湾正体（s2tw）、香港正体（s2hk）；`ScriptVariant` 扩展为 6 变体并贯穿 app `parse_script`、设置下拉、歌词页/复制/导出（始终从原始文档派生，不丢原文）。二进制体积影响（内置 zstd 词典约 598 KB 压缩 + 解压后数 MB 内存）记录在 `script.rs` 模块文档与 `data/README.md`。测试：6 档特征词/异体/港台用词矩阵、字符数保持、切换恢复原文、600 次转换性能边界。
+  - M5-03 歌词手动搜索与多版本记忆：`MusicProvider::search_lyrics`/`lyric_by_candidate` 默认 Unsupported，酷狗实现候选搜索与按 id/accesskey 下载（优先请求格式，KRC 不可用回退 LRC）；`LyricsSearchModal`（歌名/歌手可改、Tab 字段/候选、↑↓ 选候选实时预览、Enter 应用、Ctrl+R 恢复自动匹配、Esc 关闭，80×24 居中弹层）；`ProviderEvent::{LyricSearch,LyricPreview}` 序号丢弃过期响应；`Library` kv 按 `lyric_identity_key` 持久化 `LyricChoiceRecord`（`lyrics:choice:`，在线 hash/本地 path+size+mtime/CUE 段隔离），手动选择在 `maybe_fetch_online_lyrics` 中优先/回退 auto；测试：provider 映射/下载封装/ignored live、库偏好隔离/损坏回退、keymap 弹层交互、widget 渲染。
+  - M5-04 每曲偏移与过滤正则：`Library` kv `lyrics:offset:`（±60 s，损坏回退/隔离/重置），歌词页 `,`/`.` 步进 ±100 ms、`0` 重置，页脚显示 `单曲±Nms`，与全局 `lyrics.offsetMs` 叠加后用于行选择与高亮；`mm-lyrics::filter` 基于 Linetime `regex`（长度≤256、program size 限制，无回溯）编译/过滤，`lyrics.filterRegex` 设置行非法正则保存拒绝并提示、有效则实时重新派生视图。测试：偏移叠加/边界、过滤行数与时间顺序、非法/超长拒绝、library kv 隔离。
+  - M5-05 歌词复制/导出与配色：歌词页/正在播放页 `y` 复制当前行、`Y` 复制全文（按显示开关含翻译/音译），走既有 OSC52 序列（抽取 `osc52_sequence` 纯函数单测），终端写失败回退写入 `<root>/clipboard-fallback.txt` 并提示路径；`e` 导出 `lyrics-export/<曲名>.lrc`（标准 LRC，翻译/音译同时间戳行，可 round-trip）与 `.txt`（`format_plain_text_with`）；`lyrics.theme` 四档（跟随主题/高对比/暖色/单色）在歌词渲染与设置行生效；80×24 四主题渲染无布局异常。测试：`mm-lyrics::export_tests`、app `osc52_sequence`/导出文件 round-trip、widget/屏幕渲染与配色。
+  - M5-06 自然衔接与参数化淡变：`AudioSettings` 新增 `naturalTransition`（默认关）、`naturalTransitionMs`（默认 2000，封顶 12000）、`startFadeMs`（默认 12，0–2000）、`pauseFadeMs`（默认 12，0–500）、`autoNextOnStreamError`（默认关）；`transition_overlap_ms` 优先级（natural 时显式 crossfadeMs 优先、否则 naturalTransitionMs，关闭时仅 crossfadeMs）与单曲循环/`stopAfterCurrent` 优先；`mix_natural_frame` 以平滑能量包络偏置等功率曲线（`t_eff = t + 0.15*max(bias,0)*sin(πt)`，端点 0/1 锚定，相等能量退化为普通等功率）并逐帧峰值保护防削波；回调淡变按 pause/start 配置帧数（0=立即，起播用 start、暂停/恢复用 pause）；设置行/`apply_setting`/`set_audio_settings` 即时热更新（不再重开设备），变更过渡参数丢弃陈旧预载。测试：`fade_frames_ms`/回调帧数、`transition_overlap_ms`、自然单帧混合、双轨离线集成（顺序 440→660Hz、总重叠帧、峰值≤1、切换曲目）、`set_audio_settings` 更新与预载丢弃；既有 gapless/crossfade/stop-after-current 回归通过。
+  - M5-07 缓冲耗尽恢复与卡死自动重取：`GrowableFile` 停滞超时默认 10 s（可设、测试用短超时）返回 `TimedOut` 且不推进读位置；`decode` 将 `TimedOut` 保留为 `MError::Io` 而非致命解码错误；Player `fill_block`/`mix_crossfade` 遇到流式饥饿保持源与精确位置、发一次 `PlayerEvent::StreamStalled`、恢复后清除并继续，不跳帧不失败；`GrowableFile::seek` 对仍在下载的流允许向前等待目标字节（受停滞超时约束）以支持重取后回定位；`StallDetector` 纯结构（显式时钟）；`mm-app::stream_recovery` 状态机（默认 3 次重试、500ms 起指数退避封顶 5s、每轮重取 `bypass_cache: true`、仅真实前进才清零计数、耗尽后 EnterError 或 autoNextOnStreamError 时 SkipNextTrack）；provider 新增 `stream_fresh` 与酷狗 URL 缓存按 `(id,quality)` 失效（其他 key 保留）；app 处理 `StreamStalled`/位置与字节进度/退避 tick，重取成功用新 attempt 重新拉流、延迟 seek 到保存位置，失败按状态机重试/报错/自动下一首并日志。测试：`StallDetector`、`GrowableFile` 超时后同位置续读与向前 seek 等待、解码层饥饿→补字节恢复无丢失/重复、`stream_recovery` 退避/上限/重复事件/auto-next、provider 缓存隔离；既有渐进播放/交叉淡化回归。
+  - M5-08 多桶续播：`mm-library::resume` 用 kv `resume:buckets:v1` 存 JSON map（上限 500 桶淘汰最旧、90 天过期清理、损坏回退空表）与 `ResumeBucket`；`mm-app::resume_buckets` 纯 `ResumeTracker`（30 s 实播阈值、5 s 回退、暂停/seek 不计时、1 s tick 上限、tick 仅播放中累计、同曲不同上下文独立、在线桶 `account_scope` 键隔离）；app 在线专辑/歌单/歌手详情与本地歌单打开时生成 bucket 提示（`ResumeHint`，不自动抢占播放/不改全局 `session.json` 恢复），详情页底部显示「↻ 继续播放：曲名 时间 · 按 C 继续播放」，`Shift+C` 触发 `ResumeBucket` 从索引/位置恢复（在线通过 `pending_play_seek_ms` 在流 ready 后 seek，本地 PlayQueue+seek）。测试：阈值边界/回退、暂停与 seek 不计时、多桶互不覆盖、账号 scope 隔离、90 天清理、损坏回退、500 上限淘汰、keymap `C` 动作与提示渲染、会话恢复回归。
+  - M5-09 本地 IR 卷积空间音效：`mm-dsp::spatial` 纯 Rust WAV 解析（PCM 16/24/32、float32、扩展 fmt、奇数字节填充、未知 chunk；`.irs` 按 WAV 容器；单声道/立体声/4 声道真立体声，>8 秒拒绝，采样率线性重采样），零算法延迟混合卷积（前 512 tap 时域 + 分区 FFT 尾部补偿），`Chain` 在 loudness_max 之后、limiter 之前逐样本插入；禁用或 wet=0 完全绕过并逐位保持旧链输出（`disabled_or_wet_zero_spatial_chain_is_bit_exact_to_plain_chain` 等 4 项链级测试）；启用后仍经 limiter/true-peak/dither 安全尾链限幅；预置导入（校验复制/重名 `-2` 后缀）/重命名/删除（`crates/mm-dsp::spatial` 辅助 + 测试）；设置行 `spatial.enabled/wetPercent/selected/import/rename/delete` 与 EQ 窗口新增「空间音效」tab（Enter 开关、j/k 切预置、h/l 调干湿比 ±5%，Tab 循环可达；数字 4–9 仍为屏幕快捷键不重排），`SpatialSettings` 独立于 `EqSettings` 保持插件 JSON 兼容。测试：卷积参考对齐/干湿比/真立体声、禁用 bit-exact、WAV 解析/非法/过长、预置管理、EQ tab 渲染与键。
+  - M5-10 DSP 扩展接口与加载器：新增 `crates/mm-dsp-host`（workspace 中唯一允许 `unsafe` 的 crate，unsafe 仅限 `loader.rs`/`host.rs`，其余保持 forbid）；ABI v1：导出符号 `moremusic_dsp_entry_v1` 返回 `MmDspPluginApi`（`abi_version`、`struct_size`、`info`、create/destroy/process/set_parameter/get_parameter/latency_frames/reset），加载时校验版本/结构大小/必需函数指针/UTF-8 元数据/max_channels；`inspect_provider`/`scan_providers`/`resolve_provider_path`、`DspHost` 安全封装（Drop 先 destroy 后卸载、process 失败标记 Disabled、参数错误仅返回错误、Send 非 Sync）；C 头文件 `moremusic_dsp.h` 与 `docs/dsp-provider-abi.md`（契约/线程/示例/版本规则）；独立 cdylib 测试插件（gain/fail_next/64 帧延迟）与坏 ABI 插件，CI 集成测试真实构建加载/参数/处理/失败禁用/卸载重载 10 次/坏库拒绝/扫描；`DspAdapter` 在外部引擎启用时先跑 `DspHost::process` 再经 `Chain` 的安全尾链（旁路内置 EQ/效果快照，保留 limiter/tp/dither），处理失败自动禁用并回退内置链、延迟叠加报告；`PlayerCommand::{ApplySpatial,SetExternalDsp}` 与 `AudioChain` 默认方法；设置行 `dsp.enabled/provider`（启用前 `inspect_provider` 校验，失败禁用并 toast），CLI `--list-dsp-providers` / `--inspect-dsp <name|path>` 与 cli 测试。
+- **验证边界与备注**：
+  - 全 workspace 离线测试/界面测试覆盖上述验收项（最终数字见 `docs/parity.md §4` / `README.md`）。
+  - 未在真实设备/真实账号手测：KRC 在线手动搜索与候选下载仅覆盖 fixture/请求映射与 ignored live 测试（本环境无真实账号）；空间音效 IR/外部 DSP 的听感与 Windows/macOS 动态库加载需真机手测（Linux 集成测试已真实加载测试 cdylib）；Windows WASAPI 独占、smoke reference capture 仍需有音频输出环境复验。
+  - 非目标未引入：不做皮肤系统/动画、不做 BPM/节拍对齐、不做通用插件市场；外部 DSP 为可信本地动态库（进程内崩溃不可捕获，已在 ABI 文档声明），仅替代主链并保留安全尾链。
+  - 版本发布：`Cargo.toml` workspace 0.5.0、`CHANGELOG.md [0.5.0]`、README/parity/settings/feature-plan 同步更新。
 
 ---
 

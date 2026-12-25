@@ -265,17 +265,38 @@ impl NowPlaying {
     }
 }
 
-/// Text script conversion level (EchoMusic ships six; we expose three families).
+/// Text script conversion level (six profiles, matching EchoMusic's OpenCC modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScriptVariant {
     /// Leave lyrics untouched.
     #[default]
     Original,
-    /// 简体中文.
+    /// 简体中文 (t2s).
     Simplified,
-    /// 繁體中文.
+    /// 繁體中文 (s2t).
     Traditional,
+    /// 異體繁體 (s2t followed by OpenCC TWVariants reverse conversion).
+    #[serde(rename = "traditionalvariants", alias = "traditional-variants")]
+    TraditionalVariants,
+    /// 台湾正体 (s2tw).
+    #[serde(rename = "traditionaltw", alias = "traditional-tw")]
+    TraditionalTw,
+    /// 香港正体 (s2hk).
+    #[serde(rename = "traditionalhk", alias = "traditional-hk")]
+    TraditionalHk,
+}
+
+impl ScriptVariant {
+    /// All variants in settings-screen order.
+    pub const ALL: [ScriptVariant; 6] = [
+        ScriptVariant::Original,
+        ScriptVariant::Simplified,
+        ScriptVariant::Traditional,
+        ScriptVariant::TraditionalVariants,
+        ScriptVariant::TraditionalTw,
+        ScriptVariant::TraditionalHk,
+    ];
 }
 
 /// Sort order for track listings.

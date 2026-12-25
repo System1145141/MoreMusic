@@ -22,8 +22,9 @@ pub mod types;
 pub use account::{AccountFile, AuthMaterial, DeviceIdentity, mid_from_guid};
 pub use command::{CommandAck, PlayerCommand, QueueEntryId};
 pub use config::{
-    AudioSettings, COVER_MODES, Config, LibrarySettings, LyricsSettings, Platform,
-    PlaybackSettings, ProviderSettings, SessionState, UiSettings, WindowLayout,
+    AudioSettings, COVER_MODES, Config, DspProviderSettings, LibrarySettings, LyricsSettings,
+    Platform, PlaybackSettings, ProviderSettings, SessionState, SpatialPreset, SpatialSettings,
+    UiSettings, WindowLayout,
 };
 pub use eq::{
     ChannelMode, DcFilterSettings, DitherSettings, DynamicEqSettings, EQ_BAND_COUNT,
@@ -39,9 +40,9 @@ pub use presets::{
 pub use provider::{
     AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, AudioQuality, CategorySearchPage,
     CategorySearchRequest, Comment, CommentPage, CommentReplyRequest, CommentSort, FmFeedback,
-    MusicProvider, MvDetail, MvSummary, PlaylistDetail, ProviderAccount, ProviderError, RankList,
-    RemoteLyric, RemoteTrack, SearchCategory, SearchHit, SearchPage, SearchRequest, StreamInfo,
-    mv_web_url,
+    LyricSearchCandidate, MusicProvider, MvDetail, MvSummary, PlaylistDetail, ProviderAccount,
+    ProviderError, RankList, RemoteLyric, RemoteTrack, SearchCategory, SearchHit, SearchPage,
+    SearchRequest, StreamInfo, mv_web_url,
 };
 pub use types::{
     NowPlaying, PlaybackState, Playlist, RepeatMode, ScriptVariant, SortKey, SourceKind, Track,

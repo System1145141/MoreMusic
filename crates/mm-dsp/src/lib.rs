@@ -22,6 +22,7 @@ pub mod lzstring;
 pub mod meter;
 pub mod presets_store;
 pub mod sharecode;
+pub mod spatial;
 
 pub use biquad::{Biquad, BiquadCoeffs, BiquadKind};
 pub use chain::Chain;
@@ -33,6 +34,10 @@ pub use linear_phase::{LinearPhaseEq, LinearPhaseKernel};
 pub use meter::{Meters, SPECTRUM_BARS, SpectrumAnalyser};
 pub use presets_store::{CustomPreset, PresetError, PresetStore};
 pub use sharecode::{ALL_SHARE_GROUPS, ShareCodeError, ShareGroup, decode, encode};
+pub use spatial::{
+    ImpulseResponse, SPATIAL_FADE_MS, SPATIAL_PRESETS_DIR, SpatialError, delete_spatial_preset,
+    import_spatial_preset, load_impulse_response, rename_spatial_preset, spatial_presets_dir,
+};
 
 /// Crate identity, useful in the --selftest output.
 pub const CRATE: &str = "mm-dsp";

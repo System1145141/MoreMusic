@@ -533,6 +533,12 @@ impl Decoder {
                     self.eof = true;
                     return Ok(0);
                 }
+                // M5-07: a streaming source that ran dry reports TimedOut. Keep
+                // the error kind (MError::Io) so the player can pause and wait
+                // for buffering/re-fetch instead of treating it as a fatal decode error.
+                Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+                    return Err(MError::Io(err));
+                }
                 Err(SymphoniaError::ResetRequired) => {
                     self.decoder.reset();
                     continue;
@@ -557,6 +563,9 @@ impl Decoder {
                 {
                     self.eof = true;
                     return Ok(0);
+                }
+                Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+                    return Err(MError::Io(err));
                 }
                 Err(err) => return Err(Self::decode_error(&self.path, &err)),
             };
@@ -1000,6 +1009,110 @@ mod tests {
         assert!(
             samples.iter().any(|sample| sample.abs() > 0.1),
             "decoded sine must contain signal"
+        );
+    }
+}
+
+#[cfg(test)]
+mod v050_stream_starvation_tests {
+    use super::*;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn wav_bytes(seconds: f32, rate: u32) -> Vec<u8> {
+        let frames = (seconds * rate as f32) as u32;
+        let channels = 2u16;
+        let block_align = channels * 2;
+        let data_len = frames * u32::from(block_align);
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * block_align as u32).to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for n in 0..frames {
+            let t = n as f32 / rate as f32;
+            let sample = ((std::f32::consts::TAU * 440.0 * t).sin() * 0.4 * i16::MAX as f32) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn stream_starvation_reports_timed_out_io_then_resumes_from_same_position() {
+        const RATE: u32 = 48_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("growing.wav");
+        let all = wav_bytes(1.0, RATE);
+        let first_len = 60_000usize; // header declares full length; > probe window
+        {
+            let mut f = File::create(&path).expect("create");
+            f.write_all(&all[..first_len]).expect("first chunk");
+        }
+        let progress = StreamProgress::new();
+        progress.set_len(first_len as u64);
+        progress.set_stall_timeout(Duration::from_millis(80));
+        let mut decoder = Decoder::open_stream(&path, Arc::clone(&progress)).expect("open stream");
+        let mut frames = 0usize;
+        let mut block = Vec::new();
+        let mut stalled = false;
+        for _ in 0..200 {
+            block.clear();
+            match decoder.read(&mut block) {
+                Ok(0) => break,
+                Ok(n) => frames += n,
+                Err(err) => {
+                    assert!(
+                        matches!(&err, MError::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut),
+                        "starvation must be TimedOut Io, got {err:?}"
+                    );
+                    stalled = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            stalled,
+            "decoder should have caught up and reported a stall"
+        );
+        assert!(frames > 0, "audio decoded before the stall must be kept");
+
+        // Writer resumes with the rest of the file and finishes the stream.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).expect("append");
+            f.write_all(&all[first_len..]).expect("remaining bytes");
+        }
+        progress.set_len(all.len() as u64);
+        progress.finish();
+
+        let mut resumed_frames = 0usize;
+        for _ in 0..500 {
+            block.clear();
+            let n = decoder.read(&mut block).expect("read after recovery");
+            if n == 0 {
+                break;
+            }
+            assert!(block.iter().all(|s| s.is_finite()), "no NaN after recovery");
+            resumed_frames += n;
+        }
+        let total = frames + resumed_frames;
+        assert!(
+            total >= RATE as usize - 200,
+            "resume must continue from the exact position without losing audio: total {total}"
+        );
+        assert!(
+            total <= RATE as usize + 2_000,
+            "resume must not duplicate audio: total {total}"
         );
     }
 }

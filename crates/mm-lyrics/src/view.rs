@@ -15,7 +15,7 @@
 
 use mm_core::{LyricLine, Lyrics, LyricsSettings, ScriptVariant};
 
-/// Convert a copy of `lyrics`: [Lyrics::lines] and their words/translations.
+/// Convert a copy of `lyrics`: [Lyrics::lines] and their words, translations and romanizations.
 pub fn converted(lyrics: &Lyrics, variant: ScriptVariant) -> Lyrics {
     let mut out = lyrics.clone();
     crate::set_script(&mut out, variant);
@@ -165,6 +165,82 @@ mod tests {
         assert_eq!(lyrics.lines[0].text, "我们都说国语");
         assert_eq!(lyrics.script, ScriptVariant::Original);
         assert_eq!(traditional.script, ScriptVariant::Traditional);
+    }
+
+    #[test]
+    fn converted_converts_translation_and_romanization_and_restores() {
+        let mut lyrics =
+            parse_lrc("[00:01.00]<00:01.00>软件<00:01.40>网络\n[00:03.00]作曲：测试\n");
+        lyrics.lines[0].translation = Some("软件与网络".to_string());
+        lyrics.lines[0].romanization = Some("ruan jian yu wang luo".to_string());
+        let tw = converted(&lyrics, ScriptVariant::TraditionalTw);
+        assert_eq!(tw.lines[0].text, "軟件網絡");
+        assert_eq!(tw.lines[0].translation.as_deref(), Some("軟件與網絡"));
+        let variants = converted(&lyrics, ScriptVariant::TraditionalVariants);
+        assert_eq!(variants.lines[0].text, "軟件網絡");
+        assert_eq!(variants.lines[0].translation.as_deref(), Some("軟件與網絡"));
+        assert_eq!(
+            tw.lines[0].romanization.as_deref(),
+            Some("ruan jian yu wang luo"),
+            "ASCII romanization is unchanged by script conversion"
+        );
+        // Word timings stay aligned when character count is preserved.
+        assert_eq!(tw.lines[0].words.len(), 2);
+        assert_eq!(tw.lines[0].highlight_chars(1_500), 4);
+        assert_eq!(tw.lines[0].start_ms, 1_000);
+
+        // Original leaves a converted copy untouched; LyricsView keeps the
+        // untouched source document and restores it exactly.
+        let back = converted(&tw, ScriptVariant::Original);
+        assert_eq!(back.lines, tw.lines);
+        assert_eq!(back.script, ScriptVariant::Original);
+        let mut view = LyricsView::with_settings(
+            lyrics.clone(),
+            &LyricsSettings {
+                script: ScriptVariant::TraditionalTw,
+                ..LyricsSettings::default()
+            },
+        );
+        assert_eq!(view.lines()[0].text, "軟件網絡");
+        assert!(view.set_script(ScriptVariant::Original));
+        assert_eq!(view.lines()[0].text, "软件网络");
+        assert_eq!(view.lines()[0].translation.as_deref(), Some("软件与网络"));
+        assert_eq!(
+            view.lines()[0].romanization.as_deref(),
+            Some("ruan jian yu wang luo")
+        );
+    }
+
+    #[test]
+    fn phrase_length_change_clears_words_without_panicking() {
+        // Word spans that no longer cover the line text (for example after a
+        // phrase conversion changes the character count) are dropped so the
+        // highlight falls back to line progress over the converted text.
+        let mut lyrics = parse_lrc("[00:01.00]<00:01.00>内存与网络\n");
+        lyrics.lines[0].words = vec![mm_core::LyricWord {
+            start_ms: 1_000,
+            end_ms: 1_500,
+            text: "内存".to_string(),
+        }];
+        assert_eq!(lyrics.lines[0].text.chars().count(), 5);
+        let tw = converted(&lyrics, ScriptVariant::TraditionalTw);
+        assert_eq!(tw.lines[0].text, "內存與網絡");
+        assert!(
+            tw.lines[0].words.is_empty(),
+            "mismatched spans must be cleared"
+        );
+        // Falls back to progress-based highlight using line timestamps.
+        assert_eq!(tw.lines[0].highlight_chars(tw.lines[0].end_ms), 5);
+        assert_eq!(tw.lines[0].highlight_chars(tw.lines[0].start_ms), 0);
+
+        // Matching spans survive conversion and keep karaoke highlighting.
+        let timed = parse_lrc("[00:01.00]<00:01.00>内存<00:01.50>网络\n");
+        assert_eq!(timed.lines[0].words.len(), 2);
+        let tw = converted(&timed, ScriptVariant::TraditionalTw);
+        assert_eq!(tw.lines[0].text, "內存網絡");
+        assert_eq!(tw.lines[0].words.len(), 2);
+        assert_eq!(tw.lines[0].highlight_chars(1_200), 2);
+        assert_eq!(tw.lines[0].highlight_chars(1_600), 4);
     }
 
     #[test]

@@ -143,7 +143,11 @@ fn render_info(frame: &mut Frame, area: Rect, state: &AppState) {
         &theme,
         state.eq_curve && state.eq.settings.enabled,
     );
-    let lines = vec![karaoke_line(state), karaoke_translation(state)];
+    let lines = vec![
+        karaoke_line(state),
+        karaoke_translation(state),
+        karaoke_romanization(state),
+    ];
     frame.render_widget(Paragraph::new(lines), karaoke);
 }
 
@@ -178,6 +182,31 @@ fn karaoke_line(state: &AppState) -> Line<'static> {
         spans.push(Span::styled(ch.to_string(), style));
     }
     Line::from(spans)
+}
+
+fn karaoke_romanization(state: &AppState) -> Line<'static> {
+    let theme = state.theme;
+    if !state.show_romanization {
+        return Line::from(Span::raw(""));
+    }
+    let position = state.now.position_ms;
+    let Some(index) = state.lyrics.active_index(position) else {
+        return Line::from(Span::raw(""));
+    };
+    match state
+        .lyrics
+        .lines
+        .get(index)
+        .and_then(|line| line.romanization.as_deref())
+        .map(str::trim)
+        .filter(|romanization| !romanization.is_empty())
+    {
+        Some(romanization) => Line::from(Span::styled(
+            romanization.to_string(),
+            theme.dim_style().add_modifier(Modifier::ITALIC),
+        )),
+        None => Line::from(Span::raw("")),
+    }
 }
 
 fn karaoke_translation(state: &AppState) -> Line<'static> {

@@ -89,6 +89,17 @@ pub enum PlayerCommand {
     /// crossfade, gapless, dither) so Settings changes take effect without a
     /// restart. Volume and normalization travel separately.
     SetAudioSettings(Box<crate::config::AudioSettings>),
+    /// Apply local IR spatial-effect settings and an optional impulse response
+    /// path (None clears the loaded IR) (M5-09).
+    ApplySpatial {
+        /// Spatial enable/wet/preset settings.
+        settings: Box<crate::config::SpatialSettings>,
+        /// Path of the selected WAV/IRS impulse response, when any.
+        ir_path: Option<PathBuf>,
+    },
+    /// Enable or disable an external C-ABI DSP provider library; None restores
+    /// the built-in chain (M5-10).
+    SetExternalDsp(Option<PathBuf>),
     /// Seek within the current stream, loading a new source file if needed.
     SwitchSource(PathBuf),
     /// Shut the player thread down and flush state.

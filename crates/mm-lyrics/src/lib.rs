@@ -10,6 +10,7 @@
 //!   the lyric settings change.
 #![forbid(unsafe_code)]
 
+pub mod filter;
 pub mod krc;
 pub mod lrc;
 pub mod script;
@@ -21,6 +22,7 @@ mod hanzi_table;
 
 use mm_core::{Lyrics, ScriptVariant};
 
+pub use filter::{MAX_FILTER_PATTERN_CHARS, compile_filter_regex, filter_lines, filter_lyrics};
 pub use krc::{KRC_KEY, decrypt_krc, encrypt_krc, parse_krc, parse_krc_bytes};
 pub use lrc::{TRAILING_LINE_MS, parse_lrc};
 pub use script::{convert, to_simplified, to_traditional};
@@ -46,7 +48,11 @@ pub fn offset_lines(lyrics: &mut Lyrics, ms: i64) {
     lrc::shift_lines(&mut lyrics.lines, ms);
 }
 
-/// Convert every line, word and translation in place; returns true when anything changed.
+/// Convert every line, word, translation and romanization in place; returns true when anything changed.
+///
+/// Karaoke word timings are kept when they still cover the converted line text;
+/// if a phrase conversion changes character count so the words no longer cover
+/// the line, `words` is cleared for that line to avoid misaligned highlights.
 pub fn set_script(lyrics: &mut Lyrics, variant: ScriptVariant) -> bool {
     let mut changed = false;
     for line in lyrics.lines.iter_mut() {
@@ -62,10 +68,24 @@ pub fn set_script(lyrics: &mut Lyrics, variant: ScriptVariant) -> bool {
                 changed = true;
             }
         }
+        if !line.words.is_empty() {
+            let covered: usize = line.words.iter().map(|w| w.text.chars().count()).sum();
+            if covered != line.text.chars().count() {
+                line.words.clear();
+                changed = true;
+            }
+        }
         if let Some(translation) = line.translation.as_mut() {
             let text = script::convert(translation, variant);
             if !matches!(text, std::borrow::Cow::Borrowed(_)) {
                 *translation = text.into_owned();
+                changed = true;
+            }
+        }
+        if let Some(romanization) = line.romanization.as_mut() {
+            let text = script::convert(romanization, variant);
+            if !matches!(text, std::borrow::Cow::Borrowed(_)) {
+                *romanization = text.into_owned();
                 changed = true;
             }
         }
@@ -88,6 +108,87 @@ pub fn to_plain_text(lyrics: &Lyrics) -> String {
         {
             out.push_str("  ");
             out.push_str(translation);
+        }
+    }
+    out
+}
+
+/// Format the document as copyable plain text.
+///
+/// Each lyric line is followed by its translation and/or romanization on
+/// separate lines (indented with two spaces) when requested and non-empty.
+/// The visible document (already script-converted, filtered and offset by the
+/// caller) is used verbatim; original source characters are never lost because
+/// the caller keeps the untouched document for re-derivation.
+pub fn format_plain_text_with(
+    lyrics: &Lyrics,
+    include_translation: bool,
+    include_romanization: bool,
+) -> String {
+    let mut out = String::new();
+    for line in &lyrics.lines {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line.text);
+        if include_translation
+            && let Some(t) = line.translation.as_deref()
+            && !t.trim().is_empty()
+        {
+            out.push('\n');
+            out.push_str("  ");
+            out.push_str(t);
+        }
+        if include_romanization
+            && let Some(r) = line.romanization.as_deref()
+            && !r.trim().is_empty()
+        {
+            out.push('\n');
+            out.push_str("  ");
+            out.push_str(r);
+        }
+    }
+    out
+}
+
+/// Format the visible document as standard LRC text (M5-05 export).
+///
+/// Includes `[mm:ss.xx]` stamps; translations/romanizations are written as
+/// additional lines at the same timestamp, which [`parse_lrc`] merges back
+/// into `translation` on a round-trip. Word-level timings are intentionally
+/// not exported (a standard LRC stays portable).
+pub fn export_lrc_text(
+    lyrics: &Lyrics,
+    include_translation: bool,
+    include_romanization: bool,
+) -> String {
+    fn stamp(ms: u64) -> String {
+        let minutes = ms / 60_000;
+        let seconds = (ms % 60_000) / 1_000;
+        let centis = (ms % 1_000) / 10;
+        format!("[{minutes:02}:{seconds:02}.{centis:02}]")
+    }
+    let mut out = String::new();
+    for line in &lyrics.lines {
+        let tag = stamp(line.start_ms);
+        out.push_str(&tag);
+        out.push_str(&line.text);
+        out.push('\n');
+        if include_translation
+            && let Some(t) = line.translation.as_deref()
+            && !t.trim().is_empty()
+        {
+            out.push_str(&tag);
+            out.push_str(t);
+            out.push('\n');
+        }
+        if include_romanization
+            && let Some(r) = line.romanization.as_deref()
+            && !r.trim().is_empty()
+        {
+            out.push_str(&tag);
+            out.push_str(r);
+            out.push('\n');
         }
     }
     out
@@ -368,5 +469,57 @@ mod tests {
             assert!(!dir.path().join("song.krc").exists());
             assert!(!dir.path().join("song.lrc").exists());
         }
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    fn sample() -> Lyrics {
+        let mut doc = parse_lrc("[00:01.00]第一句\n[00:04.50]第二句\n");
+        doc.lines[0].translation = Some("line one".to_string());
+        doc.lines[0].romanization = Some("di yi ju".to_string());
+        doc.lines[1].translation = Some("line two".to_string());
+        doc
+    }
+
+    #[test]
+    fn plain_text_includes_optional_translation_and_romanization() {
+        let doc = sample();
+        let plain = format_plain_text_with(&doc, true, true);
+        assert_eq!(plain, "第一句\n  line one\n  di yi ju\n第二句\n  line two");
+        let main_only = format_plain_text_with(&doc, false, false);
+        assert_eq!(main_only, "第一句\n第二句");
+        assert_eq!(
+            to_plain_text(&doc),
+            "第一句  line one\n第二句  line two",
+            "existing same-line format stays for compatibility"
+        );
+    }
+
+    #[test]
+    fn lrc_export_round_trips_text_and_translation() {
+        let doc = sample();
+        let lrc = export_lrc_text(&doc, true, false);
+        assert!(lrc.contains("[00:01.00]第一句"));
+        assert!(lrc.contains("[00:04.50]第二句"));
+        assert!(lrc.contains("[00:01.00]line one"));
+        assert!(
+            !lrc.contains("di yi ju"),
+            "romanization excluded when disabled"
+        );
+        let parsed = parse_lrc(&lrc);
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].start_ms, 1_000);
+        assert_eq!(parsed.lines[0].text, "第一句");
+        assert_eq!(parsed.lines[0].translation.as_deref(), Some("line one"));
+        assert_eq!(parsed.lines[1].start_ms, 4_500);
+        assert_eq!(parsed.lines[1].translation.as_deref(), Some("line two"));
+        let with_roman = parse_lrc(&export_lrc_text(&doc, true, true));
+        assert_eq!(
+            with_roman.lines[0].translation.as_deref(),
+            Some("line one / di yi ju")
+        );
     }
 }

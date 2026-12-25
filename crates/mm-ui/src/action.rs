@@ -71,6 +71,14 @@ pub enum Action {
     RenameCustomPreset(String),
     /// Save the tag editor's fields to one local file (single-file tag editing, v0.3.0 M3-05).
     SubmitTagEdit(Box<TagEditSubmission>),
+    /// Nudge or reset the current track's own lyric offset (M5-04).
+    /// `None` resets to 0; `Some(delta_ms)` adds to the per-track offset.
+    LyricsTrackOffset {
+        /// Delta in milliseconds, or `None` to reset the per-track offset.
+        delta_ms: Option<i32>,
+    },
+    /// Export the visible lyrics as .lrc and .txt files (M5-05).
+    ExportLyrics,
     /// Nothing to do (a view-only key was handled).
     None,
 }
@@ -281,6 +289,43 @@ pub enum ProviderAction {
     OpenUrl(String),
     /// Copy text to the terminal clipboard (OSC52) and toast.
     CopyText(String),
+    /// Close the lyrics search modal (view-only, listed for completeness).
+    LyricsSearchClosed,
+    /// Search lyrics candidates for the manual picker (M5-03).
+    SearchLyrics {
+        /// Title query (editable in the modal).
+        title: String,
+        /// Artist query (editable in the modal).
+        artist: String,
+    },
+    /// Fetch a live preview of one candidate on the current track.
+    PreviewLyrics {
+        /// Candidate lyric id.
+        id: String,
+        /// Candidate access key.
+        accesskey: String,
+        /// Requested format ("krc" or "lrc"; a "krc+lrc" tag prefers KRC).
+        format: String,
+    },
+    /// Apply a candidate to the current track and remember it for this track.
+    ApplyLyricChoice {
+        /// Candidate lyric id.
+        id: String,
+        /// Candidate access key.
+        accesskey: String,
+        /// Requested format token.
+        format: String,
+        /// Candidate title for the remembered record.
+        title: String,
+        /// Candidate artist for the remembered record.
+        artist: String,
+        /// Candidate duration in milliseconds.
+        duration_ms: u64,
+    },
+    /// Forget the manual lyric choice and resume automatic matching.
+    RestoreAutoLyrics,
+    /// Continue playback from the saved bucket of the open detail context.
+    ResumeBucket,
     /// Request the next result page of the current query.
     NextPage,
     /// Request the previous result page of the current query.
@@ -320,6 +365,27 @@ pub enum SettingsKey {
     StopAfterQueue,
     SleepStopAfterCurrent,
     SleepTimerMin,
+    /// Natural energy-envelope transition between tracks (M5-06).
+    NaturalTransition,
+    /// Overlap length for natural transition when crossfadeMs is 0.
+    NaturalTransitionMs,
+    /// Start-of-track fade-in duration.
+    StartFadeMs,
+    /// Pause/resume/stop fade duration.
+    PauseFadeMs,
+    /// Auto-skip after stream re-fetch retries are exhausted (M5-07).
+    AutoNextOnStreamError,
+    /// Local IR convolution spatial effect (M5-09).
+    SpatialEnabled,
+    SpatialWetPercent,
+    SpatialPreset,
+    SpatialImportPath,
+    SpatialRename,
+    SpatialDelete,
+    /// External C-ABI DSP provider (M5-10).
+    DspEnabled,
+    DspProvider,
+
     ScanRoots,
     Watch,
     ScanOnStart,
@@ -349,6 +415,13 @@ pub enum SettingsKey {
     LyricsOffsetMs,
     LyricsScript,
     ShowTranslation,
+    /// Show KRC/Enhanced-LRC romanization sub-lines (M5-01).
+    ShowRomanization,
+    /// Regex filtering out matching lyric lines (M5-04).
+    FilterRegex,
+    /// Lyrics pane colour theme (M5-05).
+    LyricsTheme,
+
     Karaoke,
     PreferEmbedded,
     ScanSidecar,
@@ -388,6 +461,19 @@ impl SettingsKey {
             SettingsKey::StopAfterQueue => "playback.stopAfterQueue",
             SettingsKey::SleepStopAfterCurrent => "playback.sleepStopAfterCurrent",
             SettingsKey::SleepTimerMin => "playback.sleepTimerMin",
+            SettingsKey::NaturalTransition => "audio.naturalTransition",
+            SettingsKey::NaturalTransitionMs => "audio.naturalTransitionMs",
+            SettingsKey::StartFadeMs => "audio.startFadeMs",
+            SettingsKey::PauseFadeMs => "audio.pauseFadeMs",
+            SettingsKey::AutoNextOnStreamError => "audio.autoNextOnStreamError",
+            SettingsKey::SpatialEnabled => "spatial.enabled",
+            SettingsKey::SpatialWetPercent => "spatial.wetPercent",
+            SettingsKey::SpatialPreset => "spatial.selected",
+            SettingsKey::SpatialImportPath => "spatial.import",
+            SettingsKey::SpatialRename => "spatial.rename",
+            SettingsKey::SpatialDelete => "spatial.delete",
+            SettingsKey::DspEnabled => "dsp.enabled",
+            SettingsKey::DspProvider => "dsp.provider",
             SettingsKey::ScanRoots => "library.roots",
             SettingsKey::Watch => "library.watch",
             SettingsKey::ScanOnStart => "library.scanOnStart",
@@ -412,6 +498,9 @@ impl SettingsKey {
             SettingsKey::LyricsOffsetMs => "lyrics.offsetMs",
             SettingsKey::LyricsScript => "lyrics.script",
             SettingsKey::ShowTranslation => "lyrics.showTranslation",
+            SettingsKey::ShowRomanization => "lyrics.showRomanization",
+            SettingsKey::FilterRegex => "lyrics.filterRegex",
+            SettingsKey::LyricsTheme => "lyrics.theme",
             SettingsKey::Karaoke => "lyrics.karaoke",
             SettingsKey::PreferEmbedded => "lyrics.preferEmbedded",
             SettingsKey::ScanSidecar => "lyrics.scanSidecar",

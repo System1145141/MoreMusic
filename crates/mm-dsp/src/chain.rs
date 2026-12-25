@@ -21,7 +21,8 @@ use crate::dynamics::{Compressor, Limiter, TRUE_PEAK_CEILING_GAIN, TruePeakLimit
 use crate::effects::{EffectsBus, EffectsParams};
 use crate::eq::{EqConfig, EqProcessor};
 use crate::meter::{Meters, SpectrumAnalyser};
-use mm_core::{EffectsSettings, EqSettings};
+use crate::spatial::{ImpulseResponse, SpatialError, SpatialStage, load_impulse_response};
+use mm_core::{EffectsSettings, EqSettings, SpatialSettings};
 use std::f32::consts::PI;
 
 /// Internal processing block in frames.
@@ -42,6 +43,7 @@ pub struct Chain {
     snapshot: Snapshot,
     eq: EqProcessor,
     effects: EffectsBus,
+    spatial: SpatialStage,
     dynamic_eq: DynamicEq,
     dc: Biquad,
     loudness_max: Compressor,
@@ -80,6 +82,7 @@ impl Chain {
             snapshot: Snapshot::default(),
             eq: EqProcessor::new(sr),
             effects: EffectsBus::new(sr),
+            spatial: SpatialStage::new(sr),
             dynamic_eq: DynamicEq::new(sr),
             dc: Biquad::new_webaudio(BiquadKind::HighPass, 20.0, 0.707, 0.0, sr),
             loudness_max: Compressor::new(0.0, 0.0, 1.0, 0.005, 0.05, sr),
@@ -210,6 +213,44 @@ impl Chain {
         self.meters.latency_frames = self.latency_frames(sr as u32);
     }
 
+    /// Apply spatial-effect settings (enable, wet mix, selected preset) to the
+    /// chain. This is the cold path: it may rebuild convolution buffers.
+    pub fn set_spatial(&mut self, settings: &SpatialSettings) {
+        self.spatial.set_settings(settings);
+    }
+
+    /// Load a WAV/IRS impulse response into the chain's spatial stage. The IR
+    /// is resampled to the chain's sample rate; errors leave the previous IR
+    /// untouched. Call from the UI/build thread, never from the audio callback.
+    pub fn load_spatial_ir(&mut self, path: &std::path::Path) -> Result<(), SpatialError> {
+        let ir = load_impulse_response(path, self.sample_rate as u32)?;
+        self.set_spatial_ir(ir, Some(path.to_path_buf()))
+    }
+
+    /// Install an already decoded impulse response (unit tests / in-memory IRs).
+    pub fn set_spatial_ir(
+        &mut self,
+        ir: ImpulseResponse,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<(), SpatialError> {
+        self.spatial.set_ir(ir, path)
+    }
+
+    /// Drop the loaded impulse response (bypasses the spatial stage).
+    pub fn clear_spatial_ir(&mut self) {
+        self.spatial.clear_ir();
+    }
+
+    /// Path of the currently loaded impulse response, if any.
+    pub fn spatial_ir_path(&self) -> Option<&std::path::Path> {
+        self.spatial.ir_path()
+    }
+
+    /// True when the spatial stage is currently a pure bypass (bit-exact dry).
+    pub fn spatial_bypassed(&self) -> bool {
+        self.spatial.is_bypassed()
+    }
+
     /// Process interleaved stereo in place. Length is rounded down to whole
     /// frames; any trailing sample is left untouched.
     pub fn process(&mut self, buf: &mut [f32], sample_rate: u32) {
@@ -277,6 +318,12 @@ impl Chain {
                 let out = self.loudness_max.process_stereo(l, r);
                 l = out.0 * makeup;
                 r = out.1 * makeup;
+                // M5-09: local IR convolution spatial stage sits after the
+                // main EQ/effects/loudness block and before the master limiter
+                // safety tail. Disabled/wet=0 is a pure bypass (bit-exact).
+                let (sl, sr_out) = self.spatial.process_frame(l, r);
+                l = sl;
+                r = sr_out;
                 let out = self.limiter.process_stereo(l, r);
                 l = out.0;
                 r = out.1;
@@ -368,6 +415,7 @@ impl Chain {
     pub fn reset(&mut self) {
         self.eq.reset();
         self.effects.reset();
+        self.spatial.reset();
         self.dynamic_eq.reset();
         // EqProcessor::reset clears filter history but keeps coefficients. Push
         // the reset dynamic gains (base) back into them; otherwise a cut applied
@@ -1053,5 +1101,217 @@ mod tests {
         let real_time = 5.0_f32;
         let cpu = elapsed.as_secs_f32() / real_time * 100.0;
         println!("mm-dsp chain: {elapsed:?} for 5 s stereo, {cpu:.2}% of one core");
+    }
+}
+
+#[cfg(test)]
+mod spatial_chain_tests {
+    use super::*;
+    use crate::spatial::{ImpulseResponse, SpatialError};
+
+    fn signal(frames: usize) -> Vec<f32> {
+        let mut v = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / 48_000.0;
+            let l = 0.4 * (t * 440.0 * 2.0 * PI).sin();
+            let r = 0.3 * (t * 330.0 * 2.0 * PI).cos();
+            v.push(l);
+            v.push(r);
+        }
+        v
+    }
+
+    fn ir_stereo() -> ImpulseResponse {
+        ImpulseResponse {
+            left: vec![0.5, 0.2, 0.05],
+            right: vec![0.4, 0.1, 0.02],
+            left_to_right: Vec::new(),
+            right_to_left: Vec::new(),
+            channels: 2,
+            sample_rate: 48_000,
+            duration_ms: 1,
+        }
+    }
+
+    fn process_in_blocks(chain: &mut Chain, input: &[f32], block_frames: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(input.len());
+        let mut frame = 0;
+        let frames = input.len() / 2;
+        while frame < frames {
+            let n = block_frames.min(frames - frame);
+            let mut buf = input[frame * 2..(frame + n) * 2].to_vec();
+            chain.process(&mut buf, 48_000);
+            out.extend_from_slice(&buf);
+            frame += n;
+        }
+        out
+    }
+
+    #[test]
+    fn disabled_or_wet_zero_spatial_chain_is_bit_exact_to_plain_chain() {
+        let eq = EqSettings::default();
+        let input = signal(4096);
+
+        let mut plain = Chain::new(48_000);
+        plain.set_settings(&eq);
+        let dry = process_in_blocks(&mut plain, &input, 512);
+
+        let mut disabled = Chain::new(48_000);
+        disabled.set_settings(&eq);
+        disabled
+            .set_spatial_ir(ir_stereo(), None)
+            .expect("valid stereo IR");
+        disabled.set_spatial(&SpatialSettings {
+            enabled: false,
+            wet_percent: 80.0,
+            ..Default::default()
+        });
+        assert!(disabled.spatial_bypassed());
+        let got = process_in_blocks(&mut disabled, &input, 512);
+        assert_eq!(got.len(), dry.len());
+        for (i, (a, b)) in got.iter().zip(dry.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "sample {i} differs with disabled spatial"
+            );
+        }
+
+        // wet_percent = 0 with enabled = true is also a bit-exact bypass.
+        let mut zero_wet = Chain::new(48_000);
+        zero_wet.set_settings(&eq);
+        zero_wet.set_spatial_ir(ir_stereo(), None).unwrap();
+        zero_wet.set_spatial(&SpatialSettings {
+            enabled: true,
+            wet_percent: 0.0,
+            ..Default::default()
+        });
+        let got_zero = process_in_blocks(&mut zero_wet, &input, 512);
+        for (i, (a, b)) in got_zero.iter().zip(dry.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "sample {i} differs with wet=0");
+        }
+    }
+
+    #[test]
+    fn enabled_spatial_chain_changes_signal_stays_finite_and_returns_to_bit_exact_after_disable() {
+        // Linear-ish chain: dither and true-peak are disabled and the input is
+        // quiet, so the safety tail is memoryless and a chain that has finished
+        // its 10 ms spatial fade-out is bit-identical to a plain chain.
+        let eq = EqSettings {
+            dither: Some(mm_core::DitherSettings {
+                enabled: false,
+                ..Default::default()
+            }),
+            true_peak_limiter: Some(mm_core::TruePeakSettings {
+                enabled: false,
+                ..Default::default()
+            }),
+            ..EqSettings::default()
+        };
+        let quiet: Vec<f32> = signal(4096).into_iter().map(|s| s * 0.05).collect();
+        let mut plain = Chain::new(48_000);
+        plain.set_settings(&eq);
+        let dry = process_in_blocks(&mut plain, &quiet, 512);
+
+        let mut wet = Chain::new(48_000);
+        wet.set_settings(&eq);
+        wet.set_spatial_ir(ir_stereo(), None).unwrap();
+        let mut settings = SpatialSettings {
+            enabled: true,
+            wet_percent: 100.0,
+            ..Default::default()
+        };
+        wet.set_spatial(&settings);
+        let wet_out = process_in_blocks(&mut wet, &quiet, 512);
+        assert!(wet_out.iter().all(|s| s.is_finite()));
+        let differs = wet_out
+            .iter()
+            .zip(dry.iter())
+            .any(|(a, b)| (a - b).abs() > 1e-5);
+        assert!(differs, "enabled spatial stage must alter the signal");
+        // Limiter safety tail keeps output bounded even with fully wet IR gain.
+        assert!(
+            wet_out.iter().all(|s| s.abs() <= 1.5),
+            "limiter should bound spatial wet output"
+        );
+
+        // Disable: a 10 ms fade completes in 480 frames at 48 kHz, then the
+        // stage is a pure bypass and matches a freshly built plain chain.
+        settings.enabled = false;
+        wet.set_spatial(&settings);
+        let fade = vec![0.0_f32; 1024 * 2];
+        let faded = process_in_blocks(&mut wet, &fade, 512);
+        assert!(faded.iter().all(|s| s.is_finite()));
+        assert!(wet.spatial_bypassed());
+        // Reset clears IIR/limiter history; with spatial disabled the chain
+        // must now be indistinguishable from a freshly built plain chain.
+        wet.reset();
+        let after_disable = process_in_blocks(&mut wet, &quiet, 512);
+        let mut plain2 = Chain::new(48_000);
+        plain2.set_settings(&eq);
+        let dry2 = process_in_blocks(&mut plain2, &quiet, 512);
+        for (i, (a, b)) in after_disable.iter().zip(dry2.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "sample {i} differs after disabling spatial"
+            );
+        }
+    }
+
+    /// Minimal 16-bit PCM WAV builder for load_spatial_ir tests.
+    fn wav_bytes(sample_rate: u32, channels: u16, frames: usize) -> Vec<u8> {
+        let data_len = frames * channels as usize * 2;
+        let mut out = Vec::with_capacity(44 + data_len);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * channels as u32 * 2).to_le_bytes());
+        out.extend_from_slice(&(channels * 2).to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for i in 0..frames {
+            for c in 0..channels {
+                let v = if i == 0 {
+                    8000i16
+                } else if i < 20 {
+                    4000 / (i as i16 + c as i16)
+                } else {
+                    0
+                };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn load_spatial_ir_from_wav_accepts_valid_and_rejects_over_8_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("hall.wav");
+        std::fs::write(&good, wav_bytes(48_000, 2, 4800)).unwrap();
+        let mut chain = Chain::new(48_000);
+        chain.load_spatial_ir(&good).unwrap();
+        assert_eq!(chain.spatial_ir_path(), Some(good.as_path()));
+        assert!(
+            chain.spatial_bypassed(),
+            "loaded but disabled stays bypassed"
+        );
+
+        // 9 seconds at 8 kHz = 72 000 frames -> rejected as TooLong.
+        let long = dir.path().join("too-long.wav");
+        std::fs::write(&long, wav_bytes(8_000, 1, 72_000)).unwrap();
+        let err = chain.load_spatial_ir(&long).unwrap_err();
+        assert!(
+            matches!(err, SpatialError::TooLong { .. }),
+            "unexpected: {err:?}"
+        );
+        // The previous IR remains installed after a failed swap.
+        assert_eq!(chain.spatial_ir_path(), Some(good.as_path()));
     }
 }

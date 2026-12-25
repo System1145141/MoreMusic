@@ -4,6 +4,7 @@ pub mod cover;
 pub mod dialog;
 pub mod eq_panel;
 pub mod help;
+pub mod lyrics_search;
 pub mod now_playing;
 pub mod online_modal;
 pub mod player_bar;

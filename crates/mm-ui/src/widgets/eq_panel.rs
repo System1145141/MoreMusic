@@ -1,9 +1,9 @@
 //! The three tab equalizer panel: 31 band sliders, 23 effect sliders and the
 //! advanced page, mirroring the MoeKoe browser plugin.
 
-use mm_core::ChannelMode;
 use mm_core::eq::{GAIN_MAX, GAIN_MIN, Q_MAX};
 use mm_core::presets::{BUILTIN_PRESETS, EFFECT_CATEGORIES, EFFECT_DEFS};
+use mm_core::{ChannelMode, SpatialSettings};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
@@ -149,6 +149,17 @@ fn channel_label(mode: ChannelMode) -> &'static str {
 
 /// Draw the whole panel: tab bar plus the active tab's body.
 pub fn render(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Theme) {
+    render_with_spatial(frame, area, panel, &SpatialSettings::default(), theme);
+}
+
+/// Draw the whole panel including the spatial tab's live settings (M5-09).
+pub fn render_with_spatial(
+    frame: &mut Frame,
+    area: Rect,
+    panel: &EqPanel,
+    spatial: &SpatialSettings,
+    theme: &Theme,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -159,7 +170,91 @@ pub fn render(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Theme) {
         EqTab::Bands => render_bands(frame, body, panel, theme),
         EqTab::Effects => render_effects(frame, body, panel, theme),
         EqTab::Advanced => render_advanced(frame, body, panel, theme),
+        EqTab::Spatial => render_spatial(frame, body, spatial, theme),
     }
+}
+
+/// The 空间音效 tab: status, wet mix, selected preset and the preset list.
+///
+/// Preset import/rename/delete live in Settings (音频 section) because they
+/// need a typed path/name; this tab offers the fast controls (j/k preset,
+/// h/l wet mix, Enter enable/disable).
+fn render_spatial(frame: &mut Frame, area: Rect, spatial: &SpatialSettings, theme: &Theme) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let w = usize::from(area.width);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(" 空间音效 (IR 卷积)  ", theme.dim_style()),
+        Span::styled(
+            if spatial.enabled { "开启" } else { "关闭" },
+            Style::default()
+                .fg(if spatial.enabled {
+                    theme.accent
+                } else {
+                    theme.fg
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!(
+            " 干湿比: {:.0}%  (100% = 纯卷积湿声)",
+            spatial.wet_percent.clamp(0.0, 100.0)
+        ),
+        Style::default().fg(theme.fg),
+    )));
+    let selected = spatial.selected.trim();
+    let selected_label = if selected.is_empty() { "无" } else { selected };
+    lines.push(Line::from(Span::styled(
+        format!(" 当前预置: {selected_label}"),
+        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled("─".repeat(w), theme.dim_style())));
+    if spatial.presets.is_empty() {
+        lines.push(Line::from(Span::styled(
+            text::truncate(
+                " 尚无预置：在 设置 → 音频 → 导入 IR 文件 输入本地 WAV/IRS 路径",
+                w,
+            ),
+            theme.dim_style(),
+        )));
+    } else {
+        for preset in &spatial.presets {
+            let active = preset.name == selected;
+            let row = format!(" {} {}", if active { ">" } else { " " }, preset.name);
+            lines.push(Line::from(Span::styled(
+                text::truncate(&row, w),
+                if active {
+                    Style::default()
+                        .fg(theme.highlight_fg)
+                        .bg(theme.highlight_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.fg)
+                },
+            )));
+        }
+    }
+    if usize::from(area.height) > lines.len() + 1 {
+        lines.push(Line::from(Span::styled("", theme.dim_style())));
+        lines.push(Line::from(Span::styled(
+            text::truncate(
+                " Enter 开关空间音效 · j/k 切换预置 · h/l 调整干湿比 (±5%) · 导入/重命名/删除见设置",
+                w,
+            ),
+            theme.dim_style(),
+        )));
+        lines.push(Line::from(Span::styled(
+            text::truncate(
+                " 未启用时 DSP 主链与旧版 MoeKoe 31 段链逐位等价（bit-exact）",
+                w,
+            ),
+            theme.dim_style(),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// The 31 vertical sliders with the dB scale and log frequency axis.
@@ -873,5 +968,66 @@ mod tests {
         for (w, h) in [(10u16, 4u16), (20, 6), (40, 8)] {
             let _ = draw(&panel, w, h);
         }
+    }
+}
+
+#[cfg(test)]
+mod v050_spatial_tab_tests {
+    use super::*;
+    use mm_core::{SpatialPreset, SpatialSettings};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn draw(panel: &EqPanel, spatial: &SpatialSettings) -> String {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let theme = Theme::default();
+        terminal
+            .draw(|frame| render_with_spatial(frame, frame.area(), panel, spatial, &theme))
+            .expect("draw");
+        let raw = (0..24u16)
+            .map(|y| {
+                (0..80u16)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        raw.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn spatial_tab_lists_status_presets_and_hints() {
+        let panel = EqPanel {
+            tab: EqTab::Spatial,
+            ..Default::default()
+        };
+        let spatial = SpatialSettings {
+            enabled: true,
+            wet_percent: 35.0,
+            selected: "音乐厅".to_string(),
+            presets: vec![
+                SpatialPreset {
+                    name: "音乐厅".into(),
+                    path: "a.wav".into(),
+                },
+                SpatialPreset {
+                    name: "小房间".into(),
+                    path: "b.wav".into(),
+                },
+            ],
+        };
+        let text = draw(&panel, &spatial);
+        assert!(text.contains("空间音效"), "tab title: {text}");
+        assert!(text.contains("开启"));
+        assert!(text.contains("35%"), "wet percent: {text}");
+        assert!(text.contains("音乐厅"));
+        assert!(text.contains("小房间"));
+        assert!(text.contains("Enter开关"));
+        assert!(text.contains("逐位等价"));
+        let empty = SpatialSettings::default();
+        let text = draw(&panel, &empty);
+        assert!(text.contains("关闭"));
+        assert!(text.contains("尚无预置"));
     }
 }

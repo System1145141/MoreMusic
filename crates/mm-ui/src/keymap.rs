@@ -16,8 +16,8 @@ use crate::action::{
 };
 use crate::state::{
     AccountField, AccountTab, AccountView, AdvancedKey, AppState, DialogKind, EqTab, LibraryTab,
-    LibraryView, MvModal, OnlineTab, RecommendKind, Screen, SearchTab, SettingsSection,
-    clamp_index, now_ms, remote_track_of, scroll_window,
+    LibraryView, LyricsSearchFocus, LyricsSearchModal, MvModal, OnlineTab, RecommendKind, Screen,
+    SearchTab, SettingsSection, clamp_index, now_ms, remote_track_of, scroll_window,
 };
 
 /// Action ids that may be rebound, with their default keys.
@@ -341,7 +341,7 @@ fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
                 || key.code == KeyCode::F(2)
                 || key.code == KeyCode::Char('Z')
                 || (state.library.playlist_open.is_some()
-                    && matches!(key.code, KeyCode::Char('J' | 'K')))
+                    && matches!(key.code, KeyCode::Char('J' | 'K' | 'C')))
                 || matches!(
                     ch,
                     Some('j' | 'k' | 'g' | 'a' | 'o' | 'z' | 'n' | 'p' | 'y' | 'r' | 'd')
@@ -349,7 +349,7 @@ fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
         }
         Screen::Queue => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 'g' | 'd' | 'c')),
         Screen::Eq => {
-            // The help page advertises 1/2/3 as the EQ tabs; digits 4..9 stay
+            // The EQ screen claims digits 1..=3 for its tabs; digits 4..9 stay
             // the global screen shortcuts.
             fn_key
                 || tab
@@ -397,6 +397,7 @@ fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
             tab || esc
                 || enter
                 || arrows
+                || key.code == KeyCode::Char('C')
                 || matches!(
                     ch,
                     Some('j' | 'k' | 's' | 'n' | 'r' | 'e' | 'h' | 'c' | 'v' | 'x' | 'w')
@@ -419,10 +420,26 @@ fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
                 || (state.search.tab == SearchTab::Online
                     && matches!(ch, Some('c' | 'v' | 'h' | 'e')))
         }
-        Screen::Lyrics => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 't' | 'r')),
+        Screen::Lyrics => {
+            enter
+                || arrows
+                || esc
+                || matches!(
+                    ch,
+                    Some('j' | 'k' | 't' | 'r' | 's' | 'y' | 'Y' | 'e' | ',' | '.' | '0')
+                )
+        }
         Screen::Player => arrows || matches!(ch, Some('c')),
         Screen::Home => enter || arrows || esc,
-        Screen::NowPlaying => enter || arrows || esc || matches!(ch, Some('j' | 'k' | 't' | 'r')),
+        Screen::NowPlaying => {
+            enter
+                || arrows
+                || esc
+                || matches!(
+                    ch,
+                    Some('j' | 'k' | 't' | 'r' | 's' | 'y' | 'Y' | 'e' | ',' | '.' | '0')
+                )
+        }
         Screen::Help => {
             esc || enter
                 || matches!(
@@ -454,6 +471,9 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
     }
     if state.online.mv.is_some() {
         return mv_key(state, key);
+    }
+    if state.lyrics_search.is_some() {
+        return lyrics_search_key(state, key);
     }
     if state.help_visible {
         if matches!(key.code, KeyCode::Esc)
@@ -1277,6 +1297,13 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 None => vec![Action::None],
             }
         }
+        KeyCode::Char('C') if state.library.playlist_open.is_some() => {
+            if state.resume_hint.is_some() {
+                vec![Action::Provider(ProviderAction::ResumeBucket)]
+            } else {
+                vec![Action::None]
+            }
+        }
         KeyCode::Char('J') | KeyCode::Char('K') => {
             // In an opened playlist J/K move the selected track down/up, like
             // the queue; elsewhere there is no open playlist to reorder.
@@ -1789,9 +1816,258 @@ fn lyrics_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             // through `AppState::set_lyrics_status`.
             vec![Action::Refresh]
         }
+        // M5-03: open the manual lyric search modal, prefilled from the track.
+        KeyCode::Char('s') => {
+            let title = state
+                .now
+                .track
+                .as_ref()
+                .map(|track| track.title.clone())
+                .unwrap_or_default();
+            let artist = state
+                .now
+                .track
+                .as_ref()
+                .map(|track| track.artist.clone())
+                .unwrap_or_default();
+            let mut modal =
+                LyricsSearchModal::for_track(&title, &artist, state.lyrics_has_saved_choice);
+            modal.track_duration_ms = state.now.duration_ms;
+            state.lyrics_search = Some(modal);
+            vec![Action::None]
+        }
+        // M5-05: copy current line / full text (translation & romanization
+        // follow the two display toggles).
+        KeyCode::Char('y') => match lyrics_line_copy_text(state) {
+            Some(text) => vec![Action::Provider(ProviderAction::CopyText(text))],
+            None => vec![Action::None],
+        },
+        KeyCode::Char('Y') => {
+            let text = lyrics_all_copy_text(state);
+            if text.is_empty() {
+                vec![Action::None]
+            } else {
+                vec![Action::Provider(ProviderAction::CopyText(text))]
+            }
+        }
+        KeyCode::Char('e') => vec![Action::ExportLyrics],
+        // M5-04: per-track offset nudge (100 ms) and reset.
+        KeyCode::Char(',') => vec![Action::LyricsTrackOffset {
+            delta_ms: Some(-100),
+        }],
+        KeyCode::Char('.') => vec![Action::LyricsTrackOffset {
+            delta_ms: Some(100),
+        }],
+        KeyCode::Char('0') => vec![Action::LyricsTrackOffset { delta_ms: None }],
         KeyCode::Esc => {
             state.back();
             vec![Action::None]
+        }
+        _ => vec![Action::None],
+    }
+}
+
+/// Copy text of one lyric line with optional translation / romanization rows.
+fn lyric_line_to_text(
+    line: &mm_core::LyricLine,
+    show_translation: bool,
+    show_romanization: bool,
+) -> String {
+    let mut out = line.text.clone();
+    if show_translation
+        && let Some(t) = line.translation.as_deref()
+        && !t.trim().is_empty()
+    {
+        out.push('\n');
+        out.push_str(t);
+    }
+    if show_romanization
+        && let Some(r) = line.romanization.as_deref()
+        && !r.trim().is_empty()
+    {
+        out.push('\n');
+        out.push_str(r);
+    }
+    out
+}
+
+/// Current lyric line (anchored like Enter/seek) formatted for the clipboard.
+fn lyrics_line_copy_text(state: &AppState) -> Option<String> {
+    if state.lyrics.lines.is_empty() {
+        return None;
+    }
+    let index = crate::screens::lyrics::anchor(state);
+    state
+        .lyrics
+        .lines
+        .get(index)
+        .map(|line| lyric_line_to_text(line, state.show_translation, state.show_romanization))
+}
+
+/// Whole visible document formatted for the clipboard.
+fn lyrics_all_copy_text(state: &AppState) -> String {
+    let mut out = String::new();
+    for line in &state.lyrics.lines {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&lyric_line_to_text(
+            line,
+            state.show_translation,
+            state.show_romanization,
+        ));
+    }
+    out
+}
+
+/// Action that downloads a live preview of the highlighted candidate.
+fn preview_selected_lyric(state: &mut AppState) -> Vec<Action> {
+    let Some(modal) = state.lyrics_search.as_mut() else {
+        return vec![Action::None];
+    };
+    let Some(candidate) = modal.current_candidate().cloned() else {
+        return vec![Action::None];
+    };
+    modal.preview_loading = true;
+    modal.preview_error = None;
+    modal.seq = modal.seq.wrapping_add(1);
+    vec![Action::Provider(ProviderAction::PreviewLyrics {
+        id: candidate.id,
+        accesskey: candidate.accesskey,
+        format: candidate.format,
+    })]
+}
+
+/// Key handling while the manual lyric-search modal is open (M5-03).
+fn lyrics_search_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    // Ctrl+R restores automatic matching (clears the remembered choice).
+    if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        state.lyrics_search = None;
+        return vec![Action::Provider(ProviderAction::RestoreAutoLyrics)];
+    }
+    let Some(modal) = state.lyrics_search.as_mut() else {
+        return vec![Action::None];
+    };
+    match key.code {
+        KeyCode::Esc => {
+            state.lyrics_search = None;
+            vec![Action::None]
+        }
+        KeyCode::Tab => {
+            modal.focus = match modal.focus {
+                LyricsSearchFocus::Title => LyricsSearchFocus::Artist,
+                LyricsSearchFocus::Artist => LyricsSearchFocus::Candidates,
+                LyricsSearchFocus::Candidates => LyricsSearchFocus::Title,
+            };
+            if modal.focus == LyricsSearchFocus::Candidates && !modal.candidates.is_empty() {
+                preview_selected_lyric(state)
+            } else {
+                vec![Action::None]
+            }
+        }
+        KeyCode::BackTab => {
+            modal.focus = match modal.focus {
+                LyricsSearchFocus::Title => LyricsSearchFocus::Candidates,
+                LyricsSearchFocus::Artist => LyricsSearchFocus::Title,
+                LyricsSearchFocus::Candidates => LyricsSearchFocus::Artist,
+            };
+            vec![Action::None]
+        }
+        KeyCode::Down => {
+            if matches!(modal.focus, LyricsSearchFocus::Candidates) && !modal.candidates.is_empty()
+            {
+                modal.selected = (modal.selected + 1).min(modal.candidates.len() - 1);
+                preview_selected_lyric(state)
+            } else {
+                vec![Action::None]
+            }
+        }
+        KeyCode::Up => {
+            if matches!(modal.focus, LyricsSearchFocus::Candidates) && !modal.candidates.is_empty()
+            {
+                modal.selected = modal.selected.saturating_sub(1);
+                preview_selected_lyric(state)
+            } else {
+                vec![Action::None]
+            }
+        }
+        KeyCode::Enter => match modal.focus {
+            LyricsSearchFocus::Title | LyricsSearchFocus::Artist => {
+                modal.loading = true;
+                modal.error = None;
+                modal.candidates.clear();
+                modal.selected = 0;
+                modal.preview = None;
+                modal.preview_error = None;
+                vec![Action::Provider(ProviderAction::SearchLyrics {
+                    title: modal.title.trim().to_string(),
+                    artist: modal.artist.trim().to_string(),
+                })]
+            }
+            LyricsSearchFocus::Candidates => {
+                let Some(candidate) = modal.current_candidate().cloned() else {
+                    return vec![Action::None];
+                };
+                let choice = ProviderAction::ApplyLyricChoice {
+                    id: candidate.id,
+                    accesskey: candidate.accesskey,
+                    format: candidate.format,
+                    title: candidate.title,
+                    artist: candidate.artist,
+                    duration_ms: candidate.duration_ms,
+                };
+                state.lyrics_search = None;
+                vec![Action::Provider(choice)]
+            }
+        },
+        KeyCode::Backspace => {
+            match modal.focus {
+                LyricsSearchFocus::Title => {
+                    modal.title.pop();
+                }
+                LyricsSearchFocus::Artist => {
+                    modal.artist.pop();
+                }
+                LyricsSearchFocus::Candidates => {}
+            }
+            vec![Action::None]
+        }
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            match modal.focus {
+                LyricsSearchFocus::Title => {
+                    modal.title.push(c);
+                    vec![Action::None]
+                }
+                LyricsSearchFocus::Artist => {
+                    modal.artist.push(c);
+                    vec![Action::None]
+                }
+                LyricsSearchFocus::Candidates => {
+                    if matches!(c, 'p' | 'P') {
+                        preview_selected_lyric(state)
+                    } else if c == ' ' || c == 'a' {
+                        let Some(candidate) = modal.current_candidate().cloned() else {
+                            return vec![Action::None];
+                        };
+                        let choice = ProviderAction::ApplyLyricChoice {
+                            id: candidate.id,
+                            accesskey: candidate.accesskey,
+                            format: candidate.format,
+                            title: candidate.title,
+                            artist: candidate.artist,
+                            duration_ms: candidate.duration_ms,
+                        };
+                        state.lyrics_search = None;
+                        vec![Action::Provider(choice)]
+                    } else {
+                        vec![Action::None]
+                    }
+                }
+            }
         }
         _ => vec![Action::None],
     }
@@ -1809,15 +2085,17 @@ fn eq_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             state.eq.tab = match state.eq.tab {
                 EqTab::Bands => EqTab::Effects,
                 EqTab::Effects => EqTab::Advanced,
-                EqTab::Advanced => EqTab::Bands,
+                EqTab::Advanced => EqTab::Spatial,
+                EqTab::Spatial => EqTab::Bands,
             };
             vec![Action::None]
         }
         KeyCode::BackTab => {
             state.eq.tab = match state.eq.tab {
-                EqTab::Bands => EqTab::Advanced,
+                EqTab::Bands => EqTab::Spatial,
                 EqTab::Effects => EqTab::Bands,
                 EqTab::Advanced => EqTab::Effects,
+                EqTab::Spatial => EqTab::Advanced,
             };
             vec![Action::None]
         }
@@ -1881,7 +2159,63 @@ fn eq_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             EqTab::Bands => eq_bands_key(state, key),
             EqTab::Effects => eq_effects_key(state, key),
             EqTab::Advanced => eq_advanced_key(state, key),
+            EqTab::Spatial => eq_spatial_key(state, key),
         },
+    }
+}
+
+/// Keys on the 空间音效 tab (M5-09): Enter toggle, j/k preset, h/l wet mix.
+fn eq_spatial_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    match key.code {
+        KeyCode::Enter => {
+            let enabled = !state.config.spatial.enabled;
+            state.config.spatial.enabled = enabled;
+            vec![Action::Settings(SettingsEdit::Set(
+                SettingsKey::SpatialEnabled,
+                enabled.to_string(),
+            ))]
+        }
+        KeyCode::Char('j') | KeyCode::Char('k') | KeyCode::Down | KeyCode::Up => {
+            let forward = matches!(key.code, KeyCode::Char('j') | KeyCode::Down);
+            let mut choices: Vec<String> = vec!["无".to_string()];
+            choices.extend(state.config.spatial.presets.iter().map(|p| p.name.clone()));
+            let current = if state.config.spatial.selected.trim().is_empty() {
+                "无".to_string()
+            } else {
+                state.config.spatial.selected.clone()
+            };
+            let index = choices.iter().position(|c| c == &current).unwrap_or(0) as i32;
+            let len = choices.len() as i32;
+            let next = if forward {
+                (index + 1).rem_euclid(len)
+            } else {
+                (index - 1).rem_euclid(len)
+            } as usize;
+            let value = choices[next].clone();
+            state.config.spatial.selected = if value == "无" {
+                String::new()
+            } else {
+                value.clone()
+            };
+            vec![Action::Settings(SettingsEdit::Set(
+                SettingsKey::SpatialPreset,
+                value,
+            ))]
+        }
+        KeyCode::Char('h') | KeyCode::Char('l') | KeyCode::Left | KeyCode::Right => {
+            let delta = if matches!(key.code, KeyCode::Char('l') | KeyCode::Right) {
+                5.0
+            } else {
+                -5.0
+            };
+            let wet = (state.config.spatial.wet_percent + delta).clamp(0.0, 100.0);
+            state.config.spatial.wet_percent = wet;
+            vec![Action::Settings(SettingsEdit::Set(
+                SettingsKey::SpatialWetPercent,
+                format!("{wet:.0}"),
+            ))]
+        }
+        _ => vec![Action::None],
     }
 }
 
@@ -2550,6 +2884,13 @@ fn online_detail_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 }
             }
             vec![Action::None]
+        }
+        KeyCode::Char('C') => {
+            if state.resume_hint.is_some() {
+                vec![Action::Provider(ProviderAction::ResumeBucket)]
+            } else {
+                vec![Action::None]
+            }
         }
         KeyCode::Char('c' | 'v' | 'h' | 'e') => context_track_action(state, key.code),
         KeyCode::Enter => {
@@ -4527,6 +4868,7 @@ mod tests {
                 text: format!("line {index}"),
                 words: Vec::new(),
                 translation: None,
+                romanization: None,
             });
         }
         state.set_lyrics(lyrics);
@@ -4948,7 +5290,7 @@ mod tests {
 
             let actions = handle_key(&mut state, key(KeyCode::Char('b')), &keymap);
             match tab {
-                EqTab::Bands | EqTab::Advanced => {
+                EqTab::Bands | EqTab::Advanced | EqTab::Spatial => {
                     assert!(
                         matches!(
                             actions.as_slice(),
@@ -5134,9 +5476,18 @@ mod tests {
         state.navigate(Screen::Eq);
         // Tab / BackTab cycle the EQ tabs in both directions.
         handle_key(&mut state, key(KeyCode::BackTab), &keymap);
-        assert_eq!(state.eq.tab, EqTab::Advanced);
+        assert_eq!(state.eq.tab, EqTab::Spatial);
         handle_key(&mut state, key(KeyCode::Tab), &keymap);
         assert_eq!(state.eq.tab, EqTab::Bands);
+        for expected in [
+            EqTab::Effects,
+            EqTab::Advanced,
+            EqTab::Spatial,
+            EqTab::Bands,
+        ] {
+            handle_key(&mut state, key(KeyCode::Tab), &keymap);
+            assert_eq!(state.eq.tab, expected);
+        }
         for (digit, tab) in [
             ('2', EqTab::Effects),
             ('3', EqTab::Advanced),
@@ -5711,5 +6062,287 @@ mod tests {
         assert!(state.online.mv.as_ref().is_some_and(|m| m.detail.is_none()));
         let _ = handle_key(&mut state, key(KeyCode::Esc), &keymap);
         assert!(state.online.mv.is_none());
+    }
+}
+
+#[cfg(test)]
+mod v050_keymap_tests {
+    use super::*;
+    use crate::state::{AppState, LyricsSearchFocus, LyricsSearchModal, ResumeHint};
+    use mm_core::Config;
+
+    fn test_state() -> AppState {
+        let mut state = AppState::with_config(None, &Config::default());
+        state.now.track = Some(mm_core::Track {
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            ..Default::default()
+        });
+        state.now.duration_ms = 269_000;
+        state
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn press_ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    fn lyrics_state() -> AppState {
+        let mut state = test_state();
+        state.navigate(Screen::Lyrics);
+        let mut lyrics = mm_core::Lyrics::default();
+        lyrics.lines.push(mm_core::LyricLine {
+            start_ms: 0,
+            end_ms: 4_000,
+            text: "第一句".to_string(),
+            translation: Some("line one".to_string()),
+            romanization: Some("di yi ju".to_string()),
+            ..Default::default()
+        });
+        lyrics.lines.push(mm_core::LyricLine {
+            start_ms: 4_000,
+            end_ms: 8_000,
+            text: "第二句".to_string(),
+            ..Default::default()
+        });
+        state.set_lyrics(lyrics);
+        state.show_translation = true;
+        state.show_romanization = true;
+        state
+    }
+
+    #[test]
+    fn lyrics_copy_line_and_all_follow_display_toggles() {
+        let keymap = Keymap::default();
+        let mut state = lyrics_state();
+        let actions = handle_key(&mut state, press(KeyCode::Char('y')), &keymap);
+        match actions.as_slice() {
+            [Action::Provider(ProviderAction::CopyText(text))] => {
+                assert_eq!(text, "第一句\nline one\ndi yi ju");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let actions = handle_key(&mut state, press(KeyCode::Char('Y')), &keymap);
+        match actions.as_slice() {
+            [Action::Provider(ProviderAction::CopyText(text))] => {
+                assert!(text.contains("第一句\nline one\ndi yi ju"));
+                assert!(text.contains("第二句"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        // With toggles off only the main line text is copied.
+        state.show_translation = false;
+        state.show_romanization = false;
+        let actions = handle_key(&mut state, press(KeyCode::Char('y')), &keymap);
+        match actions.as_slice() {
+            [Action::Provider(ProviderAction::CopyText(text))] => assert_eq!(text, "第一句"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        // `e` exports the visible lyrics.
+        let actions = handle_key(&mut state, press(KeyCode::Char('e')), &keymap);
+        assert!(
+            matches!(actions.as_slice(), [Action::ExportLyrics]),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn lyrics_keys_nudge_and_reset_the_per_track_offset() {
+        let keymap = Keymap::default();
+        let mut state = lyrics_state();
+        let actions = handle_key(&mut state, press(KeyCode::Char('.')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::LyricsTrackOffset {
+                delta_ms: Some(100)
+            }]
+        ));
+        let actions = handle_key(&mut state, press(KeyCode::Char(',')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::LyricsTrackOffset {
+                delta_ms: Some(-100)
+            }]
+        ));
+        let actions = handle_key(&mut state, press(KeyCode::Char('0')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::LyricsTrackOffset { delta_ms: None }]
+        ));
+    }
+
+    #[test]
+    fn lyrics_search_modal_edits_queries_searches_previews_and_applies() {
+        let keymap = Keymap::default();
+        let mut state = lyrics_state();
+        state.lyrics_has_saved_choice = true;
+        let actions = handle_key(&mut state, press(KeyCode::Char('s')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        let modal = state.lyrics_search.as_ref().expect("modal open");
+        assert_eq!(modal.title, "晴天");
+        assert_eq!(modal.artist, "周杰伦");
+        assert!(modal.has_saved_choice);
+        assert_eq!(modal.track_duration_ms, 269_000);
+
+        // Editing the title field.
+        handle_key(&mut state, press(KeyCode::Backspace), &keymap);
+        handle_key(&mut state, press(KeyCode::Char('天')), &keymap);
+        {
+            let m = state.lyrics_search.as_mut().unwrap();
+            m.title = "晴天 live".to_string();
+        }
+        // Enter in a text field starts a search action.
+        let actions = handle_key(&mut state, press(KeyCode::Enter), &keymap);
+        match actions.as_slice() {
+            [Action::Provider(ProviderAction::SearchLyrics { title, artist })] => {
+                assert_eq!(title, "晴天 live");
+                assert_eq!(artist, "周杰伦");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(state.lyrics_search.as_ref().unwrap().loading);
+        // Simulate results arriving.
+        let candidates = vec![
+            mm_core::LyricSearchCandidate {
+                id: "77".to_string(),
+                accesskey: "ak".to_string(),
+                title: "晴天".to_string(),
+                artist: "周杰伦".to_string(),
+                duration_ms: 270_000,
+                format: "krc+lrc".to_string(),
+            },
+            mm_core::LyricSearchCandidate {
+                id: "88".to_string(),
+                accesskey: "bk".to_string(),
+                title: "晴天 (Live)".to_string(),
+                artist: "周杰伦".to_string(),
+                duration_ms: 280_000,
+                format: "krc+lrc".to_string(),
+            },
+        ];
+        {
+            let m = state.lyrics_search.as_mut().unwrap();
+            m.loading = false;
+            m.candidates = candidates;
+            m.selected = 0;
+        }
+        // Tab twice moves Title -> Artist -> Candidates; entering the list
+        // requests a preview of the highlighted candidate.
+        let actions = handle_key(&mut state, press(KeyCode::Tab), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert_eq!(
+            state.lyrics_search.as_ref().unwrap().focus,
+            LyricsSearchFocus::Artist
+        );
+        let actions = handle_key(&mut state, press(KeyCode::Tab), &keymap);
+        match actions.as_slice() {
+            [
+                Action::Provider(ProviderAction::PreviewLyrics {
+                    id,
+                    accesskey,
+                    format,
+                }),
+            ] => {
+                assert_eq!(id, "77");
+                assert_eq!(accesskey, "ak");
+                assert_eq!(format, "krc+lrc");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(
+            state.lyrics_search.as_ref().unwrap().focus,
+            LyricsSearchFocus::Candidates
+        );
+        // Down selects the second candidate and previews it too.
+        let actions = handle_key(&mut state, press(KeyCode::Down), &keymap);
+        match actions.as_slice() {
+            [Action::Provider(ProviderAction::PreviewLyrics { id, .. })] => assert_eq!(id, "88"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        // Enter applies the selected candidate and closes the modal.
+        let actions = handle_key(&mut state, press(KeyCode::Enter), &keymap);
+        match actions.as_slice() {
+            [
+                Action::Provider(ProviderAction::ApplyLyricChoice {
+                    id,
+                    accesskey,
+                    format,
+                    title,
+                    artist,
+                    duration_ms,
+                }),
+            ] => {
+                assert_eq!(id, "88");
+                assert_eq!(accesskey, "bk");
+                assert_eq!(format, "krc+lrc");
+                assert_eq!(title, "晴天 (Live)");
+                assert_eq!(artist, "周杰伦");
+                assert_eq!(*duration_ms, 280_000);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(state.lyrics_search.is_none());
+    }
+
+    #[test]
+    fn lyrics_search_ctrl_r_restores_auto_and_esc_closes() {
+        let keymap = Keymap::default();
+        let mut state = lyrics_state();
+        state.lyrics_search = Some(LyricsSearchModal::for_track("a", "b", true));
+        let actions = handle_key(&mut state, press_ctrl(KeyCode::Char('r')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::RestoreAutoLyrics)]
+        ));
+        assert!(state.lyrics_search.is_none());
+        state.lyrics_search = Some(LyricsSearchModal::for_track("a", "b", true));
+        let actions = handle_key(&mut state, press(KeyCode::Esc), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert!(state.lyrics_search.is_none());
+    }
+
+    #[test]
+    fn detail_pages_offer_continue_playback_with_shift_c() {
+        let keymap = Keymap::default();
+        let hint = ResumeHint {
+            context_key: "k".to_string(),
+            display_name: "专辑".to_string(),
+            track_key: "t".to_string(),
+            track_index: 0,
+            position_ms: 12_000,
+            track_title: "晴天".to_string(),
+        };
+        let mut state = test_state();
+        state.navigate(Screen::Online);
+        state.online.detail = Some(crate::state::OnlineDetail::new(
+            crate::state::DetailKind::Album,
+            "专辑",
+            "周杰伦",
+        ));
+        // Without a saved bucket C does nothing.
+        let actions = handle_key(&mut state, press(KeyCode::Char('C')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        state.resume_hint = Some(hint);
+        let actions = handle_key(&mut state, press(KeyCode::Char('C')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::ResumeBucket)]
+        ));
+        // Local playlist detail opens the same action.
+        state.navigate(Screen::Playlists);
+        state.library.playlist_open = Some(crate::state::PlaylistOpen {
+            id: 1,
+            name: "歌单".to_string(),
+            tracks: Vec::new(),
+            return_selection: 0,
+        });
+        let actions = handle_key(&mut state, press(KeyCode::Char('C')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::ResumeBucket)]
+        ));
     }
 }

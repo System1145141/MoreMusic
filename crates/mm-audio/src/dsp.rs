@@ -111,6 +111,23 @@ pub trait AudioChain: Send {
         let _ = enabled;
     }
 
+    /// Apply local spatial-effect settings and an optional IR path (M5-09).
+    /// The default implementation ignores them (passthrough/test chains).
+    fn apply_spatial(
+        &mut self,
+        settings: &mm_core::SpatialSettings,
+        ir_path: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        let _ = (settings, ir_path);
+        Ok(())
+    }
+
+    /// Load (Some) or unload (None) an external DSP provider library (M5-10).
+    fn apply_external_dsp(&mut self, path: Option<&std::path::Path>) -> Result<(), String> {
+        let _ = path;
+        Ok(())
+    }
+
     /// Reset all order-sensitive state (seek, track change, device change).
     fn reset(&mut self);
 

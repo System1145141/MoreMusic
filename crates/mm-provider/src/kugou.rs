@@ -8,8 +8,9 @@ use mm_core::config::ProviderSettings;
 use mm_core::provider::{
     AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, AudioQuality, CategorySearchPage,
     CategorySearchRequest, CommentPage, CommentReplyRequest, CommentSort, FmFeedback, LyricRequest,
-    MusicProvider, MvDetail, MvSummary, PlaylistDetail, ProviderAccount, ProviderError, RankList,
-    RemoteLyric, RemoteTrack, SearchCategory, SearchHit, SearchPage, SearchRequest, StreamInfo,
+    LyricSearchCandidate, MusicProvider, MvDetail, MvSummary, PlaylistDetail, ProviderAccount,
+    ProviderError, RankList, RemoteLyric, RemoteTrack, SearchCategory, SearchHit, SearchPage,
+    SearchRequest, StreamInfo,
 };
 use serde_json::{Value, json};
 
@@ -363,11 +364,19 @@ impl KugouProvider {
         pairs
     }
 
+    /// Query parameters for a free-form manual lyric search (title/artist keyword).
+    fn lyric_text_search_pairs(&self, keyword: &str, duration_ms: u64) -> Vec<(String, String)> {
+        let mut pairs = self.lyric_search_base();
+        pairs.push(("keyword".to_string(), keyword.trim().to_string()));
+        if duration_ms > 0 {
+            pairs.push(("duration".to_string(), duration_ms.to_string()));
+        }
+        pairs.push(("lrctxt".to_string(), "1".to_string()));
+        pairs.push(("man".to_string(), "no".to_string()));
+        pairs
+    }
+
     /// Query parameters for a lyric search by title/artist.
-    ///
-    /// The duration is a ranking hint for the server, so it is only sent when
-    /// the caller actually knows the length; `0` would read as "no song is
-    /// zero milliseconds long".
     fn lyric_text_pairs(
         &self,
         request: &LyricRequest,
@@ -1151,6 +1160,11 @@ impl MusicProvider for KugouProvider {
         self.client.get_bytes(&resolve_cover_url(url))
     }
 
+    fn stream_fresh(&self, id: &str, quality: AudioQuality) -> Result<StreamInfo, ProviderError> {
+        self.invalidate_stream_cache(id, quality);
+        self.stream(id, quality)
+    }
+
     fn stream(&self, id: &str, quality: AudioQuality) -> Result<StreamInfo, ProviderError> {
         let key = cache_key(id, quality);
         let now = now_secs();
@@ -1205,6 +1219,65 @@ impl MusicProvider for KugouProvider {
 
     fn lyric_for(&self, request: &LyricRequest) -> Result<RemoteLyric, ProviderError> {
         self.resolve_lyric(request, "", LyricFormats::Both)
+    }
+
+    fn search_lyrics(
+        &self,
+        keyword: &str,
+        duration_ms: u64,
+    ) -> Result<Vec<LyricSearchCandidate>, ProviderError> {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
+            return Err(ProviderError::Unsupported(
+                "歌词搜索关键词不能为空".to_string(),
+            ));
+        }
+        let pairs = self.lyric_text_search_pairs(keyword, duration_ms);
+        let candidates = self.lyric_search(&pairs)?;
+        Ok(usable_lyric_candidates(candidates)
+            .into_iter()
+            .map(|c| lyric_candidate_to_search(&c))
+            .collect())
+    }
+
+    fn lyric_by_candidate(
+        &self,
+        id: &str,
+        accesskey: &str,
+        format: &str,
+    ) -> Result<RemoteLyric, ProviderError> {
+        let id = id.trim();
+        let accesskey = accesskey.trim();
+        if id.is_empty() || accesskey.is_empty() {
+            return Err(ProviderError::Unsupported(
+                "歌词候选缺少 id 或 accesskey".to_string(),
+            ));
+        }
+        let prefer_krc = format.to_ascii_lowercase().contains("krc");
+        let first = if prefer_krc { "krc" } else { "lrc" };
+        let second = if prefer_krc { "lrc" } else { "krc" };
+        let mut first_error = match self.fetch_lyric_payload(id, accesskey, first) {
+            Ok(text) => {
+                return Ok(candidate_remote_lyric(first, text));
+            }
+            Err(err) => err,
+        };
+        // KRC is not published for every song; fall back to the other format so
+        // a manually picked candidate still yields a usable lyric document.
+        match self.fetch_lyric_payload(id, accesskey, second) {
+            Ok(text) => Ok(candidate_remote_lyric(second, text)),
+            Err(second_error) => {
+                if matches!(second_error, ProviderError::NotFound) {
+                    // Prefer reporting the requested format's error.
+                    if matches!(first_error, ProviderError::NotFound) {
+                        first_error = second_error;
+                    }
+                } else {
+                    first_error = second_error;
+                }
+                Err(first_error)
+            }
+        }
     }
 
     fn album(&self, id: &str) -> Result<AlbumDetail, ProviderError> {
@@ -2194,6 +2267,23 @@ impl KugouProvider {
             );
         }
     }
+
+    /// Drop cached stream URLs for one track/quality pair (M5-07 recovery).
+    ///
+    /// The next [`MusicProvider::stream`] call re-resolves a fresh signed URL
+    /// instead of returning a possibly expired cached one. Other tracks and
+    /// qualities keep their cache entries.
+    pub fn invalidate_stream_cache(&self, id: &str, quality: AudioQuality) {
+        let key = cache_key(id, quality);
+        if let Ok(mut map) = self.cache.lock() {
+            map.remove(&key);
+        }
+    }
+
+    /// Number of cached stream URL entries (diagnostics/tests).
+    pub fn cached_stream_count(&self) -> usize {
+        self.cache.lock().map(|map| map.len()).unwrap_or(0)
+    }
 }
 
 /// Which lyric documents a look-up should download.
@@ -2209,6 +2299,36 @@ enum LyricFormats {
 ///
 /// A lyric id without its access key is a candidate the server will refuse, so
 /// it must not win the duration comparison and hide a usable one.
+/// Map one provider lyric candidate onto the public manual-search entry.
+fn lyric_candidate_to_search(candidate: &LyricCandidate) -> LyricSearchCandidate {
+    LyricSearchCandidate {
+        id: candidate.id.as_str().to_string(),
+        accesskey: candidate.accesskey.as_str().to_string(),
+        title: candidate.song.as_str().to_string(),
+        artist: candidate.singer.as_str().to_string(),
+        duration_ms: candidate.duration.get(),
+        // The KRC search endpoint exposes candidates that can be downloaded as
+        // either word-level KRC or plain LRC; the picker shows this token and
+        // `lyric_by_candidate` accepts either explicit format.
+        format: "krc+lrc".to_string(),
+    }
+}
+
+/// Wrap one downloaded payload in [RemoteLyric] for the requested format.
+fn candidate_remote_lyric(format: &str, text: String) -> RemoteLyric {
+    if format == "krc" {
+        RemoteLyric {
+            krc: Some(text),
+            ..RemoteLyric::default()
+        }
+    } else {
+        RemoteLyric {
+            lrc: Some(text),
+            ..RemoteLyric::default()
+        }
+    }
+}
+
 fn usable_lyric_candidates(candidates: Vec<LyricCandidate>) -> Vec<LyricCandidate> {
     candidates
         .into_iter()
@@ -2605,6 +2725,22 @@ mod tests {
     }
 
     #[test]
+    fn stream_fresh_invalidation_only_drops_the_target_key() {
+        let provider = provider();
+        provider.remember("abc#high", &StreamInfo::default(), 1_000);
+        provider.remember("zzz#lossless", &StreamInfo::default(), 1_000);
+        assert_eq!(provider.cached_stream_count(), 2);
+        provider.invalidate_stream_cache("abc", AudioQuality::High);
+        assert_eq!(provider.cached_stream_count(), 1);
+        let map = provider.cache.lock().expect("cache");
+        assert!(!map.contains_key("abc#high"));
+        assert!(
+            map.contains_key("zzz#lossless"),
+            "other cache keys must stay"
+        );
+    }
+
+    #[test]
     fn cache_window_is_respected() {
         assert!(is_fresh(100, 200, 600));
         assert!(!is_fresh(100, 800, 600));
@@ -2774,6 +2910,81 @@ mod tests {
         let candidate = search.candidates.first().expect("candidate");
         assert!(!candidate.id.is_empty());
         assert!(!candidate.accesskey.is_empty());
+    }
+
+    #[test]
+    fn search_lyrics_maps_candidates_to_public_entries() {
+        let search: LyricSearch =
+            serde_json::from_value(fixture!("lyric-search.json")).expect("lyric search");
+        let mapped: Vec<_> = search
+            .candidates
+            .iter()
+            .map(lyric_candidate_to_search)
+            .collect();
+        assert!(!mapped.is_empty());
+        assert!(
+            mapped
+                .iter()
+                .all(|c| !c.id.is_empty() && !c.accesskey.is_empty())
+        );
+        assert!(mapped.iter().all(|c| c.format == "krc+lrc"));
+        assert!(mapped[0].duration_ms > 0);
+        assert!(!mapped[0].title.is_empty());
+    }
+
+    #[test]
+    fn lyric_text_search_pairs_carry_keyword_and_optional_duration() {
+        let provider = provider();
+        let pairs = provider.lyric_text_search_pairs("周杰伦 晴天", 269_000);
+        assert_eq!(param(&pairs, "keyword").as_deref(), Some("周杰伦 晴天"));
+        assert_eq!(param(&pairs, "duration").as_deref(), Some("269000"));
+        assert_eq!(param(&pairs, "lrctxt").as_deref(), Some("1"));
+        let bare = provider.lyric_text_search_pairs("晴天", 0);
+        assert_eq!(param(&bare, "keyword").as_deref(), Some("晴天"));
+        assert_eq!(param(&bare, "duration"), None);
+        let empty = provider
+            .search_lyrics("   ", 0)
+            .expect_err("blank keyword is rejected");
+        assert!(matches!(empty, ProviderError::Unsupported(_)), "{empty:?}");
+    }
+
+    #[test]
+    fn lyric_by_candidate_rejects_blank_fields_and_wraps_remote_lyrics() {
+        let provider = provider();
+        let missing = provider
+            .lyric_by_candidate("", "key", "krc")
+            .expect_err("blank id");
+        assert!(
+            matches!(missing, ProviderError::Unsupported(_)),
+            "{missing:?}"
+        );
+        let missing_key = provider
+            .lyric_by_candidate("42", "  ", "lrc")
+            .expect_err("blank accesskey");
+        assert!(
+            matches!(missing_key, ProviderError::Unsupported(_)),
+            "{missing_key:?}"
+        );
+        let krc = candidate_remote_lyric("krc", "[0,100]krc".to_string());
+        assert_eq!(krc.krc.as_deref(), Some("[0,100]krc"));
+        assert!(krc.lrc.is_none());
+        let lrc = candidate_remote_lyric("lrc", "[00:01.00]x".to_string());
+        assert_eq!(lrc.lrc.as_deref(), Some("[00:01.00]x"));
+        assert!(lrc.krc.is_none());
+    }
+
+    #[test]
+    #[ignore = "hits the live Kugou lyric search API"]
+    fn live_lyric_search_and_candidate_download_smoke() {
+        let provider = provider();
+        let candidates = provider
+            .search_lyrics("周杰伦 晴天", 269_000)
+            .expect("lyric search");
+        let first = candidates.first().expect("at least one lyric candidate");
+        let lyric = provider
+            .lyric_by_candidate(&first.id, &first.accesskey, &first.format)
+            .expect("candidate download");
+        assert!(lyric.lrc.is_some() || lyric.krc.is_some());
     }
 
     #[test]

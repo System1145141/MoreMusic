@@ -14,6 +14,7 @@ path = "src/main.rs"
 mm-core = { workspace = true }
 mm-audio = { workspace = true }
 mm-dsp = { workspace = true }
+mm-dsp-host = { workspace = true }
 mm-library = { workspace = true }
 mm-lyrics = { workspace = true }
 mm-provider = { workspace = true }

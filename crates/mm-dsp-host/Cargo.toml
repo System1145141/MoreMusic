@@ -1,0 +1,15 @@
+[package]
+name = "mm-dsp-host"
+description = "Isolated host/loader for MoreMusic's minimal C-ABI DSP provider dynamic libraries (the only crate allowed to use unsafe)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libloading = "0.9"
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

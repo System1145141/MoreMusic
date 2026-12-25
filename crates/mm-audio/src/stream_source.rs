@@ -47,13 +47,74 @@ use symphonia::core::io::MediaSource;
 /// timeout check for [`STALL_TIMEOUT`].
 const WAIT_SLICE: Duration = Duration::from_millis(200);
 
-/// Longest a read stays blocked without a single new byte before it reports
-/// [`io::ErrorKind::TimedOut`].
+/// Default longest a read stays blocked without a single new byte before it reports
+/// [`io::ErrorKind::TimedOut`] (10 s, M5-07 stall detection).
 ///
-/// A download that is merely slow keeps making progress and never hits this. It only fires when
-/// the download thread died without calling [`StreamProgress::fail`], which would otherwise leave
-/// the player thread blocked forever.
-const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// A download that is merely slow keeps making progress and never hits this. It fires when the
+/// download thread died without calling [`StreamProgress::fail`] or when the network stalled, so
+/// the player can enter buffering wait and the app layer can re-resolve the stream URL.
+pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The stall timeout starts as [`DEFAULT_STALL_TIMEOUT`]; [`StreamProgress::set_stall_timeout`]
+/// overrides it for tests or tighter recovery budgets.
+const STALL_TIMEOUT: Duration = DEFAULT_STALL_TIMEOUT;
+
+/// Pure stall detector driven by explicit `Instant` values (unit-testable without sleeping).
+///
+/// Observes a monotonically increasing progress value (bytes written or playback position) and
+/// reports stalled once it stops advancing for longer than `timeout`.
+#[derive(Debug, Clone)]
+pub struct StallDetector {
+    timeout: Duration,
+    last_activity: Instant,
+    last_value: Option<u64>,
+}
+
+impl StallDetector {
+    /// Create a detector that reports stalled after `timeout` without progress.
+    pub fn new(timeout: Duration, now: Instant) -> Self {
+        Self {
+            timeout,
+            last_activity: now,
+            last_value: None,
+        }
+    }
+
+    /// Record the current progress value at `now`; returns `true` when stalled.
+    ///
+    /// Any increase over the previous value resets the activity timer. A first observation seeds
+    /// the value without counting as progress.
+    pub fn observe(&mut self, now: Instant, value: u64) -> bool {
+        match self.last_value {
+            Some(prev) if value > prev => {
+                self.last_value = Some(value);
+                self.last_activity = now;
+            }
+            None => {
+                self.last_value = Some(value);
+                self.last_activity = now;
+            }
+            Some(_) => {}
+        }
+        now.saturating_duration_since(self.last_activity) >= self.timeout
+    }
+
+    /// True once `timeout` elapsed since the last observed progress at `now`.
+    pub fn is_stalled(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_activity) >= self.timeout
+    }
+
+    /// Reset the timer explicitly (e.g. after a recovery/re-fetch).
+    pub fn reset(&mut self, now: Instant, value: u64) {
+        self.last_activity = now;
+        self.last_value = Some(value);
+    }
+
+    /// True when progress advanced between `from` and `to`.
+    pub fn advanced(from: u64, to: u64) -> bool {
+        to > from
+    }
+}
 
 /// The failure slot, guarded by the same mutex the condvar waits on.
 ///
@@ -82,6 +143,8 @@ pub struct StreamProgress {
     failed: AtomicBool,
     /// Failure message and condvar gate.
     gate: Mutex<Gate>,
+    /// Per-stream stall timeout in milliseconds (defaults to `DEFAULT_STALL_TIMEOUT`).
+    stall_timeout_ms: AtomicU64,
     /// Signalled after every state change.
     wake: Condvar,
 }
@@ -124,6 +187,22 @@ impl StreamProgress {
     /// The final name of the file, when the downloader announced one.
     pub fn final_path(&self) -> Option<PathBuf> {
         self.lock().final_path.clone()
+    }
+
+    /// Override the stall timeout for this stream (clamped to 10 ms..=600 s).
+    pub fn set_stall_timeout(&self, timeout: Duration) {
+        let ms = timeout.as_millis().clamp(10, 600_000) as u64;
+        self.stall_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Current stall timeout for this stream.
+    pub fn stall_timeout(&self) -> Duration {
+        let ms = self.stall_timeout_ms.load(Ordering::Relaxed);
+        if ms == 0 {
+            STALL_TIMEOUT
+        } else {
+            Duration::from_millis(ms)
+        }
     }
 
     /// Download failed: reads return an [`io::Error`] instead of blocking.
@@ -263,6 +342,7 @@ impl Read for GrowableFile {
         }
 
         let mut stalled_since: Option<Instant> = None;
+        let stall_timeout = self.progress.stall_timeout();
         loop {
             // Everything that decides whether we wait is checked under the gate, so a writer
             // that publishes between our check and the wait still wakes us.
@@ -279,12 +359,12 @@ impl Read for GrowableFile {
                     return Ok(0);
                 } else {
                     let since = *stalled_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= STALL_TIMEOUT {
+                    if since.elapsed() >= stall_timeout {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!(
-                                "stream produced no data for {} s; giving up",
-                                STALL_TIMEOUT.as_secs()
+                                "stream produced no data for {} ms; reporting stall",
+                                stall_timeout.as_millis()
                             ),
                         ));
                     }
@@ -314,12 +394,12 @@ impl Read for GrowableFile {
                     return Ok(0);
                 }
                 let since = *stalled_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= STALL_TIMEOUT {
+                if since.elapsed() >= stall_timeout {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!(
-                            "stream file made no progress for {} s; giving up",
-                            STALL_TIMEOUT.as_secs()
+                            "stream file made no progress for {} ms; reporting stall",
+                            stall_timeout.as_millis()
                         ),
                     ));
                 }
@@ -370,9 +450,43 @@ impl Seek for GrowableFile {
             }
         };
 
-        // Never wait for the target to arrive: a blocking seek fights symphonia's own probing.
+        // M5-07: a refetched stream can start playing from a growing file and
+        // then seek to the saved position before that many bytes arrived. Wait
+        // for the download to publish the target offset (bounded by the stall
+        // timeout) instead of failing the resume; a finished file shorter than
+        // the target is still an out-of-range seek.
         if target > len {
-            return Err(Self::seek_out_of_range(target, len));
+            if self.progress.is_done() {
+                return Err(Self::seek_out_of_range(target, self.progress.len()));
+            }
+            let stall_timeout = self.progress.stall_timeout();
+            let started = Instant::now();
+            loop {
+                let gate = self.progress.lock();
+                if let Some(message) = &gate.failed {
+                    return Err(io::Error::other(message.clone()));
+                }
+                if self.progress.len() >= target {
+                    break;
+                }
+                if self.progress.is_done() {
+                    return Err(Self::seek_out_of_range(target, self.progress.len()));
+                }
+                if started.elapsed() >= stall_timeout {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "seek target {target} is not downloaded within {} ms",
+                            stall_timeout.as_millis()
+                        ),
+                    ));
+                }
+                let (_gate, _timeout) = self
+                    .progress
+                    .wake
+                    .wait_timeout(gate, WAIT_SLICE)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
         let pos = self.file.seek(SeekFrom::Start(target))?;
         self.pos = pos;
@@ -586,5 +700,146 @@ mod tests {
         assert_eq!(file.byte_len(), Some(1_234));
         assert_eq!(file.available(), 1_234);
         assert!(!file.is_streaming());
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn stall_detector_uses_explicit_time_and_resets_on_progress() {
+        let t0 = Instant::now();
+        let mut det = StallDetector::new(Duration::from_secs(10), t0);
+        assert!(!det.observe(t0, 100));
+        assert!(!det.observe(t0 + Duration::from_secs(5), 100));
+        assert!(det.observe(t0 + Duration::from_secs(10), 100));
+        // Progress resets the timer.
+        assert!(!det.observe(t0 + Duration::from_secs(11), 200));
+        assert!(!det.observe(t0 + Duration::from_secs(20), 200));
+        assert!(det.observe(t0 + Duration::from_secs(21), 200));
+        det.reset(t0 + Duration::from_secs(22), 300);
+        assert!(!det.is_stalled(t0 + Duration::from_secs(22)));
+        assert!(StallDetector::advanced(1, 2));
+        assert!(!StallDetector::advanced(2, 2));
+    }
+
+    #[test]
+    fn growable_file_reports_stall_without_advancing_and_resumes_from_same_position() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("part.bin");
+        {
+            let mut f = File::create(&path).expect("create");
+            f.write_all(b"hello").expect("write");
+        }
+        let progress = StreamProgress::new();
+        progress.set_len(5);
+        progress.set_stall_timeout(Duration::from_millis(60));
+        let mut file = GrowableFile::open(&path, Arc::clone(&progress)).expect("open");
+        let mut buf = [0u8; 16];
+        assert_eq!(file.read(&mut buf).expect("first read"), 5);
+        assert_eq!(&buf[..5], b"hello");
+        assert_eq!(file.position(), 5);
+
+        // Reader catches up with the writer: after the (short) stall timeout it
+        // reports TimedOut, but position stays exactly at 5 (no bytes consumed).
+        let err = file.read(&mut buf).expect_err("should report stall");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::TimedOut,
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            file.position(),
+            5,
+            "stalled read must not move the read position"
+        );
+
+        // Writer resumes: bytes published later are read from the same offset.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("append");
+            f.write_all(b" world").expect("append bytes");
+        }
+        progress.set_len(11);
+        progress.finish();
+        let n = file.read(&mut buf).expect("resume read");
+        assert_eq!(n, 6);
+        assert_eq!(&buf[..6], b" world");
+        assert_eq!(file.position(), 11);
+    }
+
+    #[test]
+    fn stall_timeout_override_is_clamped() {
+        let progress = StreamProgress::new();
+        assert_eq!(progress.stall_timeout(), DEFAULT_STALL_TIMEOUT);
+        progress.set_stall_timeout(Duration::from_millis(1));
+        assert_eq!(progress.stall_timeout(), Duration::from_millis(10));
+        progress.set_stall_timeout(Duration::from_secs(9_999));
+        assert_eq!(progress.stall_timeout(), Duration::from_secs(600));
+    }
+}
+
+#[cfg(test)]
+mod seek_wait_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn seeking_ahead_on_a_growing_stream_waits_for_bytes_then_resumes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("part2.bin");
+        {
+            let mut f = File::create(&path).expect("create");
+            f.write_all(b"hello").expect("write");
+        }
+        let progress = StreamProgress::new();
+        progress.set_len(5);
+        progress.set_stall_timeout(Duration::from_millis(500));
+        let mut file = GrowableFile::open(&path, Arc::clone(&progress)).expect("open");
+        let writer = {
+            let path = path.clone();
+            let progress = Arc::clone(&progress);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .expect("append");
+                f.write_all(b" world").expect("write rest");
+                progress.set_len(11);
+            })
+        };
+        let pos = file
+            .seek(SeekFrom::Start(8))
+            .expect("seek waits for download");
+        assert_eq!(pos, 8);
+        writer.join().expect("writer");
+        let mut buf = [0u8; 8];
+        let n = file.read(&mut buf).expect("read after seek");
+        assert_eq!(n, 3);
+        assert_eq!(&buf[..3], b"rld");
+    }
+
+    #[test]
+    fn seeking_beyond_an_unfinished_stalled_stream_reports_timed_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("part3.bin");
+        {
+            let mut f = File::create(&path).expect("create");
+            f.write_all(b"abc").expect("write");
+        }
+        let progress = StreamProgress::new();
+        progress.set_len(3);
+        progress.set_stall_timeout(Duration::from_millis(50));
+        let mut file = GrowableFile::open(&path, Arc::clone(&progress)).expect("open");
+        let err = file.seek(SeekFrom::Start(20)).expect_err("must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err:?}");
+        progress.set_len(30);
+        progress.finish();
+        assert_eq!(file.position(), 0, "failed seek did not move the cursor");
     }
 }

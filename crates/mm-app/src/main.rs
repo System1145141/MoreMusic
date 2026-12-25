@@ -7,8 +7,10 @@ mod fm;
 mod ipc;
 mod logging;
 mod login;
+mod resume_buckets;
 mod session;
 mod stream_cache;
+mod stream_recovery;
 mod term;
 
 use std::process::ExitCode;
@@ -74,6 +76,13 @@ fn run() -> anyhow::Result<ExitCode> {
         session::save_eq(&paths.eq_file(), &eq)?;
         println!("imported EQ settings from {}", file.display());
         return Ok(ExitCode::SUCCESS);
+    }
+
+    if cli.list_dsp_providers {
+        return list_dsp_providers(&paths, &config);
+    }
+    if let Some(target) = &cli.inspect_dsp {
+        return inspect_dsp(&paths, &config, target);
     }
 
     if cli.list_devices {
@@ -859,6 +868,97 @@ fn capture_only(paths: &AppPaths, config: &Config, cli: &cli::Cli) -> anyhow::Re
             println!("no reference captured (is audio playing? try a longer file)");
             Ok(ExitCode::from(1))
         }
+    }
+}
+
+/// `--list-dsp-providers`: list every library in `<config-dir>/dsp-providers/`.
+fn list_dsp_providers(paths: &AppPaths, config: &Config) -> anyhow::Result<ExitCode> {
+    let dir = mm_dsp_host::providers_dir(paths.root());
+    println!(
+        "DSP providers directory: {}{}{}",
+        dir.display(),
+        if config.dsp.enabled {
+            " (configured: enabled)"
+        } else {
+            " (configured: disabled)"
+        },
+        if config.dsp.provider.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" provider={}", config.dsp.provider)
+        }
+    );
+    let listed = mm_dsp_host::scan_providers(&dir);
+    if listed.is_empty() {
+        println!("no .dll/.so/.dylib libraries found");
+        return Ok(ExitCode::SUCCESS);
+    }
+    for entry in &listed {
+        if entry.ok {
+            println!(
+                "[ok] {} {} ({}) abi={} max_channels={} flags=0x{:x}  {}",
+                entry.name,
+                entry.version,
+                if entry.vendor.is_empty() {
+                    "-"
+                } else {
+                    &entry.vendor
+                },
+                entry.abi_version,
+                entry.max_channels,
+                entry.flags,
+                entry.path.display()
+            );
+        } else {
+            println!(
+                "[失败] {}: {}",
+                entry.path.display(),
+                entry.error.as_deref().unwrap_or("未知错误")
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `--inspect-dsp NAME|PATH`: validate one external DSP provider.
+fn inspect_dsp(paths: &AppPaths, config: &Config, target: &str) -> anyhow::Result<ExitCode> {
+    let direct = std::path::PathBuf::from(target);
+    let path = if direct.exists() {
+        direct
+    } else {
+        mm_dsp_host::resolve_provider_path(paths.root(), target)
+    };
+    let inspection = mm_dsp_host::inspect_provider(&path);
+    if inspection.ok {
+        println!(
+            "ok: {} {} by {} (abi={}, max_channels={}, flags=0x{:x})
+path: {}
+configured provider: {}",
+            inspection.name,
+            inspection.version,
+            if inspection.vendor.is_empty() {
+                "-"
+            } else {
+                &inspection.vendor
+            },
+            inspection.abi_version,
+            inspection.max_channels,
+            inspection.flags,
+            inspection.path.display(),
+            if config.dsp.provider.trim().is_empty() {
+                "(none)"
+            } else {
+                &config.dsp.provider
+            }
+        );
+        Ok(ExitCode::SUCCESS)
+    } else {
+        eprintln!(
+            "invalid DSP provider {}: {}",
+            inspection.path.display(),
+            inspection.error.as_deref().unwrap_or("未知错误")
+        );
+        Ok(ExitCode::FAILURE)
     }
 }
 

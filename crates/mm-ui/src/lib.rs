@@ -29,9 +29,10 @@ pub use mouse::{MouseRuntime, Pane, TabKind, Target, build_hit_map, handle_mouse
 pub use state::{
     AccountField, AccountTab, AccountView, AdvancedItem, AdvancedKey, AppState, CommentFloor,
     CommentsModal, DetailFocus, DetailKind, DialogConfirm, DialogKind, DialogState, EqPanel, EqTab,
-    FmView, LibraryTab, LibraryView, LyricOrigin, LyricsStatus, MvModal, OnlineDetail, OnlineTab,
-    OnlineView, QUICK_ACTIONS, QrStatus, QrView, RecommendKind, ScanPhase, ScanProgress, Screen,
-    SearchTab, SearchView, SettingsSection, SettingsView, TextEdit, clamp_index, scroll_window,
+    FmView, LibraryTab, LibraryView, LyricOrigin, LyricsSearchFocus, LyricsSearchModal,
+    LyricsStatus, MvModal, OnlineDetail, OnlineTab, OnlineView, QUICK_ACTIONS, QrStatus, QrView,
+    RecommendKind, ResumeHint, ScanPhase, ScanProgress, Screen, SearchTab, SearchView,
+    SettingsSection, SettingsView, TextEdit, clamp_index, scroll_window,
 };
 pub use theme::{StatusKind, THEME_KEYS, THEME_NAMES, Theme};
 pub use widgets::cover::CoverState;
@@ -104,10 +105,42 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     if let Some(modal) = state.online.mv.as_ref() {
         widgets::online_modal::render_mv(frame, area, modal, &theme);
     }
+    if let Some(modal) = state.lyrics_search.as_ref() {
+        widgets::lyrics_search::render(frame, area, modal, &theme);
+    }
+    let hint_visible = match state.active_screen() {
+        Screen::Online => state.online.detail.is_some(),
+        Screen::Playlists => state.library.playlist_open.is_some(),
+        _ => false,
+    };
+    if hint_visible && let Some(hint) = state.resume_hint.as_ref() {
+        render_resume_hint(frame, body_area, hint, &theme);
+    }
     if let Some(dialog) = state.dialog.as_ref() {
         widgets::dialog::render(frame, area, dialog, &theme);
     }
     widgets::player_bar::render(frame, bar_area, state);
+}
+
+/// One-line "continue playback" hint for an open detail page (M5-08).
+fn render_resume_hint(frame: &mut Frame, area: Rect, hint: &state::ResumeHint, theme: &Theme) {
+    if area.width == 0 || area.height < 2 {
+        return;
+    }
+    let message = format!(" ↻ {} · 按 C 继续播放 ", hint.label());
+    let width = (widgets::text::width(&message) as u16).min(area.width);
+    let rect = Rect::new(area.x, area.bottom().saturating_sub(2), width, 1);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            widgets::text::truncate(&message, usize::from(width)),
+            Style::default()
+                .fg(theme.highlight_fg)
+                .bg(theme.highlight_bg),
+        )))
+        .style(theme.base()),
+        rect,
+    );
 }
 
 fn render_toast(frame: &mut Frame, area: Rect, message: &str, theme: &Theme) {
@@ -382,5 +415,56 @@ mod tests {
                 .draw(|frame| render(frame, &mut state))
                 .expect("draw tiny frame");
         }
+    }
+}
+
+#[cfg(test)]
+mod v050_resume_hint_tests {
+    use super::*;
+    use crate::state::{DetailKind, OnlineDetail, ResumeHint};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn draw(state: &mut AppState) -> String {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| render(frame, state)).expect("draw");
+        let raw = (0..24u16)
+            .map(|y| {
+                (0..80u16)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        raw.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn open_detail_page_shows_continue_playback_hint_only_with_bucket() {
+        let mut state = AppState::with_config(None, &mm_core::Config::default());
+        state.navigate(Screen::Online);
+        state.online.detail = Some(OnlineDetail::new(DetailKind::Album, "测试专辑", "歌手"));
+        let without = draw(&mut state);
+        assert!(
+            !without.contains("继续播放"),
+            "no hint without saved bucket: {without}"
+        );
+        state.resume_hint = Some(ResumeHint {
+            context_key: "k".to_string(),
+            display_name: "测试专辑".to_string(),
+            track_key: "t".to_string(),
+            track_index: 2,
+            position_ms: 192_000,
+            track_title: "晴天".to_string(),
+        });
+        let with = draw(&mut state);
+        assert!(with.contains("继续播放"), "hint label missing: {with}");
+        assert!(with.contains("晴天"), "track title missing: {with}");
+        assert!(with.contains("03:12"), "position missing: {with}");
+        assert!(
+            with.contains("按C继续播放"),
+            "resume key hint missing: {with}"
+        );
     }
 }

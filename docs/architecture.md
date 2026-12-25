@@ -16,8 +16,9 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
   `crossbeam_channel` of `PlayerEvent` once per tick.
 - The output callback never allocates, never locks, never logs. It pops decoded
   frames from the lock-free ring (`rtrb`), applies the smoothed volume/mute
-  gain and the 12 ms pause/resume/stop/play fade gate (`FadeEnvelope`), counts
-  underruns and acknowledges the flush epoch. Everything it reads is a plain
+  gain and the parameterised fade gate (`FadeEnvelope`; `audio.pauseFadeMs` for
+  pause/resume/stop, `audio.startFadeMs` for start-of-track, default 12 ms, 0 =
+  immediate), counts underruns and acknowledges the flush epoch. Everything it reads is a plain
   atomic (`AtomicU32` gain bits, `AtomicBool` mute/flush flags, `AtomicU64`
   frame counter); there is no `arc-swap` snapshot. On Windows with
   `audio.exclusive` on, the stream comes from `mm-platform`'s WASAPI exclusive
@@ -27,8 +28,14 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
   of the audible position, so the 31 cascaded biquads and the FFT analysers
   never run in the callback. Playback speed is time-stretched before sample-rate
   conversion (`mm-audio::tempo`: WSOLA 0.5–2.0×, phase vocoder outside, 1.0×
-  bypass), so pitch is preserved; the segment window of CUE virtual tracks is
-  clipped at the decoder. This is a deliberate deviation from the earlier
+  bypass), so pitch is preserved; gapless/crossfade/natural transition (energy-
+  envelope guided overlap) happen in the feeder before the ring; the segment
+  window of CUE virtual tracks is clipped at the decoder. A local IR convolution
+  spatial stage sits after the loudness maximizer and before the master limiter
+  (bypassed bit-exactly when disabled/wet=0); an optional external C-ABI DSP
+  provider (`mm-dsp-host`, loaded from `<config-dir>/dsp-providers/`) runs before
+  the limiter/true-peak/dither safety tail and falls back to the built-in chain
+  on failure. This is a deliberate deviation from the earlier
   "chain inside the callback" wording: the audible result and the pre/post-EQ
   spectrum taps are identical.
 - Track loading (open file, probe metadata, resolve provider URL) happens on the
@@ -45,7 +52,17 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
   and is dropped when its key no longer matches the track on screen
   (`App::lyrics_pending`), so a slow answer cannot overwrite newer lyrics.
   `lyrics.fetchOnline` gates the whole path and `lyrics.saveOnline` the write;
-  `r` on the lyrics screen re-runs it for the current track.
+  `r` on the lyrics screen re-runs it for the current track. A manually chosen
+  lyric version (lyrics search modal, `s`) is stored per track identity in the
+  library kv store and preferred over automatic matching until `Ctrl+R` clears
+  it; per-track lyric offsets live in the same kv store and stack with the
+  global offset, and `lyrics.filterRegex` hides matching lines. Conversion uses
+  the six OpenCC profiles and is always re-derived from the untouched source
+  document, including for copy/export. Streaming stalls are detected in
+  `GrowableFile` (10 s timeout), reported as `PlayerEvent::StreamStalled` without
+  failing the track, and retried by `mm-app::stream_recovery` with a
+  cache-bypassing URL refresh; multi-bucket resume positions are tracked per
+  album/playlist/artist context and persisted separately from `session.json`.
 
 ## Runtime flow
 
@@ -66,7 +83,7 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
 | `5` | 播放历史 (History) | recently played |
 | `6` | 自建歌单 (Playlists) | local playlists and their tracks |
 | `7` | 播放队列 (Queue, floating window) | current queue, reorder, remove, jump |
-| `8` | 均衡器 (EQ, floating window) | tabs: 31-band / effects / advanced (mirrors the plugin panel) |
+| `8` | 均衡器 (EQ, floating window) | tabs: 31-band / effects / advanced (mirrors the plugin panel) / 空间音效 (local IR spatial effect, v0.5.0) |
 | `9` | 设置 (Settings, floating window) | 8 sections: 音频 / 播放 / 音乐库 / 界面 / 歌词 / 在线服务 / 快捷键 / 关于; keymap editor; backup v2 export/restore (scrubbed settings + `library.roots` + playlists/favourites/history/ratings; v1 still imports; no index/cover cache). The focused row's hint is drawn at the bottom of the pane; `library.indexEmbeddedLyrics` has its row back (M3-08), `library.writeTags` was removed in favour of the tag editor. See [settings.md](settings.md) |
 | `l` / bar | 正在播放 (NowPlaying) | square cover, lyrics, full-width spectrum |
 | `U` | 账号 (Account, floating window) | concept-version QR / phone login, profile and VIP panel |

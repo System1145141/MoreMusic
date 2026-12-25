@@ -100,6 +100,74 @@ pub fn crossfade_gains(t: f32) -> (f32, f32) {
     (angle.cos(), angle.sin())
 }
 
+/// Effective overlap in milliseconds for the automatic end-of-track transition.
+///
+/// * Plain crossfade (`natural_transition == false`): `crossfade_ms` (0 = off → gapless).
+/// * Natural transition: `crossfade_ms` when non-zero, else `natural_transition_ms`.
+///
+/// Clamped to [`MAX_TRANSITION_MS`]. Guided only by energy envelopes; no BPM/beat analysis.
+pub fn transition_overlap_ms(settings: &AudioSettings) -> u32 {
+    let ms = if settings.natural_transition {
+        if settings.crossfade_ms > 0 {
+            settings.crossfade_ms
+        } else {
+            settings.natural_transition_ms
+        }
+    } else {
+        settings.crossfade_ms
+    };
+    ms.min(MAX_TRANSITION_MS)
+}
+
+/// Mix one overlap frame for the natural transition (M5-06).
+///
+/// `t` is the equal-power fade progress `0.0..=1.0`; `a`/`b` are the outgoing/incoming
+/// stereo frames; `env_a`/`env_b` are smoothed energy envelopes updated in place (seeded
+/// from the first frame when `started` is false). The fade progress is advanced toward
+/// the louder side (`t_eff = t + 0.15 * max(bias, 0) * sin(pi t)` where
+/// `bias = (env_b - env_a) / (env_a + env_b)`), so a quiet tail or hot start breathes
+/// naturally while the curve still hits 0/1 at the edges. When both tracks have similar
+/// energy the bias is ~0 and the result matches the plain equal-power crossfade. A
+/// per-frame peak guard guarantees `|out| <= 1.0` (no inter-sample clipping). No BPM or
+/// beat analysis is involved.
+pub fn mix_natural_frame(
+    t: f32,
+    a: (f32, f32),
+    b: (f32, f32),
+    env_a: &mut f32,
+    env_b: &mut f32,
+    started: &mut bool,
+) -> (f32, f32) {
+    let ea = a.0 * a.0 + a.1 * a.1;
+    let eb = b.0 * b.0 + b.1 * b.1;
+    if !*started {
+        *env_a = ea;
+        *env_b = eb;
+        *started = true;
+    } else {
+        let alpha = 0.05;
+        *env_a += (ea - *env_a) * alpha;
+        *env_b += (eb - *env_b) * alpha;
+    }
+    let sum = *env_a + *env_b + 1e-12;
+    let bias = ((*env_b - *env_a) / sum).clamp(-1.0, 1.0);
+    let sin = (std::f32::consts::PI * t).sin();
+    let t_eff = (t + 0.15 * bias.max(0.0) * sin).clamp(0.0, 1.0);
+    let (o, i) = crossfade_gains(t_eff);
+    let mut l = a.0 * o + b.0 * i;
+    let mut r = a.1 * o + b.1 * i;
+    let peak = l.abs().max(r.abs());
+    if peak > 1.0 {
+        let g = 1.0 / peak;
+        l *= g;
+        r *= g;
+    }
+    (
+        if l.is_finite() { l } else { 0.0 },
+        if r.is_finite() { r } else { 0.0 },
+    )
+}
+
 /// Convert device frames into elapsed track milliseconds at playback `speed`.
 ///
 /// At `speed = 2.0` a track advances twice as fast as the device clock, because the
@@ -133,6 +201,27 @@ fn speed_anchor_ms(
 pub fn fade_frames(sample_rate: u32) -> u32 {
     ((u64::from(sample_rate) * u64::from(FADE_MS)) / 1_000).max(1) as u32
 }
+
+/// Length in frames for a fade of `ms` milliseconds at `sample_rate`.
+///
+/// `0` milliseconds means an immediate step (no fade ramp). Non-zero durations
+/// round to at least one frame. This is the parameterised fade used by
+/// `audio.pauseFadeMs` (pause/resume/stop) and `audio.startFadeMs` (start of a
+/// new track/stream).
+pub fn fade_frames_ms(sample_rate: u32, ms: u32) -> u32 {
+    if ms == 0 {
+        0
+    } else {
+        ((u64::from(sample_rate) * u64::from(ms)) / 1_000).max(1) as u32
+    }
+}
+
+/// Maximum fade length accepted for pause/resume/stop (ms).
+pub const MAX_PAUSE_FADE_MS: u32 = 500;
+/// Maximum start-of-track fade-in length accepted (ms).
+pub const MAX_START_FADE_MS: u32 = 2_000;
+/// Maximum natural-transition / crossfade overlap accepted (ms).
+pub const MAX_TRANSITION_MS: u32 = 12_000;
 
 /// Offline-testable linear gain envelope for the realtime callback.
 ///
@@ -280,6 +369,10 @@ struct SharedOutput {
     fade_zero_epoch: AtomicU64,
     /// Device sample rate, used by the callback to size the fade in frames.
     sample_rate: AtomicU32,
+    /// Pause/resume/stop fade duration in milliseconds (clamped to 0..=500).
+    pause_fade_ms: AtomicU32,
+    /// Start-of-track fade-in duration in milliseconds (clamped to 0..=2000).
+    start_fade_ms: AtomicU32,
 }
 
 impl SharedOutput {
@@ -298,6 +391,8 @@ impl SharedOutput {
             fade_close_seq: AtomicU64::new(0),
             fade_zero_epoch: AtomicU64::new(0),
             sample_rate: AtomicU32::new(device::FALLBACK_RATE),
+            pause_fade_ms: AtomicU32::new(FADE_MS),
+            start_fade_ms: AtomicU32::new(FADE_MS),
         }
     }
 
@@ -348,6 +443,30 @@ impl SharedOutput {
         } else {
             0.0
         }
+    }
+
+    /// Set the pause/resume/stop fade duration in milliseconds (0 = immediate).
+    fn set_pause_fade_ms(&self, ms: u32) {
+        self.pause_fade_ms
+            .store(ms.min(MAX_PAUSE_FADE_MS), Ordering::Relaxed);
+    }
+
+    fn pause_fade_ms(&self) -> u32 {
+        self.pause_fade_ms
+            .load(Ordering::Relaxed)
+            .min(MAX_PAUSE_FADE_MS)
+    }
+
+    /// Set the start-of-track fade-in duration in milliseconds (0 = immediate).
+    fn set_start_fade_ms(&self, ms: u32) {
+        self.start_fade_ms
+            .store(ms.min(MAX_START_FADE_MS), Ordering::Relaxed);
+    }
+
+    fn start_fade_ms(&self) -> u32 {
+        self.start_fade_ms
+            .load(Ordering::Relaxed)
+            .min(MAX_START_FADE_MS)
     }
 
     /// Open the gate and fade back to full gain. `reset_ramp` restarts the envelope at zero
@@ -590,6 +709,23 @@ impl PlayerHandle {
     /// only when one of the stream-shaping fields changed.
     pub fn set_audio_settings(&self, settings: AudioSettings) -> bool {
         self.send(PlayerCommand::SetAudioSettings(Box::new(settings)))
+    }
+
+    /// Apply spatial-effect settings and an optional IR path (M5-09).
+    pub fn apply_spatial(
+        &self,
+        settings: mm_core::SpatialSettings,
+        ir_path: Option<PathBuf>,
+    ) -> bool {
+        self.send(PlayerCommand::ApplySpatial {
+            settings: Box::new(settings),
+            ir_path,
+        })
+    }
+
+    /// Load (Some) or unload (None) an external DSP provider library (M5-10).
+    pub fn apply_external_dsp(&self, path: Option<PathBuf>) -> bool {
+        self.send(PlayerCommand::SetExternalDsp(path))
     }
 
     /// Play a different file inside the current queue entry.
@@ -872,6 +1008,15 @@ struct Crossfade {
     done: usize,
     /// Total frames in the fade.
     total: usize,
+    /// Natural transition: energy-envelope guided overlap instead of a plain
+    /// equal-power ramp (M5-06).
+    natural: bool,
+    /// Smoothed energy envelope of the outgoing track (natural mode).
+    env_a: f32,
+    /// Smoothed energy envelope of the incoming track (natural mode).
+    env_b: f32,
+    /// True once the envelopes were seeded from the first frame.
+    env_started: bool,
 }
 
 /// A reference-spectrum task waiting for enough analyser frames.
@@ -915,6 +1060,8 @@ struct Player {
     next_blocked: Option<usize>,
     crossfade: Option<Crossfade>,
     pending_eof: bool,
+    /// True while a streaming source is stalled and we already emitted StreamStalled.
+    stream_stalled: bool,
     /// One-shot "stop after the current track" armed from the sleep-timer UI.
     stop_after_current: bool,
     state: PlaybackState,
@@ -951,6 +1098,8 @@ impl Player {
         let gain = gain_for(&settings);
         shared.set_gain(gain);
         shared.set_sample_rate(device_rate);
+        shared.set_pause_fade_ms(settings.pause_fade_ms);
+        shared.set_start_fade_ms(settings.start_fade_ms);
         shared.muted.store(false, Ordering::Relaxed);
         Self {
             paths,
@@ -971,6 +1120,7 @@ impl Player {
             next_blocked: None,
             crossfade: None,
             pending_eof: false,
+            stream_stalled: false,
             stop_after_current: false,
             state: PlaybackState::Stopped,
             speed: 1.0,
@@ -1070,6 +1220,7 @@ impl Player {
         self.next_blocked = None;
         self.crossfade = None;
         self.pending_eof = false;
+        self.stream_stalled = false;
         self.base_ms = 0.0;
         self.base_played = self.shared.played();
         self.reference_job = None;
@@ -1257,10 +1408,27 @@ impl Player {
                 produced += n;
                 continue;
             }
-            let n = match self.src.as_mut() {
-                Some(source) => source.read(need, &mut out[produced * 2..])?,
-                None => 0,
+            let read = match self.src.as_mut() {
+                Some(source) => (
+                    source.stream.is_some(),
+                    source.read(need, &mut out[produced * 2..]),
+                ),
+                None => (false, Ok(0)),
             };
+            let n = match read {
+                (true, Err(err)) if is_stream_starvation(&err) => {
+                    // M5-07: buffer exhausted / download stalled. Keep the source
+                    // and its exact position; wait for more bytes (or app-layer
+                    // re-fetch) instead of failing the track or skipping frames.
+                    self.note_stream_stall();
+                    return Ok(produced);
+                }
+                (_, Ok(n)) => n,
+                (_, Err(err)) => return Err(err),
+            };
+            if n > 0 {
+                self.clear_stream_stall();
+            }
             produced += n;
             if n < need {
                 if self.advance_to_prepared() {
@@ -1274,10 +1442,14 @@ impl Player {
 
     /// Mix the tail of the current source with the head of the next one.
     fn mix_crossfade(&mut self, want: usize, out: &mut [f32]) -> MResult<usize> {
-        let (done, total) = match self.crossfade.as_ref() {
-            Some(crossfade) => (crossfade.done, crossfade.total),
-            None => return Ok(0),
+        let Some(state) = self.crossfade else {
+            return Ok(0);
         };
+        let (done, total) = (state.done, state.total);
+        let natural = state.natural;
+        let mut env_a = state.env_a;
+        let mut env_b = state.env_b;
+        let mut env_started = state.env_started;
         let remaining = total.saturating_sub(done);
         let mut a = std::mem::take(&mut self.block_a);
         let mut b = std::mem::take(&mut self.block_b);
@@ -1290,23 +1462,51 @@ impl Player {
         }
         a[..limit * 2].fill(0.0);
         b[..limit * 2].fill(0.0);
+        let src_streaming = self
+            .src
+            .as_ref()
+            .is_some_and(|source| source.stream.is_some());
         match read_into(&mut self.src, limit, &mut a[..limit * 2]) {
             Ok(_) => match read_into(&mut self.next, limit, &mut b[..limit * 2]) {
                 Ok(_) => {
                     for frame in 0..limit {
+                        let al = a[frame * 2];
+                        let ar = a[frame * 2 + 1];
+                        let bl = b[frame * 2];
+                        let br = b[frame * 2 + 1];
                         let t = (done + frame) as f32 / total.max(1) as f32;
-                        let (outgoing, incoming) = crossfade_gains(t);
-                        out[frame * 2] = a[frame * 2] * outgoing + b[frame * 2] * incoming;
-                        out[frame * 2 + 1] =
-                            a[frame * 2 + 1] * outgoing + b[frame * 2 + 1] * incoming;
+                        let (l, r) = if natural {
+                            mix_natural_frame(
+                                t,
+                                (al, ar),
+                                (bl, br),
+                                &mut env_a,
+                                &mut env_b,
+                                &mut env_started,
+                            )
+                        } else {
+                            let (o, i) = crossfade_gains(t);
+                            (al * o + bl * i, ar * o + br * i)
+                        };
+                        out[frame * 2] = l;
+                        out[frame * 2 + 1] = r;
                     }
                     if let Some(crossfade) = self.crossfade.as_mut() {
                         crossfade.done += limit;
+                        crossfade.env_a = env_a;
+                        crossfade.env_b = env_b;
+                        crossfade.env_started = env_started;
                     }
                     result = Ok(limit);
                 }
                 Err(err) => result = Err(err),
             },
+            Err(err) if src_streaming && is_stream_starvation(&err) => {
+                // Keep the crossfade state so the mix resumes at the same
+                // offset once bytes arrive again.
+                self.note_stream_stall();
+                result = Ok(0);
+            }
             Err(err) => result = Err(err),
         }
         self.block_a = a;
@@ -1377,6 +1577,36 @@ impl Player {
         true
     }
 
+    /// Emit one StreamStalled event when a streaming source runs dry; repeated
+    /// recoverable reads while still starved do not spam the UI.
+    fn note_stream_stall(&mut self) {
+        if !self.stream_stalled {
+            self.stream_stalled = true;
+            let position_ms = self.position_ms() as u64;
+            let duration_ms = self.duration_ms();
+            tracing::warn!(
+                position_ms,
+                duration_ms,
+                "stream buffering stalled; waiting for data/re-fetch"
+            );
+            self.emit(PlayerEvent::StreamStalled {
+                position_ms,
+                duration_ms,
+            });
+        }
+    }
+
+    /// Clear the stall state once decoding produces audio again.
+    fn clear_stream_stall(&mut self) {
+        if self.stream_stalled {
+            self.stream_stalled = false;
+            tracing::info!(
+                position_ms = self.position_ms() as u64,
+                "stream playback recovered after stall"
+            );
+        }
+    }
+
     /// Open the next decoder when the current track is close to its end.
     fn maybe_prepare_next(&mut self) -> MResult<()> {
         if self.next.is_some() {
@@ -1404,8 +1634,9 @@ impl Player {
             }
             return Ok(());
         }
-        let lead = if self.settings.crossfade_ms > 0 {
-            u64::from(self.settings.crossfade_ms)
+        let overlap = transition_overlap_ms(&self.settings);
+        let lead = if overlap > 0 {
+            u64::from(overlap)
         } else if self.settings.gapless {
             GAPLESS_LEAD_MS
         } else {
@@ -1448,9 +1679,10 @@ impl Player {
         Ok(())
     }
 
-    /// Begin the crossfade once the current track is `crossfade_ms` from its end.
+    /// Begin the crossfade / natural transition once the current track is
+    /// `transition_overlap_ms` from its end.
     fn maybe_start_crossfade(&mut self) -> MResult<()> {
-        let fade_ms = self.settings.crossfade_ms;
+        let fade_ms = transition_overlap_ms(&self.settings);
         if fade_ms == 0
             || self.crossfade.is_some()
             || self.next.is_none()
@@ -1482,6 +1714,10 @@ impl Player {
         self.crossfade = Some(Crossfade {
             done: 0,
             total: total.max(2),
+            natural: self.settings.natural_transition,
+            env_a: 0.0,
+            env_b: 0.0,
+            env_started: false,
         });
         Ok(())
     }
@@ -1650,6 +1886,7 @@ impl Player {
         self.next_blocked = None;
         self.crossfade = None;
         self.pending_eof = false;
+        self.stream_stalled = false;
         self.cancel_reference();
         self.request_flush();
         self.chain.reset();
@@ -1683,6 +1920,7 @@ impl Player {
         self.next_blocked = None;
         self.crossfade = None;
         self.pending_eof = false;
+        self.stream_stalled = false;
         self.cancel_reference();
         self.request_flush();
         // Device change / source switch: the filter state belongs to the old
@@ -2019,6 +2257,13 @@ impl Player {
         self.settings.device = settings.device;
         self.settings.crossfade_ms = settings.crossfade_ms;
         self.settings.gapless = settings.gapless;
+        self.settings.natural_transition = settings.natural_transition;
+        self.settings.natural_transition_ms = settings.natural_transition_ms;
+        self.settings.start_fade_ms = settings.start_fade_ms;
+        self.settings.pause_fade_ms = settings.pause_fade_ms;
+        self.settings.auto_next_on_stream_error = settings.auto_next_on_stream_error;
+        self.shared.set_pause_fade_ms(self.settings.pause_fade_ms);
+        self.shared.set_start_fade_ms(self.settings.start_fade_ms);
         self.settings.dither_output = settings.dither_output;
         self.chain.set_dither_output(self.settings.dither_output);
         if stream_changed {
@@ -2048,6 +2293,8 @@ impl Player {
         }
         if previous.crossfade_ms != self.settings.crossfade_ms
             || previous.gapless != self.settings.gapless
+            || previous.natural_transition != self.settings.natural_transition
+            || previous.natural_transition_ms != self.settings.natural_transition_ms
         {
             self.drop_prepared();
         }
@@ -2321,6 +2568,24 @@ impl Player {
             PlayerCommand::ClearReference => self.clear_reference(),
             PlayerCommand::SetDevice(name) => self.set_device(name)?,
             PlayerCommand::SetAudioSettings(settings) => self.set_audio_settings(*settings)?,
+            PlayerCommand::ApplySpatial { settings, ir_path } => {
+                let result = self
+                    .chain
+                    .apply_spatial(settings.as_ref(), ir_path.as_deref());
+                if let Err(err) = result {
+                    tracing::warn!(%err, "spatial effect load failed; stage unchanged/disabled");
+                    self.emit(PlayerEvent::Warning(format!("空间音效加载失败：{err}")));
+                }
+            }
+            PlayerCommand::SetExternalDsp(path) => {
+                let result = self.chain.apply_external_dsp(path.as_deref());
+                if let Err(err) = result {
+                    tracing::warn!(%err, "external DSP provider load failed; staying on built-in chain");
+                    self.emit(PlayerEvent::Warning(format!(
+                        "外部 DSP 引擎加载失败：{err}"
+                    )));
+                }
+            }
             PlayerCommand::SwitchSource(path) => self.switch_source(path)?,
             PlayerCommand::Shutdown => {
                 self.shutdown_requested = true;
@@ -2390,6 +2655,7 @@ impl Player {
         self.next_blocked = None;
         self.crossfade = None;
         self.pending_eof = false;
+        self.stream_stalled = false;
         self.base_ms = 0.0;
         self.base_played = self.shared.played();
         self.reference_job = None;
@@ -2713,24 +2979,37 @@ fn build_callback(
     if !gain.is_finite() {
         gain = 1.0;
     }
-    let mut fade = FadeEnvelope::new(fade_frames(shared.sample_rate()));
+    let mut fade = FadeEnvelope::new(fade_frames_ms(shared.sample_rate(), shared.pause_fade_ms()));
     let mut applied_reset = shared.fade_reset_seq.load(Ordering::SeqCst);
+    // While true the envelope is running the start-of-track fade-in
+    // (`start_fade_ms`); once it reaches full gain (or a pause begins) the
+    // envelope switches to the pause/resume duration (`pause_fade_ms`).
+    let mut using_start_ramp = false;
     move |buffer: &mut [f32]| {
         let epoch = shared.flush_seq.load(Ordering::Relaxed);
         if epoch != shared.flush_ack.load(Ordering::Relaxed) {
             while consumer.pop().is_ok() {}
             shared.flush_ack.store(epoch, Ordering::Release);
         }
-        let frames_per_fade = fade_frames(shared.sample_rate());
-        if fade.frames() != frames_per_fade {
-            fade.set_frames(frames_per_fade);
-        }
+        let rate = shared.sample_rate();
+        let pause_frames = fade_frames_ms(rate, shared.pause_fade_ms());
+        let start_frames = fade_frames_ms(rate, shared.start_fade_ms());
         let reset_seq = shared.fade_reset_seq.load(Ordering::SeqCst);
         if reset_seq != applied_reset {
             applied_reset = reset_seq;
             fade.reset(0.0);
+            fade.set_frames(start_frames);
+            using_start_ramp = true;
         }
         let gate_target = shared.fade_target();
+        if using_start_ramp {
+            if gate_target <= 0.0 || fade.is_at_target() {
+                using_start_ramp = false;
+                fade.set_frames(pause_frames);
+            }
+        } else if fade.frames() != pause_frames {
+            fade.set_frames(pause_frames);
+        }
         fade.set_target(gate_target);
         let frames = buffer.len() / 2;
         // Fully closed gate: silence without touching the ring, so position and queue stay put.
@@ -2828,6 +3107,13 @@ fn build_callback(
             );
         }
     }
+}
+
+/// True when a decode error is a recoverable streaming starvation (buffer ran
+/// dry / download stalled): the source can wait and continue from the same
+/// position instead of failing the track.
+pub fn is_stream_starvation(err: &MError) -> bool {
+    matches!(err, MError::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut)
 }
 
 /// Whether moving from `a` to `b` changes a field that shapes the opened
@@ -4093,6 +4379,382 @@ mod tests {
                 .try_iter()
                 .all(|event| !matches!(event, PlayerEvent::Warning(_))),
             "the promoted loop preload must not warn"
+        );
+    }
+}
+
+#[cfg(test)]
+mod v050_tests {
+    use super::*;
+
+    #[test]
+    fn parameterised_fade_frame_counts_handle_zero_and_custom_ms() {
+        assert_eq!(fade_frames_ms(48_000, 0), 0, "0 ms is an immediate step");
+        assert_eq!(fade_frames_ms(0, 12), 1, "non-zero ms always has >=1 frame");
+        assert_eq!(fade_frames_ms(48_000, 12), 576);
+        assert_eq!(fade_frames_ms(48_000, 50), 2_400);
+        assert_eq!(fade_frames_ms(44_100, 50), 2_205);
+
+        let mut env = FadeEnvelope::new(2_400);
+        for _ in 0..2_400 {
+            env.next_value();
+        }
+        assert!(env.is_at_target());
+        assert_eq!(env.value(), 1.0);
+    }
+
+    #[test]
+    fn callback_uses_pause_and_start_fade_durations() {
+        let frames = 48_000usize / 10; // 100 ms of constant frames
+        let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(frames * 2 + 64);
+        for _ in 0..frames {
+            producer.push(1.0).expect("L");
+            producer.push(-1.0).expect("R");
+        }
+        let shared = Arc::new(SharedOutput::new());
+        shared.set_sample_rate(48_000);
+        shared.set_gain(1.0);
+        shared.set_start_fade_ms(0);
+        shared.set_pause_fade_ms(50);
+        let mut fill = build_callback(consumer, Arc::clone(&shared));
+
+        // start_fade_ms = 0: a new track starts at full gain without a ramp.
+        shared.open_gate(true);
+        let mut block = vec![0.0_f32; 96];
+        fill(&mut block);
+        assert!(
+            (block[0].abs() - 1.0).abs() < 1e-4,
+            "immediate start fade should output full gain, got {}",
+            block[0]
+        );
+
+        // pause_fade_ms = 50 ms at 48 kHz = 2400 frames: fade out is gradual and
+        // reaches silence after that many frames, then the gate holds.
+        let epoch = shared.close_gate();
+        let mut big = vec![0.0_f32; 480]; // 240 frames per callback block
+        let mut blocks = 0;
+        let mut last = 1.0_f32;
+        while !shared.gate_closed(epoch) && blocks < 30 {
+            big.fill(0.0);
+            fill(&mut big);
+            for frame in 0..240 {
+                let l = big[frame * 2];
+                assert!(l.is_finite());
+                assert!(l <= last + 1e-4, "fade-out must not rise");
+                last = l;
+            }
+            let peak = big.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+            if peak == 0.0 {
+                break;
+            }
+            blocks += 1;
+        }
+        assert!(shared.gate_closed(epoch));
+        assert!(
+            (9..=12).contains(&blocks),
+            "50 ms fade = 2400 frames ~= 10 blocks of 240 frames, got {blocks}"
+        );
+
+        // Resume uses pause_fade_ms again, not the immediate start fade.
+        shared.open_gate(false);
+        block.fill(0.0);
+        fill(&mut block);
+        let first = block[0].abs();
+        assert!(
+            first < 0.05,
+            "resume must ramp from near silence, got {first}"
+        );
+        assert!(block[2].abs() > first, "resume must rise gradually");
+    }
+
+    #[test]
+    fn transition_overlap_priorities_and_clamping() {
+        let base = AudioSettings::default();
+        assert_eq!(transition_overlap_ms(&base), 0, "crossfade default is off");
+        let cross = AudioSettings {
+            crossfade_ms: 1_500,
+            ..base.clone()
+        };
+        assert_eq!(transition_overlap_ms(&cross), 1_500);
+        let natural = AudioSettings {
+            natural_transition: true,
+            natural_transition_ms: 2_000,
+            ..base.clone()
+        };
+        assert_eq!(transition_overlap_ms(&natural), 2_000);
+        let natural_cross = AudioSettings {
+            natural_transition: true,
+            crossfade_ms: 800,
+            natural_transition_ms: 2_000,
+            ..base.clone()
+        };
+        assert_eq!(
+            transition_overlap_ms(&natural_cross),
+            800,
+            "an explicit crossfade length takes precedence over naturalTransitionMs"
+        );
+        let clamped = AudioSettings {
+            crossfade_ms: 99_000,
+            ..base
+        };
+        assert_eq!(transition_overlap_ms(&clamped), MAX_TRANSITION_MS);
+    }
+
+    #[test]
+    fn natural_mix_matches_equal_power_for_equal_energy_and_never_clips() {
+        // Equal-energy constant tracks collapse to the plain equal-power curve.
+        let mut ea = 0.0;
+        let mut eb = 0.0;
+        let mut started = false;
+        let t = 0.5_f32;
+        let (l, r) = mix_natural_frame(t, (0.5, 0.5), (0.5, 0.5), &mut ea, &mut eb, &mut started);
+        let (o, i) = crossfade_gains(t);
+        let want = 0.5 * o + 0.5 * i;
+        assert!((l - want).abs() < 5e-3, "l {l} want {want}");
+        assert!((r - want).abs() < 5e-3, "r {r} want {want}");
+
+        // Correlated loud content that would sum above 1.0 is peak-guarded.
+        for t in [0.1_f32, 0.25, 0.5, 0.75, 0.9] {
+            let (l, r) =
+                mix_natural_frame(t, (0.9, 0.9), (0.9, 0.9), &mut ea, &mut eb, &mut started);
+            assert!(
+                l.abs() <= 1.0 + 1e-6 && r.abs() <= 1.0 + 1e-6,
+                "clipped at t={t}: {l},{r}"
+            );
+            assert!(l.is_finite() && r.is_finite());
+        }
+    }
+
+    #[test]
+    fn natural_mix_fades_quiet_tails_sooner_and_keeps_endpoints() {
+        // Silent outgoing tail + loud incoming: effective progress advances so
+        // the incoming track enters sooner than a plain equal-power ramp.
+        let mut ea = 0.0;
+        let mut eb = 0.0;
+        let mut started = false;
+        let t = 0.3_f32;
+        let (l, _) = mix_natural_frame(t, (0.0, 0.0), (1.0, 0.0), &mut ea, &mut eb, &mut started);
+        let (_, base_in) = crossfade_gains(t);
+        assert!(
+            l >= base_in - 1e-4,
+            "expected >= equal-power incoming {base_in}, got {l}"
+        );
+        assert!(l <= 1.0 + 1e-6);
+        // Start/end points stay anchored to outgoing/incoming.
+        let mut ea2 = 1.0;
+        let mut eb2 = 1.0;
+        let mut started2 = true;
+        let (start_l, _) = mix_natural_frame(
+            0.0,
+            (0.8, 0.0),
+            (0.2, 0.0),
+            &mut ea2,
+            &mut eb2,
+            &mut started2,
+        );
+        assert!(
+            (start_l - 0.8).abs() < 1e-5,
+            "start must be outgoing, got {start_l}"
+        );
+        let mut ea3 = 1.0;
+        let mut eb3 = 1.0;
+        let mut started3 = true;
+        let (end_l, _) = mix_natural_frame(
+            1.0,
+            (0.8, 0.0),
+            (0.2, 0.0),
+            &mut ea3,
+            &mut eb3,
+            &mut started3,
+        );
+        assert!(
+            (end_l - 0.2).abs() < 1e-5,
+            "end must be incoming, got {end_l}"
+        );
+    }
+
+    #[test]
+    fn stream_starvation_is_only_timed_out_io() {
+        let timed = MError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "stall"));
+        assert!(is_stream_starvation(&timed));
+        let blocked = MError::Io(std::io::Error::new(std::io::ErrorKind::WouldBlock, "busy"));
+        assert!(!is_stream_starvation(&blocked));
+        assert!(!is_stream_starvation(&MError::Decode("bad".to_string())));
+    }
+}
+
+#[cfg(test)]
+mod v050_transition_integration_tests {
+    use super::*;
+    use mm_core::config::AudioSettings;
+
+    fn player_for_test(dir: &Path) -> (Player, Receiver<PlayerEvent>) {
+        let paths = AppPaths::at(dir);
+        let (_cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let player = Player::new(
+            paths,
+            AudioSettings::default(),
+            EqSettings::default(),
+            Box::new(PassthroughChain::new(SPECTRUM_BINS)),
+            cmd_rx,
+            event_tx,
+            Arc::new(SharedOutput::new()),
+        );
+        (player, event_rx)
+    }
+
+    fn tone_wav(path: &Path, seconds: f32, rate: u32, hz: f32) {
+        let frames = (seconds * rate as f32) as u32;
+        let channels = 2u16;
+        let block_align = channels * 2;
+        let data_len = frames * u32::from(block_align);
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * block_align as u32).to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for n in 0..frames {
+            let t = n as f32 / rate as f32;
+            let sample = ((std::f32::consts::TAU * hz * t).sin() * 0.5 * i16::MAX as f32) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, out).expect("write wav");
+    }
+
+    fn zero_crossings(samples: &[f32]) -> usize {
+        samples
+            .windows(2)
+            .filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0))
+            .count()
+    }
+
+    #[test]
+    fn natural_transition_overlap_is_ordered_bounded_and_switches_tracks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("a.wav");
+        let second = dir.path().join("b.wav");
+        tone_wav(&first, 0.6, 48_000, 440.0);
+        tone_wav(&second, 0.5, 48_000, 660.0);
+        let (mut player, _events) = player_for_test(dir.path());
+        player.settings.natural_transition = true;
+        player.settings.natural_transition_ms = 200;
+        player.settings.crossfade_ms = 0;
+        player.settings.gapless = true;
+        player.queue.replace(vec![
+            Track::local(first.clone()),
+            Track::local(second.clone()),
+        ]);
+        player.queue.jump(0);
+        player.start_current().expect("start");
+        player.prepare_next().expect("prepare next");
+        assert!(
+            player.next.is_some(),
+            "natural transition must preload next"
+        );
+        // Move near the end (seek drops preloads) so the 200 ms natural overlap starts.
+        player.seek_ms(430).expect("seek");
+        player.prepare_next().expect("re-prepare next");
+        assert!(player.next.is_some());
+        player.maybe_start_crossfade().expect("start natural");
+        let fade = player.crossfade.expect("natural crossfade in flight");
+        assert!(fade.natural, "crossfade must carry the natural flag");
+        let total = fade.total;
+        assert!(
+            total > 1_000 && total <= 200 * 48,
+            "total overlap frames {total}"
+        );
+
+        let mut collected: Vec<f32> = Vec::with_capacity(total * 2);
+        let mut buf = vec![0.0_f32; 512 * 2];
+        for _ in 0..100 {
+            if player.crossfade.is_none() {
+                break;
+            }
+            let n = player.fill_block(512, &mut buf).expect("mix block");
+            collected.extend_from_slice(&buf[..n * 2]);
+        }
+        assert!(player.crossfade.is_none(), "crossfade must finish");
+        assert!(
+            collected.len() / 2 >= total,
+            "overlap produced {} frames, want at least {total}",
+            collected.len() / 2
+        );
+        let collected = &collected[..total * 2];
+        assert!(collected.iter().all(|s| s.is_finite()), "no NaN/Inf");
+        let peak = collected.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+        assert!(
+            peak <= 1.0 + 1e-4,
+            "natural overlap must not clip, peak {peak}"
+        );
+        // Track order: overlap begins with the outgoing 440 Hz tone and ends with
+        // the incoming 660 Hz tone (zero-crossing rate rises).
+        let frames = total;
+        let window = (frames / 5).max(120);
+        let left: Vec<f32> = collected[..window * 2].iter().step_by(2).copied().collect();
+        let right: Vec<f32> = collected[(frames - window) * 2..]
+            .iter()
+            .step_by(2)
+            .copied()
+            .collect();
+        let early_zc = zero_crossings(&left);
+        let late_zc = zero_crossings(&right);
+        assert!(
+            late_zc > early_zc,
+            "overlap must move from 440 Hz (early zc {early_zc}) to 660 Hz (late zc {late_zc})"
+        );
+        assert_eq!(
+            player.queue.current_index(),
+            Some(1),
+            "must switch to next track"
+        );
+        assert_eq!(
+            player.src.as_ref().map(|s| s.path()),
+            Some(second.as_path())
+        );
+    }
+
+    #[test]
+    fn set_audio_settings_updates_transition_and_drops_stale_preload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("a.wav");
+        let second = dir.path().join("b.wav");
+        tone_wav(&first, 0.5, 48_000, 440.0);
+        tone_wav(&second, 0.5, 48_000, 660.0);
+        let (mut player, _events) = player_for_test(dir.path());
+        player
+            .queue
+            .replace(vec![Track::local(first), Track::local(second)]);
+        player.queue.jump(0);
+        player.start_current().expect("start");
+        player.prepare_next().expect("prepare");
+        assert!(player.next.is_some());
+        let next_settings = AudioSettings {
+            natural_transition: true,
+            natural_transition_ms: 1_500,
+            start_fade_ms: 30,
+            pause_fade_ms: 40,
+            ..player.settings.clone()
+        };
+        player.set_audio_settings(next_settings).expect("settings");
+        assert!(player.settings.natural_transition);
+        assert_eq!(player.settings.natural_transition_ms, 1_500);
+        assert_eq!(player.settings.start_fade_ms, 30);
+        assert_eq!(player.settings.pause_fade_ms, 40);
+        assert_eq!(player.shared.pause_fade_ms(), 40);
+        assert_eq!(player.shared.start_fade_ms(), 30);
+        assert!(
+            player.next.is_none(),
+            "changed transition settings drop stale preload"
         );
     }
 }

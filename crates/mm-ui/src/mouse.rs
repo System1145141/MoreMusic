@@ -1458,7 +1458,11 @@ fn push_now_playing(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect)
                 index,
             },
         ));
-        y = y.saturating_add(lyrics_screen::line_height(line, state.show_translation));
+        y = y.saturating_add(lyrics_screen::line_height(
+            line,
+            state.show_translation,
+            state.show_romanization,
+        ));
     }
 }
 
@@ -1488,6 +1492,7 @@ fn push_eq(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
         }
         EqTab::Effects => push_eq_effects(map, state, body),
         EqTab::Advanced => push_eq_advanced(map, state, body),
+        EqTab::Spatial => {}
     }
 }
 
@@ -2577,6 +2582,7 @@ mod tests {
                 text: format!("第{index:02}行"),
                 words: Vec::new(),
                 translation: None,
+                romanization: None,
             });
         }
         lyrics

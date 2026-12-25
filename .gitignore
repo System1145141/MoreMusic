@@ -7,3 +7,5 @@ dist/
 testmedia/
 # A separate upstream clone used for reference; not part of this workspace.
 music-tui/
+/crates/mm-dsp-host/tests/fixture_plugin/Cargo.lock
+/crates/mm-dsp-host/tests/fixture_bad/Cargo.lock

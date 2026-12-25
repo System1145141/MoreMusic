@@ -3,7 +3,7 @@
 use mm_core::LyricLine;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
@@ -56,12 +56,101 @@ pub fn shows_translation(line: &LyricLine, show_translation: bool) -> bool {
             .is_some_and(|translation| !translation.trim().is_empty())
 }
 
-/// Rows a lyric line occupies in the body: 1, or 2 with its translation.
-pub fn line_height(line: &LyricLine, show_translation: bool) -> u16 {
-    if shows_translation(line, show_translation) {
-        2
-    } else {
-        1
+/// Whether a line's romanization (音译) sub-row is drawn under it (M5-01).
+pub fn shows_romanization(line: &LyricLine, show_romanization: bool) -> bool {
+    show_romanization
+        && line
+            .romanization
+            .as_deref()
+            .is_some_and(|romanization| !romanization.trim().is_empty())
+}
+
+/// Rows a lyric line occupies: 1, plus one for translation and one for
+/// romanization when enabled and present.
+pub fn line_height(line: &LyricLine, show_translation: bool, show_romanization: bool) -> u16 {
+    1 + u16::from(shows_translation(line, show_translation))
+        + u16::from(shows_romanization(line, show_romanization))
+}
+
+/// Palette for lyric rendering chosen by `lyrics.theme` (M5-05).
+///
+/// No skin system or animation: just four small fixed palettes that recolour
+/// the reading column while keeping karaoke highlighting and sub-lines.
+#[derive(Debug, Clone, Copy)]
+pub struct LyricPalette {
+    /// Highlighted part of the active line.
+    pub active: Style,
+    /// Not-yet-sung part of the active line.
+    pub active_rest: Style,
+    /// Manually selected (non-active) line.
+    pub cursor: Style,
+    /// Other lines.
+    pub inactive: Style,
+    /// Translation row.
+    pub translation: Style,
+    /// Romanization row.
+    pub romanization: Style,
+}
+
+impl LyricPalette {
+    /// Palette for the configured theme key ("theme" | "high-contrast" |
+    /// "warm" | "mono"); unknown values fall back to the global theme.
+    pub fn for_key(key: &str, theme: &Theme) -> Self {
+        let dim = theme.dim_style();
+        let italic_dim = dim.add_modifier(Modifier::ITALIC);
+        match key.trim().to_ascii_lowercase().as_str() {
+            "high-contrast" => Self {
+                active: Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                active_rest: Style::default().fg(Color::White),
+                cursor: Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+                inactive: Style::default().fg(Color::White),
+                translation: Style::default().fg(Color::White),
+                romanization: Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::ITALIC),
+            },
+            "warm" => Self {
+                active: Style::default()
+                    .fg(Color::Rgb(255, 190, 90))
+                    .add_modifier(Modifier::BOLD),
+                active_rest: Style::default().fg(Color::Rgb(230, 190, 140)),
+                cursor: Style::default()
+                    .fg(Color::Rgb(255, 225, 170))
+                    .add_modifier(Modifier::BOLD),
+                inactive: Style::default().fg(Color::Rgb(190, 165, 135)),
+                translation: Style::default().fg(Color::Rgb(235, 170, 110)),
+                romanization: Style::default()
+                    .fg(Color::Rgb(200, 165, 130))
+                    .add_modifier(Modifier::ITALIC),
+            },
+            "mono" => Self {
+                active: Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                active_rest: dim,
+                cursor: Style::default()
+                    .fg(theme.fg)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                inactive: dim,
+                translation: italic_dim,
+                romanization: italic_dim,
+            },
+            _ => Self {
+                active: Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+                active_rest: Style::default().fg(theme.fg),
+                cursor: Style::default()
+                    .fg(theme.accent_alt)
+                    .add_modifier(Modifier::BOLD),
+                inactive: dim,
+                translation: dim,
+                romanization: italic_dim,
+            },
+        }
     }
 }
 
@@ -84,7 +173,13 @@ pub fn window(state: &AppState, inner: Rect) -> (usize, usize) {
         .lyrics
         .lines
         .iter()
-        .map(|line| usize::from(line_height(line, state.show_translation)))
+        .map(|line| {
+            usize::from(line_height(
+                line,
+                state.show_translation,
+                state.show_romanization,
+            ))
+        })
         .collect();
     let half = height / 2;
     let mut first = anchor;
@@ -132,7 +227,18 @@ fn footer_text(state: &AppState, width: usize) -> String {
     };
     // Least important hints go first so they are the ones dropped on narrow
     // terminals; the mode and the escape hint always stay.
-    let mut parts: Vec<&str> = vec![mode, "t 翻译", "Enter 跳转", "r 重新获取", "Esc 返回"];
+    let mut parts: Vec<&str> = vec![
+        mode,
+        "s 搜索",
+        "y 复制",
+        "Y 全文",
+        "e 导出",
+        ",/. 偏移",
+        "t 翻译",
+        "Enter 跳转",
+        "r 重新获取",
+        "Esc 返回",
+    ];
     let detail = match &state.lyrics_status {
         LyricsStatus::Loaded {
             origin: LyricOrigin::Online,
@@ -148,6 +254,9 @@ fn footer_text(state: &AppState, width: usize) -> String {
         parts.remove(1);
     }
     let mut out = parts.join("  ");
+    if state.lyrics_track_offset_ms != 0 && text::width(&out) + 12 <= width {
+        out.push_str(&format!(" · 单曲{:+}ms", state.lyrics_track_offset_ms));
+    }
     if let Some(detail) = detail {
         let room = width.saturating_sub(text::width(&out) + 3);
         if room > 4 {
@@ -203,6 +312,7 @@ fn render_inner(frame: &mut Frame, inner: Rect, state: &mut AppState) {
     let position = state.now.position_ms;
     let active = state.lyrics.active_index(position);
     let (first, visible) = window(state, inner);
+    let palette = LyricPalette::for_key(&state.config.lyrics.theme, &theme);
     let mut lines: Vec<Line<'static>> = Vec::new();
     for row in 0..visible {
         let index = first + row;
@@ -217,31 +327,22 @@ fn render_inner(frame: &mut Frame, inner: Rect, state: &mut AppState) {
                 let highlighted = line.highlight_chars(state.lyrics.adjusted_position(position));
                 for (char_index, ch) in line.text.chars().enumerate() {
                     let style = if char_index < highlighted {
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD)
+                        palette.active
                     } else {
-                        Style::default().fg(theme.fg)
+                        palette.active_rest
                     };
                     spans.push(Span::styled(ch.to_string(), style));
                 }
             } else {
                 // 逐字高亮 off: the active line is still standing out as a
                 // whole, without per-character progress.
-                spans.push(Span::styled(
-                    line.text.clone(),
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ));
+                spans.push(Span::styled(line.text.clone(), palette.active));
             }
         } else {
             let style = if is_cursor {
-                Style::default()
-                    .fg(theme.accent_alt)
-                    .add_modifier(Modifier::BOLD)
+                palette.cursor
             } else {
-                theme.dim_style()
+                palette.inactive
             };
             spans.push(Span::styled(line.text.clone(), style));
         }
@@ -255,13 +356,26 @@ fn render_inner(frame: &mut Frame, inner: Rect, state: &mut AppState) {
             let translation = line.translation.as_deref().unwrap_or_default();
             let translation_line = Line::from(Span::styled(
                 text::truncate(translation, usize::from(inner.width)),
-                theme.dim_style(),
+                palette.translation,
             ))
             .alignment(ratatui::layout::Alignment::Center);
             lines.push(if is_cursor {
                 translation_line.style(theme.row_style(true))
             } else {
                 translation_line
+            });
+        }
+        if shows_romanization(line, state.show_romanization) {
+            let romanization = line.romanization.as_deref().unwrap_or_default();
+            let romanization_line = Line::from(Span::styled(
+                text::truncate(romanization, usize::from(inner.width)),
+                palette.romanization,
+            ))
+            .alignment(ratatui::layout::Alignment::Center);
+            lines.push(if is_cursor {
+                romanization_line.style(theme.row_style(true))
+            } else {
+                romanization_line
             });
         }
     }
@@ -346,6 +460,7 @@ mod tests {
                 text: format!("第{index:02}行"),
                 words: Vec::new(),
                 translation: None,
+                romanization: None,
             });
         }
         lyrics
@@ -650,5 +765,158 @@ mod tests {
             }
         }
         accent && normal
+    }
+}
+
+#[cfg(test)]
+mod v050_lyrics_tests {
+    use super::*;
+    use crate::state::{AppState, Screen};
+    use mm_core::{Config, LyricLine, Lyrics};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn render_text(state: &mut AppState) -> String {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), state))
+            .expect("draw");
+        let raw = (0..24u16)
+            .map(|y| {
+                (0..80u16)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        raw.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn romanization_row_toggles_and_counts_in_line_height() {
+        let mut line = LyricLine {
+            start_ms: 0,
+            end_ms: 2_000,
+            text: "第一句".to_string(),
+            translation: Some("line one".to_string()),
+            romanization: Some("di yi ju".to_string()),
+            ..Default::default()
+        };
+        assert!(shows_romanization(&line, true));
+        assert!(!shows_romanization(&line, false));
+        assert_eq!(line_height(&line, true, true), 3);
+        assert_eq!(line_height(&line, true, false), 2);
+        assert_eq!(line_height(&line, false, false), 1);
+        line.romanization = Some("   ".to_string());
+        assert!(
+            !shows_romanization(&line, true),
+            "blank romanization is hidden"
+        );
+        assert_eq!(line_height(&line, false, true), 1);
+    }
+
+    #[test]
+    fn romanization_is_rendered_only_when_setting_is_on_and_present() {
+        let mut state = AppState::with_config(None, &Config::default());
+        state.navigate(Screen::Lyrics);
+        let mut lyrics = Lyrics::default();
+        lyrics.lines.push(LyricLine {
+            start_ms: 0,
+            end_ms: 4_000,
+            text: "我们都说国语".to_string(),
+            words: Vec::new(),
+            translation: Some("we all speak mandarin".to_string()),
+            romanization: Some("wo men dou shuo guo yu".to_string()),
+        });
+        lyrics.lines.push(LyricLine {
+            start_ms: 4_000,
+            end_ms: 8_000,
+            text: "后来才知道".to_string(),
+            ..Default::default()
+        });
+        state.set_lyrics(lyrics);
+        state.show_translation = true;
+        state.show_romanization = false;
+        let hidden = render_text(&mut state);
+        assert!(hidden.contains("我们都说国语"), "{hidden}");
+        assert!(hidden.contains("weallspeakmandarin"), "{hidden}");
+        assert!(
+            !hidden.contains("womendoushuoguoyu"),
+            "romanization hidden when off"
+        );
+        state.show_romanization = true;
+        let shown = render_text(&mut state);
+        assert!(
+            shown.contains("womendoushuoguoyu"),
+            "romanization visible when on"
+        );
+        // Second line without romanization/translation stays a single row.
+        assert!(shown.contains("后来才知道"));
+    }
+
+    #[test]
+    fn lyric_palettes_follow_theme_choice() {
+        let theme = Theme::default();
+        let follow = LyricPalette::for_key("theme", &theme);
+        assert_eq!(
+            follow.active,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(follow.inactive, theme.dim_style());
+
+        let warm = LyricPalette::for_key("warm", &theme);
+        assert_eq!(warm.active.fg, Some(Color::Rgb(255, 190, 90)));
+        assert_ne!(warm.active, follow.active);
+
+        let contrast = LyricPalette::for_key("high-contrast", &theme);
+        assert!(
+            contrast
+                .active
+                .add_modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        );
+        assert_ne!(contrast.inactive, follow.inactive);
+
+        let mono = LyricPalette::for_key("mono", &theme);
+        assert_eq!(mono.active.fg, Some(theme.fg));
+        assert_eq!(mono.inactive, theme.dim_style());
+        // Unknown keys fall back to the follow-theme palette.
+        let unknown = LyricPalette::for_key("anything-else", &theme);
+        assert_eq!(unknown.active, follow.active);
+    }
+
+    #[test]
+    fn lyrics_render_at_80x24_in_every_theme_without_layout_panic() {
+        let mut state = AppState::with_config(None, &Config::default());
+        state.navigate(Screen::Lyrics);
+        let mut lyrics = Lyrics::default();
+        for idx in 0..30u64 {
+            lyrics.lines.push(LyricLine {
+                start_ms: idx * 3_000,
+                end_ms: idx * 3_000 + 2_800,
+                text: format!("第{idx:02}句歌词"),
+                translation: Some(format!("line {idx}")),
+                romanization: Some(format!("roman {idx}")),
+                ..Default::default()
+            });
+        }
+        state.set_lyrics(lyrics);
+        state.show_translation = true;
+        state.show_romanization = true;
+        for key in ["theme", "high-contrast", "warm", "mono"] {
+            state.config.lyrics.theme = key.to_string();
+            let text = render_text(&mut state);
+            assert!(
+                text.contains("歌词"),
+                "theme {key} must still show pane title: {text}"
+            );
+            assert!(
+                text.contains("第00句歌词"),
+                "theme {key} must render lyrics"
+            );
+        }
     }
 }

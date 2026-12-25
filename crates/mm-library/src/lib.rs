@@ -13,10 +13,12 @@ pub mod cjk;
 pub mod cue;
 pub mod hash;
 pub mod library;
+pub mod lyric_prefs;
 pub mod lyrics_index;
 pub mod playlist_import;
 pub mod playlists;
 pub mod query;
+pub mod resume;
 pub mod scanner;
 pub mod schema;
 pub mod tags;
@@ -30,12 +32,14 @@ pub use cue::{
 };
 pub use hash::{sha1, sha1_hex};
 pub use library::{HISTORY_CAP, IncrementalReport, Library, PruneReport};
+pub use lyric_prefs::{LyricChoiceRecord, MAX_TRACK_LYRIC_OFFSET_MS, lyric_identity_key};
 pub use playlist_import::{
     ImportReport, InvalidEntry, MissingEntry, ParsedEntries, ParsedEntry, PlaylistFormat,
     normalize_lexical, parse_m3u, parse_playlist_file, parse_playlist_text, parse_pls,
     resolve_entry_path,
 };
 pub use query::{AlbumEntry, ArtistEntry, HistoryEntry, LibraryStats, ScanRecord, TrackQuery};
+pub use resume::{MAX_RESUME_BUCKETS, RESUME_BUCKETS_KV_KEY, ResumeBucket};
 pub use scanner::{
     BATCH_SIZE, PROGRESS_EVERY, ScanError, ScanProgress, ScanReport, default_extensions,
     read_track, scan,

@@ -123,6 +123,22 @@ pub struct AudioSettings {
     pub crossfade_ms: u32,
     /// Gapless playback between queue entries.
     pub gapless: bool,
+    /// Natural transition: overlap tails/heads guided by energy envelope,
+    /// used instead of plain equal-power crossfade when crossfade_ms > 0
+    /// (or using naturalTransitionMs when crossfadeMs == 0).
+    pub natural_transition: bool,
+    /// Overlap length in milliseconds used by natural transition when
+    /// crossfadeMs is 0 (0 = fall back to crossfadeMs or 2000 ms).
+    pub natural_transition_ms: u32,
+    /// Fade-in duration in milliseconds when starting a track from the
+    /// beginning (0 disables start fade; clamped to 2000 ms).
+    pub start_fade_ms: u32,
+    /// Fade duration for pause/resume/stop in milliseconds (default 12 ms,
+    /// clamped to 0..=500 ms).
+    pub pause_fade_ms: u32,
+    /// Automatically skip to the next track after stream re-fetch retries
+    /// are exhausted (false = enter explicit error/paused state).
+    pub auto_next_on_stream_error: bool,
 }
 
 impl Default for AudioSettings {
@@ -137,6 +153,11 @@ impl Default for AudioSettings {
             dither_output: false,
             crossfade_ms: 0,
             gapless: true,
+            natural_transition: false,
+            natural_transition_ms: 2_000,
+            start_fade_ms: 12,
+            pause_fade_ms: 12,
+            auto_next_on_stream_error: false,
         }
     }
 }
@@ -279,6 +300,13 @@ pub struct LyricsSettings {
     pub offset_ms: i32,
     pub script: ScriptVariant,
     pub show_translation: bool,
+    /// Show romanization (音译) sub-lines when available.
+    pub show_romanization: bool,
+    /// Optional regex filtering out matching lyric lines (e.g. credits).
+    pub filter_regex: String,
+    /// Lyrics pane colour theme: "theme" (follow global theme), "high-contrast",
+    /// "warm", or "mono".
+    pub theme: String,
     /// Karaoke highlight for word-level lyrics.
     pub karaoke: bool,
     /// Prefer embedded lyrics over sidecar files.
@@ -297,6 +325,9 @@ impl Default for LyricsSettings {
             offset_ms: 0,
             script: ScriptVariant::Original,
             show_translation: true,
+            show_romanization: false,
+            filter_regex: String::new(),
+            theme: "theme".into(),
             karaoke: true,
             prefer_embedded: false,
             scan_sidecar: true,
@@ -399,6 +430,54 @@ pub struct Config {
     pub keys: BTreeMap<String, String>,
     /// EQ state is stored separately in `eq.json`; this mirrors it for backups.
     pub eq_preset: Option<String>,
+    /// Local impulse-response convolution spatial effect settings.
+    pub spatial: SpatialSettings,
+    /// External DSP dynamic-library provider settings.
+    pub dsp: DspProviderSettings,
+}
+
+/// One saved spatial impulse-response preset.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SpatialPreset {
+    pub name: String,
+    /// Path to the imported WAV/IRS impulse response (copied into the app data dir).
+    pub path: PathBuf,
+}
+
+/// Local IR convolution spatial settings (separate from MoeKoe EqSettings so
+/// disabled chains remain bit-exact with the plugin and EqSettings JSON round-trips).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SpatialSettings {
+    pub enabled: bool,
+    /// Wet mix percentage 0..=100 (100 = fully wet convolution output).
+    pub wet_percent: f32,
+    /// Selected preset name ("" = none).
+    pub selected: String,
+    pub presets: Vec<SpatialPreset>,
+}
+
+impl Default for SpatialSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            wet_percent: 50.0,
+            selected: String::new(),
+            presets: Vec::new(),
+        }
+    }
+}
+
+/// External C-ABI DSP provider configuration.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DspProviderSettings {
+    /// Load and run the selected external DSP engine in place of the built-in
+    /// EQ/effects chain (master limiter / true-peak / dither safety tail stays).
+    pub enabled: bool,
+    /// Library file path or stem inside `<config_dir>/dsp-providers/`.
+    pub provider: String,
 }
 
 impl Config {

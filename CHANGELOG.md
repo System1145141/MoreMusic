@@ -7,6 +7,154 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+### Added
+
+- **KRC 音译与增强 LRC（M5-01）** — KRC `[language:...]` blocks dispatch by `type`
+  (1 translation, 0 romanization) into a new `LyricLine.romanization` sub-line; legacy
+  shapes and missing language blocks fall back cleanly. Enhanced LRC word timings and
+  translation sub-lines are covered by fixtures/tests. New `lyrics.showRomanization`
+  setting plus romanization rows on the lyrics page, merged now-playing page and legacy
+  player karaoke block; script conversion converts text/words/translation/romanization
+  and clears word timings when a phrase changes character count so highlighting stays
+  aligned. Restoring 原始 (or switching script) still restores the untouched source.
+- **OpenCC 6-variant conversion（M5-02）** — `mm-lyrics::script` now uses
+  `opencc-fmmseg 0.12` with a serial lazily-initialised converter (bundled dictionary,
+  old char tables kept as load-failure fallback) and overrides `TWVariantsRev` /
+  `TWVariantsRevPhrases` with upstream OpenCC Apache-2.0 dictionaries (bundled under
+  `crates/mm-lyrics/data/` with license) to implement 异体繁体 (`s2t`→`tw2t`), 台湾正体
+  (`s2tw`) and 香港正体 (`s2hk`) along with 原文/简体/繁体. `ScriptVariant` has six
+  variants everywhere (config, settings dropdown, parser, lyric view, copy/export);
+  views are always derived from the original document. Binary size impact (~598 KB
+  compressed dictionary, several MB RAM after loading) is documented in `script.rs` and
+  `data/README.md`. Tests cover the six-profile word matrix, variants/regional words,
+  char-count preservation, restore-to-original and a 100-line performance bound.
+- **Manual lyric search & multi-version memory（M5-03）** — `MusicProvider` gains
+  `search_lyrics` / `lyric_by_candidate` (default Unsupported); Kugou implements candidate
+  search and candidate download (requested format first, LRC fallback when KRC is not
+  published). A centered lyrics-search modal (`s` on lyrics/now-playing): editable
+  title/artist, Tab between fields/candidates, ↑/↓ selection with live preview, Enter to
+  search or apply, Ctrl+R to restore automatic matching, Esc to close, candidate
+  duration delta/format/source columns and loading/empty/error states. Chosen candidates
+  persist in the library kv store keyed by `lyric_identity_key` (online provider+hash,
+  local path+size+mtime, CUE segment); stale search/preview answers are dropped by
+  sequence number; saved choices are used by the auto-fetch pipeline until cleared.
+- **Per-track lyric offset & filter regex（M5-04）** — per-track offsets (ms, ±60 s,
+  persisted in kv `lyrics:offset:`), adjusted on the lyrics page with `,`/`.` (±100 ms) and
+  reset with `0`; footer shows `单曲±Nms`; global offset and per-track offset stack for
+  line lookup/highlighting. `mm-lyrics::filter` compiles an optional regex (`regex` crate,
+  length ≤256, program/dFA size limits, linear-time) used to hide matching lyric lines;
+  the `lyrics.filterRegex` Settings row validates on save and rejects invalid patterns
+  with a toast while keeping the old pattern.
+- **Lyric copy/export & colour themes（M5-05）** — `y` copies the current line and `Y`
+  copies the whole visible lyrics (translation/romanization follow display toggles) via
+  OSC52 (`osc52_sequence` pure helper tested), falling back to writing
+  `<root>/clipboard-fallback.txt` with the path in a toast when the terminal rejects the
+  sequence. `e` exports `lyrics-export/<title>.lrc` (standard LRC; translation/romanization
+  as same-stamp lines, round-trips through `parse_lrc`) and `<title>.txt`
+  (`format_plain_text_with`). `lyrics.theme` offers 跟随主题/高对比/暖色/单色 lyric palettes
+  rendered identically across lyrics and now-playing panes at 80×24.
+- **Natural transition & parameterised fades（M5-06）** — new `AudioSettings` fields
+  `naturalTransition` (default off), `naturalTransitionMs` (default 2000, cap 12 s),
+  `startFadeMs` (default 12, 0–2000), `pauseFadeMs` (default 12, 0–500) and
+  `autoNextOnStreamError` (default off). `transition_overlap_ms` defines priority (explicit
+  crossfadeMs first, else naturalTransitionMs; off = crossfadeMs only; repeat-one and
+  stop-after-current still win); `mix_natural_frame` uses smoothed energy envelopes to
+  bias the equal-power curve toward fading the louder side sooner (anchored endpoints,
+  collapses to equal-power for equal energy) with a per-frame peak guard against clipping.
+  Callback fades use configured frame counts (0 = immediate) for pause/resume/stop vs
+  start-of-track; settings apply live via `SetAudioSettings` without reopening the device,
+  and changing transition fields drops stale preloads. Tests cover frame counts, callback
+  fades, overlap priorities, natural frame mixing, a dual-tone offline integration
+  (440→660 Hz order, overlap length, peak ≤1, track switch) and existing gapless/crossfade/
+  stop-after-current regressions.
+- **Stream buffering recovery & stall refetch（M5-07）** — `GrowableFile` stalls default to
+  10 s (configurable, short in tests) and report `TimedOut` without advancing the read
+  position; `decode` keeps that as `MError::Io` instead of a fatal decode error; the player
+  keeps the source/position, emits `PlayerEvent::StreamStalled` once and resumes exactly
+  when bytes arrive (no skipped frames); `GrowableFile::seek` waits for a growing stream to
+  publish the target offset (bounded by the stall timeout) so refetched playback can seek
+  back to the saved position. New `StallDetector` and `mm-app::stream_recovery` state
+  machine (3 retries, exponential backoff 500 ms→5 s cap, `bypass_cache: true`, attempt
+  counter reset only on real progress, terminal error or auto-next according to
+  `autoNextOnStreamError`); provider `stream_fresh` invalidates only the target
+  `(id,quality)` URL cache key. App handles `StreamStalled`, progress/bytes ticks and
+  backoff ticks, resolves a fresh URL on refetch, starts a new download attempt and applies
+  the deferred seek when ready. Tests: stall detector clock logic, GrowableFile timeout
+  resume/forward-seek wait, decoder starvation→resume continuity without loss/duplication,
+  recovery backoff/max-retry/skip tests, provider cache isolation, existing progressive
+  playback regression.
+- **Multi-bucket resume（M5-08）** — `mm-library::resume` stores a JSON bucket map in kv
+  `resume:buckets:v1` (500-bucket cap evicting oldest, 90-day prune, corrupt JSON → empty);
+  `mm-app::resume_buckets` pure `ResumeTracker` applies the 30 s real-playback threshold,
+  5 s rewind, ignores paused/seek time, caps each tick at 1 s, isolates same song across
+  contexts and online buckets by `account_scope`. App records contexts from online album/
+  playlist/artist details and local playlists, saves buckets while playing, and shows a
+  non-preemptive detail hint `↻ 继续播放：曲名 mm:ss · 按 C 继续播放`; `Shift+C` resumes from the
+  saved index/position (online via a deferred seek after streaming ready, local via
+  PlayQueue+seek). Global `session.json` restore is unchanged. Tests cover threshold/rewind
+  boundaries, pause/seek accounting, independent/account-isolated buckets, expiry, cap,
+  corrupt storage, keymap `C` and hint rendering, and session restore regression.
+- **Local IR convolution spatial effect（M5-09）** — `mm-dsp::spatial` parses WAV/IRS RIFF
+  containers in pure Rust (PCM 16/24/32, float32, extensible fmt, odd-byte padding, unknown
+  chunks; mono/stereo/4-channel true-stereo; >8 s and non-WAV rejected; linear resampling to
+  chain rate), using a zero-latency hybrid convolver (512-tap time-domain head + shifted
+  partitioned FFT tail). `Chain` inserts the stage after loudness maximizer and before the
+  master limiter; disabled/wet=0 is a pure bypass bit-exact with the old chain (chain-level
+  bit-exact tests plus the existing plugin parity suite), while enabled output stays bounded
+  by the limiter/true-peak/dither tail. Preset helpers import (validate+copy, `-2` collision
+  suffix), rename (moves file) and delete; settings rows `spatial.enabled/wetPercent/
+  selected/import/rename/delete` and a new EQ 「空间音效」 tab (Enter toggle, j/k preset,
+  h/l wet ±5%; reachable by Tab/mouse, digits 4–9 stay screen shortcuts). `SpatialSettings`
+  lives on `Config` (not `EqSettings`) to keep MoeKoe plugin JSON/share codes compatible.
+- **C-ABI DSP provider host（M5-10）** — new `crates/mm-dsp-host` is the only workspace crate
+  allowed `unsafe` (confined to loader/host), defining ABI v1: exported
+  `moremusic_dsp_entry_v1` returning `MmDspPluginApi` (abi_version, struct_size, info,
+  create/destroy/process/set_parameter/get_parameter/latency_frames/reset), with version/
+  struct-size/required-symbol/UTF-8/no-null metadata/max_channels validation. Safe
+  `DspHost` wrapper (destroy before library unload in Drop, `Send` not `Sync`, process
+  failure marks Disabled, parameter errors do not poison audio), `inspect_provider`,
+  `scan_providers`, `resolve_provider_path`, C header `moremusic_dsp.h` and
+  `docs/dsp-provider-abi.md`, fixture cdylib plugins and real-build loader integration
+  tests (load/params/process/failure disable/reload ×10/scan/resolve/bad ABI/garbage
+  rejection). `DspAdapter` runs an enabled external provider before the chain's safety
+  tail (bypassing built-in main-chain EQ/effects, preserving limiter/true-peak/dither),
+  falls back to the built-in chain on processing failure, reports combined latency and
+  resets the plugin with the chain. New `ApplySpatial` / `SetExternalDsp` player commands
+  and `AudioChain` default hooks; Settings rows `dsp.enabled/provider` validate via
+  `inspect_provider` before loading (invalid provider disables the setting with a toast);
+  CLI `--list-dsp-providers` and `--inspect-dsp <name|path>`.
+
+### Changed
+
+- `ScriptVariant` expanded to six profiles; `lyrics.script` settings dropdown now offers
+  原始/简体/繁体/异体繁体/台湾正体/香港正体 and `parse_script` accepts their config tokens.
+- Lyrics views derive from the untouched source with global + per-track offsets and regex
+  filtering; copy/export always use the visible converted document.
+- `AudioSettings` serialization adds the new playback fields with defaults (old config
+  files load unchanged); player `SetAudioSettings` applies all of them live.
+- `PlayerEvent` gains `StreamStalled { position_ms, duration_ms }`; app/UI handle it as a
+  buffering status/toast. Streaming seek while downloading now waits for the target offset
+  instead of failing immediately.
+- Workspace members now include `mm-dsp-host` (unsafe-isolated host); `mm-app` depends on
+  it. `Cargo.toml` version 0.5.0.
+- Docs: CHANGELOG, README, `docs/parity.md`, `docs/settings.md`, `docs/feature-plan.md`
+  (v0.5.0 completion record), new `docs/dsp-provider-abi.md` and
+  `crates/mm-lyrics/data/README.md` (OpenCC dictionary license/derivation).
+
+### Known limitations / verification boundaries
+
+- KRC manual online lyric search/candidate download was verified with fixtures, request
+  mapping and an ignored live test only (no real account/network run in this environment).
+- Spatial effect / external DSP listening quality and Windows/macOS dynamic-library
+  loading need real-device hand checks (Linux loader integration tests build and load real
+  fixture cdylibs). Windows WASAPI exclusive and smoke reference capture remain unverified
+  on real audio hardware here.
+- External DSP providers run in-process: a crashing plugin cannot be caught (documented
+  in the ABI doc); only trusted libraries belong in `dsp-providers/`.
+- No BPM/beat alignment, skin system or plugin marketplace is introduced.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added
@@ -749,7 +897,8 @@ First public release: milestones M0–M5 are complete.
   tag-triggered release workflow with prebuilt Windows/Linux binaries, changelog-driven
   release notes, and architecture, contract, parity, mouse and login documentation.
 
-[Unreleased]: https://github.com/System1145141/MoreMusic/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/System1145141/MoreMusic/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.5.0
 [0.4.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.4.0
 [0.3.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.3.0
 [0.2.1]: https://github.com/System1145141/MoreMusic/releases/tag/v0.2.1

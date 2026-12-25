@@ -12,7 +12,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         return;
     }
     let theme = state.theme;
-    eq_panel::render(frame, area, &state.eq, &theme);
+    eq_panel::render_with_spatial(frame, area, &state.eq, &state.config.spatial, &theme);
     if state.eq.share_buffer.is_some() {
         eq_panel::render_share(frame, area, &state.eq, &theme);
     }

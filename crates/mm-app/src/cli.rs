@@ -17,6 +17,10 @@ pub struct Cli {
     pub device: Option<String>,
     /// Print the available output devices and exit.
     pub list_devices: bool,
+    /// List external DSP provider libraries in `<config-dir>/dsp-providers/` (M5-10).
+    pub list_dsp_providers: bool,
+    /// Inspect one external DSP provider by name or path and exit (M5-10).
+    pub inspect_dsp: Option<String>,
     /// Scan library roots then exit.
     pub scan: bool,
     /// Export EQ settings to this file then exit.
@@ -166,6 +170,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
                 }
             }
             "--list-devices" => cli.list_devices = true,
+            "--list-dsp-providers" => cli.list_dsp_providers = true,
+            "--inspect-dsp" => {
+                cli.inspect_dsp = Some(value(&mut it, "--inspect-dsp")?);
+            }
             "--config-dir" => {
                 cli.config_dir = Some(PathBuf::from(value(&mut it, "--config-dir")?));
             }
@@ -208,6 +216,8 @@ OPTIONS:
         --config-dir DIR    use DIR instead of %APPDATA%\\MoreMusic
         --device NAME       use this audio output device
         --list-devices      list audio output devices and exit
+        --list-dsp-providers  list external DSP provider libraries (dsp-providers/) and exit
+        --inspect-dsp NAME  inspect one external DSP provider (name or path), then exit
         --theme NAME        default|light|moekoe|mono
         --no-restore        ignore the saved queue/position
         --scan [DIR...]     scan the given folders (default: library roots), report, then exit
@@ -371,5 +381,34 @@ mod tests {
         let c = p(&["--no-mouse", "--", "-odd.flac"]).unwrap();
         assert!(c.no_mouse);
         assert_eq!(c.paths, vec![PathBuf::from("-odd.flac")]);
+    }
+}
+
+#[cfg(test)]
+mod v050_cli_tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Cli, CliError> {
+        parse(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn dsp_provider_diagnostics_flags_parse() {
+        let cli = parse_args(&["--list-dsp-providers"]).expect("list flag");
+        assert!(cli.list_dsp_providers);
+        assert!(cli.inspect_dsp.is_none());
+        let cli = parse_args(&["--inspect-dsp", "gain-eq"]).expect("inspect flag");
+        assert_eq!(cli.inspect_dsp.as_deref(), Some("gain-eq"));
+        assert!(!cli.list_dsp_providers);
+        let cli = parse_args(&["--inspect-dsp", "/tmp/libfoo.so"]).expect("inspect path");
+        assert_eq!(cli.inspect_dsp.as_deref(), Some("/tmp/libfoo.so"));
+        let err = parse_args(&["--inspect-dsp"]).expect_err("missing value");
+        assert!(matches!(err, CliError::MissingValue(_)), "{err:?}");
+    }
+
+    #[test]
+    fn help_documents_dsp_provider_flags() {
+        assert!(HELP.contains("--list-dsp-providers"));
+        assert!(HELP.contains("--inspect-dsp"));
     }
 }

@@ -63,8 +63,11 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Play/pause/seek/next/prev, volume, mute | done — `PlayerCommand` + `mm-audio` queue |
 | Speed 0.1–5.0x | **done (v0.3.0 M3-01)** — pitch-preserving time stretch: `mm-audio::tempo::TempoStretcher` (WSOLA 0.5–2.0×, `rustfft` phase vocoder 0.1–0.5× / 2.0–5.0×, 1.0× bit-exact bypass, 12 ms cross-faded speed/mode changes, flush/latency compensation); `rubato` only converts sample rates. Speed survives seek, repeat-one, pause/resume and device reopen. Evidence: `tempo::tests` (440 Hz peak ±10 Hz and duration ≈ input/speed at 0.5/2.0/5.0×, 0.1× finite, multi-tone, mode switch click, arbitrary chunk sizes), `resample::tests`, `player::tests::speed_change_scales_the_source_resampler` (renamed pitch-preserving assertions), seek/reopen speed tests. Settings range 0.1–5.0×, hint 不变调变速. Not verified: subjective audio quality on real hardware. |
 | Repeat off/all/one/shuffle | done — `RepeatMode`, seeded Fisher–Yates |
-| Gapless + crossfade | done — preload next decoder, equal-power crossfade |
-| Fade on pause/resume/stop | **done (v0.3.0 M3-04)** — built-in 12 ms fades (`FADE_MS`, `FadeEnvelope`, `fade_frames`) in the realtime callback gate for pause/resume/stop/play and new-source/reopen starts; paused silence does not consume the ring or advance `frames_played`, and does not count as underrun. Evidence: `FadeEnvelope` monotonicity/exact-frame/NaN tests, callback fade/pause-resume/non-finite tests; existing crossfade/gapless/stop-after-current tests still pass. |
+| Gapless + crossfade | done — preload next decoder, equal-power crossfade; **v0.5.0 M5-06** adds a natural transition mode on top (`naturalTransition`, energy-envelope-guided overlap), while gapless remains the default boundary |
+| Natural transition (energy envelope) | **done (v0.5.0 M5-06)** — `transition_overlap_ms` priority (natural on: explicit `crossfadeMs` first, else `naturalTransitionMs`; off: `crossfadeMs`; repeat-one/`stopAfterCurrent` still win); `mix_natural_frame` biases the equal-power curve (`t_eff = t + 0.15*max(bias,0)*sin(πt)` over smoothed energy, anchored endpoints, collapses to equal-power for equal energy) and peak-guards each frame (|out|≤1). No BPM/beat analysis. Tests: overlap priority/clamp, frame mixing, dual-tone offline integration (440→660 Hz order, overlap frames, no clipping, track switch), existing gapless/crossfade regressions. |
+| Fade on pause/resume/stop | **done (v0.3.0 M3-04; parameterised v0.5.0 M5-06)** — callback `FadeEnvelope` gate for pause/resume/stop/play/new source/reopen; durations now configurable: `audio.pauseFadeMs` (default 12 ms, 0–500, 0 = immediate) for pause/resume/stop, `audio.startFadeMs` (default 12 ms, 0–2000) for start-of-track fade-in. Paused silence does not consume the ring, advance `frames_played` or count underrun. Evidence: `FadeEnvelope` monotonicity/exact-frame/NaN tests, callback configured fade-frame test (`fade_frames_ms`, `callback_uses_pause_and_start_fade_durations`), existing fade/crossfade/stop-after-current tests. |
+| Multi-bucket resume | **done (v0.5.0 M5-08)** — per-context album/playlist/artist resume buckets in kv `resume:buckets:v1` (30 s real-playback threshold, 5 s rewind, paused/seek time not counted, 90-day prune, 500-bucket cap, online `account_scope` isolation, corrupt→empty); detail pages show a non-preemptive `↻ 继续播放` hint (bottom overlay) and `Shift+C` resumes from saved index/position; global `session.json` restore unchanged. Tests: `resume_buckets::tests`, library store tests, keymap `detail_pages_offer_continue_playback_with_shift_c`, render hint test. |
+| Stream buffering recovery & stall refetch | **done (v0.5.0 M5-07)** — `GrowableFile` 10 s configurable stall timeout → `TimedOut` without moving the read cursor; decoder maps it to `MError::Io`; player keeps the source/position, emits `PlayerEvent::StreamStalled` once and resumes exact playback when bytes arrive; `GrowableFile::seek` waits for a growing stream to publish the target offset (bounded by stall timeout) for refetched resume. `StallDetector` + `mm-app::stream_recovery` state machine (3 retries, 500 ms→5 s backoff, `bypass_cache: true`, reset only on real progress, terminal error or auto-next per `autoNextOnStreamError`); provider `stream_fresh` invalidates only its `(id,quality)` URL cache key; app refetches with a new attempt and deferred seek. Tests: stall clock logic, GrowableFile resume/forward-seek wait, decoder starvation→resume continuity, recovery backoff/retry/auto-next, provider cache isolation, progressive playback regression. |
 | ReplayGain-style normalisation | done — `SetNormalization` + `normalization_gain`, plus `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` tags |
 | Output device selection | done — cpal enumeration, `--list-devices`, settings row |
 | Exclusive/WASAPI mode | **done on Windows (v0.3.0 M3-02), platform-limited elsewhere** — new `mm-platform` crate (unsafe isolated to `src/windows.rs`) opens WASAPI exclusive streams with PCM 16/24/32-bit stereo negotiation; busy/unsupported devices fall back to shared with an explicit warning, and the status bar shows `设备 · 独占/共享`. Non-Windows stays shared with a platform notice (Linux ALSA exclusive is v0.6.0 M6-09). Evidence: `mm-platform` pure-logic tests (format candidates, HRESULT classification, PCM encoding), `device::tests` fallback decisions, `cargo check/clippy --target x86_64-pc-windows-gnu`; **not verified on a real Windows audio device**. |
@@ -98,7 +101,7 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Playback URL resolution, quality tiers | done — `/v5/url` candidate walk, 128/320/flac/hires |
 | Progressive (start-before-complete) playback | done for mp3/flac/ogg/wav — the decoder reads the growing `.part` file (see [Progressive online playback](#progressive-online-playback)); m4a/mp4/aac stay whole-file |
 | Album / playlist / rank / artist browsing | **done (v0.4.0 M4-02/M4-04)** — 探索发现 now has seven sections (排行榜 / 我的歌单 / 推荐 / 每日 / FM / 歌手 / 专辑) with an adaptive 80×24 tab strip plus a Recommend sub-strip; Songs & Playlists keep their existing flows. Artist list `/ocean/v6/singer/list` + detail `/kmr/v3/author` (profile, hot songs `/kmr/v1/audio_group/author`, albums `/kmr/v1/author/albums`, Tab toggles song/album focus) and new-album list `/musicadservice/v1/mobile_newalbum_sp` (POST JSON body — query params fail with 20010) re-enable the 专辑 tab; album detail walks `/v1/album_audio/lite` to `total`. Detail history returns from an album to its artist, loading/empty/error states are shown, and every track can play (whole-list remote context queue), enqueue (`e`), or join 我喜欢 via `h` (decision: heart sync is the only new write op; arbitrary cloud playlist writes and remote tracks in local playlists are not added). Fixtures `artist-*.json`, `albums-new.json`, tests in `models::discovery_model_tests`, `screens::online::tests`, keymap/mouse |
-| Lyrics LRC + KRC word timing, translation, 简繁 | done — `mm-lyrics`, offset, karaoke highlight; online loading fills in a track whose local copy has no timing (`lyric_for`: rendition hash for online tracks, artist + title + duration match for local ones, KRC preferred over LRC), `<stem>.krc`/`<stem>.lrc` written alongside when `lyrics.saveOnline` is on (never overwriting), `r` re-fetches. Extra lyric features (KRC romanization, OpenCC 5 variants, manual search/multi-version, per-track offset, filter regex, copy/export) are not done (v0.5.0, M5-01…M5-05) |
+| Lyrics LRC + KRC word timing, translation, 简繁 | **done (v0.3.0 base + v0.5.0 M5-01…M5-05)** — LRC/KRC word timing, translation, karaoke highlight, lyric offset, online loading (`lyric_for`: rendition hash for online tracks, artist+title+duration for local, KRC preferred over LRC), `<stem>.krc`/`<stem>.lrc` write-behind when `lyrics.saveOnline` on (never overwriting), `r` re-fetches. **v0.5.0**: KRC `type 0` romanization sub-lines (with `lyrics.showRomanization`, shown on lyrics + merged now-playing + legacy player karaoke), enhanced-LRC word timings/translations, OpenCC six profiles 原文/简体/繁体/异体繁体/台湾正体/香港正体 via `opencc-fmmseg` + upstream reverse-variant dictionaries (derived views keep original), manual lyric search modal (`s`; editable title/artist, candidates with duration delta/format/source, live preview, apply & remember by track identity, Ctrl+R restore auto, Esc close), per-track offset (`lyrics:offset:` kv + `,`/`.`/`0` keys + footer display), filter regex (`lyrics.filterRegex`, validated length≤256, linear-time `regex`), copy current/full (`y`/`Y`, OSC52 with file fallback) and export `.lrc`/`.txt` (`e`, `lyrics-export/`) plus four lyric colour themes (`lyrics.theme`: theme/high-contrast/warm/mono). Tests: `mm-lyrics` KRC/LRC/OpenCC/filter/export tests, `mm-app` lyric_view/pref key/export/OSC52/script parse tests, UI lyrics/theme/modal/keymap tests, library kv preference tests. Limits: live KRC manual search not verified with real network/account (fixtures + ignored live test); LRC export omits word-level timings (standard portable LRC). |
 | Login (phone/QR/QQ/WeChat) | partial — concept-version QR + SMS with lite signing and DPAPI storage are done; QQ/WeChat login and multi-account are not done (v0.6.0, M6-01/M6-02) |
 | Recommended / daily | **done (v0.4.0 M4-05)** — 推荐 tab sub-strip 推荐歌单 `/v2/special_recommend` / 推荐歌曲 `/musicadservice/container/v1/newsong_publish`; 每日 tab `/everyday_song_recommend`. All three work in guest mode (verified live), show loading/empty/error states, play via remote context queue, and refresh with `r`; fixtures `recommend-*.json`, `daily-songs.json`. If an endpoint needs login or fails, the error is surfaced instead of silently degrading |
 | Personal FM | **done (v0.4.0 M4-06)** — `/v2/personal_recommend` play/click_red/cancel_red/garbage with platform-salted signParamsKey; pure `mm-app::fm::FmState` saves the ordinary queue, buffers tracks, rejects empty responses, keeps the session on error, restores the saved queue paused on exit, and never writes FM tracks into that queue. Keys: Enter/r start, n next, h like (heart + FM feedback), x trash (feedback + next), Esc exit in FM tab; Eof auto-advances; failures stay in FM with a message. Fixtures `personal-fm.json`; tests in `fm::tests` and keymap |
@@ -119,6 +122,13 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Mouse | done — click sidebar sections/playlists/tools, content tabs and rows (double-click plays), floating windows (focus/drag/close), click the player-bar cover/title for the now-playing page, drag EQ sliders/progress/volume, wheel scrolls; `--no-mouse` and Settings `ui.mouse` toggle capture; see [docs/mouse.md](mouse.md) |
 | Plugin market / plugin runtime | out of scope — no Electron plugin host |
 | Spectrum visualiser | done — 64 bars from the DSP post-EQ tap |
+
+### 2.5 Spatial effect and external DSP (v0.5.0)
+
+| Feature | MoreMusic | Evidence |
+| --- | --- | --- |
+| Local IR convolution spatial effect | **done (v0.5.0 M5-09)** — pure-Rust WAV/IRS RIFF parser (PCM 16/24/32, float32, extensible fmt, odd padding, unknown chunks; `.irs` WAV container only; mono/stereo/4ch true-stereo; >8 s rejected; linear resample to chain rate), zero-latency hybrid convolver (512-tap direct head + shifted partitioned FFT tail) inserted after loudness maximizer and before the master limiter. Disabled or wet=0 bypasses completely and is bit-exact with the old chain (chain tests + existing 5 plugin parity tests); enabled output stays bounded by the limiter/true-peak/dither tail. Preset import (validate/copy/`-2` collision suffix)/rename/delete, `spatial.*` settings rows and EQ 「空间音效」tab (Tab/mouse, Enter toggle, j/k preset, h/l wet ±5%; digits 4–9 stay screen shortcuts). `SpatialSettings` is on `Config`, separate from `EqSettings`, preserving plugin JSON/share-code compatibility. Tests: `mm-dsp::spatial::tests`/`preset_tests`, `chain::spatial_chain_tests` (4 incl. bit-exact), EQ panel/keymap tests. Not verified: subjective listening on real hardware. |
+| External C-ABI DSP provider loader | **done (v0.5.0 M5-10)** — new `mm-dsp-host` crate is the only workspace crate allowed `unsafe` (unsafe isolated to `loader.rs`/`host.rs`); ABI v1 (`moremusic_dsp_entry_v1` → `MmDspPluginApi` with abi_version/struct_size/info/create/destroy/process/set_parameter/get_parameter/latency_frames/reset); metadata/size/required-fn/UTF-8/max_channels validation; safe `DspHost` (Drop destroys handle before unloading the library, `Send` not `Sync`, process failure disables instance, parameter errors do not poison audio), `inspect_provider`, `scan_providers`, `resolve_provider_path`, C header `moremusic_dsp.h`, `docs/dsp-provider-abi.md`, fixture cdylibs + real-build integration tests (load/params/process/failure disable/reload ×10/scan/resolve/bad ABI/garbage). `DspAdapter` runs external provider before the chain safety tail (built-in EQ/effects bypassed, limiter/true-peak/dither kept), falls back on failure, reports combined latency; `ApplySpatial`/`SetExternalDsp` commands + `AudioChain` hooks; `dsp.*` rows validate via `inspect_provider` before loading; CLI `--list-dsp-providers` / `--inspect-dsp`. Tests: `mm-dsp-host` unit + `tests/loader_it.rs`, app DspAdapter tests, CLI parse tests. Limits: in-process plugin crash cannot be caught (documented; trusted libraries only); Windows/macOS loading hand-test pending. |
 
 ## 3. Known deviations and resolutions (v0.3.0)
 
@@ -184,37 +194,58 @@ Still open / limitations:
     logged-in success shape is contract-modelled rather than recorded from a live account.
 16. **Test counts unified.** README/parity report the measured v0.4.0 run below.
 
-## 4. Verification gates (v0.4.0, measured 2026-12-24)
+### v0.5.0 notes
+
+- **OpenCC licensing & size**: `opencc-fmmseg 0.12` (MIT) bundles OpenCC dictionaries
+  (Apache-2.0, ~598 KB zstd compressed; several MB RAM after first load). The variant
+  profile also embeds upstream `TWVariantsRev` / `TWVariantsRevPhrases` derived from
+  BYVoid/OpenCC (Apache-2.0) under `crates/mm-lyrics/data/` with license text. Old static
+  hanzi tables remain as a load-failure fallback.
+- **Spatial effect bit-exact contract**: `SpatialSettings` lives on `Config`, not in
+  `EqSettings`, so plugin-compatible EQ JSON/share codes are unchanged; with spatial
+  disabled or wet=0 the chain bypasses the stage completely and matches the pre-v0.5.0
+  chain bit-for-bit (tested).
+- **External DSP replaces only the main chain**: the enabled provider runs before the
+  existing limiter/true-peak/dither safety tail; failure of `process` disables the host and
+  falls back to the built-in chain on the next block (configured EQ restored). ABI is
+  versioned; `struct_size` must match exactly.
+- **Streaming behaviour change**: a stream that stops producing bytes reports `TimedOut`
+  after 10 s (previously 60 s) and is recoverable; seeking forward inside an unfinished
+  stream now waits for those bytes instead of returning an error (still refuses when the
+  download finished shorter than the target).
+- **Resume buckets are independent of session restore**: opening a detail page never
+  auto-plays; the hint requires `Shift+C` (online detail) / `Shift+C` on an open local
+  playlist. Account-scoped online buckets do not leak across users; local buckets are
+  shared across accounts by design.
+
+## 4. Verification gates (v0.5.0, measured 2026-12-25)
 
 `scripts/check.sh` runs `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`:
 
-- `cargo test --workspace`: **1046 passed, 0 failed, 4 ignored** (3 live-network tests in
-  mm-provider and the 5 000-track perf gate); **mm-ui alone has 327 unit tests**, including
-  **41 hit-testing tests** in `mm-ui/src/mouse.rs`. Per crate/lib: mm-app 81, mm-audio 93,
-  mm-core 53 unit + 5 integration, mm-dsp 118, mm-library 90 unit + 53 integration + 2
-  doctests, mm-lyrics 61, mm-platform 11, mm-provider 144 (3 ignored), mm-secret 3, mm-ui
-  327 (1046 passed + 4 ignored including doctests; counted 2026-12-24 for v0.4.0).
+- `cargo test --workspace`: **1134 passed, 0 failed, 5 ignored** (4 live-network tests in
+  mm-provider and the 5 000-track perf gate; counted 2026-12-25 for v0.5.0). **mm-ui alone
+  has 341 unit tests** (including the mouse hit-testing suite). Per-target key counts:
+  mm-audio 110, mm-core 58 (53 unit + 5 plugin parity), mm-dsp 126, mm-dsp-host 7
+  (3 unit + 4 loader integration), mm-library 148 (1 ignored perf gate), mm-lyrics 79,
+  mm-provider 148 (4 ignored live tests), mm-ui 341, mm-app 102 (including
+  `v050_app_tests`, `resume_buckets`, `stream_recovery`, `v050_cli_tests`), mm-platform 11,
+  mm-secret 3.
 - `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
   exit 0.
-- Windows cross-check was **not re-run for v0.4.0**: this environment lacks
-  `x86_64-w64-mingw32-gcc`, so cc-rs fails before Rust type-checking. The v0.3.0 WASAPI check
-  above remains historical; v0.4.0 changes are pure Rust (the only target-specific branch is
-  the Windows default opener in `external_opener_command`, unit-tested via template/default
-  shapes) and Linux build/clippy/test are green.
-- `scripts/smoke.sh` on this headless Linux/WSL host (no system ffmpeg or `python` alias; no
-  physical sound card) re-run for v0.4.0 with temporary shims (`ffmpeg` generating the 14 s
-  WAV / 6 s FLAC via Python `wave` + `flac`, and `python` → `python3`): **every step passed**
-  — selftest, scan (indexes 2 files), EQ JSON export/import round-trip, `--list-devices`
-  (ALSA host lists virtual devices) and reference capture (`captured 1024 bins at 48000 Hz`,
-  profile written to `eq.json`), ending with `smoke test ok`. The shims are NOT part of the
-  repository; re-run `scripts/smoke.sh` with real ffmpeg/python on Windows with audio as the
-  release hand-check. On this headless host the reference-capture step was intermittent (one
-  re-run ended with `no reference captured`, an immediate re-run passed), so `scripts/smoke.sh`
-  was recorded as passing after a clean retry.
+- **Not re-run for v0.5.0**: Windows cross-check (this host lacks
+  `x86_64-w64-mingw32-gcc`) and real Windows/macOS dynamic-library loading; WASAPI
+  exclusive stays as previously cross-checked and still needs a real Windows audio hand
+  test. `scripts/smoke.sh` was not re-run in this headless host for v0.5.0; its reference
+  capture step needs a real audio-output environment (see v0.4.0 note below).
+- `mm-dsp-host` integration tests build the fixture cdylibs with `cargo build --offline` into
+  `target/dsp-fixture-build` and load them through the real dynamic loader on Linux; the
+  fixture lockfiles are gitignored.
 - Python changelog check: `python3 scripts/changelog.py check` passes for workspace version
-  `0.4.0` and `python3 scripts/changelog.py notes v0.4.0` prints the release notes (see
+  `0.5.0` and `python3 scripts/changelog.py notes v0.5.0` prints the release notes (see
   `CHANGELOG.md`).
+- Historical v0.4.0 gate (2026-12-24): 1046 passed, 4 ignored; smoke.sh passed with temporary
+  ffmpeg/python shims (reference capture once intermittent, passed on retry).
 
 ## 5. Online playback: quality tiers and trial clip
 
@@ -256,9 +287,11 @@ soon as `READY_BYTES` (384 KiB — the FLAC header plus roughly ten seconds of
 
 | Piece | Where |
 | --- | --- |
-| `StreamProgress` / `GrowableFile` / `Decoder::open_stream` / `PlayerHandle::load_stream` | `crates/mm-audio/src/{stream_source.rs,decode.rs,player.rs}` |
-| `FetchEvent::Ready`, `READY_BYTES`, format policy, `MOREMUSIC_NO_STREAMING` | `crates/mm-app/src/stream_cache.rs` |
-| Start-on-`Ready`, promote path on `Done` without reloading, block seek while buffering | `crates/mm-app/src/app.rs` (`on_stream_ready` / `on_fetch_done` / `buffering`) |
+| `StreamProgress` / `GrowableFile` / `StallDetector` / `Decoder::open_stream` / `PlayerHandle::load_stream` | `crates/mm-audio/src/{stream_source.rs,decode.rs,player.rs}` |
+| Recovery state machine (3 retries, 500 ms→5 s backoff, cache-bypass refetch), auto-next policy | `crates/mm-app/src/stream_recovery.rs` |
+| `FetchEvent::Ready`, `READY_BYTES`, format policy, `MOREMUSIC_NO_STREAMING`, unique `.part` per attempt | `crates/mm-app/src/stream_cache.rs` |
+| Start-on-`Ready`, promote path on `Done` without reloading, blocked UI seek while buffering, `StreamStalled` handling / deferred recovery seek | `crates/mm-app/src/app.rs` (`on_stream_ready` / `on_fetch_done` / `tick_stream_recovery`) |
+| `stream_fresh` URL-cache-bypassing resolve + per-`(id,quality)` invalidation | `crates/mm-provider/src/kugou.rs`, `crates/mm-core/src/provider.rs` |
 
 Format policy: mp3, flac, ogg and wav stream. m4a/mp4/aac always download whole,
 because MP4 usually keeps its `moov` index at the end of the file. A file smaller
@@ -267,6 +300,13 @@ than the threshold announces itself when complete. Seeking while
 download finishes (`finish()` before the rename) `is_seekable()` becomes true and
 seeking works normally. `.part` tracks are filtered out of the queue commands so
 gapless/crossfade never opens a second reader on a file the downloader owns.
+
+**v0.5.0 recovery**: a `GrowableFile` that makes no progress for 10 s reports a
+recoverable `TimedOut` without moving the read cursor; the player keeps the source and
+emits `StreamStalled` instead of failing, resumes exactly when bytes return, and the app
+refetches (bypassing the provider URL cache) with exponential backoff; `GrowableFile::seek`
+waits for a growing stream to publish a forward target so a refetched resume lands at the
+saved position.
 
 What is **not** verified: first-play latency on a real network. The unit and
 integration tests cover the threshold, the one-shot `Ready`, the rename, the
