@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `#[cfg(target_os = "linux")]`（避免调用仅 Linux 导出的 `mm_platform::extract_hw_token`），
   `mm-app` 中仅在 Unix 分支使用的 `tz::unix_now_secs` 补加 `#[cfg(unix)]`，恢复 Windows
   `--all-targets -D warnings` 门禁以及后续 Windows 测试和平台集成测试步骤的运行。
+- 修复 `mm-app` 两个外部 DSP 重载测试在 Windows 上因 DLL 被系统锁定、`remove_file` 报
+  `PermissionDenied` 而失败的问题：改为将 `external_path` 指向不存在的文件路径来模拟
+  库文件不可用，保留原有重载失败与音频线程兜底断言。
 
 ## [0.7.0] - 2026-12-27
 

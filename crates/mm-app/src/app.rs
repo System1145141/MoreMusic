@@ -10699,7 +10699,7 @@ mod v050_app_tests {
             .expect("load copied provider");
         let _ = adapter.drain_notifications();
         assert!(adapter.external_active);
-        std::fs::remove_file(&lib_copy).expect("remove library");
+        adapter.external_path = Some(dir.path().join("missing-provider.dll"));
 
         adapter.prepare_sample_rate(44_100).expect("prepare rate");
         assert_eq!(adapter.chain.sample_rate(), 44_100);
@@ -10750,9 +10750,10 @@ mod v050_app_tests {
         let _ = adapter.drain_notifications();
         assert!(adapter.external_active);
 
-        // Delete both files: the feeder fallback must rely purely on cached data.
+        // Remove the IR file and make the provider path unavailable (loaded DLLs
+        // cannot be deleted on Windows): the feeder must rely on cached data only.
         std::fs::remove_file(&ir_path).expect("remove ir");
-        std::fs::remove_file(&lib_copy).expect("remove library");
+        adapter.external_path = Some(dir.path().join("missing-provider.dll"));
 
         let mut buf = test_signal(512);
         adapter.process(&mut buf, 44_100);
