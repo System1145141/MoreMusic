@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- 修复 Windows CI 的 Clippy 失败：`mm-audio` 中仅适用于 Linux ALSA 的硬件设备名测试补加
+  `#[cfg(target_os = "linux")]`（避免调用仅 Linux 导出的 `mm_platform::extract_hw_token`），
+  `mm-app` 中仅在 Unix 分支使用的 `tz::unix_now_secs` 补加 `#[cfg(unix)]`，恢复 Windows
+  `--all-targets -D warnings` 门禁以及后续 Windows 测试和平台集成测试步骤的运行。
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

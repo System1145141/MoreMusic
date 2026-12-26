@@ -962,6 +962,7 @@ mod tests {
         assert!(mm_platform::PLATFORM_SHARED_NOTICE.contains("Linux 支持 ALSA hw 独占"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn hardware_pcm_entries_are_appended_with_extractable_hw_labels() {
         let mut devices = vec![DeviceInfo {

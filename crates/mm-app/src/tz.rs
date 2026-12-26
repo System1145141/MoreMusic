@@ -52,6 +52,7 @@ fn compute_local_tz_offset_secs() -> i32 {
     0
 }
 
+#[cfg(unix)]
 fn unix_now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
