@@ -218,14 +218,13 @@ Still open / limitations:
   playlist. Account-scoped online buckets do not leak across users; local buckets are
   shared across accounts by design.
 
-## 4. Verification gates (v0.5.0 + remediation, measured 2026-12-26)
+## 4. Verification gates (v0.5.1, measured 2026-12-26)
 
 `scripts/check.sh` runs `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`:
 
 - `cargo test --workspace`: **1202 passed, 0 failed, 5 ignored** (4 live-network tests in
-  mm-provider and the 5 000-track perf gate; counted 2026-12-26 after the v0.5.0
-  remediation). **mm-ui alone has 345 unit tests**, mm-app has 124 (including
+  mm-provider and the 5 000-track perf gate; counted 2026-12-26 for v0.5.1). **mm-ui alone has 345 unit tests**, mm-app has 124 (including
   `v050_app_tests`, `resume_buckets`, `stream_recovery`, `v050_cli_tests`). The remediation
   added regression tests for FIX-01…15 and PART-01/02/04/05/06/07/11 without adding any
   `#[ignore]`; the env-gated Kugou live test early-returns when its env vars are unset.
@@ -245,7 +244,7 @@ Still open / limitations:
   `target/dsp-fixture-build` and load them through the real dynamic loader on Linux; the
   fixture lockfiles are gitignored.
 - Python changelog check: `python3 scripts/changelog.py check` passes for workspace version
-  `0.5.0` and `python3 scripts/changelog.py notes v0.5.0` prints the release notes (see
+  `0.5.1` and `python3 scripts/changelog.py notes v0.5.1` prints the release notes (see
   `CHANGELOG.md`).
 - Historical v0.4.0 gate (2026-12-24): 1046 passed, 4 ignored; smoke.sh passed with temporary
   ffmpeg/python shims (reference capture once intermittent, passed on retry).

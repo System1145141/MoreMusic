@@ -418,6 +418,7 @@
   - 非目标未引入：不做皮肤系统/动画、不做 BPM/节拍对齐、不做通用插件市场；外部 DSP 为可信本地动态库（进程内崩溃不可捕获，已在 ABI 文档声明），仅替代主链并保留安全尾链。
   - 版本发布：`Cargo.toml` workspace 0.5.0、`CHANGELOG.md [0.5.0]`、README/parity/settings/feature-plan 同步更新。
   - **v0.5.0 remediation（FIX-01…15 / PART-01…12）**：完成 P0 正确性修复（流恢复请求身份/非阻塞 seek/恢复状态机/交叉淡化预取/延迟 seek、歌词偏移与导出、DSP flags/采样率重建/空间预置原子性、歌词代际、OSC52 原子回退、外部打开器宽限期与 Windows rundll32、多桶续播缺失曲目提示）及 P1 口径/体验修正（stopAfterQueue 引擎级停止、Keys 全量绑定与冲突校验、CUE GB18030/Shift-JIS 回退与扫描警告、综合搜索交错/去重/分页口径、写接口业务失败校验与 HTTPS 评论回退标注、旧库不支持格式标记/过滤/仅移出索引、Windows CI 集成步骤与无 ffmpeg headless smoke、只读设置行与移除 `Screen::Scan`、备份范围文档）；PART-03 精确 PREGAP/INDEX 00 留 v0.6，AIFF 渐进播放为 spike，歌单导出降为可选 v0.6；详见 `docs/parity.md` §8 与 `CHANGELOG.md`。
+  - **v0.5.1 发布（2026-12-26）**：上述整改归档为 `CHANGELOG.md [0.5.1]`，`Cargo.toml` workspace 0.5.1，README 徽章与 `docs/parity.md` §4 版本口径同步；功能范围与 v0.5.0 相同，发布 tag `v0.5.1`。
 
 ---
 

@@ -4,7 +4,7 @@ A terminal (TUI) music player in Rust, built to cover most of **EchoMusic**'s fe
 reproduce the **MoeKoe 31-band equalizer plugin** exactly - all 31 bands, all 23 effects, all 35
 presets, the share-code format and the plugin's quirks.
 
-![status](https://img.shields.io/badge/status-v0.5.0-brightgreen) ![tests](https://img.shields.io/badge/tests-passing-brightgreen)
+![status](https://img.shields.io/badge/status-v0.5.1-brightgreen) ![tests](https://img.shields.io/badge/tests-passing-brightgreen)
 
 ## What it does
 
@@ -23,7 +23,7 @@ presets, the share-code format and the plugin's quirks.
 
 | Check | Result |
 | --- | --- |
-| `cargo test --workspace` | **1202 passed, 0 failed** (5 ignored: 4 live-network tests in mm-provider and the 5 000-track perf gate); mm-ui alone has **345 unit tests** — measured 2026-12-26 after v0.5.0 remediation |
+| `cargo test --workspace` | **1202 passed, 0 failed** (5 ignored: 4 live-network tests in mm-provider and the 5 000-track perf gate); mm-ui alone has **345 unit tests** — measured 2026-12-26 for v0.5.1 |
 | `cargo clippy --workspace --all-targets -D warnings` | clean |
 | `scripts/smoke.sh` | **headless mode without ffmpeg** (Python-generated WAV fixtures) runs selftest, scan (indexes 2 files), EQ JSON round-trip and `--list-devices`; reference capture is skipped unless `MOREMUSIC_SMOKE_AUDIO=1` is set with a real audio output device (CI job `smoke` runs the headless path; `smoke.ps1` mirrors it on Windows) |
 | 31-band plugin parity | 5 golden tests against the plugin's own constants (frequencies, 35 presets, 23 effects, advanced defaults, JSON keys) |
