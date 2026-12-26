@@ -424,8 +424,6 @@ pub struct Config {
     pub ui: UiSettings,
     pub lyrics: LyricsSettings,
     pub provider: ProviderSettings,
-    /// Legacy placeholder (see SessionState); real sessions use session.json.
-    pub session: SessionState,
     /// Action -> key binding overrides ("playPause" = "space").
     pub keys: BTreeMap<String, String>,
     /// EQ state is stored separately in `eq.json`; this mirrors it for backups.

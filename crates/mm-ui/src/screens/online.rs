@@ -9,8 +9,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::state::{
-    AppState, DetailFocus, DetailKind, OnlineDetail, OnlineTab, RecommendKind, clamp_index,
-    scroll_window,
+    AppState, DetailFocus, DetailKind, OnlineDetail, OnlineTab, PurchasedKind, RecommendKind,
+    clamp_index, online_strip_tabs, scroll_window,
 };
 use crate::widgets::{self, text, track_list};
 
@@ -37,7 +37,8 @@ pub(crate) struct OnlineLayout {
 pub(crate) fn layout(area: Rect, tab: OnlineTab) -> OnlineLayout {
     let (head, rest) = vsplit(area, 1);
     let (tabs, rest) = vsplit(rest, 1);
-    let (sub, rest) = if tab == OnlineTab::Recommend && rest.height > 0 {
+    let has_sub = matches!(tab, OnlineTab::Recommend | OnlineTab::Purchased);
+    let (sub, rest) = if has_sub && rest.height > 0 {
         let (sub, rest) = vsplit(rest, 1);
         (Some(sub), rest)
     } else {
@@ -90,22 +91,35 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         ])),
         lay.head,
     );
-    let titles: Vec<&str> = OnlineTab::ALL.iter().map(|tab| tab.title()).collect();
-    let active = OnlineTab::ALL
+    let strip_tabs = online_strip_tabs(state.online.tab, lay.tabs.width);
+    let titles: Vec<&str> = strip_tabs
         .iter()
-        .position(|tab| *tab == state.online.tab)
+        .map(|i| OnlineTab::ALL[*i].title())
+        .collect();
+    let active = strip_tabs
+        .iter()
+        .position(|i| OnlineTab::ALL[*i] == state.online.tab)
         .unwrap_or(0);
     let _ = widgets::tabs::render(frame, lay.tabs, &titles, active, &theme);
     if let Some(sub) = lay.sub {
-        let subtitles = [
-            RecommendKind::Playlists.title(),
-            RecommendKind::Songs.title(),
-        ];
-        let sub_active = match state.online.recommend_kind {
-            RecommendKind::Playlists => 0,
-            RecommendKind::Songs => 1,
-        };
-        let _ = widgets::tabs::render(frame, sub, &subtitles, sub_active, &theme);
+        if state.online.tab == OnlineTab::Purchased {
+            let subtitles = [PurchasedKind::Songs.title(), PurchasedKind::Albums.title()];
+            let sub_active = match state.online.purchased_kind {
+                PurchasedKind::Songs => 0,
+                PurchasedKind::Albums => 1,
+            };
+            let _ = widgets::tabs::render(frame, sub, &subtitles, sub_active, &theme);
+        } else {
+            let subtitles = [
+                RecommendKind::Playlists.title(),
+                RecommendKind::Songs.title(),
+            ];
+            let sub_active = match state.online.recommend_kind {
+                RecommendKind::Playlists => 0,
+                RecommendKind::Songs => 1,
+            };
+            let _ = widgets::tabs::render(frame, sub, &subtitles, sub_active, &theme);
+        }
     }
     if let Some(detail) = state.online.detail.as_ref() {
         let (list_area, detail_area) = split_panes(lay.body, state.online.split_left);
@@ -129,6 +143,22 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         hints.push(widgets::Hint {
             key: "w",
             label: "歌单/歌曲",
+        });
+    }
+    if state.online.tab == OnlineTab::Purchased && state.online.detail.is_none() {
+        hints.push(widgets::Hint {
+            key: "w",
+            label: "单曲/专辑",
+        });
+    }
+    if matches!(
+        state.online.tab,
+        OnlineTab::Cloud | OnlineTab::Purchased | OnlineTab::FreeListen
+    ) && state.online.detail.is_none()
+    {
+        hints.push(widgets::Hint {
+            key: "n/p",
+            label: "翻页",
         });
     }
     if has_track {
@@ -161,6 +191,16 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             label: "垃圾箱",
         });
     }
+    if state.online.tab == OnlineTab::Brush && state.online.brush.active {
+        hints.push(widgets::Hint {
+            key: "n",
+            label: "下一首",
+        });
+        hints.push(widgets::Hint {
+            key: "x",
+            label: "跳过",
+        });
+    }
     hints.push(widgets::Hint {
         key: "r",
         label: "刷新",
@@ -185,6 +225,9 @@ pub fn context_track(state: &AppState) -> Option<mm_core::RemoteTrack> {
     }
     if state.online.tab == OnlineTab::Fm && state.online.fm.active {
         return state.online.fm.current.clone();
+    }
+    if state.online.tab == OnlineTab::Brush && state.online.brush.active {
+        return state.online.brush.current.clone();
     }
     state.online.selected_track()
 }
@@ -250,6 +293,16 @@ fn render_tab(frame: &mut Frame, area: Rect, state: &AppState) {
             format!("推荐 · {}", state.online.recommend_kind.title())
         }
         OnlineTab::Fm if state.online.fm.active => "私人 FM · 播放中".to_string(),
+        OnlineTab::Brush if state.online.brush.active => "刷歌 · 推荐流播放中".to_string(),
+        OnlineTab::Purchased => format!("已购 · {}", state.online.purchased_kind.title()),
+        OnlineTab::Cloud => format!(
+            "云盘 · 第 {} 页（{} 首）",
+            state.online.cloud_page.max(1),
+            state.online.cloud_total
+        ),
+        OnlineTab::FreeListen => {
+            format!("免费听 · 第 {} 页", state.online.free_listen_page.max(1))
+        }
         other => other.title().to_string(),
     };
     let inner = pane(frame, area, &title, true, &theme);
@@ -269,6 +322,22 @@ fn render_tab(frame: &mut Frame, area: Rect, state: &AppState) {
         }
         OnlineTab::Fm => {
             render_fm(frame, inner, state);
+            return;
+        }
+        OnlineTab::Cloud => {
+            render_track_list(frame, inner, state, &state.online.cloud_songs);
+            return;
+        }
+        OnlineTab::FreeListen => {
+            render_track_list(frame, inner, state, &state.online.free_listen_songs);
+            return;
+        }
+        OnlineTab::Purchased if state.online.purchased_kind == PurchasedKind::Songs => {
+            render_track_list(frame, inner, state, &state.online.purchased_songs);
+            return;
+        }
+        OnlineTab::Brush => {
+            render_brush(frame, inner, state);
             return;
         }
         _ => {}
@@ -341,7 +410,25 @@ fn render_tab(frame: &mut Frame, area: Rect, state: &AppState) {
                 (album.name.clone(), meta)
             })
             .collect(),
-        OnlineTab::Account | OnlineTab::Daily | OnlineTab::Fm => Vec::new(),
+        OnlineTab::Purchased => state
+            .online
+            .purchased_albums
+            .iter()
+            .map(|album| {
+                let meta = if album.track_count > 0 {
+                    format!("{} · {} 首", album.artist, album.track_count)
+                } else {
+                    album.artist.clone()
+                };
+                (album.name.clone(), meta)
+            })
+            .collect(),
+        OnlineTab::Account
+        | OnlineTab::Daily
+        | OnlineTab::Fm
+        | OnlineTab::Cloud
+        | OnlineTab::FreeListen
+        | OnlineTab::Brush => Vec::new(),
     };
     if rows.is_empty() {
         let hint = empty_hint(state);
@@ -399,6 +486,22 @@ fn empty_hint(state: &AppState) -> String {
         OnlineTab::Fm if state.online.loading => "正在获取 FM 歌曲…".to_string(),
         OnlineTab::Fm if !state.online.fm.active => {
             "私人 FM 未开始 · 按 r 或 Enter 开始（独立播放来源）".to_string()
+        }
+        OnlineTab::Cloud if state.online.loading => "正在加载云盘歌曲…".to_string(),
+        OnlineTab::Cloud if !state.online.account.logged_in => {
+            "云盘需要登录酷狗账号 · 按 U 打开账号页登录或导入 token".to_string()
+        }
+        OnlineTab::Cloud => "云盘列表为空 · 按 r 重新获取".to_string(),
+        OnlineTab::Purchased if state.online.loading => "正在加载已购内容…".to_string(),
+        OnlineTab::Purchased if !state.online.account.logged_in => {
+            "已购歌曲/专辑需要登录 · 按 U 打开账号页".to_string()
+        }
+        OnlineTab::Purchased => "已购列表为空 · 按 w 切换单曲/专辑，r 刷新".to_string(),
+        OnlineTab::FreeListen if state.online.loading => "正在加载免费听推荐…".to_string(),
+        OnlineTab::FreeListen => "暂无免费听推荐 · 按 r 加载".to_string(),
+        OnlineTab::Brush if state.online.loading => "正在获取刷歌推荐…".to_string(),
+        OnlineTab::Brush if !state.online.brush.active => {
+            "刷歌（首页推荐流）未开始 · 按 Enter 或 r 开始（独立来源，不污染普通队列）".to_string()
         }
         _ => "暂无数据 · 按 r 刷新或 s 搜索".to_string(),
     }
@@ -473,6 +576,41 @@ fn render_fm(frame: &mut Frame, inner: Rect, state: &AppState) {
         "n 下一首 · x 不喜欢(垃圾箱) · h 喜欢 · Esc 退出 FM 回原队列",
         theme.dim_style(),
     )));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_brush(frame: &mut Frame, inner: Rect, state: &AppState) {
+    let theme = state.theme;
+    if let Some(message) = state.online.brush.message.as_deref()
+        && state.online.brush.current.is_none()
+        && !message.is_empty()
+    {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(message, theme.dim_style()))),
+            inner,
+        );
+        return;
+    }
+    let Some(current) = state.online.brush.current.as_ref() else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                empty_hint(state),
+                theme.dim_style(),
+            ))),
+            inner,
+        );
+        return;
+    };
+    let mut lines = vec![track_row_for(state, 0, current, inner.width, true)];
+    if let Some(message) = state.online.brush.message.as_deref()
+        && !message.is_empty()
+        && inner.height > 1
+    {
+        lines.push(Line::from(Span::styled(
+            text::truncate(message, usize::from(inner.width)),
+            theme.dim_style(),
+        )));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -795,10 +933,10 @@ mod tests {
         state.show_sidebar = true;
         state.navigate(Screen::Online);
         let text = draw(&mut state, 80, 24);
-        for expected in ["排行榜", "我的歌单", "推荐", "每日", "FM", "歌手", "专辑"]
-        {
+        for expected in ["排行榜", "我的歌单", "推荐"] {
             assert!(text.contains(expected), "missing tab {expected}: {text}");
         }
+        assert!(!crate::online_strip_tabs(OnlineTab::Brush, 50).is_empty());
         for tab in OnlineTab::ALL {
             state.online.tab = tab;
             let rendered = draw(&mut state, 80, 24);

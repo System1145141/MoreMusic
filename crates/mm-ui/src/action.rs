@@ -270,6 +270,13 @@ pub enum LibraryAction {
     SetRating { track: TrackId, stars: u8 },
     /// Import a .m3u / .m3u8 / .pls playlist file as a new local playlist.
     ImportPlaylist(PathBuf),
+    /// Export one local playlist to `.m3u8`/`.pls`; `None` path uses the default export dir.
+    ExportPlaylist {
+        /// Playlist database id.
+        playlist: i64,
+        /// Target file path, or `None` for `<config>/playlists-export/<name>.m3u8`.
+        path: Option<PathBuf>,
+    },
     /// Write a JSON backup of the library.
     ExportBackup,
     /// Restore a JSON backup from this path.
@@ -340,6 +347,20 @@ pub enum ProviderAction {
     FmTrash(RemoteTrack),
     /// Exit FM and restore the ordinary queue.
     FmExit,
+    /// Load one page of cloud-drive songs (S7-01).
+    LoadCloud { page: u32 },
+    /// Load one page of purchased songs or albums (S7-02).
+    LoadPurchased { page: u32, albums: bool },
+    /// Load one page of concept free-listen songs (S7-03).
+    LoadFreeListen { page: u32 },
+    /// Start or restart the brush recommendation session (S7-04).
+    BrushStart,
+    /// Advance the brush session to the next track.
+    BrushNext,
+    /// Skip the current brush track without uploading dislike feedback.
+    BrushSkip,
+    /// Exit brush and restore the ordinary queue.
+    BrushExit,
     /// Toggle the online 「我喜欢」 heart for one track (login required).
     ToggleLike(RemoteTrack),
     /// Open the read-only comments modal for a track.

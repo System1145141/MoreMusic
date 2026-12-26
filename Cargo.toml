@@ -15,12 +15,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.90"
-authors = ["MoreMusic contributors"]
-repository = "https://github.com/System1145141/MoreMusic"
 
 [workspace.dependencies]
 mm-core = { path = "crates/mm-core" }

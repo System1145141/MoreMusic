@@ -125,6 +125,10 @@ fn run() -> anyhow::Result<ExitCode> {
         return import_playlists_only(&paths, &config, &cli.import_playlists);
     }
 
+    if !cli.export_playlists.is_empty() {
+        return export_playlists_only(&paths, &config, &cli.export_playlists);
+    }
+
     if cli.capture {
         return capture_only(&paths, &config, &cli);
     }
@@ -176,6 +180,42 @@ fn import_playlists_only(
             Ok(report) => println!("{}", report.summary()),
             Err(err) => {
                 eprintln!("导入 {} 失败：{err}", file.display());
+                failed += 1;
+            }
+        }
+    }
+    Ok(if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn export_playlists_only(
+    paths: &AppPaths,
+    config: &Config,
+    items: &[(String, std::path::PathBuf)],
+) -> anyhow::Result<ExitCode> {
+    let mut lib = mm_library::Library::open(paths)?;
+    lib.set_settings(config.library.clone());
+    let mut failed = 0usize;
+    for (selector, file) in items {
+        let found = match lib.playlist_by_name(selector)? {
+            Some(pl) => Some(pl),
+            None => selector
+                .parse::<i64>()
+                .ok()
+                .and_then(|id| lib.playlist(id).ok().flatten()),
+        };
+        let Some(pl) = found else {
+            eprintln!("找不到歌单「{selector}」");
+            failed += 1;
+            continue;
+        };
+        match lib.export_playlist_file(pl.id, file, false) {
+            Ok(report) => println!("{}", report.summary()),
+            Err(err) => {
+                eprintln!("导出歌单「{}」到 {} 失败：{err}", pl.name, file.display());
                 failed += 1;
             }
         }

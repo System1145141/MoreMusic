@@ -150,3 +150,21 @@
 失败重试一次、连续 5 次搜索失败中止，全程检查取消标志并在最终确认后用一个 SQLite 事务写入。
 所有解析器由 `fixtures/external_playlists/` 离线测试覆盖；外站真实在线分享页受网络/风控限制，
 不在自动测试里伪造“已在线验证”。
+
+
+## 12. v0.7.0（S7-01…S7-04）接口 spike 与实测记录（2026-12-27）
+
+签名串格式（上游 `util/helper.js` 核对）：`signature = MD5(salt + 排序后拼接的 "k=v" + 请求体原始串 + salt)`；
+概念版（lite）盐为 `LnT6xpN3khm36zse0QzvmgTZ3waWdRSA`，标准 Android 盐为 `OIlwieks28dk2k092lksi2UIkp`。
+所有结论均通过本机实网请求或 MoreMusic 自身 client 代码实测：
+
+| 能力 | 上游路径与请求格式 | 游客实测结果 | 实现与边界 |
+| --- | --- | --- | --- |
+| S7-03 概念版免费听 | `POST https://gateway.kugou.com/concepts/v1/ai/recommend_song`；query 仅 6 个公共参数（`dfid/mid/uuid/appid=3116/clientver=11621/clienttime`）+ `signature`（概念版盐，`clientver=11621` 已实测可用）；JSON body `{page,pagesize,source:2,userid,apiver:2}`（**必须是数字**，字符串会报 `20010`） | HTTP 200，`errcode=0`，`data.list` 返回歌曲（`audio_info` 内含 `hash_128/hash_320/hash_flac`、`timelength` 毫秒）；**返回曲目经现有 `stream` 成功解析出可播放 URL** | `KugouProvider::free_listen_songs`，分页上下文队列播放；音质/试听片段按现有交付音质与试听提示显示。Fixture `free-listen.json` |
+| S7-04 刷歌（首页刷歌） | `POST https://gateway.kugou.com/homediscoverrec/v1/client/home_discover_rec`（`papi.kugou.com` 同路径实测 **404**，不可用）；query 用 `appid=1005, clientver=20809`（必须 ≥ 约 20489，否则上游静默返回空列表；本地概念版 `11440` 会被静默清空），加 `module_key=home_discover_rec, module_id=1, area_code=1, platform=android`；body `support="only_song", recall_type="song", pagesize, today_play_num, go_ky_extra` | HTTP 200，`errcode=0`，`data.items[].song_info` 返回歌曲（`hash_128/hash_320/hash_flac`、`timelength_128`、`songname`、`author_name`、`album_cover`）；**返回曲目经现有 `stream` 成功解析出可播放 URL** | `KugouProvider::brush_discover`，`mm-app` 独立 `brush: FmState` 会话复用保存/恢复普通队列模型（不污染普通队列）。上游该端点无已验证公开“不喜欢”反馈接口，`x` 仅跳过当前首并明确提示不上报，不做虚假反馈。Fixture `brush-discover.json` |
+| S7-01 云盘列表与取流 | 列表：`POST https://mcloudservice.kugou.com/v1/get_list`，query `clienttime/mid/key=signParamsKey(clienttime,appid,clientver,lite盐)/clientver/appid/p=RSA大写hex({aes,uid,token})`，body 为 `playlistAesEncrypt({page,pagesize,getkmr:1})` 的 AES-CBC 二进制密文，响应为同 key 加密的 base64 密文；取流：`GET gateway.kugou.com/bsstrackercdngz/v2/query_musicclound_url`（`signCloudKey` = `md5("musicclound"+hash+pid+盐)`，pid=`20026`，bucket=`musicclound`，`kv_id=file_id`） | 云盘列表需要真实登录态（未登录直接返回 `ProviderError::Auth` 提示，不请求）；云盘 tracker 对公共测试 hash 返回 `error_code=82003`（未找到对应云盘文件业务码）而**不是** `20006` 签名错误，证明请求签名已被接受 | 只读列表（不含上传/删除）+ `cloud:...` TrackId 走云盘 tracker 取流（`stream` / `stream_fresh` / 流缓存均已接通）。契约 fixture 单测覆盖列表/URL 解析；**真账号云盘列表与自有文件取流需登录账号在发布前手测复验** |
+| S7-02 已购单曲与专辑 | `POST gateway.kugou.com/openapi/copyright/v1/audio/get_goods`（`pagesize` 默认 50，`need_audio_info:1`，android 签名）；`POST .../openapi/v1/copyright/get_album_goods`（`pagesize` 15） | 接口为账号私有，需要真实 `token`/`userid`（未登录直接返回 `ProviderError::Auth` 并在「已购」页提示登录） | `purchased_songs` / `purchased_albums` 只读列表与专辑详情跳转；未登录提示已实测；**登录态成功响应需真实购买过的账号复验**（解析器对 `data.info/list/lists` 与常见包装字段做了兼容） |
+
+新增 ignored live 测试（默认跳过，需 `--ignored` 运行）：
+`kugou::login_tests::live_v070_free_listen_and_brush_resolve_and_playable_urls`、
+`kugou::login_tests::live_v070_guest_auth_gates_and_cloud_url_signature`（本机于 2026-12-27 运行通过）。

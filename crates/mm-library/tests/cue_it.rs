@@ -22,7 +22,7 @@ fn reexported_api_parses_single_flac_fixture() {
     let ends: Vec<Option<u64>> = sheet.tracks.iter().map(|track| track.end_ms).collect();
     assert_eq!(
         ends,
-        vec![Some(112_000), Some(333_000), Some(597_600), None]
+        vec![Some(110_000), Some(331_000), Some(597_600), None]
     );
     assert_eq!(sheet.tracks[2].performer_or(&sheet), Some("Pink Floyd"));
     assert_eq!(timestamp_ms("00:00:75"), Some(1_000));

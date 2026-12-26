@@ -863,6 +863,46 @@ pub trait MusicProvider: Send + Sync {
         Err(ProviderError::Unsupported("fm_next".to_string()))
     }
 
+    /// Personal cloud-drive (云盘) song list, one page (S7-01, read-only).
+    /// Default: Unsupported.
+    fn cloud_songs(&self, _page: u32, _page_size: u32) -> Result<SearchPage, ProviderError> {
+        Err(ProviderError::Unsupported("cloud_songs".to_string()))
+    }
+
+    /// Account purchased singles (已购单曲), one page (S7-02). Default: Unsupported.
+    fn purchased_songs(&self, _page: u32, _page_size: u32) -> Result<SearchPage, ProviderError> {
+        Err(ProviderError::Unsupported("purchased_songs".to_string()))
+    }
+
+    /// Account purchased albums (已购专辑), one page (S7-02). Default: Unsupported.
+    fn purchased_albums(
+        &self,
+        _page: u32,
+        _page_size: u32,
+    ) -> Result<Vec<AlbumSummary>, ProviderError> {
+        Err(ProviderError::Unsupported("purchased_albums".to_string()))
+    }
+
+    /// Concept-version free-listen recommendation list (概念版免费听, S7-03).
+    /// Guest-callable on Kugou. Default: Unsupported.
+    fn free_listen_songs(
+        &self,
+        _page: u32,
+        _page_size: u32,
+    ) -> Result<Vec<RemoteTrack>, ProviderError> {
+        Err(ProviderError::Unsupported("free_listen_songs".to_string()))
+    }
+
+    /// Home-discover immersive recommendation feed ("刷歌", S7-04).
+    /// Guest-callable on Kugou. Default: Unsupported.
+    fn brush_discover(
+        &self,
+        _today_play_num: u32,
+        _page_size: u32,
+    ) -> Result<Vec<RemoteTrack>, ProviderError> {
+        Err(ProviderError::Unsupported("brush_discover".to_string()))
+    }
+
     /// Report a personal-FM feedback action for `track`.
     fn fm_feedback(
         &self,

@@ -376,10 +376,14 @@ fn extension_for(info: &StreamInfo) -> &'static str {
 
 /// Formats that can be decoded from a file that is still growing.
 ///
-/// MP4 keeps its `moov` index at the end more often than not, so m4a/mp4/aac
-/// always take the whole-file route; everything else streams.
+/// AIFF is enabled since v0.7.0 after its streaming spike test proved probe and
+/// decoding work from the leading COMM/SSND headers
+/// (`aiff_streams_incrementally_from_growing_file_before_complete`).
+/// MP4 keeps its `moov` index at the end more often than not, and Symphonia's
+/// non-seekable MP4 reader rejects a growing file at `mdat` without `moov`, so
+/// m4a/mp4/aac stay on the whole-file route.
 fn streamable_format(ext: &str) -> bool {
-    matches!(ext, "mp3" | "flac" | "ogg" | "wav")
+    matches!(ext, "mp3" | "flac" | "ogg" | "wav" | "aiff")
 }
 
 /// Whether playback may start from the bytes received so far.
@@ -691,6 +695,7 @@ mod tests {
         assert!(!ready_allowed(&info, 4_096, 4_096, false));
         assert!(!streamable_format("m4a"));
         // The formats that do stream are the ones the policy lists.
+        assert!(streamable_format("aiff"));
         for ext in ["mp3", "flac", "ogg", "wav"] {
             assert!(streamable_format(ext), "{ext} must stream");
         }

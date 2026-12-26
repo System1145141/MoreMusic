@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
+### Added
+
+- **云盘列表与只读播放（S7-01）** — `MusicProvider::cloud_songs` 与 `KugouProvider` 实现：
+  `POST https://mcloudservice.kugou.com/v1/get_list`（`signParamsKey` + RSA `p` +
+  `playlistAesEncrypt` 二进制请求体，`playlistAesDecrypt` 解密响应）。播放走
+  `cloud:<file_id>:<audio_id>:<album_audio_id>:<hash>:<name>` TrackId，经
+  `/bsstrackercdngz/v2/query_musicclound_url`（`signCloudKey` 与 `kv_id=file_id`）
+  解析并复用现有流缓存。探索发现新增「云盘」栏目：分页（`n`/`p`）、Enter 整列表上下文播放、
+  `e` 入队、`h` 红心、评论/MV、`r` 刷新。未登录明确提示登录；不做上传/删除。真账号
+  云盘列表成功响应需发布前用真实账号复验（上游游客态 URL 端点实测返回业务码 82003
+  而非签名错误，签名链路已被接受）。
+- **已购单曲与已购专辑（S7-02）** — `purchased_songs`（`/openapi/copyright/v1/audio/get_goods`）
+  与 `purchased_albums`（`/openapi/v1/copyright/get_album_goods`）只读列表；探索发现
+  「已购」栏目支持 `w` 切换单曲/专辑、`n`/`p` 翻页、Enter 播放曲目或打开专辑详情。
+  未登录返回 `ProviderError::Auth` 并在界面明确提示；登录态真实返回需真账号复验。
+- **概念版免费听（S7-03）** — `/concepts/v1/ai/recommend_song`（概念版固定 `appid=3116`、
+  `clientver=11621`、6 个公共参数 + 概念版盐 `k=v` 签名，body 数值型 `source=2`/`apiver=2`）。
+  探索发现「免费听」栏目支持分页加载与远程上下文队列播放。**游客态实网 spike 通过**
+  （返回 `errcode:0` 列表），录制 fixture `fixtures/kugou/free-listen.json`；取流走既有
+  `/v5/url` 与交付音质/试听提示链路。
+- **刷歌（首页沉浸推荐流，S7-04）** — `/homediscoverrec/v1/client/home_discover_rec`
+  （`appid=1005`、`clientver=20809` 绕过低版本空列表静默限制、`only_song`、
+  `today_play_num` 递增）。探索发现「刷歌」栏目提供独立推荐会话：复用 `FmState`
+  保存并恢复普通队列、不污染普通队列，支持 `Enter`/`r` 开始、`n` 下一首、`h` 红心、
+  `Esc` 退出恢复；`x` 跳过当前推荐且如实提示不上报不喜欢（上游该接口无已验证公开不喜欢端点）。
+  **游客态实网 spike 通过**并实测返回曲目可经现有取流链路解析出可播放 URL；fixture
+  `fixtures/kugou/brush-discover.json`。新增 2 个 `#[ignore]` live 测试。
+- **本地歌单导出 `.m3u8` / `.m3u` / `.pls`（PART-10）** — `playlist_export` 模块
+  （`#EXTINF` / PLS `FileN`/`TitleN`/`LengthN`，支持相对或绝对路径、远程曲目计数跳过）；
+  自建歌单页按 `O` 打开导出对话框（留空写入 `<config>/playlists-export/<歌单>.m3u8`），
+  新增 CLI `--export-playlist NAME_OR_ID FILE`；含导入 round-trip 测试并接入 `scripts/smoke.sh`。
+
+### Changed / Fixed（遗留小尾巴收口）
+
+- **CUE `PREGAP`/`INDEX 00` 精确边界（PART-03，SQLite schema v7 → v8）** —
+  `tracks` 新增 `segment_pregap_ms`（迁移自动补默认值 0，重扫补全）。同一 FILE 内
+  上一轨 `segment_end_ms` 取下一轨 pregap 起点（`INDEX 01 - effective_pregap`，
+  `effective_pregap = max(PREGAP, INDEX01 - INDEX00)`），前导间隙归入下一虚拟轨并在
+  `mm-audio::Decoder` 中以等长静音帧输出（虚拟轨时间轴 `[0, pregap)` 为静音，可被变速/
+  淡变处理，`seek` 相对虚拟轨起点且支持 seek 进静音区）。首轨文件头（HTOA）不塞进首轨，
+  语义已在 `cue.rs` 模块文档记录。
+- **AIFF 在线渐进播放启用（PART-07 spike 通过）** — 实测 Symphonia 在仅 12 KB AIFF 头部
+  字节下即可 probe 并解码，补传剩余字节后完整收齐（`aiff_streams_incrementally_from_growing_file_before_complete`）；
+  `streamable_format` 加入 `aiff`。
+- **m4a/mp4/aac 渐进播放 spike 结论收口** — 实测确认 Symphonia 非 seek 的 `isomp4` 在
+  `moov` 位于尾部（`mdat` 先出现）时于打开阶段报 `missing moov atom` 而拒绝部分字节文件
+  （`mp4_without_moov_before_mdat_cannot_stream_while_growing`）；保持整文件下载并文档化。
+- **移除 `Config::session` 遗留占位字段** — 会话始终读写 `session.json`；旧 `config.toml`
+  的 `[session]` 段由 serde 默认忽略，备份设置不再携带 `session` 键。
+- **`scripts/smoke.sh` 兼容仅有 `python3` 的环境**（可用 `PYTHON` 覆盖），smoke 新增
+  `--export-playlist` → `--import-playlist` 端到端 round-trip；清理 Cargo manifest 警告
+  （未继承的 workspace `authors`/`repository` 字段与 `mm-audio` 误放的常规依赖 `tempfile`）。
+- **探索发现在线 Tab 栏自适应窗口** — 11 个子栏目在窄终端（如 80×24 带侧栏）只渲染包含
+  当前激活项的一段连续标签，保证当前 tab 与鼠标命中始终准确可见；已购页含「单曲/专辑」子标签。
+
 ## [0.6.0] - 2026-12-26
 
 ### Added

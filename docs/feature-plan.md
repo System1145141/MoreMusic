@@ -2,7 +2,7 @@
 
 > 制定日期：2026-12-24
 > 基准：MoreMusic 0.2.0（commit 741d380）/ EchoMusic 2.3.4-beta.3（commit e31b8bff）
-> 状态：三轮决策已确认；**v0.2.1、v0.3.0、v0.4.0 已于 2026-12-24 完成，v0.5.0 于 2026-12-25 完成，v0.5.1 整改与 v0.6.0（M6-01…M6-09，含文档化 spike 降级）于 2026-12-26 完成**（v0.4.0 的游客态在线接口已实测，登录态红心写接口未在真实账号验证；v0.5.0 的歌词/音效/播放回归均以离线 fixture 与单元/界面测试覆盖，KRC 在线搜索与真实音频设备听感未在本环境手测；smoke 的 reference-capture 步骤需在具备音频输出的环境复验；Windows WASAPI 独占与 Windows/macOS 动态库加载需真机手测；见 §6、§7、§8 完成记录）；本文件是后续排期、验收与范围裁剪的基线
+> 状态：三轮决策已确认；**v0.2.1、v0.3.0、v0.4.0 已于 2026-12-24 完成，v0.5.0 于 2026-12-25 完成，v0.5.1 整改与 v0.6.0（M6-01…M6-09，含文档化 spike 降级）于 2026-12-26 完成，v0.7.0（S7-01…S7-04 + 遗留小尾巴收口）于 2026-12-27 完成**（v0.4.0 的游客态在线接口已实测，登录态红心写接口未在真实账号验证；v0.5.0 的歌词/音效/播放回归均以离线 fixture 与单元/界面测试覆盖，KRC 在线搜索与真实音频设备听感未在本环境手测；smoke 的 reference-capture 步骤需在具备音频输出的环境复验；Windows WASAPI 独占与 Windows/macOS 动态库加载需真机手测；见 §6、§7、§8 完成记录）；本文件是后续排期、验收与范围裁剪的基线
 
 ## 0. 阅读说明
 
@@ -89,8 +89,8 @@
 | **v0.3.0** | 播放正确性与本地数据 | ✅ 已完成（2026-12-24）：保调变速、WASAPI 独占、格式策略、暂停淡出、标签编辑、CUE 虚拟分轨、M3U/PLS、内嵌歌词索引、备份 v2（Windows 真机手测待复验） | 音频与格式 fixture 测试 + Windows 手测 |
 | **v0.4.0** | 在线发现 P0 | ✅ 已完成（2026-12-24）：Provider 扩展与 spike、在线导航、分类搜索、歌手/专辑、推荐与每日、私人 FM、评论只读/MV、红心同步（游客态接口实测通过；登录态红心写接口未真机验证；综合搜索降级为分类合并） | 每个接口有 fixture；未登录降级明确 |
 | **v0.5.0** | 歌词、播放体验与音效 | ✅ 已完成（2026-12-25）：KRC 音译与增强 LRC、OpenCC 6 档（原文+5 转换档）、歌词搜索/多版本记忆、每曲偏移/过滤正则、复制导出/歌词配色、自然衔接、缓冲恢复与自动重取、多桶续播、IR 空间音效、DSP C ABI 加载器（离线测试通过；真机听感/KRC 在线搜索待手测） | 歌词 fixture、DSP 等价测试、播放回归 |
-| **v0.6.0** | 在线 P1 与系统集成 | QQ/微信登录与兜底、多账号、听歌统计、外部歌单导入、Windows SMTC、Linux MPRIS、DLNA 投放、更新检查、Linux ALSA 独占 | 平台手测 + 缓存/凭据迁移测试 |
-| **v0.7**（可选 stretch） | P2-light | 云盘列表播放、已购、免费听、刷歌 | 每个能力先 spike；不阻塞 v0.6 发布 |
+| **v0.6.0** | 在线 P1 与系统集成 | ✅ 已完成（2026-12-26）：QQ/微信登录与兜底、多账号、听歌统计、外部歌单导入、Windows SMTC、Linux MPRIS、DLNA 投放、更新检查、Linux ALSA 独占 | 平台手测（部分真机项见 parity §9） |
+| **v0.7.0** | P2-light 与遗留小尾巴收口 | ✅ 已完成（2026-12-27）：云盘只读列表/播放、已购单曲/专辑、概念版免费听（游客实测）、刷歌独立会话（游客实测）、CUE PREGAP/INDEX 00 精确边界（schema v8）、AIFF 渐进播放、歌单导出（.m3u8/.pls）、移除 `Config::session`、smoke python3 兼容 | 每个能力先 spike（完成记录见 §10.1） |
 
 ---
 
@@ -553,14 +553,21 @@
 
 ## 10. v0.7 可选 stretch 与 backlog
 
-### 10.1 v0.7（可选，不阻塞 v0.6 发布）
+### 10.1 v0.7.0（P2-light + 遗留小尾巴，已完成 2026-12-27）
 
-| ID | 能力 | 交付边界 | 启动前置 |
+| ID | 能力 | 状态与实测结论 | 验证边界 |
 | --- | --- | --- | --- |
-| S7-01 | 云盘列表与播放 | 云盘歌曲列表/搜索/播放 URL；不做上传/删除 | 云盘列表与取流接口 spike 通过 |
-| S7-02 | 已购歌曲/专辑 | 只读列表、播放与入队 | 已购接口 spike 通过 |
-| S7-03 | 概念版免费听 | 仅接入免费听频道与列表；不绕过任何权益 | 免费听接口 spike 通过且不违反平台规则 |
-| S7-04 | 刷歌 | 推荐 feed 播放、喜欢/不喜欢 | feed 接口与 FM 状态机（M4-06）复用 |
+| S7-01 | 云盘列表与播放 | ✅ 已实现（只读，不含上传/删除）：AES/RSA `/v1/get_list` + `musicclound` tracker 取流 + 云盘/流缓存接入，探索发现「云盘」栏目分页/播放/入队/红心；未登录明确提示登录 | 上游云盘 tracker 对公共 hash 实测返回业务码 `82003` 而非 `20006` 签名错误（签名已被接受）；真账号云盘列表和自有文件 URL 需登录账号手测复验 |
+| S7-02 | 已购歌曲/专辑 | ✅ 已实现（只读）：`get_goods` / `get_album_goods`，「已购」栏目 `w` 切单曲/专辑、`n`/`p` 翻页、Enter 播放或打开专辑详情；未登录明确提示 | 登录态成功响应需有购买记录的账号真机复验（已测未登录错误路径与契约 fixture 解析） |
+| S7-03 | 概念版免费听 | ✅ 已完成并游客实测通过：`/concepts/v1/ai/recommend_song`（`clientver=11621`、6 公共参数概念盐签名、数值型 body）；fixture `fixtures/kugou/free-listen.json`；实测曲目可经现有 `stream` 解析可播放 URL | 会员/试听权益不绕过，按交付音质与试听片段提示如实显示 |
+| S7-04 | 刷歌 | ✅ 已完成并游客实测通过：`gateway.kugou.com/homediscoverrec/v1/client/home_discover_rec`（`papi.kugou.com` 实测 404 已弃用；`clientver=20809` 避免静默空列表）；fixture `brush-discover.json`；独立 `FmState` 会话保存/恢复普通队列，支持 `n`/`h`/EOF 连播与 `Esc` 恢复；`x` 跳过当前首并明确提示不上报（无已验证公开不喜欢接口） | 不涉及登录态权益绕过；无公开 dislike 上报端点已文档化 |
+
+遗留小尾巴收口（同日完成）：
+- **PART-03 CUE 精确边界**：schema v7 → v8 新增 `segment_pregap_ms`；上一轨 `end_ms` 为下一轨 pregap 起点，有效前导 `max(PREGAP, INDEX01-INDEX00)` 在解码器中以静音帧先播（虚拟轨时间轴 `[0, pregap)`，可变速/可 seek 进静音区），首轨 HTOA 不塞进首轨；含 v7→v8 迁移测试、重扫持久化测试与 pregap 解码测试。
+- **PART-07 渐进播放**：AIFF spike 通过（仅 12 KB 头部可 probe 解码并续传完整）并加入 `streamable_format`；m4a/mp4 实测非 seek `isomp4` 在 `moov` 后置时报 `missing moov atom`，保持整文件下载并有测试佐证。
+- **PART-10 歌单导出**：`playlist_export` 支持 `.m3u8`/`.m3u`/`.pls`（相对/绝对路径、远程行跳过计数），TUI `O` 对话框 + CLI `--export-playlist NAME_OR_ID FILE`；导入 round-trip 与 smoke 端到端覆盖。
+- **工程清理**：移除遗留占位字段 `Config::session`（旧 `config.toml` `[session]` 兼容忽略）；`scripts/smoke.sh` 支持 `python3` 回退与 `PYTHON` 覆盖；清理全部 Cargo manifest 警告。
+- **门禁实测（2026-12-27，Rust 1.100.1）**：`fmt --check` 与 `clippy --workspace --all-targets -D warnings` 零警告通过；`cargo test --workspace` **1326 passed / 0 failed / 7 ignored**（2 个新增 ignored live spike 手动运行均通过）；`scripts/smoke.sh`（含新歌单导出→导入步骤）通过；`python3 scripts/changelog.py check` 通过。
 
 ### 10.2 Backlog（不排版本，仅能力级 + 可行性 spike）
 
@@ -572,7 +579,7 @@
 | 关注 / 粉丝 / 访客 / 私信 | 社交写操作与账号风险；若启动需单独决策 |
 | 节奏融合 / 节拍对齐 | BPM/节拍/段落分析成本高、TUI 收益有限；列为 v0.5 后的独立研究项 |
 | 三路同步混音 / 人声伴奏切换 | 依赖多轨音源可得性与授权；只做引擎内部预留与调研，不做承诺 |
-| m4a / mp4 / aac 渐进播放 | MP4 moov 索引进度处理复杂、收益有限；保持整文件下载；有需要再立项 |
+| m4a / mp4 / aac 渐进播放 | 已做 PART-07 spike：非 seek `isomp4` 在 moov 后置时于 mdat 处拒绝 probe（有测试）；保持整文件下载 |
 | 有声内容搜索 / 长音频 | 接口存在但 EchoMusic 亦无完整页面；等在线 P0 稳定后再评估 |
 | 歌词/译名搜索分类、插件歌词源 | 本轮优先级低于主搜索分类；trait 已预留 |
 | 云歌单管理（创建/编辑/收藏他人歌单） | 写操作风险与需求未确认；只保留读取与红心 |

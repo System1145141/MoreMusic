@@ -60,6 +60,10 @@ pub struct Track {
     /// Exclusive end offset in milliseconds (`None` = until the end of the image).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_end_ms: Option<u64>,
+    /// Leading silence (ms) before `segment_start_ms` (INDEX 01) for a CUE
+    /// virtual track (`PREGAP` or `INDEX 01 - INDEX 00`, PART-03, schema v8).
+    #[serde(default)]
+    pub segment_pregap_ms: u64,
     /// Provider name for remote tracks ("kugou").
     pub provider: Option<String>,
     /// Provider-side identifier/hash for remote tracks.
@@ -121,13 +125,7 @@ impl Track {
     /// Length of this track's segment: the explicit end minus start when the
     /// CUE gave one, otherwise the stored duration (whole file / last track).
     pub fn segment_duration_ms(&self) -> u64 {
-        match self.segment_end_ms {
-            Some(end) => end.saturating_sub(self.segment_start_ms),
-            None if self.segment_start_ms > 0 => {
-                self.duration_ms.saturating_sub(self.segment_start_ms)
-            }
-            None => self.duration_ms,
-        }
+        self.duration_ms
     }
 
     /// Human readable "Artist — Title".

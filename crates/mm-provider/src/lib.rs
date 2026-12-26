@@ -8,6 +8,7 @@ pub mod lyric_codec;
 pub mod lyric_match;
 pub mod models;
 pub mod signing;
+pub(crate) mod v070;
 
 pub use auth::{
     LoginClient, OpenplatQrStatus, QqQrSession, QrStatus, QrTicket, ThirdPartyQrKind,

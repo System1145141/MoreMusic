@@ -1839,6 +1839,21 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             state.open_dialog(crate::state::DialogState::import_playlist());
             vec![Action::None]
         }
+        KeyCode::Char('O') if state.screen == crate::state::Screen::Playlists => {
+            let target = state
+                .library
+                .playlist_open
+                .as_ref()
+                .map(|open| (open.id, open.name.clone()))
+                .or_else(|| state.playlist_at_selection());
+            match target {
+                Some((id, name)) => {
+                    state.open_dialog(crate::state::DialogState::export_playlist(id, &name));
+                }
+                None => state.set_toast("请先选择一个歌单再导出"),
+            }
+            vec![Action::None]
+        }
         KeyCode::Char('I') => {
             // Open the v0.6 external URL / plain-text playlist import modal.
             state.playlist_import = Some(crate::state::PlaylistImportModal::default());
@@ -2085,6 +2100,9 @@ fn current_online_track(state: &AppState) -> Option<mm_core::RemoteTrack> {
             }
             if state.online.tab == OnlineTab::Fm && state.online.fm.active {
                 return state.online.fm.current.clone();
+            }
+            if state.online.tab == OnlineTab::Brush && state.online.brush.active {
+                return state.online.brush.current.clone();
             }
             state.online.selected_track()
         }
@@ -3250,6 +3268,22 @@ fn online_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             state.online.offset = 0;
             vec![Action::None]
         }
+        KeyCode::Char('w') if state.online.tab == OnlineTab::Purchased => {
+            state.online.purchased_kind = state.online.purchased_kind.toggle();
+            state.online.selection = 0;
+            state.online.offset = 0;
+            let albums = state.online.purchased_kind == crate::state::PurchasedKind::Albums;
+            let page = if albums {
+                state.online.purchased_album_page.max(1)
+            } else {
+                state.online.purchased_page.max(1)
+            };
+            state.online.loading = true;
+            vec![Action::Provider(ProviderAction::LoadPurchased {
+                page,
+                albums,
+            })]
+        }
         KeyCode::Char('c' | 'v' | 'h' | 'e') => context_track_action(state, key.code),
         KeyCode::Char('n') => {
             if state.online.tab == OnlineTab::Fm
@@ -3258,9 +3292,28 @@ fn online_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             {
                 state.online.fm.loading = true;
                 vec![Action::Provider(ProviderAction::FmNext)]
+            } else if state.online.tab == OnlineTab::Brush
+                && state.online.brush.active
+                && !state.online.brush.loading
+            {
+                state.online.brush.loading = true;
+                vec![Action::Provider(ProviderAction::BrushNext)]
+            } else if matches!(
+                state.online.tab,
+                OnlineTab::Cloud | OnlineTab::Purchased | OnlineTab::FreeListen
+            ) {
+                online_page_turn(state, 1)
             } else {
                 vec![Action::None]
             }
+        }
+        KeyCode::Char('p')
+            if matches!(
+                state.online.tab,
+                OnlineTab::Cloud | OnlineTab::Purchased | OnlineTab::FreeListen
+            ) =>
+        {
+            online_page_turn(state, -1)
         }
         KeyCode::Char('x') if state.online.tab == OnlineTab::Fm && state.online.fm.active => {
             if state.online.fm.loading {
@@ -3274,11 +3327,20 @@ fn online_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 None => vec![Action::None],
             }
         }
+        KeyCode::Char('x') if state.online.tab == OnlineTab::Brush && state.online.brush.active => {
+            if state.online.brush.loading {
+                return vec![Action::None];
+            }
+            state.online.brush.loading = true;
+            vec![Action::Provider(ProviderAction::BrushSkip)]
+        }
         KeyCode::Enter => online_open(state),
         KeyCode::Char('r') => online_refresh(state),
         KeyCode::Esc => {
             if state.online.tab == OnlineTab::Fm && state.online.fm.active {
                 vec![Action::Provider(ProviderAction::FmExit)]
+            } else if state.online.tab == OnlineTab::Brush && state.online.brush.active {
+                vec![Action::Provider(ProviderAction::BrushExit)]
             } else {
                 state.back();
                 vec![Action::None]
@@ -3286,6 +3348,92 @@ fn online_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         }
         _ => vec![Action::None],
     }
+}
+
+fn online_page_turn(state: &mut AppState, delta: i32) -> Vec<Action> {
+    if state.online.loading {
+        return vec![Action::None];
+    }
+    let action = match state.online.tab {
+        OnlineTab::Cloud => {
+            let next = if delta > 0 {
+                if !state.online.cloud_has_more {
+                    state.set_toast("已是最后一页");
+                    return vec![Action::None];
+                }
+                state.online.cloud_page.max(1) + 1
+            } else {
+                state.online.cloud_page.max(1).saturating_sub(1).max(1)
+            };
+            if next == state.online.cloud_page.max(1) {
+                return vec![Action::None];
+            }
+            state.online.loading = true;
+            ProviderAction::LoadCloud { page: next }
+        }
+        OnlineTab::FreeListen => {
+            let cur = state.online.free_listen_page.max(1);
+            let next = if delta > 0 {
+                if !state.online.free_listen_has_more {
+                    state.set_toast("已是最后一页");
+                    return vec![Action::None];
+                }
+                cur + 1
+            } else {
+                cur.saturating_sub(1).max(1)
+            };
+            if next == cur {
+                return vec![Action::None];
+            }
+            state.online.loading = true;
+            ProviderAction::LoadFreeListen { page: next }
+        }
+        OnlineTab::Purchased => {
+            if state.online.purchased_kind == crate::state::PurchasedKind::Albums {
+                let cur = state.online.purchased_album_page.max(1);
+                let next = if delta > 0 {
+                    if !state.online.purchased_album_has_more {
+                        state.set_toast("已是最后一页");
+                        return vec![Action::None];
+                    }
+                    cur + 1
+                } else {
+                    cur.saturating_sub(1).max(1)
+                };
+                if next == cur {
+                    return vec![Action::None];
+                }
+                state.online.loading = true;
+                ProviderAction::LoadPurchased {
+                    page: next,
+                    albums: true,
+                }
+            } else {
+                let cur = state.online.purchased_page.max(1);
+                let next = if delta > 0 {
+                    if !state.online.purchased_has_more {
+                        state.set_toast("已是最后一页");
+                        return vec![Action::None];
+                    }
+                    cur + 1
+                } else {
+                    cur.saturating_sub(1).max(1)
+                };
+                if next == cur {
+                    return vec![Action::None];
+                }
+                state.online.loading = true;
+                ProviderAction::LoadPurchased {
+                    page: next,
+                    albums: false,
+                }
+            }
+        }
+        _ => return vec![Action::None],
+    };
+    state.online.selection = 0;
+    state.online.offset = 0;
+    vec![Action::Provider(action)]
 }
 
 fn online_refresh(state: &mut AppState) -> Vec<Action> {
@@ -3308,6 +3456,40 @@ fn online_refresh(state: &mut AppState) -> Vec<Action> {
         }
         OnlineTab::Artists => ProviderAction::LoadArtists,
         OnlineTab::Albums => ProviderAction::LoadAlbums,
+        OnlineTab::Cloud => {
+            state.online.loading = true;
+            ProviderAction::LoadCloud {
+                page: state.online.cloud_page.max(1),
+            }
+        }
+        OnlineTab::Purchased => {
+            state.online.loading = true;
+            let albums = state.online.purchased_kind == crate::state::PurchasedKind::Albums;
+            let page = if albums {
+                state.online.purchased_album_page.max(1)
+            } else {
+                state.online.purchased_page.max(1)
+            };
+            ProviderAction::LoadPurchased { page, albums }
+        }
+        OnlineTab::FreeListen => {
+            state.online.loading = true;
+            ProviderAction::LoadFreeListen {
+                page: state.online.free_listen_page.max(1),
+            }
+        }
+        OnlineTab::Brush => {
+            if state.online.brush.active {
+                if state.online.brush.loading {
+                    return vec![Action::None];
+                }
+                state.online.brush.loading = true;
+                ProviderAction::BrushNext
+            } else {
+                state.online.loading = true;
+                ProviderAction::BrushStart
+            }
+        }
         OnlineTab::Account => ProviderAction::LoadRanks,
     };
     if matches!(
@@ -3388,6 +3570,75 @@ fn online_open(state: &mut AppState) -> Vec<Action> {
             } else {
                 state.online.fm.loading = true;
                 vec![Action::Provider(ProviderAction::FmNext)]
+            }
+        }
+        OnlineTab::Cloud => {
+            let tracks = state.online.cloud_songs.clone();
+            if tracks.is_empty() {
+                state.online.loading = true;
+                return vec![Action::Provider(ProviderAction::LoadCloud { page: 1 })];
+            }
+            let start = state.online.selection.min(tracks.len() - 1);
+            vec![Action::Provider(ProviderAction::PlayRemoteQueue {
+                tracks,
+                start,
+            })]
+        }
+        OnlineTab::FreeListen => {
+            let tracks = state.online.free_listen_songs.clone();
+            if tracks.is_empty() {
+                state.online.loading = true;
+                return vec![Action::Provider(ProviderAction::LoadFreeListen { page: 1 })];
+            }
+            let start = state.online.selection.min(tracks.len() - 1);
+            vec![Action::Provider(ProviderAction::PlayRemoteQueue {
+                tracks,
+                start,
+            })]
+        }
+        OnlineTab::Purchased => match state.online.purchased_kind {
+            crate::state::PurchasedKind::Songs => {
+                let tracks = state.online.purchased_songs.clone();
+                if tracks.is_empty() {
+                    state.online.loading = true;
+                    return vec![Action::Provider(ProviderAction::LoadPurchased {
+                        page: 1,
+                        albums: false,
+                    })];
+                }
+                let start = state.online.selection.min(tracks.len() - 1);
+                vec![Action::Provider(ProviderAction::PlayRemoteQueue {
+                    tracks,
+                    start,
+                })]
+            }
+            crate::state::PurchasedKind::Albums => {
+                match state
+                    .online
+                    .purchased_albums
+                    .get(state.online.selection)
+                    .cloned()
+                {
+                    Some(album) => vec![Action::Provider(ProviderAction::LoadAlbum(album.id))],
+                    None => {
+                        state.online.loading = true;
+                        vec![Action::Provider(ProviderAction::LoadPurchased {
+                            page: 1,
+                            albums: true,
+                        })]
+                    }
+                }
+            }
+        },
+        OnlineTab::Brush => {
+            if !state.online.brush.active {
+                state.online.loading = true;
+                vec![Action::Provider(ProviderAction::BrushStart)]
+            } else if state.online.brush.loading {
+                vec![Action::None]
+            } else {
+                state.online.brush.loading = true;
+                vec![Action::Provider(ProviderAction::BrushNext)]
             }
         }
         OnlineTab::Artists => {
@@ -5014,6 +5265,35 @@ mod tests {
     }
 
     #[test]
+    fn playlists_o_exports_selected_or_open_playlist_with_default_or_custom_path() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Playlists);
+        state.library.tab = crate::state::LibraryTab::Playlists;
+        state.library.playlists = vec![mm_core::Playlist {
+            id: 42,
+            name: "夜跑".to_string(),
+            description: String::new(),
+            created_at: 0,
+            updated_at: 0,
+            track_count: 0,
+        }];
+        state.library.selection = 0;
+        let _ = handle_key(&mut state, key(KeyCode::Char('O')), &keymap);
+        let dialog = state.dialog().expect("export dialog");
+        assert_eq!(dialog.kind, DialogKind::ExportPlaylist(42));
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Library(LibraryAction::ExportPlaylist {
+                playlist: 42,
+                path: None
+            })]
+        ));
+        assert!(state.dialog().is_none());
+    }
+
+    #[test]
     fn playlists_i_opens_import_dialog_and_confirm_emits_the_path() {
         let keymap = Keymap::default();
         let mut state = state();
@@ -6120,7 +6400,117 @@ mod tests {
     }
 
     #[test]
-    fn online_tab_cycle_covers_all_seven_sections_and_backtab_reverses() {
+    fn v070_tabs_load_play_page_and_control_brush_session() {
+        let keymap = Keymap::default();
+        let mut state = AppState::demo();
+        state.navigate(Screen::Online);
+        let remote = |id: &str| mm_core::RemoteTrack {
+            id: id.to_string(),
+            title: format!("歌 {id}"),
+            artist: "歌手".to_string(),
+            album: "专辑".to_string(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+
+        // Free listen: Enter plays remote context queue, n/p page when has_more.
+        state.online.tab = OnlineTab::FreeListen;
+        state.online.free_listen_songs = vec![remote("f1"), remote("f2")];
+        state.online.free_listen_has_more = true;
+        state.online.selection = 1;
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::PlayRemoteQueue {
+                start: 1,
+                ..
+            })]
+        ));
+        let actions = handle_key(&mut state, key(KeyCode::Char('n')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadFreeListen { page: 2 })]
+        ));
+
+        // Cloud: Enter plays remote list, e enqueues selected remote track.
+        state.online.loading = false;
+        state.online.tab = OnlineTab::Cloud;
+        state.online.cloud_songs = vec![remote("c1")];
+        state.online.cloud_has_more = true;
+        state.online.selection = 0;
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::PlayRemoteQueue { .. })]
+        ));
+        let actions = handle_key(&mut state, key(KeyCode::Char('e')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::EnqueueTrack(_))]
+        ));
+
+        // Purchased: w switches between songs and albums; album Enter loads album detail.
+        state.online.tab = OnlineTab::Purchased;
+        state.online.purchased_kind = crate::state::PurchasedKind::Songs;
+        state.online.purchased_songs = vec![remote("p1")];
+        state.online.purchased_has_more = true;
+        let actions = handle_key(&mut state, key(KeyCode::Char('w')), &keymap);
+        assert_eq!(
+            state.online.purchased_kind,
+            crate::state::PurchasedKind::Albums
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadPurchased {
+                albums: true,
+                ..
+            })]
+        ));
+        state.online.loading = false;
+        state.online.purchased_albums = vec![mm_core::AlbumSummary {
+            id: "alb-7".to_string(),
+            name: "已购专辑".to_string(),
+            ..Default::default()
+        }];
+        state.online.selection = 0;
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::LoadAlbum(id))] if id == "alb-7"
+        ));
+
+        // Brush: Enter starts when idle, n/x advance/skip when active, Esc exits.
+        state.online.tab = OnlineTab::Brush;
+        state.online.brush.active = false;
+        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::BrushStart)]
+        ));
+        state.online.brush.active = true;
+        state.online.brush.loading = false;
+        state.online.brush.current = Some(remote("b1"));
+        let actions = handle_key(&mut state, key(KeyCode::Char('n')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::BrushNext)]
+        ));
+        state.online.brush.loading = false;
+        let actions = handle_key(&mut state, key(KeyCode::Char('x')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::BrushSkip)]
+        ));
+        state.online.brush.loading = false;
+        let actions = handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::BrushExit)]
+        ));
+    }
+
+    #[test]
+    fn online_tab_cycle_covers_all_eleven_sections_and_backtab_reverses() {
         let keymap = Keymap::default();
         let mut state = AppState::demo();
         state.navigate(Screen::Online);
@@ -6140,12 +6530,16 @@ mod tests {
                 OnlineTab::Fm,
                 OnlineTab::Artists,
                 OnlineTab::Albums,
+                OnlineTab::Cloud,
+                OnlineTab::Purchased,
+                OnlineTab::FreeListen,
+                OnlineTab::Brush,
             ]
         );
         handle_key(&mut state, key(KeyCode::Tab), &keymap);
         assert_eq!(state.online.tab, OnlineTab::Ranks, "Tab wraps");
         handle_key(&mut state, key(KeyCode::BackTab), &keymap);
-        assert_eq!(state.online.tab, OnlineTab::Albums, "BackTab reverses");
+        assert_eq!(state.online.tab, OnlineTab::Brush, "BackTab reverses");
     }
 
     #[test]

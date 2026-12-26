@@ -17,6 +17,7 @@ pub mod library;
 pub mod listening;
 pub mod lyric_prefs;
 pub mod lyrics_index;
+pub mod playlist_export;
 pub mod playlist_import;
 pub mod playlists;
 pub mod query;
@@ -40,6 +41,7 @@ pub use listening::{
     listening_stats_text, local_day_string, local_hour, split_listening_delta,
 };
 pub use lyric_prefs::{LyricChoiceRecord, MAX_TRACK_LYRIC_OFFSET_MS, lyric_identity_key};
+pub use playlist_export::{ExportReport, relative_to, render_m3u8, render_pls};
 pub use playlist_import::{
     ImportReport, InvalidEntry, MissingEntry, ParsedEntries, ParsedEntry, PlaylistFormat,
     normalize_lexical, parse_m3u, parse_playlist_file, parse_playlist_text, parse_pls,

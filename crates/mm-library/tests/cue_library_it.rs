@@ -243,3 +243,53 @@ fn cue_with_an_unsupported_image_format_is_rejected_with_a_reason() {
         0
     );
 }
+
+#[test]
+fn cue_pregap_and_index00_set_segment_boundaries_and_persist_pregap_ms() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).expect("music");
+    write_wav(&music.join("image.wav"), 4);
+    let cue = music.join("album.cue");
+    std::fs::write(
+        &cue,
+        "FILE \"image.wav\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Two\"\n    INDEX 00 00:00:73\n    INDEX 01 00:01:00\n  TRACK 03 AUDIO\n    TITLE \"Three\"\n    PREGAP 00:01:00\n    INDEX 01 00:02:50\n",
+    )
+    .expect("cue");
+    let mut lib = open_library(&dir.path().join("data"));
+    let settings = settings_for(&music);
+    scanner::scan(&mut lib, std::slice::from_ref(&music), &settings, &|_| {}).expect("scan");
+    let tracks = lib.tracks(&mm_library::TrackQuery::new()).expect("tracks");
+    let t1 = tracks.iter().find(|t| t.track_no == Some(1)).unwrap();
+    let t2 = tracks.iter().find(|t| t.track_no == Some(2)).unwrap();
+    let t3 = tracks.iter().find(|t| t.track_no == Some(3)).unwrap();
+    // Track 2 INDEX 00 = 73*13 = 973 ms; effective pregap = max(0, 1000-973) = 27 ms.
+    assert_eq!(t1.segment_end_ms, Some(973));
+    assert_eq!(t1.segment_pregap_ms, 0);
+    assert_eq!(t2.segment_pregap_ms, 27);
+    assert_eq!(t2.segment_start_ms, 1_000);
+    // Track 3 PREGAP 1000 ms with no INDEX 00: INDEX01 is 00:02:50 = 2666 ms, pregap starts at 1666 ms.
+    assert_eq!(t2.segment_end_ms, Some(1_666));
+    assert_eq!(t3.segment_pregap_ms, 1_000);
+    assert!((680..=705).contains(&t2.duration_ms), "{}", t2.duration_ms);
+    assert!(
+        (2_320..=2_350).contains(&t3.duration_ms),
+        "{}",
+        t3.duration_ms
+    );
+
+    // Rescan updates unchanged CUE rows without duplicating or losing pregap_ms.
+    scanner::scan(&mut lib, std::slice::from_ref(&music), &settings, &|_| {}).expect("rescan");
+    let after = lib
+        .tracks(&mm_library::TrackQuery::new())
+        .expect("tracks after");
+    assert_eq!(after.len(), 3);
+    assert_eq!(
+        after
+            .iter()
+            .find(|t| t.track_no == Some(3))
+            .unwrap()
+            .segment_pregap_ms,
+        1_000
+    );
+}

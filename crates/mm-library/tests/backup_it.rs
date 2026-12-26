@@ -137,18 +137,6 @@ fn v2_round_trip_carries_settings_roots_and_user_data() {
     cfg.provider.cookie = Some("SECRET_COOKIE_X".into());
     cfg.provider.proxy = Some("http://secret-proxy:8080".into());
     cfg.audio.device = Some("SECRET_DEVICE".into());
-    cfg.session.queue = vec![777_777];
-    cfg.session.screen = Some("SECRET_SCREEN".into());
-    cfg.session.windows.insert(
-        "secret-window".into(),
-        mm_core::WindowLayout {
-            x: 1,
-            y: 2,
-            width: 3,
-            height: 4,
-        },
-    );
-
     let file = lib.export_backup_with(dir.path(), &cfg).expect("export");
     let text = std::fs::read_to_string(&file).expect("read backup");
     assert!(text.contains("\"schemaVersion\": 2"), "{text}");
@@ -159,7 +147,7 @@ fn v2_round_trip_carries_settings_roots_and_user_data() {
         "SECRET_COOKIE_X",
         "secret-proxy",
         "SECRET_DEVICE",
-        "SECRET_SCREEN",
+        "TARGET_COOKIE",
         "secret-window",
         "777777",
     ] {
@@ -173,8 +161,7 @@ fn v2_round_trip_carries_settings_roots_and_user_data() {
     assert!(settings["provider"]["cookie"].is_null());
     assert!(settings["provider"]["proxy"].is_null());
     assert!(settings["audio"]["device"].is_null());
-    assert_eq!(settings["session"]["queue"], serde_json::json!([]));
-    assert_eq!(settings["session"]["windows"], serde_json::json!({}));
+    assert!(settings.get("session").is_none());
     assert_eq!(settings["ui"]["theme"], "ocean");
     assert_eq!(settings["audio"]["crossfadeMs"], 900);
     assert_eq!(settings["library"]["watch"], false);
@@ -206,8 +193,6 @@ fn v2_round_trip_carries_settings_roots_and_user_data() {
     target.provider.cookie = Some("TARGET_COOKIE".into());
     target.provider.proxy = Some("TARGET_PROXY".into());
     target.audio.device = Some("TARGET_DEVICE".into());
-    target.session.queue = vec![11];
-    target.session.screen = Some("target-screen".into());
     target.library.roots = vec![PathBuf::from("/target/root")];
     mm_core::config_export::import_settings(&mut target, &restored_settings)
         .expect("import settings");
@@ -225,8 +210,6 @@ fn v2_round_trip_carries_settings_roots_and_user_data() {
     assert_eq!(target.provider.cookie.as_deref(), Some("TARGET_COOKIE"));
     assert_eq!(target.provider.proxy.as_deref(), Some("TARGET_PROXY"));
     assert_eq!(target.audio.device.as_deref(), Some("TARGET_DEVICE"));
-    assert_eq!(target.session.queue, vec![11]);
-    assert_eq!(target.session.screen.as_deref(), Some("target-screen"));
     assert_eq!(target.library.roots, vec![PathBuf::from("/target/root")]);
     // The caller adopts libraryRoots when the backup has any.
     if !outcome.roots.is_empty() {
@@ -241,7 +224,7 @@ fn v2_round_trip_carries_settings_roots_and_user_data() {
         "SECRET_COOKIE_X",
         "secret-proxy",
         "SECRET_DEVICE",
-        "SECRET_SCREEN",
+        "WINDOW_LAYOUT_LEAK_MARKER",
         "secret-window",
         "777777",
     ] {

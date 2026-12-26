@@ -36,10 +36,10 @@ pub use state::{
     HistoryPage, ImportConflictPolicy, ImportItemStatus, ImportPreviewItem, ImportSourceKind,
     LibraryTab, LibraryView, ListeningStatsView, LyricOrigin, LyricsSearchFocus, LyricsSearchModal,
     LyricsStatus, MvModal, OnlineDetail, OnlineTab, OnlineView, PlaylistImportFocus,
-    PlaylistImportModal, PlaylistImportStage, QUICK_ACTIONS, QrStatus, QrView, RecommendKind,
-    ResumeHint, SavedAccountSummary, ScanPhase, ScanProgress, Screen, SearchTab, SearchView,
-    SettingsSection, SettingsView, StatsRowView, TextEdit, clamp_index, heatmap_level,
-    scroll_window,
+    PlaylistImportModal, PlaylistImportStage, PurchasedKind, QUICK_ACTIONS, QrStatus, QrView,
+    RecommendKind, ResumeHint, SavedAccountSummary, ScanPhase, ScanProgress, Screen, SearchTab,
+    SearchView, SettingsSection, SettingsView, StatsRowView, TextEdit, clamp_index, heatmap_level,
+    online_strip_tabs, scroll_window,
 };
 pub use theme::{StatusKind, THEME_KEYS, THEME_NAMES, Theme};
 pub use widgets::cover::CoverState;

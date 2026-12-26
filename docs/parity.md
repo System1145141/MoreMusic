@@ -83,9 +83,9 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Playlists CRUD | done — SQLite create/rename/delete and add/remove; the TUI's 自建歌单 screen creates (`n`), adds through the picker (`p`), renames (`F2`), deletes (`d`) and opens a playlist's tracks (`Enter` / double-click) to play, enqueue, remove or reorder them (`J` / `K` move the selected row down / up through `move_playlist_item`) |
 | Favorites, play history (cap 1000), ratings | done — `favorites`, `history`, `set_rating`, tabs 收藏/历史 |
 | Album/artist grouping | done — library tabs and online detail views |
-| CUE virtual tracks | **done (v0.3.0 M3-06)** — `mm-library::cue` parser (FILE/TRACK/TITLE/PERFORMER/INDEX 00/01/PREGAP/REM/CATALOG/ISRC, multi-FILE, BOM/CRLF, line-number errors, data-track skip); schema **v6** adds `audio_path`/`cue_path`/`segment_start_ms`/`segment_end_ms`; scanner indexes virtual rows under `image#cue=NN`, hides the referenced image single, refreshes/cleans rows on rescan and watcher changes and rejects unsupported image formats with the M3-03 reason. Decoder/Player play only the segment window, seek relative to INDEX 01, stop at the next INDEX 01 and keep preload/gapless; detail pane shows `[CUE start–end]`. Evidence: `cue::tests` + `tests/cue_it.rs` (parser, incl. GBK/Shift-JIS fixtures), `tests/cue_library_it.rs` (scan/rescan/watcher/image-removal/unsupported format/legacy-encoding warning), `decode::tests::cue_segment_reads_only_its_window_and_seeks_relative`. Limitations: last track `end_ms=None`, `PREGAP`/`INDEX 00` gaps still belong to the previous track (exact boundary handling is deferred to v0.6 PART-03, schema change), non-UTF-8 cue text tries GB18030/Shift-JIS and falls back to lossy UTF-8 with a scan warning (`CueSheet::decoding_warning` surfaced in `ScanReport::warnings`); lossless coverage of every legacy encoding is not promised. |
-| Playlist import M3U/PLS | **done (v0.3.0 M3-07)** — `playlist_import` parses .m3u/.m3u8/.pls (BOM/CRLF, #EXTINF/comments, relative-to-playlist paths, PLS FileN/TitleN/LengthN, Windows separators, duplicates/invalid lines) and `Library::import_playlist_file` creates a uniquely named playlist in one transaction, reusing/ingesting tracks and reporting `added/duplicates/missing`; `i` dialog on library/playlists screens, `--import-playlist FILE` repeatable CLI. Evidence: `playlist_import::tests` (12), `tests/playlist_import_it.rs` (6), fixtures `fixtures/playlists`, keymap dialog/modal tests. Limitation: import only — playlist export (`.m3u8`/`.pls`) is an optional v0.6 enhancement (PART-10), not part of v0.5.x. |
-| Format matrix | **done (v0.3.0 M3-03)** — `mm_core::formats::DECODABLE_EXTENSIONS = mp3/flac/m4a/aac/ogg/wav/aiff` is the single source for config defaults, scanner whitelist, Settings validation and decode docs; symphonia `aiff` feature enabled (generated-AIFF decode test); APE/DSF/WV/Opus removed from defaults, filtered at scan time and rejected in Settings with a toast. `docs/formats.md` records decode/scan/progressive matrix. Evidence: `formats::tests`, scanner default/rejection tests, decode AIFF + unplayable-format tests. Legacy rows already indexed by older builds (APE/DSF/WV/Opus) stay in the DB, carry a `⚠` marker in the library list, can be filtered with `x` (tracks tab) and removed from the index only with `X` (`Library::remove_unsupported_from_index`, files untouched), with a one-time startup hint. Online progressive playback: mp3/flac/ogg/wav stream; m4a/mp4/aac and aiff download whole (AIFF progressive remains a spike, m4a/aac backlog). |
+| CUE virtual tracks | **done (v0.3.0 M3-06)** — `mm-library::cue` parser (FILE/TRACK/TITLE/PERFORMER/INDEX 00/01/PREGAP/REM/CATALOG/ISRC, multi-FILE, BOM/CRLF, line-number errors, data-track skip); schema **v6** adds `audio_path`/`cue_path`/`segment_start_ms`/`segment_end_ms`; scanner indexes virtual rows under `image#cue=NN`, hides the referenced image single, refreshes/cleans rows on rescan and watcher changes and rejects unsupported image formats with the M3-03 reason. Decoder/Player play each segment window from INDEX 01 to the next track's pregap start, seek relative to the virtual track start (pregap start when pregap exists) and keep preload/gapless. **PART-03 resolved in v0.7.0 (schema v7 → v8)**: `segment_pregap_ms` stores `max(PREGAP, INDEX01 - INDEX00)` for non-first audio tracks; `[0, pregap_ms)` emits silence frames before `segment_start_ms` in the decoder clock (speed/fade compatible, seekable into silence), while `segment_end_ms` is `next.start_ms - next_pregap` (or INDEX 00), so gaps belong to the following track rather than the previous one. Evidence: `cue::tests` + `tests/cue_it.rs`, `tests/cue_library_it.rs` (incl. pregap/index00 scan+rescan persistence test), `decode::tests::cue_pregap_emits_silence_then_segment_audio_and_seeks_relative`, schema v7→v8 migration test. Limitations: last track `end_ms=None`, first-track HTOA (audio before the first INDEX 01) is not prepended to track 1 (documented), non-UTF-8 cue text tries GB18030/Shift-JIS and falls back to lossy UTF-8 with a scan warning (`CueSheet::decoding_warning` surfaced in `ScanReport::warnings`); lossless coverage of every legacy encoding is not promised. |
+| Playlist import M3U/PLS | **done (v0.3.0 M3-07)** — `playlist_import` parses .m3u/.m3u8/.pls (BOM/CRLF, #EXTINF/comments, relative-to-playlist paths, PLS FileN/TitleN/LengthN, Windows separators, duplicates/invalid lines) and `Library::import_playlist_file` creates a uniquely named playlist in one transaction, reusing/ingesting tracks and reporting `added/duplicates/missing`; `i` dialog on library/playlists screens, `--import-playlist FILE` repeatable CLI. Evidence: `playlist_import::tests` (12), `tests/playlist_import_it.rs` (6), fixtures `fixtures/playlists`, keymap dialog/modal tests. **Export added in v0.7.0 (PART-10)** — `mm-library::playlist_export` writes `.m3u8`/`.m3u` (`#EXTM3U`/`#EXTINF`) or `.pls` (`FileN`/`TitleN`/`LengthN`) with relative-to-output or absolute paths (CUE virtual tracks export their image path); remote rows are skipped and counted in `ExportReport`. TUI `O` on 自建歌单 (dialog path or default `<config>/playlists-export/<name>.m3u8`) and repeatable CLI `--export-playlist NAME_OR_ID FILE`; round-trip import tests and `scripts/smoke.sh` export→import step pass. |
+| Format matrix | **done (v0.3.0 M3-03)** — `mm_core::formats::DECODABLE_EXTENSIONS = mp3/flac/m4a/aac/ogg/wav/aiff` is the single source for config defaults, scanner whitelist, Settings validation and decode docs; symphonia `aiff` feature enabled (generated-AIFF decode test); APE/DSF/WV/Opus removed from defaults, filtered at scan time and rejected in Settings with a toast. `docs/formats.md` records decode/scan/progressive matrix. Evidence: `formats::tests`, scanner default/rejection tests, decode AIFF + unplayable-format tests. Legacy rows already indexed by older builds (APE/DSF/WV/Opus) stay in the DB, carry a `⚠` marker in the library list, can be filtered with `x` (tracks tab) and removed from the index only with `X` (`Library::remove_unsupported_from_index`, files untouched), with a one-time startup hint. Online progressive playback (v0.7.0): mp3/flac/ogg/wav/**aiff** stream (AIFF verified by streaming spike test); m4a/mp4/aac download whole (`moov`-at-end rejected by non-seekable `isomp4` at probe time — PART-07 spike recorded). |
 | Cover art cache | done — content-addressed JPEG q85 cache (`sha1(jpeg)`) on disk plus online cover cache `covers/online-<sha1(url)>.jpg` |
 | Embedded lyrics | **done (v0.3.0 M3-08)** — schema v5 `track_lyrics` (cascade delete). With `library.indexEmbeddedLyrics` on, scans/watched ingests extract USLT/UNSYNCEDLYRICS (empty row = indexed none), unchanged files are backfilled, the lyrics pipeline reads the cache first via `local_lyric_source` and falls back to on-demand tag reading only when no row exists. Settings row 索引内嵌歌词 is visible and resettable; toggling queues `reindex_embedded_lyrics_async`, off ignores the cache and changed files drop stale rows; tag edits invalidate the row. Evidence: `lyrics_index::tests` (empty marker, flag-off stale drop, real MP3 lyrics tag edit→refresh→rescan, reindex/clear), schema v4→v5 migration test. |
 | Scan with progress, incremental rescan, folder watch | done — `--scan [DIR...]`, rescan dialog, progress in the player bar, `notify` watcher (the `Scan` screen variant is unused) |
@@ -99,7 +99,7 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Song search with paging | **done (v0.4.0 M4-03; v0.5.0 PART-05口径修正)** — categorized online search 综合/单曲/歌单/专辑/歌手/MV with paging (`n`/`p`), clickable category strip and `←`/`→` cycling, header type/page, stale-response sequence guard, and per-type open actions. Single-track search keeps `/v2/search/song`; playlist/album/artist/MV use `/v1/search/special`, `/v1/search/album`, `/v1/search/author`, `/v1/search/mv`. 综合 is a documented degradation: `/v6/search/complex` returns `error_code 152` on guest sessions, so All merges the **5 category endpoints, at most 4 hits per category** (`merge_all_hits`, round-robin interleaved in 单曲→歌单→专辑→歌手→MV order, deduped by `(kind,id)` before capping). `CategorySearchPage.total` is the sum of per-category totals with the breakdown in `category_totals`; the merged header shows `各类合计` and `每类最多 4 条`; `has_more` is true when any category reported more pages. Fixtures: `fixtures/kugou/search-*.json`, tests `models::discovery_model_tests` (interleave/dedupe/all-search totals/paging), keymap/mouse category tests. 歌词/译名/有声 categories are backlog; `/v6/search/complex` login-state retry is a separate spike and the merge fallback stays the shipped path |
 | Account playlists (我的歌单) | done and verified against a live account in an earlier build — `MusicProvider::user_playlists` (`POST /v7/get_all_list`, router `cloudlist.service.kugou.com`, `total_ver` 979, `type` 2, token + userid in query and body) lists the rows; `playlist(id)` loads their songs from `POST /v4/get_list_all_file_v3` with the account-scoped `listid` (300 per page, every page walked), merging the original public playlist named by `list_create_gid` so an empty or shorter account copy does not hide songs. Shown in the online 我的歌单 tab; `--user-playlists` and `--playlist-songs N` are the headless counterparts |
 | Playback URL resolution, quality tiers | done — `/v5/url` candidate walk, 128/320/flac/hires |
-| Progressive (start-before-complete) playback | done for mp3/flac/ogg/wav — the decoder reads the growing `.part` file (see [Progressive online playback](#progressive-online-playback)); m4a/mp4/aac stay whole-file (backlog; moov-at-end), aiff stays whole-file (progressive AIFF is a spike only, PART-07) |
+| Progressive (start-before-complete) playback | done for mp3/flac/ogg/wav/aiff (AIFF enabled in v0.7.0 after spike passed) — the decoder reads the growing `.part` file (see [Progressive online playback](#progressive-online-playback)); m4a/mp4/aac stay whole-file (verified PART-07 spike: non-seekable Symphonia `isomp4` fails with `missing moov atom` when `moov` follows `mdat`) |
 | Album / playlist / rank / artist browsing | **done (v0.4.0 M4-02/M4-04)** — 探索发现 now has seven sections (排行榜 / 我的歌单 / 推荐 / 每日 / FM / 歌手 / 专辑) with an adaptive 80×24 tab strip plus a Recommend sub-strip; Songs & Playlists keep their existing flows. Artist list `/ocean/v6/singer/list` + detail `/kmr/v3/author` (profile, hot songs `/kmr/v1/audio_group/author`, albums `/kmr/v1/author/albums`, Tab toggles song/album focus) and new-album list `/musicadservice/v1/mobile_newalbum_sp` (POST JSON body — query params fail with 20010) re-enable the 专辑 tab; album detail walks `/v1/album_audio/lite` to `total`. Detail history returns from an album to its artist, loading/empty/error states are shown, and every track can play (whole-list remote context queue), enqueue (`e`), or join 我喜欢 via `h` (decision: heart sync is the only new write op; arbitrary cloud playlist writes and remote tracks in local playlists are not added). Fixtures `artist-*.json`, `albums-new.json`, tests in `models::discovery_model_tests`, `screens::online::tests`, keymap/mouse |
 | Lyrics LRC + KRC word timing, translation, 简繁 | **done (v0.3.0 base + v0.5.0 M5-01…M5-05; FIX-06/07/10/11)** — LRC/KRC word timing, translation, karaoke highlight, lyric offset, online loading (`lyric_for`: rendition hash for online tracks, artist+title+duration for local, KRC preferred over LRC), `<stem>.krc`/`<stem>.lrc` write-behind when `lyrics.saveOnline` on (never overwriting), `r` re-fetches. **v0.5.0**: KRC `type 0` romanization sub-lines (with `lyrics.showRomanization`, shown on lyrics + merged now-playing + legacy player karaoke), enhanced-LRC word timings/translations, OpenCC six profiles 原文/简体/繁体/异体繁体/台湾正体/香港正体 via `opencc-fmmseg` + upstream reverse-variant dictionaries (derived views keep original), manual lyric search modal (`s`; editable title/artist, candidates with duration delta/format/source, live preview, apply & remember by track identity, Ctrl+R restore auto, Esc close), per-track offset (`lyrics:offset:` kv + `,`/`.`/`0` keys + footer display), filter regex (`lyrics.filterRegex`, validated length≤256, linear-time `regex`), copy current/full (`y`/`Y`, OSC52 with atomic `<root>/clipboard-fallback.txt` fallback) and export `.lrc`/`.txt` (`e`, `lyrics-export/`) plus four lyric colour themes (`lyrics.theme`: theme/high-contrast/warm/mono). FIX-06: lyric line seek/jump uses global + per-track offset; FIX-07: LRC export keeps offset/translation/romanization round-trip; FIX-10: lyric requests carry a generation/seq and the search modal is bound to its track. Tests: `mm-lyrics` KRC/LRC/OpenCC/filter/export tests, `mm-app` lyric_view/pref key/export/OSC52/script parse tests, UI lyrics/theme/modal/keymap tests, library kv preference tests. Limits: live KRC manual search not verified with real network/account (fixtures + ignored live test); LRC export omits word-level timings (standard portable LRC). |
 | Login (phone/QR/QQ/WeChat) & multi-account | **implemented (v0.6.0 M6-01/M6-02)** — concept QR + SMS, QQ/WeChat QR openplat exchange, experimental token/Cookie/JSON import (online profile verification before save), `accounts.json` v2 per-account DPAPI with v1 migration backup, saved-account switch/remove and logout 保留账号 vs 删除凭据; account switch replaces provider/fetch channels and resets online caches/FM/resume context while local data and account-scoped resume buckets stay isolated. **Live QQ/WeChat phone scan, openplat exchange and real-account token refresh remain unverified without real accounts**; `docs/login.md` and spike notes record boundaries |
@@ -109,7 +109,11 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Online heart sync (我喜欢 write) | **done (v0.4.0 M4-08; v0.5.0 PART-06 write-ack hardening)** — `h` on online tracks optimistically toggles the heart and calls `/cloudlist.service/v6/add_song` or `/v4/delete_songs` against the account's 我喜欢 list (located via `is_def=2` or exact name 我喜欢/我喜歡; `CloudPlaylistRef.listid`). Pending guard (repeated clicks while in flight are ignored), login prompt, failure rollback and success refresh of 我最喜爱 are unit-tested (`apply_like_result`, keymap tests); local favourite `f` remains local-only and unchanged. Write acknowledgements are validated (`write_ack_error`: non-zero `error_code`/`errcode`, `status` failure, non-empty `error` even with `status:1`, or a missing success marker all become `Err` → rollback), covered by failure fixtures `like-failure.json`/`fm-feedback-failure.json`, a mock HTTP integration test and the env-gated live test `live_like_write_roundtrip_when_account_env_is_set` (`MOREMUSIC_KUGOU_TOKEN` + `MOREMUSIC_KUGOU_USERID`; early-returns when unset, not `#[ignore]`). Request bodies are covered by `like_request_bodies_match_the_cloudlist_contract`; `like-success.json` models the client-contract success envelope. Note: a real logged-in account still needs the release hand-check with the env vars above |
 | 听歌统计 | **done (v0.6.0 M6-03)** — schema v7 `listening_daily`/`listening_hours` ledger (account-shared, independent of `tracks`/`history` pruning); `ListeningTracker` counts only playing, non-stalled, advancing intervals and records an effective play once at 30 s audible time; History `Tab` stats dashboard with 7d/all top tracks/artists/albums, 35-day heatmap, 24h clock and `.txt`/`.json` export (`stats-export/`). |
 | 外部歌单导入 | **implemented with documented degradations (v0.6.0 M6-04)** — `Shift+I` modal parses NetEase/QQ/Kugou/Kuwo/Qishui public links and `歌名 - 歌手` plain text, scores Kugou candidates conservatively, previews matched/unmatched with progress/cooperative cancel and conflict policy (追加同名 / 自动重命名), commits one SQLite transaction of remote rows (`source=remote`) that stream via provider queue. Spotify/Apple explicitly report 不支持/需要凭据; anti-bot Qishui pages degrade with plain-text guidance. External live share pages are not verified live here (offline fixture tests cover parsers). |
-| 一起听, 云盘, 已购, 识曲 | not done — 云盘/已购 are v0.7 stretch; 一起听/识曲 are backlog |
+| 云盘（只读） | **implemented (v0.7.0 S7-01)** — `cloud_songs` calls `POST mcloudservice.kugou.com/v1/get_list` (AES-CBC playlist encryption + RSA `p` key exchange, decrypted response parsed into tracks); playback resolves through `/bsstrackercdngz/v2/query_musicclound_url` (`signCloudKey`, pid 20026, `kv_id=file_id`) with stream caching. 「云盘」 tab on 探索发现 supports `n`/`p` paging, Enter context-queue play, `e`/`h`/`c`/`v`/`r` and login-required prompt. Guest tracker signature accepted (returns business `82003` for non-cloud hashes, not `20006` signature error); **real-account cloud list + own-file URL playback still require a logged-in account hand-test**. No upload/delete. |
+| 已购单曲/专辑 | **implemented with account hand-test boundary (v0.7.0 S7-02)** — `purchased_songs` (`/openapi/copyright/v1/audio/get_goods`) and `purchased_albums` (`/openapi/v1/copyright/get_album_goods`) read-only lists; 「已购」 tab has `w` sub-strip 单曲/专辑, `n`/`p` paging, Enter context play or album detail. Guest calls require login and surface an explicit auth message (verified unauth error path + contract fixture parser tests); **logged-in success payloads need a real purchasing account to verify live**. |
+| 概念版免费听 | **done (v0.7.0 S7-03)** — `free_listen_songs` POSTs `/concepts/v1/ai/recommend_song` with concept identity (`appid=3116`, `clientver=11621`, 6 common query params + lite-salt `k=v` signature, numeric body `source=2`/`apiver=2`). **Verified live in guest mode** (`errcode=0` list, fixture `fixtures/kugou/free-listen.json`) and sample tracks resolved playable URLs through `stream`. 「免费听」 tab pages with `n`/`p` and plays as a remote context queue; delivery quality/audition hints unchanged. |
+| 刷歌（首页推荐流） | **done (v0.7.0 S7-04)** — `brush_discover` POSTs `gateway.kugou.com/homediscoverrec/v1/client/home_discover_rec` (`clientver=20809`, `appid=1005`, `support=only_song`, `today_play_num` counter). **Verified live in guest mode** (`errcode=0` items, fixture `brush-discover.json`; `papi.kugou.com` 404s and is not used) and sample tracks resolved playable URLs. 「刷歌」 tab runs an independent session backed by a second `FmState` (saves/restores ordinary queue without polluting it, EOF auto-advances, `n` next, `h` heart sync, Esc restores queue). `x` skips with an explicit toast that no upstream dislike report is sent (no verified public dislike endpoint for this feed). |
+| 一起听, 识曲 | not done — backlog (云盘/已购 delivered above as v0.7 read-only stretch) |
 | DLNA/AirPlay casting | **DLNA implemented (v0.6.0 M6-07); AirPlay out of scope** — `F6` picker, SSDP discovery, device XML/AVTransport/RenderingControl SOAP control, local token-secured HTTP Range relay (≤2 active tokens), local mute save/restore, volume/seek/queue-next follow and Settings rows. Real LAN renderer hardware hand-test still pending. |
 
 ### 2.4 Presentation
@@ -164,8 +168,9 @@ Still open / limitations:
    mode without rewriting the repeat setting. "Stop after current track"
    (`playback.sleepStopAfterCurrent`) is a real one-shot engine action since v0.2.1.
 9. **Settings/controls caveats:** `audio.volume` remains intentionally keys/player-bar
-   controlled; `provider.platform` is a documented config-only option; `Config::session` is
-   a documented legacy placeholder (real sessions live in `session.json`); the Keys section
+   controlled; `provider.platform` is a documented config-only option; `Config::session` was
+   removed in v0.7.0 (all sessions live in `session.json`; legacy `config.toml` `[session]`
+   tables are ignored by serde); the Keys section
    edits overrides present in `[keys]` (defaults live in `DEFAULT_BINDINGS`); a backup v2
    restore preserves the current session/cookie/proxy/audio device and leaves non-empty
    roots only when the backup supplied roots. See `docs/settings.md`.
@@ -224,38 +229,21 @@ Still open / limitations:
   playlist. Account-scoped online buckets do not leak across users; local buckets are
   shared across accounts by design.
 
-## 4. Verification gates (v0.6.0, measured 2026-12-26)
+## 4. Verification gates (v0.7.0, measured 2026-12-27)
 
 `scripts/check.sh` runs `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`:
 
-- `cargo test --workspace`: **1311 passed, 0 failed, 5 ignored** (4 live-network tests in
-  mm-provider and the 5 000-track perf gate; measured 2026-12-26 for v0.6.0 on Rust
-  **1.100.1** and **1.101.0** with `--test-threads=2`). **mm-ui lib has 362 tests**, mm-app
-  bin has **172**, mm-provider lib **172** (+4 ignored), mm-platform lib **22**. New v0.6
-  and streaming-refetch regression tests added without adding any `#[ignore]` (ignored
-  count unchanged from v0.5.1); the env-gated Kugou live test early-returns when env vars
-  are unset.
+- `cargo test --workspace`: **1326 passed, 0 failed, 7 ignored** (6 live-network tests in
+  mm-provider and the 5 000-track perf gate; measured 2026-12-27 on Rust **1.100.1**).
+  The 2 new `#[ignore]` tests are the v0.7 live spikes (both run manually and passed).
 - `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
-  exit 0 on both Rust 1.100.1 and **1.101.0** (CI and release workflows now pin 1.101.0).
-- `scripts/smoke.sh` **passes headless without ffmpeg** (Python-generated WAV fixtures):
-  selftest, scan (indexes 2), EQ JSON round-trip, `--list-devices`; reference capture is
-  explicitly skipped unless `MOREMUSIC_SMOKE_AUDIO=1` with a real audio output device.
-  CI runs this in a dedicated `smoke` job; `scripts/smoke.ps1` mirrors it on Windows.
-- **Still hand-test items**: Windows/macOS dynamic-library loading, real Windows audio
-  hardware for WASAPI exclusive, spatial/DSP subjective listening, smoke reference capture
-  with audio output, and real-account Kugou writes (`MOREMUSIC_KUGOU_TOKEN` +
-  `MOREMUSIC_KUGOU_USERID`). CI now runs a real `windows-latest` job (workspace tests +
-  explicit tag-edit rollback, DSP DLL loader and platform integration steps) in addition
-  to Linux.
-- `mm-dsp-host` integration tests build the fixture cdylibs with `cargo build --offline` into
-  `target/dsp-fixture-build` and load them through the real dynamic loader on Linux; the
-  fixture lockfiles are gitignored.
-- Python changelog check: `python3 scripts/changelog.py check` passes for workspace version
-  `0.5.1` and `python3 scripts/changelog.py notes v0.5.1` prints the release notes (see
-  `CHANGELOG.md`).
-- Historical v0.4.0 gate (2026-12-24): 1046 passed, 4 ignored; smoke.sh passed with temporary
-  ffmpeg/python shims (reference capture once intermittent, passed on retry).
+  exit 0 with zero manifest or compiler warnings on Rust 1.100.1 (CI pins 1.101.0).
+- `scripts/smoke.sh` **passes headless without ffmpeg** with `python` or `python3`
+  (`PYTHON` overridable): selftest, scan, EQ JSON round-trip, playlist `.m3u8` & `.pls`
+  export → `.m3u8` re-import round-trip, `--list-devices`; reference capture still runs
+  only with `MOREMUSIC_SMOKE_AUDIO=1` on an audio-capable machine.
+- `python3 scripts/changelog.py check` passes for `0.7.0`.
 
 ## 5. Online playback: quality tiers and trial clip
 
@@ -303,9 +291,10 @@ soon as `READY_BYTES` (384 KiB — the FLAC header plus roughly ten seconds of
 | Start-on-`Ready`, promote path on `Done` without reloading, blocked UI seek while buffering, `StreamStalled` handling / deferred recovery seek | `crates/mm-app/src/app.rs` (`on_stream_ready` / `on_fetch_done` / `tick_stream_recovery`) |
 | `stream_fresh` URL-cache-bypassing resolve + per-`(id,quality)` invalidation | `crates/mm-provider/src/kugou.rs`, `crates/mm-core/src/provider.rs` |
 
-Format policy: mp3, flac, ogg and wav stream. m4a/mp4/aac and aiff always download whole:
-MP4 usually keeps its `moov` index at the end, and progressive AIFF remains a spike
-(PART-07) not enabled in v0.5.x. A file smaller
+Format policy (v0.7.0): mp3, flac, ogg, wav and aiff stream (AIFF enabled after its
+PART-07 spike proved probe/decoding from 12 KB of leading bytes). m4a/mp4/aac download
+whole: Symphonia's non-seekable MP4 reader fails `missing moov atom` at `mdat` when
+`moov` is at the end (covered by spike test). A file smaller
 than the threshold announces itself when complete. Seeking while
 `is_done() == false` is refused with the toast `缓冲中，暂不能跳转`; once the
 download finishes (`finish()` before the rename) `is_seekable()` becomes true and
@@ -369,9 +358,11 @@ concept-app QR code
   integration steps + headless no-ffmpeg smoke job; PART-11 `audio.volume`/`provider.platform`
   read-only rows and `Screen::Scan` removal; PART-12 backup scope documented with restore
   hint.
-- **Deferred / accepted limits**: PART-03 exact CUE `PREGAP`/`INDEX 00` boundaries need a
-  schema migration → v0.6; PART-07 AIFF progressive = spike, m4a/mp4/aac = backlog;
-  PART-10 playlist export = optional v0.6 (docs state import-only); `/v6/search/complex`
+- **v0.7.0 closure of earlier deferred items**: PART-03 CUE exact `PREGAP`/`INDEX 00`
+  boundaries delivered with schema v8 (`segment_pregap_ms`) and decoder pregap silence;
+  PART-07 AIFF progressive enabled after live streaming spike, m4a/mp4/aac kept whole-file
+  with a recorded spike test; PART-10 M3U/PLS playlist export delivered (`O` / CLI); the
+  legacy `Config::session` placeholder field removed. Remaining limits: `/v6/search/complex`
   login retry = spike; real-account Kugou writes run via `MOREMUSIC_KUGOU_TOKEN` /
   `MOREMUSIC_KUGOU_USERID` in release hand-checks; Windows/macOS DSP loading, real WASAPI
   hardware, spatial listening and smoke reference capture with audio output remain
@@ -381,7 +372,9 @@ forgets it. Tokens are protected with DPAPI; the TUI exposes the same flow under
 screen is also reachable by mouse.
 
 
-## 9. v0.6.0 verification limits & remaining hand-test checklist (2026-12-26)
+## 9. v0.6.0 verification limits & remaining hand-test checklist (2026-12-26, historical)
+
+> See §4 for the v0.7.0 numbers and `CHANGELOG.md` 0.7.0 for newly closed items; items below not mentioned in v0.7.0 still require hardware/real accounts.
 
 - **All automated gates pass locally**: fmt check, clippy `-D warnings` (Rust 1.100.1 and
   1.101.0), 1311 tests (0 failed, 5 ignored on both toolchains), headless `scripts/smoke.sh`,
@@ -404,9 +397,8 @@ screen is also reachable by mouse.
   PulseAudio/PipeWire real `hw` exclusive grab and audible ALSA DSP/cast playback, real
   LAN DLNA renderer discovery/control/seek/queue-next, and smoke reference capture with
   an audio output device.
-- **Roadmap items intentionally not folded into v0.6.0 Must**: CUE exact
-  `PREGAP`/`INDEX 00` boundary (PART-03, schema semantics left for a dedicated
-  follow-up; CUE encoding fallback was already delivered in v0.5.1), AIFF and
-  m4a/mp4/aac progressive playback, M3U playlist export, batch tag editing, backup v3,
-  legacy `Config::session` field removal. v0.7 stretch and backlog remain as listed in
-  `docs/feature-plan.md` §10.
+- **v0.7.0 closure**: CUE exact `PREGAP`/`INDEX 00` boundary (PART-03), AIFF progressive
+  playback (PART-07), M3U/PLS playlist export (PART-10) and legacy `Config::session`
+  removal are all delivered in v0.7.0; m4a/mp4/aac progressive playback was spiked and
+  intentionally kept whole-file (evidence in `docs/formats.md`). Batch tag editing and
+  backup v3 remain optional backlog; 一起听/识曲 stay in `docs/feature-plan.md` §10 backlog.

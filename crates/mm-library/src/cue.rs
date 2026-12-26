@@ -46,10 +46,19 @@
 //!   0..=75, and milliseconds are mm * 60_000 + ss * 1_000 + ff * 1_000 / 75
 //!   with integer (floor) division. ff = 75 therefore lands exactly on the
 //!   next second (:75 = 1000 ms) and carries naturally (01:02:75 = 63_000 ms).
-//! * [CueTrack::end_ms] is the next track's INDEX 01 in the same FILE (whether
-//!   or not that next track has INDEX 00), so consecutive tracks are
-//!   contiguous for gapless playback. The last track of every FILE (including
-//!   every file of a multi-FILE sheet) has end_ms = None.
+//! * Pre-gap semantics (PART-03, schema v8): for a track after the first AUDIO
+//!   track of a FILE, `effective_pregap_ms` is
+//!   `max(PREGAP_ms, INDEX01_ms - INDEX00_ms)` (0 when neither exists). A
+//!   track's `end_ms` is the start of the next track's pregap in the same FILE
+//!   (`next.start_ms - next.effective_pregap_ms()`, falling back to `next.start_ms`
+//!   for a non-audio next track); when the next track has INDEX 00 this equals
+//!   `next.index00_ms` (or `next.start_ms - PREGAP` when PREGAP is larger than
+//!   the INDEX 00..01 gap). The pregap span itself belongs to the NEXT virtual
+//!   track as leading silence (see `Track::segment_pregap_ms`), so consecutive
+//!   tracks stay contiguous and gapless with no overlap. The first track of a
+//!   FILE has no pregap (audio before the first INDEX 01 is file header / HTOA
+//!   and is not prepended to track 1). The last track of every FILE has
+//!   end_ms = None.
 //! * A track without TITLE keeps title = None; [CueTrack::effective_title]
 //!   offers the "Track NN" fallback. A track without PERFORMER keeps
 //!   performer = None unless its FILE block declared a file-level PERFORMER,
@@ -140,8 +149,9 @@ pub struct CueTrack {
     pub album: Option<String>,
     /// Absolute start of INDEX 01 in milliseconds, relative to its image file.
     pub start_ms: u64,
-    /// End boundary: the next track's INDEX 01 in the same FILE; None for the
-    /// last track of every FILE.
+    /// End boundary: the next track's pregap start in the same FILE (its INDEX
+    /// 00 when present, or `next INDEX 01 - pregap`); None for the last track
+    /// of every FILE.
     pub end_ms: Option<u64>,
     /// Track PREGAP in milliseconds, when present.
     pub pregap_ms: Option<u64>,
@@ -180,8 +190,33 @@ impl CueTrack {
         }
     }
 
+    /// Duration in milliseconds of the pregap silence preceding INDEX 01 (see
+    /// module docs for the exact formula).
+    pub fn effective_pregap_ms(&self) -> u64 {
+        let from_index00 = self
+            .index00_ms
+            .map(|i00| self.start_ms.saturating_sub(i00))
+            .unwrap_or(0);
+        self.pregap_ms.unwrap_or(0).max(from_index00)
+    }
+
+    /// Pre-gap length in milliseconds for this track, or 0 for the first AUDIO
+    /// track of its FILE (HTOA / file header is not prepended to track 1).
+    pub fn playback_pregap_ms(&self, sheet: &CueSheet) -> u64 {
+        let is_first_audio = sheet
+            .audio_tracks()
+            .find(|t| t.file == self.file)
+            .is_some_and(|t| t.number == self.number);
+        if is_first_audio {
+            0
+        } else {
+            self.effective_pregap_ms()
+        }
+    }
+
     /// Duration in milliseconds when [CueTrack::end_ms] is known (None for the
-    /// last track of a FILE).
+    /// last track of a FILE). `start_ms` is INDEX 01; add `playback_pregap_ms`
+    /// for the total virtual-track duration including leading silence.
     pub fn duration_ms(&self) -> Option<u64> {
         self.end_ms.map(|end| end.saturating_sub(self.start_ms))
     }
@@ -791,8 +826,14 @@ fn parse_cue_inner(
             CueError::at(0, "CUE 文件中没有任何 TRACK")
         });
     }
+    let pregaps: Vec<u64> = tracks.iter().map(CueTrack::effective_pregap_ms).collect();
     for index in 0..tracks.len() {
         let end = match tracks.get(index + 1) {
+            Some(next) if next.file == tracks[index].file && next.is_audio => Some(
+                next.start_ms
+                    .saturating_sub(pregaps[index + 1])
+                    .max(tracks[index].start_ms),
+            ),
             Some(next) if next.file == tracks[index].file => Some(next.start_ms),
             _ => None,
         };
@@ -850,22 +891,24 @@ mod tests {
         assert_eq!(speak.title.as_deref(), Some("Speak to Me"));
         assert_eq!(speak.performer.as_deref(), Some("Pink Floyd"));
         assert_eq!(speak.start_ms, 0);
-        assert_eq!(speak.end_ms, Some(112_000));
+        assert_eq!(speak.end_ms, Some(110_000));
         assert_eq!(speak.index00_ms, None);
         assert_eq!(speak.pregap_ms, None);
         assert_eq!(speak.isrc.as_deref(), Some("GBAYE7300001"));
         assert!(speak.rem.is_empty());
-        assert_eq!(speak.duration_ms(), Some(112_000));
+        assert_eq!(speak.duration_ms(), Some(110_000));
+        assert_eq!(speak.playback_pregap_ms(&sheet), 0);
 
         let breathe = &sheet.tracks[1];
         assert_eq!(breathe.number, 2);
         assert_eq!(breathe.title.as_deref(), Some("Breathe (In the Air)"));
         assert_eq!(breathe.performer.as_deref(), Some("Pink Floyd"));
         assert_eq!(breathe.start_ms, 112_000);
-        assert_eq!(breathe.end_ms, Some(333_000));
+        assert_eq!(breathe.end_ms, Some(331_000));
         assert_eq!(breathe.index00_ms, Some(110_000));
         assert_eq!(breathe.pregap_ms, None);
-        assert_eq!(breathe.duration_ms(), Some(221_000));
+        assert_eq!(breathe.duration_ms(), Some(219_000));
+        assert_eq!(breathe.playback_pregap_ms(&sheet), 2_000);
 
         let run = &sheet.tracks[2];
         assert_eq!(run.number, 3);
@@ -878,6 +921,7 @@ mod tests {
         assert_eq!(run.index00_ms, None);
         assert_eq!(run.isrc, None);
         assert_eq!(run.duration_ms(), Some(264_600));
+        assert_eq!(run.playback_pregap_ms(&sheet), 2_000);
 
         let time = &sheet.tracks[3];
         assert_eq!(time.number, 4);
@@ -923,11 +967,7 @@ mod tests {
         assert_eq!(data.title.as_deref(), Some("Data Track"));
         assert!(!data.is_audio);
         assert_eq!(data.start_ms, 201_200);
-        assert_eq!(
-            data.end_ms,
-            Some(213_000),
-            "end_ms still follows the next track's INDEX 01"
-        );
+        assert_eq!(data.end_ms, Some(210_000));
 
         let third = &sheet.tracks[2];
         assert_eq!(third.number, 3);
@@ -1067,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn end_ms_is_next_index01_in_same_file_and_none_for_last_in_each_file() {
+    fn end_ms_is_next_pregap_start_in_same_file_and_none_for_last_in_each_file() {
         let text = "\
 FILE \"a.flac\" WAVE
   TRACK 01 AUDIO
@@ -1090,11 +1130,13 @@ FILE \"b.flac\" WAVE
         let ends: Vec<Option<u64>> = sheet.tracks.iter().map(|track| track.end_ms).collect();
         assert_eq!(
             ends,
-            vec![Some(12_000), Some(22_000), None, Some(30_000), None]
+            vec![Some(10_000), Some(20_000), None, Some(30_000), None]
         );
         assert_eq!(sheet.tracks[1].index00_ms, Some(10_000));
         assert_eq!(sheet.tracks[2].index00_ms, Some(20_000));
-        assert_eq!(sheet.tracks[0].duration_ms(), Some(12_000));
+        assert_eq!(sheet.tracks[0].duration_ms(), Some(10_000));
+        assert_eq!(sheet.tracks[1].playback_pregap_ms(&sheet), 2_000);
+        assert_eq!(sheet.tracks[2].playback_pregap_ms(&sheet), 2_000);
         assert_eq!(sheet.tracks[2].duration_ms(), None);
     }
 

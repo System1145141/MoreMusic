@@ -911,7 +911,7 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
                     sample_rate = ?11, channels = ?12, bitrate_kbps = ?13, format = ?14, \
                     cover_path = ?15, file_size = ?16, mtime_ns = ?17, \
                     updated_at = ?18, source = ?19, audio_path = ?20, cue_path = ?21, \
-                    segment_start_ms = ?22, segment_end_ms = ?23 \
+                    segment_start_ms = ?22, segment_end_ms = ?23, segment_pregap_ms = ?24 \
              WHERE id = ?1",
             params![
                 id,
@@ -937,6 +937,7 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
                 optional_path(track.cue_path.as_deref()),
                 track.segment_start_ms as i64,
                 track.segment_end_ms.map(|ms| ms as i64),
+                track.segment_pregap_ms as i64,
             ],
         )
         .map_err(schema::db)?;
@@ -953,9 +954,9 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
         "INSERT INTO tracks (path, title, artist, album_artist, album, duration_ms, track_no, \
                 disc_no, year, genre, sample_rate, channels, bitrate_kbps, format, cover_path, \
                 file_size, mtime_ns, added_at, updated_at, play_count, rating, source, \
-                audio_path, cue_path, segment_start_ms, segment_end_ms) \
+                audio_path, cue_path, segment_start_ms, segment_end_ms, segment_pregap_ms) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                ?18, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                ?18, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         params![
             key,
             track.title,
@@ -982,6 +983,7 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
             optional_path(track.cue_path.as_deref()),
             track.segment_start_ms as i64,
             track.segment_end_ms.map(|ms| ms as i64),
+            track.segment_pregap_ms as i64,
         ],
     )
     .map_err(schema::db)?;

@@ -17,18 +17,17 @@
 
 use serde_json::Value;
 
-use crate::config::{COVER_MODES, Config, SessionState};
+use crate::config::{COVER_MODES, Config};
 use crate::error::{MError, Result};
 
 /// Return the safe, shareable settings snapshot of `config` as a JSON value.
 ///
-/// Login state, credentials, proxy, output device and session state (queue,
-/// position, screen, window layout, exit volume) are stripped; every other
+/// Login state, credentials, proxy and output device are stripped (session
+/// state lives in `session.json`, never in `Config`); every other
 /// setting — audio/playback/UI/lyrics/library/provider preferences, key
 /// bindings and the EQ preset — is preserved.
 pub fn export_settings(config: &Config) -> Value {
     let mut safe = config.clone();
-    safe.session = SessionState::default();
     safe.provider.cookie = None;
     safe.provider.proxy = None;
     safe.audio.device = None;
@@ -41,8 +40,9 @@ pub fn export_settings(config: &Config) -> Value {
 ///
 /// The backup may be partial: fields missing from the JSON keep the current
 /// value (which itself falls back to [`Config::default`]). Sensitive or
-/// machine-specific fields present in the backup are ignored — `session`,
-/// `provider.cookie`, `provider.proxy` and `audio.device` keep their current
+/// machine-specific fields present in the backup are ignored — unknown
+/// `session` keys, `provider.cookie`, `provider.proxy` and `audio.device` keep
+/// their current
 /// values, and `library.roots` is left for the caller to replace from
 /// `Backup.library_roots`. Out-of-range numeric and UI values are clamped to the
 /// same bounds the settings screen enforces.
@@ -62,7 +62,6 @@ pub fn import_settings(config: &mut Config, value: &Value) -> Result<()> {
         .map_err(|e| MError::Other(format!("备份设置无法解析：{e}")))?;
 
     // Credentials and machine-specific state never come from the backup.
-    parsed.session = config.session.clone();
     parsed.provider.cookie = config.provider.cookie.clone();
     parsed.provider.proxy = config.provider.proxy.clone();
     parsed.audio.device = config.audio.device.clone();
@@ -125,7 +124,6 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::config::WindowLayout;
     use crate::types::RepeatMode;
 
     fn sample() -> Config {
@@ -152,32 +150,9 @@ mod tests {
         cfg.provider.proxy = Some("http://PROXY_SECRET:8080".into());
         cfg.audio.device = Some("DEVICE_SECRET_OUT".into());
         cfg.audio.sample_rate = Some(48_000);
-        cfg.session.queue = vec![424242];
-        cfg.session.index = 3;
-        cfg.session.position_ms = 987_654;
-        cfg.session.screen = Some("SESSION_SCREEN_SECRET".into());
-        cfg.session.volume = Some(0.123_456);
-        cfg.session.windows.insert(
-            "WINDOW_SECRET_SCREEN".into(),
-            WindowLayout {
-                x: 1,
-                y: 2,
-                width: 3,
-                height: 4,
-            },
-        );
-
         let value = export_settings(&cfg);
         let text = serde_json::to_string(&value).expect("serialize");
-        for secret in [
-            "COOKIE_SECRET_X",
-            "PROXY_SECRET",
-            "DEVICE_SECRET_OUT",
-            "SESSION_SCREEN_SECRET",
-            "WINDOW_SECRET_SCREEN",
-            "424242",
-            "987654",
-        ] {
+        for secret in ["COOKIE_SECRET_X", "PROXY_SECRET", "DEVICE_SECRET_OUT"] {
             assert!(!text.contains(secret), "export leaked {secret}: {text}");
         }
         // Config has no account/token fields and the export must not gain any.
@@ -187,9 +162,7 @@ mod tests {
         assert!(value["provider"]["cookie"].is_null());
         assert!(value["provider"]["proxy"].is_null());
         assert!(value["audio"]["device"].is_null());
-        assert_eq!(value["session"]["queue"], serde_json::json!([]));
-        assert_eq!(value["session"]["windows"], serde_json::json!({}));
-        assert!(value["session"]["screen"].is_null());
+        assert!(value.get("session").is_none());
 
         // Safe fields survive.
         assert_eq!(value["ui"]["theme"], "ocean");
@@ -218,17 +191,7 @@ mod tests {
         target.provider.cookie = Some("KEEP_COOKIE".into());
         target.provider.proxy = Some("KEEP_PROXY".into());
         target.audio.device = Some("KEEP_DEVICE".into());
-        target.session.queue = vec![7, 8, 9];
-        target.session.screen = Some("library".into());
-        target.session.windows.insert(
-            "library".into(),
-            WindowLayout {
-                x: 0,
-                y: 0,
-                width: 80,
-                height: 24,
-            },
-        );
+
         target.library.roots = vec![PathBuf::from("/current/root")];
         target.keys.insert("nextTrack".into(), "ctrl+n".into());
 
@@ -260,9 +223,6 @@ mod tests {
         assert_eq!(target.provider.cookie.as_deref(), Some("KEEP_COOKIE"));
         assert_eq!(target.provider.proxy.as_deref(), Some("KEEP_PROXY"));
         assert_eq!(target.audio.device.as_deref(), Some("KEEP_DEVICE"));
-        assert_eq!(target.session.queue, vec![7, 8, 9]);
-        assert_eq!(target.session.screen.as_deref(), Some("library"));
-        assert!(target.session.windows.contains_key("library"));
         assert_eq!(target.library.roots, vec![PathBuf::from("/current/root")]);
     }
 
@@ -272,7 +232,6 @@ mod tests {
         config.provider.cookie = Some("LOCAL_COOKIE".into());
         config.provider.proxy = Some("LOCAL_PROXY".into());
         config.audio.device = Some("LOCAL_DEVICE".into());
-        config.session.screen = Some("home".into());
         config.library.roots = vec![PathBuf::from("/local/root")];
         let forged = serde_json::json!({
             "provider": { "cookie": "FORGED_COOKIE", "proxy": "FORGED_PROXY", "quality": "128k" },
@@ -291,9 +250,12 @@ mod tests {
         assert_eq!(config.provider.cookie.as_deref(), Some("LOCAL_COOKIE"));
         assert_eq!(config.provider.proxy.as_deref(), Some("LOCAL_PROXY"));
         assert_eq!(config.audio.device.as_deref(), Some("LOCAL_DEVICE"));
-        assert_eq!(config.session.screen.as_deref(), Some("home"));
-        assert!(config.session.queue.is_empty());
-        assert!(config.session.windows.is_empty());
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("session")
+                .is_none()
+        );
         assert_eq!(config.library.roots, vec![PathBuf::from("/local/root")]);
         // Safe fields from the same document are applied.
         assert_eq!(config.provider.quality, "128k");

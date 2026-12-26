@@ -562,9 +562,26 @@ impl App {
         self.state.online.fm = mm_ui::FmView::default();
         self.state.online.loading = false;
         self.state.online.message = None;
+        self.state.online.cloud_songs.clear();
+        self.state.online.cloud_total = 0;
+        self.state.online.cloud_page = 0;
+        self.state.online.cloud_has_more = false;
+        self.state.online.purchased_songs.clear();
+        self.state.online.purchased_total = 0;
+        self.state.online.purchased_page = 0;
+        self.state.online.purchased_has_more = false;
+        self.state.online.purchased_albums.clear();
+        self.state.online.purchased_album_page = 0;
+        self.state.online.purchased_album_has_more = false;
+        self.state.online.free_listen_songs.clear();
+        self.state.online.free_listen_page = 0;
+        self.state.online.free_listen_has_more = false;
+        self.state.online.brush = mm_ui::FmView::default();
         self.state.library.liked_loading = false;
         self.state.library.liked_message = None;
         self.fm = FmState::default();
+        self.brush = FmState::default();
+        self.brush_played_today = 0;
 
         self.resume_tracker.clear();
         self.resume_context = None;

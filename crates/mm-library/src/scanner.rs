@@ -932,12 +932,14 @@ fn virtual_track_from_cue(
     out.source = mm_core::SourceKind::Local;
     out.audio_path = Some(image.to_path_buf());
     out.cue_path = Some(plan.cue_path.clone());
+    let pregap_ms = track.playback_pregap_ms(&plan.sheet);
     out.segment_start_ms = track.start_ms;
     out.segment_end_ms = track.end_ms;
+    out.segment_pregap_ms = pregap_ms;
     out.duration_ms = match track.end_ms {
-        Some(end) => end.saturating_sub(track.start_ms),
-        None if base.duration_ms > 0 => base.duration_ms.saturating_sub(track.start_ms),
-        None => 0,
+        Some(end) => pregap_ms + end.saturating_sub(track.start_ms),
+        None if base.duration_ms > 0 => pregap_ms + base.duration_ms.saturating_sub(track.start_ms),
+        None => pregap_ms,
     };
     out.title = track
         .title

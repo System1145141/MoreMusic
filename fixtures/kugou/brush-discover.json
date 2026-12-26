@@ -1,0 +1,272 @@
+{
+  "errcode": 0,
+  "errmsg": "",
+  "data": {
+    "items": [
+      {
+        "item_id": "31829503",
+        "item_type": "song",
+        "alg_path": "copr=1,rn=477,ktg=hot_4,abtid=0.0.10336.6003917335815855203_31829503_0_1798299756",
+        "song_info": {
+          "itemId": "31829503",
+          "mixsongid": "31829503",
+          "songid": "102172709",
+          "source": {
+            "src": "477"
+          },
+          "score": 187,
+          "alg_path": "copr=1,rn=477,ktg=hot_4,abtid=0.0.10336.6003917335815855203_31829503_0_1798299756",
+          "ky_trace": "{\"algorthimId\":0,\"traceId\":\"0.0.10336.6003917335815855203\",\"reqTime\":1798299756}",
+          "songname": "朋友的酒 (DJ小鱼儿版)",
+          "author_name": "李晓杰、DJ小鱼儿",
+          "audio_id": 1088075759,
+          "album_audio_id": 31829503,
+          "audio_group_id": 102172709,
+          "ori_album_id": 939081,
+          "album_name": "独一舞二",
+          "album_cover": "http://imge.kugou.com/stdmusic/{size}/20240529/20240529182233948786.jpg",
+          "has_obbligato": 1,
+          "hash_128": "3FEA8F83407F26E432ECD7EE10E9D318",
+          "filesize_128": 6132941,
+          "timelength_128": 383268,
+          "hash_320": "F09D52D5DD85E0BE3DCB33DE029E30C3",
+          "filesize_320": 15331348,
+          "timelength_320": 383268,
+          "hash_flac": "9E61AC44EC2C8163284CCC26653491AD",
+          "filesize_flac": 49504478,
+          "timelength_flac": 383235,
+          "trans_param": {
+            "appid_block": "3124",
+            "cid": 394240871,
+            "classmap": {
+              "attr0": 234881032
+            },
+            "cpy_attr0": 58997888,
+            "cpy_grade": 5,
+            "cpy_level": 1,
+            "cpy_map": "2",
+            "display": 0,
+            "display_rate": 0,
+            "flags": {},
+            "hash_multitrack": "9FBDB4089747E3BD07D0ACB0085CB455",
+            "hash_offset": {
+              "clip_hash": "9B452D111CB757A4965016B44093B24F",
+              "end_byte": 960149,
+              "end_ms": 60000,
+              "file_type": 0,
+              "offset_hash": "11A70761FD121FE45EE7AC7378FA911E",
+              "start_byte": 0,
+              "start_ms": 0
+            },
+            "ipmap": {
+              "attr0": 33587200,
+              "bits": "10000002008000"
+            },
+            "is_original": 4,
+            "language": "国语",
+            "musicpack_advance": 1,
+            "ogg_128_filesize": 4395513,
+            "ogg_128_hash": "6E42A609761764F709AE31A6D718B175",
+            "ogg_320_filesize": 15557973,
+            "ogg_320_hash": "076EDDE3D7D0B3DF06FB4D98FC089EA9",
+            "pay_block_tpl": 1,
+            "qualitymap": {
+              "attr0": 2134884468,
+              "attr1": 1747189759,
+              "bits": "28fffc0db411ffffff3fc074"
+            },
+            "songname_suffix": "(DJ小鱼儿版)",
+            "union_cover": "http://imge.kugou.com/stdmusic/{size}/20240529/20240529182233948786.jpg"
+          },
+          "privilege": 10,
+          "fail_process": 4,
+          "pay_type": 3,
+          "tracker_info": {
+            "auth": "981ebc838ed64bde4352043b3ef70239",
+            "auth_128": "797d3198f44889315e5d9275af824b8c",
+            "auth_320": "d2ef5f9fad0dc8d6d6c6845f1881d944",
+            "auth_flac": "d2371d6e64faa570f3151bfd8b1ecd51",
+            "module_id": 11,
+            "open_time": 1798904556
+          }
+        },
+        "extra": {
+          "start_time": "0"
+        }
+      },
+      {
+        "item_id": "63968379",
+        "item_type": "song",
+        "alg_path": "copr=1,rn=477,ktg=hot_4,abtid=0.0.10336.6003917335815855203_63968379_0_1798299756",
+        "song_info": {
+          "itemId": "63968379",
+          "mixsongid": "63968379",
+          "songid": "26926258",
+          "source": {
+            "src": "477"
+          },
+          "score": 189,
+          "alg_path": "copr=1,rn=477,ktg=hot_4,abtid=0.0.10336.6003917335815855203_63968379_0_1798299756",
+          "ky_trace": "{\"algorthimId\":0,\"traceId\":\"0.0.10336.6003917335815855203\",\"reqTime\":1798299756}",
+          "songname": "琵琶行",
+          "author_name": "奇然、沈谧仁",
+          "audio_id": 301370367,
+          "album_audio_id": 63968379,
+          "audio_group_id": 26926258,
+          "ori_album_id": 2563381,
+          "album_name": "琵琶行",
+          "album_cover": "http://imge.kugou.com/stdmusic/{size}/20250506/20250506170904432021.jpg",
+          "has_obbligato": 1,
+          "hash_128": "0AB355EF75A56A57E1790734B2E26ED9",
+          "filesize_128": 5365124,
+          "timelength_128": 335281,
+          "hash_320": "08DD36C73A00F9047E6B2A62D406A5FB",
+          "filesize_320": 13412510,
+          "timelength_320": 335281,
+          "hash_flac": "3229B476C6725ADA3D7BD3F2CE42C6F8",
+          "filesize_flac": 36867321,
+          "timelength_flac": 335230,
+          "trans_param": {
+            "appid_block": "3124",
+            "cid": 22536663,
+            "classmap": {
+              "attr0": 234881032
+            },
+            "cpy_attr0": 58727552,
+            "cpy_grade": 5,
+            "cpy_level": 1,
+            "cpy_map": "2",
+            "display": 0,
+            "display_rate": 0,
+            "flags": {},
+            "hash_multitrack": "487D728E54146F46D3517C851E45F0A8",
+            "hash_offset": {
+              "clip_hash": "EA25A6D04A885DA17C28E00D5E809F24",
+              "end_byte": 960123,
+              "end_ms": 60000,
+              "file_type": 0,
+              "offset_hash": "F57E9FFDE183B147DAC390F645C7BD27",
+              "start_byte": 0,
+              "start_ms": 0
+            },
+            "ipmap": {
+              "attr0": 100663808,
+              "bits": "6000200"
+            },
+            "is_original": 1,
+            "language": "国语",
+            "musicpack_advance": 1,
+            "ogg_128_filesize": 3826551,
+            "ogg_128_hash": "B1B5D355E289ECB3EA37FD56C379818D",
+            "ogg_320_filesize": 13427316,
+            "ogg_320_hash": "3E59388AD8514543290D01517443B447",
+            "pay_block_tpl": 1,
+            "qualitymap": {
+              "attr0": 2000666677,
+              "attr1": 1746993151,
+              "bits": "2800000db4107ffff73fc035"
+            },
+            "union_cover": "http://imge.kugou.com/stdmusic/{size}/20250506/20250506170904432021.jpg"
+          },
+          "privilege": 10,
+          "fail_process": 4,
+          "pay_type": 3,
+          "tracker_info": {
+            "auth": "e5d9f73062ff5b0534ea8344f4546054",
+            "auth_128": "f607977631d73c2ed74b0fdbc705c080",
+            "auth_320": "25747ef7692fe5f36e7bb16e8f43bace",
+            "auth_flac": "c2bd4fb3ed033a132d4fc237d47a56b2",
+            "module_id": 11,
+            "open_time": 1798904556
+          }
+        },
+        "extra": {
+          "start_time": "5080"
+        }
+      },
+      {
+        "item_id": "106119549",
+        "item_type": "song",
+        "alg_path": "copr=1,rn=477,ktg=hot_4,abtid=0.0.10336.6003917335815855203_106119549_0_1798299756",
+        "song_info": {
+          "itemId": "106119549",
+          "mixsongid": "106119549",
+          "songid": "9675051",
+          "source": {
+            "src": "477"
+          },
+          "score": 190,
+          "alg_path": "copr=1,rn=477,ktg=hot_4,abtid=0.0.10336.6003917335815855203_106119549_0_1798299756",
+          "ky_trace": "{\"algorthimId\":0,\"traceId\":\"0.0.10336.6003917335815855203\",\"reqTime\":1798299756}",
+          "songname": "侧脸",
+          "author_name": "于果",
+          "audio_id": 36843838,
+          "album_audio_id": 106119549,
+          "audio_group_id": 9675051,
+          "ori_album_id": 8334245,
+          "album_name": "侧脸",
+          "album_cover": "http://imge.kugou.com/stdmusic/{size}/20210112/20210112234458369079.jpg",
+          "has_obbligato": 1,
+          "hash_128": "6E0D71237817092E2F5EB8E1B3623781",
+          "filesize_128": 3486803,
+          "timelength_128": 217887,
+          "hash_320": "C661B02B934559A0325F435C1925CBBC",
+          "filesize_320": 8716726,
+          "timelength_320": 217887,
+          "hash_flac": "FFEB3E1E80D95D35CF7655EFB620BB7C",
+          "filesize_flac": 25332857,
+          "timelength_flac": 217846,
+          "trans_param": {
+            "appid_block": "2906,3124",
+            "cid": 32132371,
+            "classmap": {
+              "attr0": 234881032
+            },
+            "cpy_attr0": 58736640,
+            "cpy_grade": 6,
+            "cpy_level": 1,
+            "cpy_map": "2",
+            "display": 0,
+            "display_rate": 0,
+            "flags": {},
+            "hash_multitrack": "46C4E597E23911249943E2158F660029",
+            "ipmap": {
+              "attr0": 17213427712,
+              "bits": "10000402001000"
+            },
+            "is_original": 1,
+            "language": "国语",
+            "musicpack_advance": 0,
+            "ogg_128_filesize": 2426779,
+            "ogg_128_hash": "CC31AFC2D238C1AE501BE064ED326FDC",
+            "ogg_320_filesize": 8480369,
+            "ogg_320_hash": "9A42E29B4424075EDA97EC651555C232",
+            "pay_block_tpl": 1,
+            "qualitymap": {
+              "attr0": 2134884469,
+              "attr1": 2015559680,
+              "bits": "2800000dfc1180007f3fc075"
+            },
+            "union_cover": "http://imge.kugou.com/stdmusic/{size}/20210112/20210112234458369079.jpg"
+          },
+          "privilege": 8,
+          "fail_process": 4,
+          "pay_type": 3,
+          "tracker_info": {
+            "auth": "9299f6be0f9ad46f8fd91cb0c2727378",
+            "auth_128": "5042caaa006599b23a3ae46d8a437db1",
+            "auth_320": "9bab996f754f1e4451c176112996cb6e",
+            "auth_flac": "d371ad951a9ca362909b6cc399aa5ede",
+            "module_id": 11,
+            "open_time": 1798904556
+          }
+        },
+        "extra": {
+          "start_time": "0"
+        }
+      }
+    ],
+    "bi_biz": "rcmd_home_discover_rec_1"
+  },
+  "status": 1
+}

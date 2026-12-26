@@ -46,6 +46,8 @@ pub enum TabKind {
     SearchCategory,
     /// Recommend sub-tabs (推荐歌单/推荐歌曲).
     Recommend,
+    /// Online purchased sub-tabs (单曲/专辑).
+    Purchased,
     /// Account tabs (QR, phone, QQ, WeChat, info, saved accounts).
     Account,
     /// History screen sub-tabs (`最近播放` / `听歌统计`).
@@ -976,6 +978,14 @@ fn switch_tab(state: &mut AppState, kind: TabKind, index: usize) -> Vec<Action> 
                 state.search.loading = false;
             }
         }
+        TabKind::Purchased => {
+            state.online.purchased_kind = match index {
+                0 => crate::state::PurchasedKind::Songs,
+                _ => crate::state::PurchasedKind::Albums,
+            };
+            state.online.selection = 0;
+            state.online.offset = 0;
+        }
         TabKind::Recommend => {
             let kind = match index {
                 0 => Some(RecommendKind::Playlists),
@@ -1248,6 +1258,50 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
                 }
                 state.online.fm.loading = true;
                 return vec![Action::Provider(ProviderAction::FmNext)];
+            }
+            OnlineTab::Cloud => {
+                let tracks = state.online.cloud_songs.clone();
+                if !tracks.is_empty() {
+                    return vec![Action::Provider(ProviderAction::PlayRemoteQueue {
+                        start: index.min(tracks.len() - 1),
+                        tracks,
+                    })];
+                }
+            }
+            OnlineTab::FreeListen => {
+                let tracks = state.online.free_listen_songs.clone();
+                if !tracks.is_empty() {
+                    return vec![Action::Provider(ProviderAction::PlayRemoteQueue {
+                        start: index.min(tracks.len() - 1),
+                        tracks,
+                    })];
+                }
+            }
+            OnlineTab::Purchased => match state.online.purchased_kind {
+                crate::state::PurchasedKind::Songs => {
+                    let tracks = state.online.purchased_songs.clone();
+                    if !tracks.is_empty() {
+                        return vec![Action::Provider(ProviderAction::PlayRemoteQueue {
+                            start: index.min(tracks.len() - 1),
+                            tracks,
+                        })];
+                    }
+                }
+                crate::state::PurchasedKind::Albums => {
+                    if let Some(album) = state.online.purchased_albums.get(index) {
+                        return vec![Action::Provider(ProviderAction::LoadAlbum(
+                            album.id.clone(),
+                        ))];
+                    }
+                }
+            },
+            OnlineTab::Brush => {
+                if !state.online.brush.active {
+                    state.online.loading = true;
+                    return vec![Action::Provider(ProviderAction::BrushStart)];
+                }
+                state.online.brush.loading = true;
+                return vec![Action::Provider(ProviderAction::BrushNext)];
             }
             OnlineTab::Artists => {
                 if let Some(artist) = state.online.artists.get(index) {
@@ -1823,17 +1877,36 @@ fn set_effect(state: &mut AppState, index: usize, bar: Rect, column: u16) -> Vec
 
 fn push_online(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
     let lay = online_screen::layout(main, state.online.tab);
-    let titles: Vec<&str> = OnlineTab::ALL.iter().map(|tab| tab.title()).collect();
-    for (index, rect) in tabs::tab_rects(lay.tabs, &titles).into_iter().enumerate() {
+    let strip_tabs = crate::state::online_strip_tabs(state.online.tab, lay.tabs.width);
+    let titles: Vec<&str> = strip_tabs
+        .iter()
+        .map(|i| OnlineTab::ALL[*i].title())
+        .collect();
+    for (local_index, rect) in tabs::tab_rects(lay.tabs, &titles).into_iter().enumerate() {
         map.push((
             rect,
             Target::TabStrip {
                 kind: TabKind::Online,
-                index,
+                index: strip_tabs[local_index],
             },
         ));
     }
-    if let Some(sub) = lay.sub {
+    if let Some(sub) = lay.sub.filter(|_| state.online.tab == OnlineTab::Purchased) {
+        let subtitles = [
+            crate::state::PurchasedKind::Songs.title(),
+            crate::state::PurchasedKind::Albums.title(),
+        ];
+        for (index, rect) in tabs::tab_rects(sub, &subtitles).into_iter().enumerate() {
+            map.push((
+                rect,
+                Target::TabStrip {
+                    kind: TabKind::Purchased,
+                    index,
+                },
+            ));
+        }
+    }
+    if let Some(sub) = lay.sub.filter(|_| state.online.tab == OnlineTab::Recommend) {
         let subtitles = [
             RecommendKind::Playlists.title(),
             RecommendKind::Songs.title(),

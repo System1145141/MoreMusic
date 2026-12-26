@@ -11,18 +11,18 @@ use mm_core::{MError, Result};
 use rusqlite::Connection;
 
 /// Schema version this crate produces.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// Number of columns in [`TRACK_COLUMNS`]; queries that append extra columns
 /// (e.g. `h.played_at`) read them starting at this index.
-pub(crate) const TRACK_COLUMN_COUNT: usize = 27;
+pub(crate) const TRACK_COLUMN_COUNT: usize = 28;
 
 /// Column list of `tracks`, in the order [crate::library] maps rows.
 pub(crate) const TRACK_COLUMNS: &str = "t.id, t.path, t.title, t.artist, t.album_artist, \
      t.album, t.duration_ms, t.track_no, t.disc_no, t.year, t.genre, t.sample_rate, \
      t.channels, t.bitrate_kbps, t.format, t.cover_path, t.file_size, t.mtime_ns, \
      t.added_at, t.updated_at, t.play_count, t.rating, t.source, \
-     t.audio_path, t.cue_path, t.segment_start_ms, t.segment_end_ms";
+     t.audio_path, t.cue_path, t.segment_start_ms, t.segment_end_ms, t.segment_pregap_ms";
 
 /// Version 1: the whole domain model plus the FTS index.
 const V1: &str = "
@@ -244,8 +244,17 @@ CREATE TABLE IF NOT EXISTS listening_hours (
 CREATE INDEX IF NOT EXISTS idx_listening_hours_day ON listening_hours (day);
 ";
 
+/// Version 8: CUE virtual-track leading pregap silence (PART-03, v0.7.0).
+///
+/// Holds the pre-gap milliseconds preceding INDEX 01 (`segment_start_ms`) that
+/// belong to this virtual track. Old v7 rows default to 0 and are backfilled
+/// on the next scan of the CUE sheet.
+const V8: &str = "
+ALTER TABLE tracks ADD COLUMN segment_pregap_ms INTEGER NOT NULL DEFAULT 0;
+";
+
 /// All migrations, in order. Index `i` upgrades version `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8];
 
 /// Open (creating if needed) the database at `path` and bring it up to date.
 pub fn open(path: &Path) -> Result<Connection> {
@@ -394,6 +403,27 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v7_to_v8_adding_segment_pregap_column() {
+        let conn = Connection::open_in_memory().expect("open");
+        for sql in [V1, V2, V3, V4, V5, V6, V7] {
+            conn.execute_batch(sql).expect("apply migration");
+        }
+        conn.execute_batch("PRAGMA user_version = 7;")
+            .expect("stamp v7");
+        conn.execute_batch("INSERT INTO tracks (id, path, segment_start_ms, segment_end_ms) VALUES (1, '/x#cue=02', 1000, 2000);")
+            .expect("insert v7 row");
+        assert_eq!(migrate(&conn).expect("migrate to v8"), 8);
+        let pregap: i64 = conn
+            .query_row(
+                "SELECT segment_pregap_ms FROM tracks WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read pregap column");
+        assert_eq!(pregap, 0);
+    }
+
+    #[test]
     fn migration_is_idempotent() {
         let conn = open_in_memory().expect("open");
         let first = version(&conn).expect("version");
@@ -494,7 +524,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 6;")
             .expect("stamp v6");
         assert_eq!(migrate(&conn).expect("migrate"), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 7);
+        assert!(version(&conn).expect("version") >= 7);
         // Ledger rows survive track deletion and foreign key checks pass.
         conn.execute_batch(
             "INSERT INTO tracks (id, path, title) VALUES (42, '/a.mp3', 'A');

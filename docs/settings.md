@@ -71,7 +71,7 @@ tag editor (old config files with `writeTags` only get the unknown-key warning).
 | `library.pruneMissing` | 扫描后清理缺失曲目 (Toggle) | `keymap` mirrors state snapshot; `sync_library` → scanner prune (virtual CUE rows survive while image + `.cue` exist; image/`.cue` existence drives pruning) | wired |
 | `library.indexEmbeddedLyrics` | 索引内嵌歌词 (Toggle) | `apply_setting` → config + `sync_library`; scanner/watched ingest extract USLT/UNSYNCEDLYRICS into `track_lyrics` (schema v5) and backfill unchanged files; app `local_lyric_source` reads the cache first when on and reads the tag on demand when off; enabling queues `reindex_embedded_lyrics_async`; reset_section resets the row | wired (M3-08) |
 | action.rescan | 立即扫描 (Action) | `Action::Rescan` → scan or first-run add-folder dialog | action row |
-| action.backupExport | 导出备份 (Action) | `LibraryAction::ExportBackup` → `Library::export_backup_with(&config)` writes schemaVersion 2 `<config-dir>/backups/moremusic-backup-*.json`: scrubbed settings (no session/cookie/proxy/audio device), `libraryRoots`, playlists, favourites, history, ratings; no index/cover cache/EQ | action row (v2; v1 read-compatible) |
+| action.backupExport | 导出备份 (Action) | `LibraryAction::ExportBackup` → `Library::export_backup_with(&config)` writes schemaVersion 2 `<config-dir>/backups/moremusic-backup-*.json`: scrubbed settings (no session.json/cookie/proxy/audio device), `libraryRoots`, playlists, favourites, history, ratings; no index/cover cache/EQ | action row (v2; v1 read-compatible) |
 | action.backupImport | 恢复备份 (Action) | `DialogState::import_backup` → `LibraryAction::ImportBackup` → `import_backup_with` merges user data transactionally, returns settings/roots; app applies `import_settings` (secret/machine fields preserved), non-empty roots, `reapply_config` + `save_config`, toast counts. PART-12: backup schema v2 still excludes the library index, cover cache, EQ/effects, login/cookie/proxy/device; after restore the toast reminds which machine-local items (library index/cover cache/EQ/DSP/IR paths) must be rebuilt or reconfigured | action row (v2; v1 read-compatible) |
 
 ### 1.4 界面 (UI)
@@ -145,7 +145,7 @@ naming the conflicting action; read-only info rows reject edits.
 | `provider.platform` | `config.toml` (advanced; default `lite` concept app); Settings shows a read-only `provider.platform` info row (PART-11) | `KugouClient::new` → `appid`/`clientver`/`pid`/`page_id`/signing salt | wired, config-only (read-only row) |
 | `provider.mvOpener` | `config.toml` (optional string; e.g. "mpv --fs {url}" or "firefox") | `open_url` → `spawn_external_opener` for MV web links; `{url}` is replaced when present, otherwise the URL is appended; templates are tokenized without a shell (quotes/backslash escapes), only http/https URLs are accepted; empty uses `xdg-open` (Linux) / `open` (macOS) / `rundll32.exe url.dll,FileProtocolHandler <url>` (Windows); failures fall back to copying the link | wired, config-only |
 | `keys.*` | `config.toml` `[keys]` or Settings 快捷键 section | `Keymap::from_config` | wired (rows exist in Keys section) |
-| `session.*` | legacy config placeholder (kept for `config.toml` schema compatibility) | nothing reads it; real sessions are saved/restored through `session.json` (`session.rs`, `persist_session` / `resume_session`) | legacy placeholder (unused) |
+| ~~`session.*`~~ | removed in v0.7.0 (`Config::session` deleted; sessions always use `session.json`); any legacy `[session]` section in an old `config.toml` is ignored by serde | session.json (`session.rs`) | removed |
 | `eq_preset` | `persist_eq` | EQ preset identity mirror of `eq.json` | internal state |
 
 ## 4. Removed legacy key (v0.3.0)
@@ -166,8 +166,8 @@ naming the conflicting action; read-only info rows reject edits.
 - Backup v2 still excludes the library index, cover cache and EQ state; restored
   settings keep the current session/cookie/proxy/audio device/roots-if-empty.
 - CUE virtual tracks cannot be tag-edited (edit the image or the `.cue` sheet);
-  `PREGAP` is recorded but not played as extra silence (exact `PREGAP`/`INDEX 00`
-  boundaries are deferred to v0.6 PART-03); non-UTF-8 cue text tries GB18030/Shift-JIS
+  `PREGAP`/`INDEX 00` exact pre-gap silence is played by `mm-audio` before INDEX 01
+  since v0.7.0 (PART-03, schema v8 `segment_pregap_ms`); non-UTF-8 cue text tries GB18030/Shift-JIS
   and falls back to lossy UTF-8 with a scan warning.
 - Tag editing is single-file only (no batch), MP3/FLAC/M4A/OGG, PNG/JPEG covers
   ≤8 MB / ≤8192 px.

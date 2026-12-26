@@ -931,13 +931,21 @@ pub enum OnlineTab {
     Artists,
     /// New/recommended albums (专辑).
     Albums,
+    /// Personal cloud drive (云盘, S7-01, read-only).
+    Cloud,
+    /// Purchased songs/albums (已购, S7-02, read-only).
+    Purchased,
+    /// Concept free-listen list (免费听, S7-03).
+    FreeListen,
+    /// Home-discover brush session (刷歌, S7-04).
+    Brush,
     /// Account (账号) — kept for the legacy hidden tab.
     Account,
 }
 
 impl OnlineTab {
-    /// Tabs shown in the UI (排行榜 / 我的歌单 / 推荐 / 每日 / FM / 歌手 / 专辑).
-    pub const ALL: [OnlineTab; 7] = [
+    /// Tabs shown in the UI.
+    pub const ALL: [OnlineTab; 11] = [
         OnlineTab::Ranks,
         OnlineTab::Playlists,
         OnlineTab::Recommend,
@@ -945,6 +953,10 @@ impl OnlineTab {
         OnlineTab::Fm,
         OnlineTab::Artists,
         OnlineTab::Albums,
+        OnlineTab::Cloud,
+        OnlineTab::Purchased,
+        OnlineTab::FreeListen,
+        OnlineTab::Brush,
     ];
 
     /// Tab title.
@@ -957,6 +969,10 @@ impl OnlineTab {
             OnlineTab::Fm => "FM",
             OnlineTab::Artists => "歌手",
             OnlineTab::Albums => "专辑",
+            OnlineTab::Cloud => "云盘",
+            OnlineTab::Purchased => "已购",
+            OnlineTab::FreeListen => "免费听",
+            OnlineTab::Brush => "刷歌",
             OnlineTab::Account => "账号",
         }
     }
@@ -975,7 +991,94 @@ impl OnlineTab {
 
     /// True for tabs whose rows are tracks (comment/MV/heart actions apply).
     pub const fn shows_tracks(self) -> bool {
-        matches!(self, OnlineTab::Daily | OnlineTab::Fm)
+        matches!(
+            self,
+            OnlineTab::Daily
+                | OnlineTab::Fm
+                | OnlineTab::Cloud
+                | OnlineTab::Purchased
+                | OnlineTab::FreeListen
+        )
+    }
+}
+
+/// Global indices into [`OnlineTab::ALL`] visible in the online tab strip.
+///
+/// Wide strips render all tabs; narrow ones (for example 80x24 with the sidebar
+/// open) render a contiguous window containing `active` so the active tab is
+/// never scrolled off-screen. `mm-ui` mouse hit-testing uses the same function.
+pub fn online_strip_tabs(active: OnlineTab, width: u16) -> Vec<usize> {
+    let all = &OnlineTab::ALL;
+    let active_idx = all.iter().position(|t| *t == active).unwrap_or(0);
+    let text_w = |s: &str| -> usize {
+        s.chars()
+            .map(|c| if (c as u32) >= 0x2E80 { 2 } else { 1 })
+            .sum()
+    };
+    // Try roomy metrics (pad=1, gap=3).
+    for (pad, gap) in [(1usize, 3usize), (0, 1)] {
+        let widths: Vec<usize> = all.iter().map(|t| text_w(t.title()) + pad * 2).collect();
+        let total = widths.iter().sum::<usize>() + gap * (all.len() - 1);
+        if total <= width as usize {
+            return (0..all.len()).collect();
+        }
+    }
+    let gap = 1usize;
+    let widths: Vec<usize> = all.iter().map(|t| text_w(t.title())).collect();
+    let max_w = width.max(2) as usize;
+    let mut start = active_idx;
+    let mut end = active_idx + 1;
+    let mut used = widths[active_idx].min(max_w);
+    loop {
+        let mut grew = false;
+        if start > 0 {
+            let need = widths[start - 1] + gap;
+            if used + need <= max_w {
+                start -= 1;
+                used += need;
+                grew = true;
+            }
+        }
+        if end < all.len() {
+            let need = widths[end] + gap;
+            if used + need <= max_w {
+                end += 1;
+                used += need;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    (start..end).collect()
+}
+
+/// Sub-list shown on the 已购 tab (单曲 / 专辑).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PurchasedKind {
+    /// Purchased singles.
+    #[default]
+    Songs,
+    /// Purchased albums.
+    Albums,
+}
+
+impl PurchasedKind {
+    /// Tab title.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Songs => "单曲",
+            Self::Albums => "专辑",
+        }
+    }
+
+    /// The other sub-list.
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Songs => Self::Albums,
+            Self::Albums => Self::Songs,
+        }
     }
 }
 
@@ -1359,6 +1462,26 @@ pub struct OnlineView {
     pub albums: Vec<AlbumSummary>,
     /// Personal-FM snapshot.
     pub fm: FmView,
+    /// Cloud-drive list (云盘, S7-01).
+    pub cloud_songs: Vec<RemoteTrack>,
+    pub cloud_total: u64,
+    pub cloud_page: u32,
+    pub cloud_has_more: bool,
+    /// Purchased sub-list (单曲 / 专辑, S7-02).
+    pub purchased_kind: PurchasedKind,
+    pub purchased_songs: Vec<RemoteTrack>,
+    pub purchased_total: u64,
+    pub purchased_page: u32,
+    pub purchased_has_more: bool,
+    pub purchased_albums: Vec<AlbumSummary>,
+    pub purchased_album_page: u32,
+    pub purchased_album_has_more: bool,
+    /// Free-listen list (免费听, S7-03).
+    pub free_listen_songs: Vec<RemoteTrack>,
+    pub free_listen_page: u32,
+    pub free_listen_has_more: bool,
+    /// Home-discover brush session view (刷歌, S7-04).
+    pub brush: FmView,
     /// Opened detail pane.
     pub detail: Option<OnlineDetail>,
     /// Detail pages to return to (e.g. artist detail after opening an album).
@@ -1409,6 +1532,13 @@ impl OnlineView {
             OnlineTab::Fm => usize::from(self.fm.current.is_some()),
             OnlineTab::Artists => self.artists.len(),
             OnlineTab::Albums => self.albums.len(),
+            OnlineTab::Cloud => self.cloud_songs.len(),
+            OnlineTab::Purchased => match self.purchased_kind {
+                PurchasedKind::Songs => self.purchased_songs.len(),
+                PurchasedKind::Albums => self.purchased_albums.len(),
+            },
+            OnlineTab::FreeListen => self.free_listen_songs.len(),
+            OnlineTab::Brush => usize::from(self.brush.current.is_some()),
             OnlineTab::Account => 0,
         }
     }
@@ -1421,6 +1551,12 @@ impl OnlineView {
             }
             OnlineTab::Daily => self.daily_songs.get(self.selection).cloned(),
             OnlineTab::Fm if self.selection == 0 => self.fm.current.clone(),
+            OnlineTab::Cloud => self.cloud_songs.get(self.selection).cloned(),
+            OnlineTab::Purchased if self.purchased_kind == PurchasedKind::Songs => {
+                self.purchased_songs.get(self.selection).cloned()
+            }
+            OnlineTab::FreeListen => self.free_listen_songs.get(self.selection).cloned(),
+            OnlineTab::Brush if self.selection == 0 => self.brush.current.clone(),
             _ => None,
         }
     }
@@ -4366,6 +4502,8 @@ pub enum DialogKind {
     ImportBackup,
     /// Import an .m3u / .m3u8 / .pls playlist file.
     ImportPlaylist,
+    /// Export a local playlist by id.
+    ExportPlaylist(i64),
     /// Create a playlist from a typed name.
     CreatePlaylist,
     /// Ask for library folders to scan (also used on first run).
@@ -4599,6 +4737,21 @@ impl DialogState {
         dialog
     }
 
+    /// Export a local playlist to `.m3u8` or `.pls` (empty path = default dir).
+    pub fn export_playlist(id: i64, name: &str) -> Self {
+        let mut dialog = Self::new(
+            DialogKind::ExportPlaylist(id),
+            "导出歌单",
+            format!(
+                "导出歌单「{name}」为 .m3u8 或 .pls（按扩展名识别格式）；留空导出到数据目录 playlists-export/ 下，在线曲目会自动跳过。"
+            ),
+            vec!["取消".to_string(), "导出".to_string()],
+        );
+        dialog.input = Some(TextEdit::new(None, "导出路径（可留空）", ""));
+        dialog.focus = 1;
+        dialog
+    }
+
     /// Save-custom-preset dialog with a name field.
     pub fn save_custom_preset(suggested: &str) -> Self {
         let mut dialog = Self::new(
@@ -4808,6 +4961,8 @@ pub enum DialogConfirm {
     ImportBackup(PathBuf),
     /// Import this playlist file.
     ImportPlaylist(PathBuf),
+    /// Export playlist `id` to `path` (or the default directory when `None`).
+    ExportPlaylist { id: i64, path: Option<PathBuf> },
     /// Apply this `MEQ:2.0:` share code.
     ImportShareCode(String),
     /// Create a playlist with this name.
@@ -4865,6 +5020,12 @@ impl DialogConfirm {
             }
             DialogConfirm::ImportPlaylist(path) => {
                 vec![Action::Library(LibraryAction::ImportPlaylist(path))]
+            }
+            DialogConfirm::ExportPlaylist { id, path } => {
+                vec![Action::Library(LibraryAction::ExportPlaylist {
+                    playlist: id,
+                    path,
+                })]
             }
             DialogConfirm::ImportShareCode(code) => vec![Action::ImportShareCode(code)],
             DialogConfirm::CreatePlaylist(name) => {
@@ -6352,6 +6513,14 @@ impl AppState {
                 }
                 DialogConfirm::ImportPlaylist(PathBuf::from(value))
             }
+            DialogKind::ExportPlaylist(id) => DialogConfirm::ExportPlaylist {
+                id,
+                path: if value.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(value))
+                },
+            },
             DialogKind::ShareCode => {
                 if value.is_empty() {
                     DialogConfirm::None

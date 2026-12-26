@@ -1,4 +1,4 @@
-# 格式支持矩阵（v0.6.0 复核；矩阵自 v0.3.0 未变）
+# 格式支持矩阵（v0.7.0 更新：AIFF 渐进播放经 spike 验证后启用）
 
 唯一事实源：`crates/mm-core/src/formats.rs` 的 `DECODABLE_EXTENSIONS` /
 `UNSUPPORTED_FORMATS`。扫描默认扩展名（`mm-library` `DEFAULT_EXTENSIONS`）、
@@ -15,13 +15,13 @@
 | `aac` | ADTS AAC | ✅ | ✅ | ❌ 整文件下载 |
 | `ogg` | Ogg Vorbis | ✅ | ✅ | ✅ |
 | `wav` | RIFF WAVE（PCM、ADPCM） | ✅ | ✅ | ✅ |
-| `aiff` | AIFF（PCM） | ✅ | ✅ | ❌ 整文件下载（v0.3.0 新启用） |
+| `aiff` | AIFF（PCM） | ✅ | ✅ | ✅（v0.7.0 起，COMM/SSND 在文件头） |
 
 说明：
 - 解码器仍先按扩展名提示探测，失败时按文件内容再探测一次，所以扩展名写错或缺失的文件
   只要内容是上述容器仍可播放。
 - 在线渐进播放策略在 `mm-app/src/stream_cache.rs`（`streamable_format`）；
-  `aiff` 与 `aac` 在线整文件下载，不改变 DASH/HLS 计划。
+  `aac` 在线整文件下载；`aiff` 自 v0.7.0 起走渐进播放。
 - 本地 AIFF 解码由 `symphonia` 的 `aiff` feature 提供（根 `Cargo.toml`），
   `decode.rs` 有程序化生成 AIFF 的解码测试。
 
@@ -45,10 +45,14 @@
   这些行（`X` 取消），`X` 在曲目页弹出确认框提供“仅移出曲库索引（不删文件）”
   （`Library::remove_unsupported_from_index`）；启动时若发现这类旧行会一次性 toast
   提示。双击播放仍会得到解码错误提示；文件本身不会被删除。
-- 在线渐进播放：`mp3`/`flac`/`ogg`/`wav` 流式起播；`m4a`/`mp4`/`aac` 整文件下载
-  （moov 多在尾部，保持 backlog）；`aiff` 渐进播放仅为 spike（PART-07），v0.5.x
-  仍整文件下载，不承诺纳入渐进允许列表。
+- 在线渐进播放：`mp3`/`flac`/`ogg`/`wav`/`aiff` 流式起播；`m4a`/`mp4`/`aac` 整文件下载。
+  **v0.7.0 PART-07 spike 结论**：AIFF 在仅 12 KB 头部字节时 Symphonia 即可 probe 并从
+  COMM/SSND 解码音频（测试 `mm-audio` `aiff_streams_incrementally_from_growing_file_before_complete`），
+  故纳入 `streamable_format`；m4a/mp4 在 `moov` 位于 `mdat` 之后时，Symphonia 非 seek 的
+  `isomp4` 在顺序扫描到 `mdat` 即报错 `missing moov atom`（测试
+  `mp4_without_moov_before_mdat_cannot_stream_while_growing`），强行走流式只会进入失败重试，
+  因此保持整文件下载策略（如需支持仅限 faststart moov 前置文件，需额外下载层判别）。
 - 对应测试：`mm-core` `formats::tests`、`mm-library` `scanner::tests`
   （默认表一致、拒绝不可解码扩展）与 `library::tests::remove_unsupported_from_index_*`、
   `mm-ui` track_list/state/keymap 旧行标记与筛选测试、`mm-audio`
-  `decode::tests::decodes_a_generated_aiff` 与 `unplayable_formats_are_rejected`。
+  `decode::tests::decodes_a_generated_aiff`、`aiff_streams_incrementally_*`、`mp4_without_moov_*` 与 `unplayable_formats_are_rejected`。

@@ -19,10 +19,15 @@ step "version + selftest"
 "$BIN" --selftest | tee "$TMP/selftest.txt" >/dev/null
 grep -q "31" "$TMP/selftest.txt" || fail "selftest did not report 31 bands"
 
+PYTHON="${PYTHON:-}"
+if [ -z "$PYTHON" ]; then
+  if command -v python3 >/dev/null 2>&1; then PYTHON=python3; else PYTHON=python; fi
+fi
+
 step "generate test media"
 mkdir -p "$TMP/media"
 # Pure Python WAV generation: no ffmpeg dependency (PART-09).
-python3 - "$TMP/media/sine.wav" "$TMP/media/tone.wav" <<'PY'
+"$PYTHON" - "$TMP/media/sine.wav" "$TMP/media/tone.wav" <<'PY'
 import math, struct, sys, wave
 
 def write_sine(path, hz, seconds, rate):
@@ -48,7 +53,7 @@ grep -q "indexed 2" "$TMP/scan.txt" || fail "expected 2 indexed tracks"
 
 step "eq export / import round-trip"
 "$BIN" --export-eq "$TMP/eq1.json"
-python - "$TMP/eq1.json" "$TMP/eq2.json" <<'PY'
+"$PYTHON" - "$TMP/eq1.json" "$TMP/eq2.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
 gains = doc.get("gains") or []
@@ -60,13 +65,31 @@ print("gains[17] ->", doc["gains"][17])
 PY
 "$BIN" --import-eq "$TMP/eq2.json"
 "$BIN" --export-eq "$TMP/eq3.json"
-python - "$TMP/eq3.json" <<'PY'
+"$PYTHON" - "$TMP/eq3.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
 assert doc["gains"][17] == 5.5, doc["gains"][17]
 assert abs(doc["qValues"][17] - 2.0) < 1e-6, doc["qValues"][17]
 print("round-trip ok")
 PY
+
+step "playlist export / import round-trip"
+cat > "$TMP/mk_pl.py" <<'INNERPY'
+import sqlite3, os
+db = os.path.join(os.environ["MOREMUSIC_HOME"], "library.db")
+con = sqlite3.connect(db)
+con.execute("INSERT INTO playlists (name, description, created_at, updated_at) VALUES ('smoke-pl', '', 1, 1)")
+pid = con.execute("SELECT id FROM playlists WHERE name='smoke-pl'").fetchone()[0]
+for (tid,) in con.execute("SELECT id FROM tracks ORDER BY id").fetchall():
+    con.execute("INSERT INTO playlist_items (playlist_id, track_id, position) VALUES (?, ?, 0)", (pid, tid))
+con.commit()
+INNERPY
+"$PYTHON" "$TMP/mk_pl.py"
+"$BIN" --export-playlist smoke-pl "$TMP/exported.m3u8" | tee "$TMP/export.txt"
+grep -q "已导出 2 首" "$TMP/export.txt" || fail "playlist export did not report 2 tracks"
+"$BIN" --export-playlist smoke-pl "$TMP/exported.pls" >/dev/null
+"$BIN" --import-playlist "$TMP/exported.m3u8" | tee "$TMP/reimport.txt"
+grep -Eq "添加 2|导入 2|2" "$TMP/reimport.txt" || fail "playlist re-import failed"
 
 step "list devices"
 "$BIN" --list-devices | head -5
@@ -75,7 +98,7 @@ if [ "${MOREMUSIC_SMOKE_AUDIO:-0}" = "1" ]; then
   step "reference capture"
   "$BIN" --capture "$TMP/media/sine.wav" | tee "$TMP/capture.txt"
   grep -Eq "^captured [1-9][0-9]* bins" "$TMP/capture.txt" || fail "no reference profile captured"
-  python3 - "$MOREMUSIC_HOME/eq.json" <<'PY'
+  "$PYTHON" - "$MOREMUSIC_HOME/eq.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
 profile = doc.get("referenceProfile") or doc.get("reference_profile")

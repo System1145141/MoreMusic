@@ -1090,6 +1090,55 @@ impl KugouProvider {
             .ok_or_else(|| ProviderError::Unsupported("我喜欢歌单缺少云歌单标识".to_string()))
     }
 }
+
+const CLOUD_LIST_AUTH_MSG: &str = "云盘需要登录酷狗账号后查看（请在账号页登录或导入 token）";
+const PURCHASED_AUTH_MSG: &str = "已购歌曲/专辑需要登录酷狗账号后查看";
+const PURCHASED_SONGS_PAGE_SIZE: u32 = 50;
+const PURCHASED_ALBUMS_PAGE_SIZE: u32 = 15;
+
+impl KugouProvider {
+    fn require_auth(&self, message: &str) -> Result<AuthMaterial, ProviderError> {
+        match self.client.auth() {
+            Some(auth) if auth.userid != 0 && !auth.token.is_empty() => Ok(auth),
+            _ => Err(ProviderError::Auth(message.to_string())),
+        }
+    }
+
+    fn resolve_cloud_stream(
+        &self,
+        ct: &crate::v070::CloudTrackRef,
+        quality: AudioQuality,
+    ) -> Result<StreamInfo, ProviderError> {
+        let key = cache_key(&cloud_cache_id(ct), quality);
+        let now = now_secs();
+        if let Ok(map) = self.cache.lock()
+            && let Some(entry) = map.get(&key)
+            && is_fresh(entry.fetched_at, now, self.cache_secs)
+        {
+            return Ok(entry.info.clone());
+        }
+        let extra = crate::v070::cloud_url_extra_params(ct);
+        let refs: Vec<(&str, &str)> = extra
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let value = self.get_signed(HOST_GATEWAY, crate::v070::CLOUD_URL_PATH, None, &refs, &[])?;
+        let info = crate::v070::parse_cloud_url(&value, quality)?;
+        self.remember(&key, &info, now);
+        Ok(info)
+    }
+}
+
+fn cloud_cache_id(ct: &crate::v070::CloudTrackRef) -> String {
+    crate::v070::cloud_track_id(
+        &ct.file_id,
+        &ct.audio_id,
+        &ct.album_audio_id,
+        &ct.hash,
+        &ct.name,
+    )
+}
+
 impl MusicProvider for KugouProvider {
     fn id(&self) -> &'static str {
         "kugou"
@@ -1162,6 +1211,9 @@ impl MusicProvider for KugouProvider {
     }
 
     fn stream(&self, id: &str, quality: AudioQuality) -> Result<StreamInfo, ProviderError> {
+        if let Some(ct) = crate::v070::parse_cloud_track_id(id) {
+            return self.resolve_cloud_stream(&ct, quality);
+        }
         let key = cache_key(id, quality);
         let now = now_secs();
         if let Ok(map) = self.cache.lock()
@@ -1742,6 +1794,181 @@ impl MusicProvider for KugouProvider {
             .map(WebSong::to_remote)
             .filter(|track| !track.id.is_empty())
             .collect())
+    }
+
+    fn cloud_songs(&self, page: u32, page_size: u32) -> Result<SearchPage, ProviderError> {
+        use base64::Engine as _;
+        let auth = self.require_auth(CLOUD_LIST_AUTH_MSG)?;
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let (raw_body, key6) = crate::v070::cloud_list_encrypt_body(page, page_size)?;
+        let p = crate::v070::cloud_rsa_p(&key6, auth.userid, &auth.token)?;
+        let platform = self.client.platform();
+        let appid = platform.appid();
+        let clientver = platform.clientver();
+        let clienttime = now_secs().to_string();
+        let mid = {
+            let d = self.client.device();
+            if d.mid.is_empty() {
+                DEFAULT_MID.to_string()
+            } else {
+                d.mid
+            }
+        };
+        let key = signing::sign_params_key_with_salt(
+            &clienttime,
+            appid,
+            clientver,
+            platform.android_salt(),
+        );
+        let url = format!(
+            "{}{}?clienttime={clienttime}&mid={mid}&key={key}&clientver={clientver}&appid={appid}&p={p}",
+            crate::v070::CLOUD_LIST_BASE,
+            crate::v070::CLOUD_LIST_PATH,
+        );
+        let resp = self
+            .client
+            .post_raw_bytes(&url, &raw_body, "application/octet-stream")?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&resp);
+        let plain = signing::playlist_aes_decrypt(&key6, &b64)
+            .ok()
+            .or_else(|| String::from_utf8(resp.clone()).ok());
+        let text = plain.ok_or_else(|| {
+            ProviderError::Decode("云盘列表响应既不是有效密文也不是 UTF-8 JSON".to_string())
+        })?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| ProviderError::Decode(format!("云盘列表 JSON 解析失败: {e}")))?;
+        let (items, total) = crate::v070::parse_cloud_list(&value)?;
+        let has_more = (u64::from(page) * u64::from(page_size)) < total;
+        Ok(SearchPage {
+            items,
+            total,
+            page,
+            has_more,
+        })
+    }
+
+    fn purchased_songs(&self, page: u32, page_size: u32) -> Result<SearchPage, ProviderError> {
+        let auth = self.require_auth(PURCHASED_AUTH_MSG)?;
+        let page = page.max(1);
+        let page_size = if page_size == 0 {
+            PURCHASED_SONGS_PAGE_SIZE
+        } else {
+            page_size.clamp(1, 100)
+        };
+        let platform = self.client.platform();
+        let body = json!({
+            "appid": platform.appid(),
+            "userid": auth.userid,
+            "token": auth.token,
+            "page": page,
+            "pagesize": page_size,
+            "clientver": platform.clientver().to_string(),
+            "deleted": 0,
+            "need_audio_info": 1,
+            "area_code": "1",
+        });
+        let value = self.post_signed(
+            HOST_GATEWAY,
+            crate::v070::PURCHASED_SONGS_PATH,
+            None,
+            &[],
+            &[],
+            &body,
+        )?;
+        let (items, total) = crate::v070::parse_purchased_songs(&value)?;
+        Ok(SearchPage {
+            items,
+            total,
+            page,
+            has_more: (u64::from(page) * u64::from(page_size)) < total,
+        })
+    }
+
+    fn purchased_albums(
+        &self,
+        page: u32,
+        page_size: u32,
+    ) -> Result<Vec<AlbumSummary>, ProviderError> {
+        let auth = self.require_auth(PURCHASED_AUTH_MSG)?;
+        let page = page.max(1);
+        let page_size = if page_size == 0 {
+            PURCHASED_ALBUMS_PAGE_SIZE
+        } else {
+            page_size.clamp(1, 100)
+        };
+        let platform = self.client.platform();
+        let body = json!({
+            "appid": platform.appid(),
+            "userid": auth.userid,
+            "token": auth.token,
+            "page": page,
+            "pagesize": page_size,
+            "clientver": platform.clientver().to_string(),
+            "deleted": 0,
+        });
+        let value = self.post_signed(
+            HOST_GATEWAY,
+            crate::v070::PURCHASED_ALBUMS_PATH,
+            None,
+            &[],
+            &[],
+            &body,
+        )?;
+        crate::v070::parse_purchased_albums(&value)
+    }
+
+    fn free_listen_songs(
+        &self,
+        page: u32,
+        page_size: u32,
+    ) -> Result<Vec<RemoteTrack>, ProviderError> {
+        let page = page.max(1);
+        let page_size = if page_size == 0 {
+            6
+        } else {
+            page_size.clamp(1, 50)
+        };
+        let auth = self.client.auth();
+        let userid = auth.as_ref().map(|a| a.userid).unwrap_or(0);
+        let (mid, dfid) = {
+            let d = self.client.device();
+            (d.mid.clone(), d.dfid.clone())
+        };
+        let body = crate::v070::free_listen_body(userid, page, page_size);
+        let query = crate::v070::free_listen_signed_query(now_secs(), &mid, &dfid, &body);
+        let url = format!(
+            "{}{}?{}",
+            HOST_GATEWAY,
+            crate::v070::FREE_LISTEN_PATH,
+            crate::v070::encode_query(&query)
+        );
+        let value = self.client.post_json_body_with(
+            &url,
+            None,
+            &body,
+            &[("User-Agent", crate::v070::FREE_LISTEN_UA)],
+        )?;
+        crate::v070::parse_free_listen(&value)
+    }
+
+    fn brush_discover(
+        &self,
+        today_play_num: u32,
+        page_size: u32,
+    ) -> Result<Vec<RemoteTrack>, ProviderError> {
+        let auth = self.client.auth();
+        let userid = auth.as_ref().map(|a| a.userid).unwrap_or(0);
+        let body = crate::v070::brush_body(userid, today_play_num, page_size);
+        let query = crate::v070::brush_signed_query(now_secs(), userid, &body);
+        let url = format!(
+            "{}{}?{}",
+            crate::v070::BRUSH_HOST,
+            crate::v070::BRUSH_PATH,
+            crate::v070::encode_query(&query)
+        );
+        let value = self.client.post_json_body(&url, None, &body)?;
+        crate::v070::parse_brush(&value)
     }
 
     fn fm_feedback(&self, track: &RemoteTrack, feedback: FmFeedback) -> Result<(), ProviderError> {
@@ -4058,5 +4285,81 @@ mod login_tests {
         // Guest feedback is best-effort; the request must still be signed and
         // reach the provider without a transport/signing failure.
         let _ = provider.fm_feedback(&second[0], FmFeedback::Trash);
+    }
+
+    #[test]
+    #[ignore = "live network spike for v0.7 endpoints"]
+    fn live_v070_free_listen_and_brush_resolve_and_playable_urls() {
+        let provider = KugouProvider::new(&ProviderSettings::default());
+        let free = provider.free_listen_songs(1, 6).expect("free listen live");
+        assert!(!free.is_empty(), "free listen returned no songs");
+        let info = provider.stream(&free[0].id, AudioQuality::Standard);
+        match &info {
+            Ok(si) => assert!(si.url.starts_with("http")),
+            Err(e) => println!("free listen stream err (may be trial-only): {e}"),
+        }
+
+        let brush = provider.brush_discover(0, 4).expect("brush live");
+        assert!(!brush.is_empty(), "brush returned no songs");
+        let info = provider.stream(&brush[0].id, AudioQuality::Standard);
+        match &info {
+            Ok(si) => assert!(si.url.starts_with("http")),
+            Err(e) => println!("brush stream err: {e}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "live network spike for v0.7 auth-gated endpoints"]
+    fn live_v070_guest_auth_gates_and_cloud_url_signature() {
+        let provider = KugouProvider::new(&ProviderSettings::default());
+        assert!(matches!(
+            provider.cloud_songs(1, 30),
+            Err(ProviderError::Auth(_))
+        ));
+        assert!(matches!(
+            provider.purchased_songs(1, 30),
+            Err(ProviderError::Auth(_))
+        ));
+        assert!(matches!(
+            provider.purchased_albums(1, 15),
+            Err(ProviderError::Auth(_))
+        ));
+
+        // Verify the cloud tracker URL endpoint accepts our signature on a public hash.
+        let extra = vec![
+            (
+                "hash".to_string(),
+                "0f7a79adaaeeb6ea1da3e19dd637fd73".to_string(),
+            ),
+            ("ssa_flag".to_string(), "is_fromtrack".to_string()),
+            ("version".to_string(), "20102".to_string()),
+            ("ssl".to_string(), "0".to_string()),
+            ("album_audio_id".to_string(), "0".to_string()),
+            ("pid".to_string(), crate::v070::CLOUD_PID.to_string()),
+            ("audio_id".to_string(), "0".to_string()),
+            ("kv_id".to_string(), "2".to_string()),
+            (
+                "key".to_string(),
+                signing::sign_cloud_key("0f7a79adaaeeb6ea1da3e19dd637fd73", crate::v070::CLOUD_PID),
+            ),
+            ("bucket".to_string(), "musicclound".to_string()),
+            ("name".to_string(), "test.mp3".to_string()),
+            ("with_res_tag".to_string(), "0".to_string()),
+        ];
+        let refs: Vec<(&str, &str)> = extra
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        match provider.get_signed(HOST_GATEWAY, crate::v070::CLOUD_URL_PATH, None, &refs, &[]) {
+            Ok(v) => println!(
+                "CLOUD_URL_GUEST_OK: {}",
+                serde_json::to_string(&v)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(400)
+                    .collect::<String>()
+            ),
+            Err(e) => println!("CLOUD_URL_GUEST_ERR: {e}"),
+        }
     }
 }

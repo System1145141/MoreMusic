@@ -333,6 +333,37 @@ impl KugouClient {
         parse_json(&self.get_text_with(url, router, headers)?)
     }
 
+    /// POST raw binary bytes (e.g. the AES ciphertext of a cloud-list request)
+    /// and return the raw response bytes without UTF-8 loss.
+    pub fn post_raw_bytes(
+        &self,
+        url: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> Result<Vec<u8>, ProviderError> {
+        let mut req = self.agent.post(url).header("Referer", REFERER);
+        req = req.header("Content-Type", content_type);
+        if let Some(cookie) = self.cookie() {
+            req = req.header("Cookie", cookie.as_str());
+        }
+        let mut response = req.send(body).map_err(|e| map_transport(&e))?;
+        let status = response.status().as_u16();
+        let mut buf = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| ProviderError::Network(format!("读取响应失败: {e}")))?;
+        if !(200..300).contains(&status) {
+            return Err(map_http_status(
+                status,
+                &String::from_utf8_lossy(&buf[..buf.len().min(512)]),
+            ));
+        }
+        Ok(buf)
+    }
+
     /// POST a JSON body to an already signed URL.
     pub fn post_json(
         &self,

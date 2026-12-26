@@ -51,6 +51,8 @@ pub struct Cli {
     pub playlist_songs: Option<String>,
     /// Import M3U/M3U8/PLS playlist files into the local library, then exit.
     pub import_playlists: Vec<PathBuf>,
+    /// Export local playlists (`(name_or_id, file)` pairs) and exit (PART-10).
+    pub export_playlists: Vec<(String, PathBuf)>,
     /// Seconds to keep the headless online probe running (default 8).
     pub seconds: Option<u32>,
     /// Log level (error|warn|info|debug|trace).
@@ -154,6 +156,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
                 cli.import_playlists
                     .push(PathBuf::from(value(&mut it, "--import-playlist")?));
             }
+            "--export-playlist" => {
+                let name = value(&mut it, "--export-playlist")?;
+                let file = PathBuf::from(value(&mut it, "--export-playlist")?);
+                cli.export_playlists.push((name, file));
+            }
             "--play-online" => {
                 cli.play_online = Some(value(&mut it, "--play-online")?);
             }
@@ -240,6 +247,8 @@ OPTIONS:
         --user-playlists    print the account's playlists (云歌单), then exit
         --playlist-songs N  print the songs of account playlist N (1-based) or ID, then exit
         --import-playlist FILE  import an .m3u/.m3u8/.pls playlist as a local playlist, then exit
+        --export-playlist NAME FILE
+                                export a local playlist (by name or id) to .m3u8/.m3u/.pls, then exit
                             (repeatable; missing and duplicate entries are reported)
         --no-mouse          do not capture the mouse (text selection still works)
         --log-level LEVEL   error|warn|info|debug|trace (default: warn; logs/moremusic.log)
@@ -339,6 +348,20 @@ mod tests {
         );
         // The help table documents it.
         assert!(HELP.contains("--fetch-lyric"));
+    }
+
+    #[test]
+    fn export_playlist_parses_name_and_path() {
+        let c = p(&["--export-playlist", "夜跑", "/tmp/night.m3u8"]).unwrap();
+        assert_eq!(
+            c.export_playlists,
+            vec![("夜跑".to_string(), PathBuf::from("/tmp/night.m3u8"))]
+        );
+        assert!(matches!(
+            p(&["--export-playlist", "夜跑"]),
+            Err(CliError::MissingValue(_))
+        ));
+        assert!(HELP.contains("--export-playlist"));
     }
 
     #[test]

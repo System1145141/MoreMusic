@@ -237,6 +237,7 @@ pub(crate) fn map_track(row: &Row<'_>) -> rusqlite::Result<Track> {
         segment_end_ms: row
             .get::<_, Option<i64>>(26)?
             .and_then(|value| u64::try_from(value).ok()),
+        segment_pregap_ms: unsigned(row.get(27)?),
     })
 }
 

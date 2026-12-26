@@ -274,6 +274,16 @@ impl LibraryHandle {
         self.request(move |lib| lib.import_playlist_file(&file))
     }
 
+    /// Export one local playlist to `.m3u8` / `.m3u` / `.pls` (PART-10).
+    pub fn export_playlist_file(
+        &self,
+        playlist: i64,
+        path: PathBuf,
+        relative: bool,
+    ) -> Result<crate::playlist_export::ExportReport> {
+        self.request(move |lib| lib.export_playlist_file(playlist, &path, relative))
+    }
+
     /// Atomically write tags to one local file and refresh its library row.
     pub fn edit_track_tags(&self, track: TrackId, edit: crate::tags::TagEdit) -> Result<Track> {
         self.request(move |lib| lib.edit_track_tags(track, &edit))
