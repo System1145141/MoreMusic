@@ -11,7 +11,6 @@ pub mod now_playing;
 pub mod online;
 pub mod player;
 pub mod queue;
-pub mod scan;
 pub mod search;
 pub mod settings;
 
@@ -107,6 +106,5 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         Screen::Account => account::render(frame, area, state),
         Screen::Settings => settings::render(frame, area, state),
         Screen::Help => help::render(frame, area, state),
-        Screen::Scan => scan::render(frame, area, state),
     }
 }

@@ -93,9 +93,44 @@ impl Lyrics {
     }
 }
 
+/// Playback seek position (ms) for activating a lyric line under `total_offset_ms`.
+///
+/// The display clock is `position + offset` ([`Lyrics::adjusted_position`]), so a
+/// positive offset shows lines early: activating a line whose displayed start is
+/// `line_start_ms` must seek to `line_start_ms - total_offset_ms`. The result is
+/// clamped to `[0, duration_ms]`; `duration_ms == 0` only clamps at zero (FIX-06).
+pub fn seek_ms_for_line(line_start_ms: u64, total_offset_ms: i32, duration_ms: u64) -> u64 {
+    let raw = line_start_ms as i64 - total_offset_ms as i64;
+    let max = if duration_ms == 0 {
+        i64::MAX
+    } else {
+        duration_ms as i64
+    };
+    raw.clamp(0, max) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seek_ms_for_line_applies_total_offset_and_clamps() {
+        // Positive offset shows the line earlier -> seek earlier.
+        assert_eq!(seek_ms_for_line(30_000, 20_000, 180_000), 10_000);
+        // Negative offset shows the line later -> seek later.
+        assert_eq!(seek_ms_for_line(30_000, -20_000, 180_000), 50_000);
+        // Zero offset keeps the line start.
+        assert_eq!(seek_ms_for_line(30_000, 0, 180_000), 30_000);
+        // Offset larger than the line start clamps to zero.
+        assert_eq!(seek_ms_for_line(5_000, 20_000, 180_000), 0);
+        // Beyond the track duration clamps to the duration.
+        assert_eq!(seek_ms_for_line(175_000, -20_000, 180_000), 180_000);
+        // Unknown duration only clamps at zero.
+        assert_eq!(seek_ms_for_line(5_000, 20_000, 0), 0);
+        assert_eq!(seek_ms_for_line(30_000, -20_000, 0), 50_000);
+        // Combined global + per-track offsets are already summed by the caller.
+        assert_eq!(seek_ms_for_line(40_000, 15_000, 0), 25_000);
+    }
 
     #[test]
     fn adjusted_position_shifts_both_ways_and_clamps() {

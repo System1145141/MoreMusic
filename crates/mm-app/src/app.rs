@@ -8,6 +8,7 @@ use crossbeam_channel::Receiver as CbReceiver;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -63,6 +64,18 @@ pub(crate) struct DspAdapter {
     /// True while `host` replaces the built-in main EQ/effects chain; the
     /// limiter/true-peak/dither safety tail still runs through `chain`.
     external_active: bool,
+    /// Active external provider path, kept for control-thread rate rebuilds.
+    external_path: Option<PathBuf>,
+    /// Request id of the latest external DSP command (attached to failure notices).
+    external_request_id: u64,
+    /// Last spatial settings snapshot (replayed after rate rebuilds).
+    spatial_settings: Option<mm_core::SpatialSettings>,
+    /// Selected spatial IR path (metadata only on feeder; read on control thread).
+    spatial_ir_path: Option<PathBuf>,
+    /// Cached decoded IR so rate rebuilds never need to read the file from disk.
+    spatial_ir: Option<mm_dsp::ImpulseResponse>,
+    /// Queued chain notifications drained by `Player` on every loop iteration.
+    notifications: Vec<mm_audio::dsp::AudioChainNotification>,
 }
 
 impl DspAdapter {
@@ -73,6 +86,12 @@ impl DspAdapter {
             dither_output: None,
             host: None,
             external_active: false,
+            external_path: None,
+            external_request_id: 0,
+            spatial_settings: None,
+            spatial_ir_path: None,
+            spatial_ir: None,
+            notifications: Vec::new(),
         }
     }
 
@@ -99,6 +118,171 @@ impl DspAdapter {
             self.settings.clone()
         };
         self.chain.set_settings(&eq);
+    }
+
+    fn push_external_failed(&mut self, path: PathBuf, request_id: u64, reason: String) {
+        self.notifications
+            .push(mm_audio::dsp::AudioChainNotification::ExternalDspFailed {
+                path,
+                request_id,
+                reason,
+            });
+    }
+
+    /// Disable external DSP, drop its host and restore the built-in chain.
+    fn disable_external(&mut self, reason: String) {
+        let path = self
+            .external_path
+            .clone()
+            .or_else(|| self.host.as_ref().map(|host| host.path().to_path_buf()))
+            .unwrap_or_default();
+        let request_id = self.external_request_id;
+        self.host = None;
+        self.external_active = false;
+        self.external_path = None;
+        self.apply_active_eq();
+        self.push_external_failed(path, request_id, reason);
+    }
+
+    /// Disable spatial on the live chain and enqueue `SpatialFailed` so the app
+    /// can persist `config.spatial.enabled = false` (FIX-09).
+    fn disable_spatial(&mut self, reason: String) {
+        let mut off = self.spatial_settings.clone().unwrap_or_default();
+        off.enabled = false;
+        self.spatial_settings = Some(off.clone());
+        self.chain.clear_spatial_ir();
+        self.chain.set_spatial(&off);
+        self.notifications
+            .push(mm_audio::dsp::AudioChainNotification::SpatialFailed { reason });
+    }
+
+    /// Rebuild the internal chain at `rate` without any file I/O or dynamic-library
+    /// loading (feeder fallback for unexpected rate changes; FIX-09). External
+    /// host disabling is handled by the caller.
+    fn rebuild_builtin_only_at(&mut self, rate: u32) {
+        self.chain = mm_dsp::Chain::new(rate);
+        if let Some(enabled) = self.dither_output {
+            self.chain.set_dither_output(enabled);
+        }
+        if let Some(settings) = self.spatial_settings.clone() {
+            if settings.enabled && self.spatial_ir_path.is_some() {
+                let ir = self
+                    .spatial_ir
+                    .as_ref()
+                    .and_then(|cached| mm_dsp::resample_impulse_response(cached, rate));
+                match ir {
+                    Some(ir) => {
+                        if self
+                            .chain
+                            .set_spatial_ir(ir, self.spatial_ir_path.clone())
+                            .is_err()
+                        {
+                            self.disable_spatial(
+                                "空间 IR 重采样安装失败，已临时停用空间音效".to_string(),
+                            );
+                        } else {
+                            self.chain.set_spatial(&settings);
+                        }
+                    }
+                    None => {
+                        self.disable_spatial(
+                            "空间 IR 缓存不可用且音频线程禁止读盘，已临时停用空间音效".to_string(),
+                        );
+                    }
+                }
+            } else {
+                self.chain.clear_spatial_ir();
+                self.chain.set_spatial(&settings);
+            }
+        }
+        self.apply_active_eq();
+    }
+
+    /// Control-thread rate rebuild: allowed to reload the external provider library
+    /// from disk once, and restores spatial IR from cache (or control-thread load).
+    fn prepare_rate_control(&mut self, rate: u32) {
+        let rate = rate.max(8_000);
+        let ext_path = self
+            .external_path
+            .clone()
+            .or_else(|| self.host.as_ref().map(|host| host.path().to_path_buf()));
+        let had_external = self.external_active || ext_path.is_some();
+        self.host = None;
+        self.external_active = false;
+        self.external_path = None;
+
+        self.chain = mm_dsp::Chain::new(rate);
+        if let Some(enabled) = self.dither_output {
+            self.chain.set_dither_output(enabled);
+        }
+
+        if let Some(settings) = self.spatial_settings.clone() {
+            if settings.enabled && self.spatial_ir_path.is_some() {
+                let cached = self
+                    .spatial_ir
+                    .as_ref()
+                    .and_then(|ir| mm_dsp::resample_impulse_response(ir, rate));
+                // Control thread fallback if cache was never populated.
+                let ir = cached.or_else(|| {
+                    let path = self.spatial_ir_path.as_ref()?;
+                    let loaded = mm_dsp::load_impulse_response(path, rate).ok()?;
+                    self.spatial_ir = Some(loaded.clone());
+                    Some(loaded)
+                });
+                match ir {
+                    Some(ir) => {
+                        if self
+                            .chain
+                            .set_spatial_ir(ir, self.spatial_ir_path.clone())
+                            .is_ok()
+                        {
+                            self.chain.set_spatial(&settings);
+                            self.spatial_ir = self.chain.spatial_ir().cloned();
+                        } else {
+                            self.disable_spatial(
+                                "采样率切换后空间 IR 安装失败，已停用空间音效".to_string(),
+                            );
+                        }
+                    }
+                    None => {
+                        self.disable_spatial(
+                            "采样率切换后空间 IR 重采样失败，已停用空间音效".to_string(),
+                        );
+                    }
+                }
+            } else {
+                self.chain.clear_spatial_ir();
+                self.chain.set_spatial(&settings);
+            }
+        }
+
+        if had_external && let Some(path) = ext_path {
+            match mm_dsp_host::DspHost::load(&path, rate, 2) {
+                Ok(host) if host.replaces_main_chain() => {
+                    self.host = Some(host);
+                    self.external_active = true;
+                    self.external_path = Some(path);
+                }
+                Ok(host) => {
+                    let path = host.path().to_path_buf();
+                    drop(host);
+                    self.push_external_failed(
+                        path,
+                        self.external_request_id,
+                        "插件未声明 FLAG_REPLACES_MAIN_CHAIN，已在采样率切换时回退内置链"
+                            .to_string(),
+                    );
+                }
+                Err(err) => {
+                    self.push_external_failed(
+                        path,
+                        self.external_request_id,
+                        format!("采样率切换后外部 DSP 重载失败：{err}"),
+                    );
+                }
+            }
+        }
+        self.apply_active_eq();
     }
 }
 
@@ -161,6 +345,40 @@ fn adopt_toast(toast: &mut Option<(String, u64)>, deadline_ms: &mut Option<u64>,
     }
 }
 
+/// Validate a Settings Keys edit (PART-02): returns `Ok(Some(binding))` to
+/// store as a `[keys]` override, `Ok(None)` when the value is blank (drop the
+/// override, restoring the default), or `Err(message)` for unknown actions,
+/// unparsable chords, or same-context conflicts with another action's effective
+/// binding. All `DEFAULT_BINDINGS` share the global context.
+fn validate_key_binding(
+    action: &str,
+    value: &str,
+    keys: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<String>, String> {
+    if !mm_ui::DEFAULT_BINDINGS.iter().any(|(id, _)| *id == action) {
+        return Err("该设置项为只读信息，不可绑定按键".to_string());
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Some(chord) = mm_ui::KeyChord::parse(trimmed) else {
+        return Err(format!("无效的按键绑定：{trimmed}"));
+    };
+    for (other, default) in mm_ui::DEFAULT_BINDINGS {
+        if *other == action {
+            continue;
+        }
+        let effective = keys.get(*other).map(String::as_str).unwrap_or(default);
+        if let Some(other_chord) = mm_ui::KeyChord::parse(effective)
+            && other_chord == chord
+        {
+            return Err(format!("按键 {trimmed} 已被动作 {other} 占用"));
+        }
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 impl AudioChain for DspAdapter {
     fn process(&mut self, buffer: &mut [f32], sample_rate: u32) {
         let rate = if sample_rate == 0 {
@@ -168,37 +386,44 @@ impl AudioChain for DspAdapter {
         } else {
             sample_rate
         };
-        // M5-10: an external provider replaces the main chain; any processing
-        // failure disables it and falls back to the built-in chain for this and
-        // subsequent blocks (the app surfaces the warning via a log + toast).
-        if self.external_active {
-            let result = match self.host.as_mut() {
-                Some(host) => host.process(buffer),
-                None => Ok(()),
-            };
-            match result {
-                Ok(()) if self.host.is_some() => {}
-                Ok(()) => {
-                    self.external_active = false;
-                    self.apply_active_eq();
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "external DSP provider failed; falling back to built-in chain");
-                    self.external_active = false;
-                    self.host = None;
-                    self.apply_active_eq();
-                }
+        // Rate change must be handled BEFORE host.process / chain.process so the
+        // external host is never driven with mismatched sample-rate assumptions (FIX-09).
+        if self.chain.sample_rate() != rate {
+            let had_external =
+                self.host.is_some() || self.external_active || self.external_path.is_some();
+            let old_path = self
+                .external_path
+                .clone()
+                .or_else(|| self.host.as_ref().map(|host| host.path().to_path_buf()));
+            let req = self.external_request_id;
+            self.host = None;
+            self.external_active = false;
+            self.external_path = None;
+            self.rebuild_builtin_only_at(rate);
+            if had_external {
+                self.push_external_failed(
+                    old_path.unwrap_or_default(),
+                    req,
+                    "采样率在音频线程兜底中变化，外部 DSP 已停用并回退内置链（未在音频线程重载动态库）"
+                        .to_string(),
+                );
             }
         }
-        if self.chain.sample_rate() != rate {
-            // Filters, delays and envelopes are built for a fixed rate; a
-            // device running at 44.1/96 kHz would otherwise run the whole chain
-            // at the wrong time base. Rebuild at the real rate and replay the
-            // current EQ settings.
-            self.chain = mm_dsp::Chain::new(rate);
-            self.apply_active_eq();
-            if let Some(enabled) = self.dither_output {
-                self.chain.set_dither_output(enabled);
+
+        // M5-10 / FIX-08: an external provider replaces the main chain only when it
+        // advertised FLAG_REPLACES_MAIN_CHAIN. Any processing failure disables it
+        // immediately, restores the built-in chain and enqueues ExternalDspFailed.
+        if self.external_active {
+            let failure = match self.host.as_mut() {
+                Some(host) => match host.process(buffer) {
+                    Ok(()) => None,
+                    Err(err) => Some(err.to_string()),
+                },
+                None => Some("外部 DSP 宿主不存在，已回退内置链".to_string()),
+            };
+            if let Some(reason) = failure {
+                tracing::warn!(%reason, "external DSP provider failed; falling back to built-in chain");
+                self.disable_external(reason);
             }
         }
         self.chain.process(buffer, rate);
@@ -214,42 +439,87 @@ impl AudioChain for DspAdapter {
         settings: &mm_core::SpatialSettings,
         ir_path: Option<&std::path::Path>,
     ) -> Result<(), String> {
-        self.chain.set_spatial(settings);
-        match ir_path {
-            Some(path) => self
-                .chain
-                .load_spatial_ir(path)
-                .map_err(|err| err.to_string()),
-            None => {
-                self.chain.clear_spatial_ir();
-                Ok(())
+        // FIX-13: load and validate the IR before mutating settings or old IR.
+        self.chain
+            .apply_spatial_atomic(settings, ir_path)
+            .map_err(|err| err.to_string())?;
+        self.spatial_settings = Some(settings.clone());
+        self.spatial_ir_path = ir_path.map(Path::to_path_buf);
+        self.spatial_ir = self.chain.spatial_ir().cloned();
+        Ok(())
+    }
+
+    fn apply_external_dsp(
+        &mut self,
+        path: Option<&std::path::Path>,
+        request_id: u64,
+    ) -> Result<(), String> {
+        self.external_request_id = request_id;
+        // FIX-08: always unload the old host first so replacing A with B never
+        // leaves A in memory alongside B (or active when B fails to load).
+        self.host = None;
+        self.external_active = false;
+        self.external_path = None;
+        self.apply_active_eq();
+
+        match path {
+            Some(path) => {
+                match mm_dsp_host::DspHost::load(path, self.chain.sample_rate(), 2) {
+                    Ok(host) => {
+                        // FIX-08: plugins without FLAG_REPLACES_MAIN_CHAIN are not allowed
+                        // to replace the main chain; they can only be inspected via CLI.
+                        if !host.replaces_main_chain() {
+                            let p = host.path().to_path_buf();
+                            drop(host);
+                            self.push_external_failed(
+                                p,
+                                request_id,
+                                "插件未声明 FLAG_REPLACES_MAIN_CHAIN（不支持替代内置主链，仅支持 --inspect-dsp 诊断）"
+                                    .to_string(),
+                            );
+                            return Ok(());
+                        }
+                        let name = host.name().to_string();
+                        let version = host.version().to_string();
+                        tracing::info!(
+                            plugin = %name,
+                            %version,
+                            path = %path.display(),
+                            "external DSP provider loaded"
+                        );
+                        self.host = Some(host);
+                        self.external_active = true;
+                        self.external_path = Some(path.to_path_buf());
+                        self.apply_active_eq();
+                        self.notifications.push(
+                            mm_audio::dsp::AudioChainNotification::ExternalDspLoaded {
+                                path: path.to_path_buf(),
+                                request_id,
+                                name,
+                                version,
+                                replaces_main_chain: true,
+                            },
+                        );
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let reason = err.to_string();
+                        self.push_external_failed(path.to_path_buf(), request_id, reason);
+                        Ok(())
+                    }
+                }
             }
+            None => Ok(()),
         }
     }
 
-    fn apply_external_dsp(&mut self, path: Option<&std::path::Path>) -> Result<(), String> {
-        match path {
-            Some(path) => {
-                let host = mm_dsp_host::DspHost::load(path, self.chain.sample_rate(), 2)
-                    .map_err(|err| err.to_string())?;
-                tracing::info!(
-                    plugin = host.name(),
-                    version = host.version(),
-                    path = %host.path().display(),
-                    "external DSP provider loaded"
-                );
-                self.host = Some(host);
-                self.external_active = true;
-                self.apply_active_eq();
-                Ok(())
-            }
-            None => {
-                self.host = None;
-                self.external_active = false;
-                self.apply_active_eq();
-                Ok(())
-            }
-        }
+    fn prepare_sample_rate(&mut self, sample_rate: u32) -> Result<(), String> {
+        self.prepare_rate_control(sample_rate.max(8_000));
+        Ok(())
+    }
+
+    fn drain_notifications(&mut self) -> Vec<mm_audio::dsp::AudioChainNotification> {
+        std::mem::take(&mut self.notifications)
     }
 
     fn set_dither_output(&mut self, enabled: bool) {
@@ -334,6 +604,16 @@ pub struct LyricsResult {
     pub error: Option<String>,
     /// Lyric key of the track the result belongs to.
     pub key: String,
+    /// Request generation of the lookup (FIX-10).
+    pub seq: u64,
+}
+
+/// In-flight lyric lookup identity (FIX-10): both the track key and the request
+/// generation must match before a result is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingLyrics {
+    key: String,
+    seq: u64,
 }
 
 /// The document a finished lookup actually resolved.
@@ -394,15 +674,20 @@ enum ProviderEvent {
     /// Manual lyric search candidates (M5-03); `seq` drops stale answers.
     LyricSearch {
         seq: u64,
+        generation: u64,
+        target_track_key: String,
         result: Result<Vec<LyricSearchCandidate>, String>,
     },
     /// Live preview of the highlighted lyric candidate.
     LyricPreview {
         seq: u64,
+        generation: u64,
+        target_track_key: String,
         result: Result<Option<Lyrics>, String>,
     },
     /// Stream URL re-resolve for stall recovery (M5-07).
     StreamRecovery {
+        request_id: u64,
         key: String,
         attempt: u32,
         position_ms: u64,
@@ -492,6 +777,39 @@ struct ResumePlaybackContext {
     track_keys: Vec<String>,
 }
 
+/// Where a deferred stream seek came from (FIX-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeekSource {
+    Recovery,
+    Bucket,
+}
+
+/// Deferred seek consumed once the target stream is loaded (FIX-05).
+#[derive(Debug, Clone)]
+struct PendingSeek {
+    position_ms: u64,
+    source: SeekSource,
+    key: String,
+    attempt: u64,
+}
+
+/// Identity of the in-flight stall-recovery refetch request (FIX-01).
+#[derive(Debug, Clone)]
+struct RecoveryTarget {
+    key: String,
+    remote_id: String,
+    track: Track,
+    request_id: u64,
+}
+
+/// Asynchronous outcome of spawning the external MV opener (FIX-12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExternalOpenResult {
+    url: String,
+    ok: bool,
+    reason: Option<String>,
+}
+
 /// Everything the application owns.
 pub struct App {
     paths: AppPaths,
@@ -576,9 +894,11 @@ pub struct App {
     /// A negative entry stops the pipeline from asking again for the same
     /// track; `r` on the lyrics screen (`force`) bypasses it.
     lyrics_attempted: HashMap<String, (bool, String)>,
-    /// Key of the lookup currently in flight; a result for any other key is
-    /// late news about a track the user already left.
-    lyrics_pending: Option<String>,
+    /// Key + generation of the lookup currently in flight; a result for any
+    /// other key/seq is late news about a track the user already left.
+    lyrics_pending: Option<PendingLyrics>,
+    /// Monotonic generation for automatic/manual lyric lookups (FIX-10).
+    lyrics_request_seq: u64,
     /// Online documents resolved for tracks, keyed by [`track_lyric_key`].
     ///
     /// A loop or a replay re-emits the same `Track`; [`AppState::apply_event`]
@@ -603,21 +923,42 @@ pub struct App {
     stream_recovery: StreamRecovery,
     /// True while a recovery refetch resolve thread is in flight.
     recovery_inflight: bool,
-    /// Position to seek to once a refetched stream becomes ready.
-    recovery_resume_ms: Option<u64>,
-    /// Position to seek to once a stream started from a resume bucket is ready (M5-08).
-    pending_play_seek_ms: Option<u64>,
+    /// Target captured when the refetch was issued (FIX-01).
+    recovery_target: Option<RecoveryTarget>,
+    /// Monotonic request id for recovery refetch requests.
+    recovery_request_seq: u64,
+    /// Wall-clock deadline for the in-flight recovery request (FIX-03).
+    recovery_deadline_ms: Option<u64>,
+    /// Whether playback was `Playing` on the previous recovery tick (FIX-03).
+    last_recovery_playing: bool,
+    /// Unified deferred seek consumed when the stream is ready/loaded (FIX-05).
+    pending_stream_seek: Option<PendingSeek>,
     /// Wire id of the online track being resolved/played (for refetch).
     current_remote_id: Option<String>,
+    /// Monotonic request id of the latest external DSP load/unload command (FIX-08).
+    dsp_request_id: u64,
+    /// Path expected to load while waiting for `ExternalDspLoaded`/`ExternalDspFailed`.
+    dsp_pending: Option<PathBuf>,
+    /// Path of the currently active external provider (for runtime failure checks).
+    dsp_active_path: Option<PathBuf>,
     /// Multi-bucket resume tracker (M5-08).
     resume_tracker: ResumeTracker,
     resume_context: Option<ResumePlaybackContext>,
     resume_last_saved: (String, u64),
     /// Resume context of the online detail currently shown (album/playlist/artist).
     detail_resume_context: Option<(ResumeContext, String)>,
+    /// Resume context of the page currently open (online detail or local playlist).
+    resume_ui_context: Option<ResumeContext>,
     /// Wall-clock instant ([`now_ms`]) at which the toast on screen dies, see
     /// [`adopt_toast`]. `None` when no toast is showing.
     toast_deadline_ms: Option<u64>,
+    /// Results from external-opener monitor threads (FIX-12).
+    external_open_rx: CbReceiver<ExternalOpenResult>,
+    external_open_tx: crossbeam_channel::Sender<ExternalOpenResult>,
+    /// Stop flag shared with opener monitor threads; set on app shutdown.
+    opener_stop: Arc<AtomicBool>,
+    /// Whether the one-time unsupported-format hint has been shown this session.
+    unsupported_hint_shown: bool,
     quit: bool,
 }
 
@@ -663,6 +1004,7 @@ impl App {
         );
         let cache = Arc::new(StreamCache::with_provider(&paths, &config.provider));
         let (fetch_tx, fetch_events) = crossbeam_channel::unbounded();
+        let (external_open_tx, external_open_rx) = crossbeam_channel::unbounded();
         let (provider_tx, provider_events) = mpsc::channel();
         let device = DeviceIdentity::load_or_create(&paths).unwrap_or_else(|err| {
             tracing::warn!("cannot load device.json: {err}");
@@ -743,6 +1085,7 @@ impl App {
             quit: false,
             lyrics_attempted: HashMap::new(),
             lyrics_pending: None,
+            lyrics_request_seq: 0,
             lyrics_documents: HashMap::new(),
             lyrics_document_order: VecDeque::new(),
             lyrics_source: None,
@@ -751,14 +1094,25 @@ impl App {
             lyrics_preview_seq: 0,
             stream_recovery: StreamRecovery::new(RecoveryConfig::default()),
             recovery_inflight: false,
-            recovery_resume_ms: None,
-            pending_play_seek_ms: None,
+            recovery_target: None,
+            recovery_request_seq: 0,
+            recovery_deadline_ms: None,
+            last_recovery_playing: false,
+            pending_stream_seek: None,
             current_remote_id: None,
+            dsp_request_id: 0,
+            dsp_pending: None,
+            dsp_active_path: None,
             resume_tracker: ResumeTracker::default(),
             resume_context: None,
             resume_last_saved: (String::new(), 0),
             detail_resume_context: None,
+            resume_ui_context: None,
             toast_deadline_ms: None,
+            external_open_rx,
+            external_open_tx,
+            opener_stop: Arc::new(AtomicBool::new(false)),
+            unsupported_hint_shown: false,
             initial_paths: cli.paths.clone(),
             scan_started: None,
             presets,
@@ -837,6 +1191,8 @@ impl App {
         self.player.set_shuffle(self.config.playback.shuffle);
         self.player
             .set_stop_after_current(self.config.playback.sleep_stop_after_current);
+        self.player
+            .set_stop_after_queue(self.config.playback.stop_after_queue);
         self.player.apply_eq(self.eq.clone());
         self.player
             .set_normalization(self.config.audio.normalization_gain);
@@ -968,6 +1324,9 @@ impl App {
         while let Ok(event) = self.fetch_events.try_recv() {
             self.on_fetch_event(event);
         }
+        while let Ok(result) = self.external_open_rx.try_recv() {
+            self.on_external_open_result(result);
+        }
         let mut requests = Vec::new();
         if let Some(rx) = &self.ipc_events {
             while let Ok(request) = rx.try_recv() {
@@ -1090,6 +1449,76 @@ impl App {
     }
 
     fn on_player_event(&mut self, event: PlayerEvent) {
+        // FIX-08/FIX-09: DSP chain notifications are correlated with the latest
+        // request id; stale events from an earlier toggle/provider switch must
+        // never write `enabled` back to true or overwrite the current status.
+        match &event {
+            PlayerEvent::ExternalDspLoaded {
+                path,
+                request_id,
+                name,
+                version,
+                ..
+            } => {
+                let matched = *request_id == self.dsp_request_id
+                    && self.dsp_pending.as_deref() == Some(path.as_path());
+                if !matched {
+                    tracing::info!(
+                        request_id,
+                        expected = self.dsp_request_id,
+                        path = %path.display(),
+                        "ignoring stale ExternalDspLoaded"
+                    );
+                    return;
+                }
+                self.dsp_pending = None;
+                self.dsp_active_path = Some(path.clone());
+                self.config.dsp.enabled = true;
+                self.state.config.dsp.enabled = true;
+                self.save_config();
+                self.state.refresh_settings_rows();
+                self.toast(format!("外部 DSP 已启用（替代主链）：{name} {version}"));
+                self.state.apply_event(event);
+                return;
+            }
+            PlayerEvent::ExternalDspFailed {
+                path,
+                request_id,
+                reason,
+            } => {
+                let pending_match = self.dsp_pending.as_deref() == Some(path.as_path());
+                let active_match = self.dsp_active_path.as_deref() == Some(path.as_path());
+                let matched = *request_id == self.dsp_request_id && (pending_match || active_match);
+                if !matched {
+                    tracing::info!(
+                        request_id,
+                        expected = self.dsp_request_id,
+                        path = %path.display(),
+                        "ignoring stale ExternalDspFailed"
+                    );
+                    return;
+                }
+                self.dsp_pending = None;
+                self.dsp_active_path = None;
+                self.config.dsp.enabled = false;
+                self.state.config.dsp.enabled = false;
+                self.save_config();
+                self.state.refresh_settings_rows();
+                self.toast(format!("外部 DSP 已禁用：{reason}"));
+                self.state.apply_event(event);
+                return;
+            }
+            PlayerEvent::SpatialFailed { reason } => {
+                self.config.spatial.enabled = false;
+                self.state.config.spatial.enabled = false;
+                self.save_config();
+                self.state.refresh_settings_rows();
+                self.toast(format!("空间音效已停用：{reason}"));
+                self.state.apply_event(event);
+                return;
+            }
+            _ => {}
+        }
         // The player publishes the EQ it is actually running: a reference match
         // (or a preset applied inside the chain) has to land back in the app and
         // in eq.json, otherwise `--export-eq` would write the pre-match curve.
@@ -1244,6 +1673,11 @@ impl App {
     /// lookup that already resolved it will not run a second time.
     fn after_track_change(&mut self, track: &Track) {
         let key = track_lyric_key(track);
+        // FIX-10: a new track closes the lyric-search modal and invalidates any
+        // in-flight candidate/preview answer for the previous track.
+        self.state.lyrics_search = None;
+        self.lyrics_search_seq = self.lyrics_search_seq.wrapping_add(1);
+        self.lyrics_preview_seq = self.lyrics_preview_seq.wrapping_add(1);
         // The new track's document (if any) replaces the old one; a track with
         // no lyrics must not let a later settings change resurrect the old ones.
         self.lyrics_source = None;
@@ -1281,7 +1715,11 @@ impl App {
             if timed {
                 // An in-flight lookup for some other track is stale now. A
                 // lookup for this very key (`r`) is still wanted and kept.
-                if self.lyrics_pending.as_deref() != Some(key.as_str()) {
+                if self
+                    .lyrics_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.key != key)
+                {
                     self.lyrics_pending = None;
                 }
             }
@@ -1305,7 +1743,11 @@ impl App {
             self.state.set_lyrics_status(status);
             // An in-flight answer for a different track must not replace this
             // document when it lands; the one for this key (`r`) is kept.
-            if self.lyrics_pending.as_deref() != Some(key.as_str()) {
+            if self
+                .lyrics_pending
+                .as_ref()
+                .is_some_and(|pending| pending.key != key)
+            {
                 self.lyrics_pending = None;
             }
         }
@@ -1444,14 +1886,23 @@ impl App {
         if !wanted {
             return;
         }
-        if self.lyrics_pending.as_deref() == Some(key.as_str()) {
+        if self
+            .lyrics_pending
+            .as_ref()
+            .is_some_and(|pending| pending.key == key)
+        {
             // A loop can re-emit the track while its first lookup is still in
             // flight; that answer is already coming, so keep the pane reporting
             // the load instead of starting a duplicate request.
             self.state.set_lyrics_status(mm_ui::LyricsStatus::Loading);
             return;
         }
-        self.lyrics_pending = Some(key.clone());
+        self.lyrics_request_seq = self.lyrics_request_seq.wrapping_add(1);
+        let seq = self.lyrics_request_seq;
+        self.lyrics_pending = Some(PendingLyrics {
+            key: key.clone(),
+            seq,
+        });
         self.state.set_lyrics_status(mm_ui::LyricsStatus::Loading);
 
         let request = LyricRequest {
@@ -1517,6 +1968,7 @@ impl App {
                                 detail,
                                 error: None,
                                 key: key.clone(),
+                                seq,
                             }
                         }
                         None => LyricsResult {
@@ -1524,6 +1976,7 @@ impl App {
                             detail: String::new(),
                             error: Some("歌词内容为空".to_string()),
                             key: key.clone(),
+                            seq,
                         },
                     }
                 }
@@ -1532,6 +1985,7 @@ impl App {
                     detail: String::new(),
                     error: Some(err.to_string()),
                     key: key.clone(),
+                    seq,
                 },
             };
             let _ = tx.send(ProviderEvent::Lyrics(Box::new(outcome)));
@@ -1560,7 +2014,22 @@ impl App {
             return;
         };
         let duration = self.state.now.duration_ms;
+        let target_track_key = self
+            .state
+            .now
+            .track
+            .as_ref()
+            .map(track_lyric_key)
+            .unwrap_or_default();
+        let pref_key = self
+            .state
+            .now
+            .track
+            .as_ref()
+            .map(lyric_pref_key)
+            .unwrap_or_default();
         self.lyrics_search_seq = self.lyrics_search_seq.wrapping_add(1);
+        self.lyrics_preview_seq = self.lyrics_preview_seq.wrapping_add(1);
         let seq = self.lyrics_search_seq;
         if let Some(modal) = self.state.lyrics_search.as_mut() {
             modal.loading = true;
@@ -1569,20 +2038,38 @@ impl App {
             modal.selected = 0;
             modal.preview = None;
             modal.preview_error = None;
+            modal.target_track_key = target_track_key.clone();
+            modal.pref_key = pref_key;
+            modal.generation = seq;
         }
         let tx = self.provider_tx.clone();
+        let generation = seq;
+        let target_track_key_for_thread = target_track_key.clone();
         std::thread::spawn(move || {
             let result = authed_call(&provider, &tx, || {
                 provider.search_lyrics(&keyword, duration)
             })
             .map_err(|err| err.to_string());
-            let _ = tx.send(ProviderEvent::LyricSearch { seq, result });
+            let _ = tx.send(ProviderEvent::LyricSearch {
+                seq,
+                generation,
+                target_track_key: target_track_key_for_thread,
+                result,
+            });
         });
     }
 
     /// Download a live preview of one lyric candidate (M5-03).
     fn preview_lyric_candidate(&mut self, id: &str, accesskey: &str, format: &str) {
         let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        let Some((generation, target_track_key)) = self
+            .state
+            .lyrics_search
+            .as_ref()
+            .map(|modal| (modal.generation, modal.target_track_key.clone()))
+        else {
             return;
         };
         self.lyrics_preview_seq = self.lyrics_preview_seq.wrapping_add(1);
@@ -1606,6 +2093,8 @@ impl App {
             });
             let _ = tx.send(ProviderEvent::LyricPreview {
                 seq,
+                generation,
+                target_track_key,
                 result: result.map(Some),
             });
         });
@@ -1626,6 +2115,7 @@ impl App {
 
     /// Apply a manually chosen lyric candidate to the current track and persist
     /// the choice by track identity (M5-03).
+    #[allow(clippy::too_many_arguments)]
     fn apply_lyric_choice(
         &mut self,
         id: &str,
@@ -1634,16 +2124,30 @@ impl App {
         title: &str,
         artist: &str,
         duration_ms: u64,
+        target_track_key: &str,
+        pref_key: &str,
+        _generation: u64,
     ) {
         let Some(track) = self.state.now.track.clone() else {
             self.toast("当前没有正在播放的曲目");
             return;
         };
+        // FIX-10: the choice belongs to the modal's captured track identity; if
+        // the current track changed, refuse instead of writing another track's
+        // preference.
+        if track_lyric_key(&track) != target_track_key || lyric_pref_key(&track) != pref_key {
+            self.toast("当前曲目已切换，请重新打开歌词搜索");
+            return;
+        }
         let Some(provider) = self.provider.clone() else {
             self.toast("在线音乐未启用");
             return;
         };
-        let pref_key = lyric_pref_key(&track);
+        let pref_key = pref_key.to_string();
+        // Any in-flight candidate/preview request belongs to the closed modal.
+        self.state.lyrics_search = None;
+        self.lyrics_search_seq = self.lyrics_search_seq.wrapping_add(1);
+        self.lyrics_preview_seq = self.lyrics_preview_seq.wrapping_add(1);
         let record = LyricChoiceRecord {
             id: id.to_string(),
             accesskey: accesskey.to_string(),
@@ -1659,7 +2163,12 @@ impl App {
         }
         self.state.lyrics_has_saved_choice = true;
         let key = track_lyric_key(&track);
-        self.lyrics_pending = Some(key.clone());
+        self.lyrics_request_seq = self.lyrics_request_seq.wrapping_add(1);
+        let seq = self.lyrics_request_seq;
+        self.lyrics_pending = Some(PendingLyrics {
+            key: key.clone(),
+            seq,
+        });
         self.state.set_lyrics_status(mm_ui::LyricsStatus::Loading);
         let lyrics_config = self.config.lyrics.clone();
         let local_path = (track.source == mm_core::SourceKind::Local)
@@ -1700,6 +2209,7 @@ impl App {
                                 detail,
                                 error: None,
                                 key: key.clone(),
+                                seq,
                             }
                         }
                         None => LyricsResult {
@@ -1707,6 +2217,7 @@ impl App {
                             detail: String::new(),
                             error: Some("歌词内容为空".to_string()),
                             key: key.clone(),
+                            seq,
                         },
                     }
                 }
@@ -1715,6 +2226,7 @@ impl App {
                     detail: String::new(),
                     error: Some(err.to_string()),
                     key: key.clone(),
+                    seq,
                 },
             };
             let _ = tx.send(ProviderEvent::Lyrics(Box::new(outcome)));
@@ -1734,6 +2246,9 @@ impl App {
             return;
         }
         self.state.lyrics_has_saved_choice = false;
+        self.state.lyrics_search = None;
+        self.lyrics_search_seq = self.lyrics_search_seq.wrapping_add(1);
+        self.lyrics_preview_seq = self.lyrics_preview_seq.wrapping_add(1);
         let key = track_lyric_key(&track);
         self.lyrics_attempted.remove(&key);
         self.lyrics_pending = None;
@@ -1782,6 +2297,9 @@ impl App {
                 self.toast(reason);
                 self.player.pause();
                 self.recovery_inflight = false;
+                self.recovery_target = None;
+                self.recovery_deadline_ms = None;
+                self.last_recovery_playing = false;
             }
             RecoveryAction::SkipNextTrack => {
                 self.toast("流缓冲失败，自动切换到下一首");
@@ -1791,13 +2309,40 @@ impl App {
         }
     }
 
+    /// Manual recovery exit from the terminal stream-error state (FIX-03).
+    fn manual_retry_stream(&mut self) {
+        let position = self.state.now.position_ms;
+        let now = now_ms() as i64;
+        let action = self.stream_recovery.manual_retry(now, position);
+        if matches!(action, RecoveryAction::Refetch { .. }) {
+            self.toast("重新尝试缓冲恢复");
+            // If the failed download already released `pending_remote`, rebuild
+            // it from the current online track so the refetch has a target.
+            if self.pending_remote.is_none()
+                && let (Some(track), Some(remote_id)) =
+                    (self.remote_now.clone(), self.current_remote_id.clone())
+            {
+                let quality = parse_quality(&self.config.provider.quality);
+                let key = format!("{}-{}", remote_id, quality_key(quality));
+                self.next_fetch = self.next_fetch.wrapping_add(1);
+                let attempt = self.next_fetch;
+                self.pending_remote = Some((key, track, attempt));
+            }
+            self.handle_recovery_action(action, position);
+        }
+    }
+
     /// Kick off a background URL re-resolve bypassing the provider URL cache.
+    ///
+    /// FIX-01: the target `(key, remote_id, track, request_id)` is captured here
+    /// and every result is validated against it before touching playback state.
     fn start_stream_refetch(&mut self, attempt: u32, position_ms: u64) {
         let Some(provider) = self.provider.clone() else {
+            self.fail_stream_refetch_start("流式重取缺少在线音乐提供者", position_ms);
             return;
         };
         let Some(remote_id) = self.current_remote_id.clone() else {
-            self.toast("流式重取缺少在线曲目 id");
+            self.fail_stream_refetch_start("流式重取缺少在线曲目 id", position_ms);
             return;
         };
         let key = self
@@ -1807,9 +2352,30 @@ impl App {
             .or_else(|| self.stream_key.clone())
             .unwrap_or_default();
         if key.is_empty() {
+            self.fail_stream_refetch_start("流式重取缺少曲目标识", position_ms);
             return;
         }
+        let track = self
+            .pending_remote
+            .as_ref()
+            .filter(|(pending_key, _, _)| pending_key == &key)
+            .map(|(_, track, _)| track.clone())
+            .or_else(|| self.remote_now.clone());
+        let Some(track) = track else {
+            self.fail_stream_refetch_start("流式重取时曲目已切换", position_ms);
+            return;
+        };
+        self.recovery_request_seq = self.recovery_request_seq.wrapping_add(1);
+        let request_id = self.recovery_request_seq;
+        self.recovery_target = Some(RecoveryTarget {
+            key: key.clone(),
+            remote_id: remote_id.clone(),
+            track,
+            request_id,
+        });
         self.recovery_inflight = true;
+        let stall_timeout = self.recovery_config().stall_timeout_ms;
+        self.recovery_deadline_ms = Some(now_ms().saturating_add(stall_timeout + 15_000));
         let quality = parse_quality(&self.config.provider.quality);
         let tx = self.provider_tx.clone();
         std::thread::spawn(move || {
@@ -1818,6 +2384,7 @@ impl App {
             })
             .map_err(|err| err.to_string());
             let _ = tx.send(ProviderEvent::StreamRecovery {
+                request_id,
                 key,
                 attempt,
                 position_ms,
@@ -1826,44 +2393,102 @@ impl App {
         });
     }
 
+    /// Early failure before a refetch request could even be issued (FIX-03):
+    /// feed the state machine instead of silently returning and leaving the
+    /// recovery state stuck.
+    fn fail_stream_refetch_start(&mut self, reason: &str, position_ms: u64) {
+        let now = now_ms() as i64;
+        self.recovery_inflight = false;
+        self.recovery_target = None;
+        self.recovery_deadline_ms = None;
+        let action =
+            self.stream_recovery
+                .on_refetch_result(now, false, Some(reason), position_ms, 0);
+        self.handle_recovery_action(action, position_ms);
+    }
+
     /// Result of a stall-recovery URL re-resolve. On success a fresh download
     /// (new attempt / new `.part` file) starts and playback seeks back.
     fn on_stream_recovery_result(
         &mut self,
+        request_id: u64,
         key: String,
         _attempt: u32,
         position_ms: u64,
         result: Result<StreamInfo, String>,
     ) {
+        let Some(target) = self.recovery_target.clone() else {
+            tracing::info!(
+                request_id,
+                %key,
+                "ignoring recovery result without an active target"
+            );
+            return;
+        };
+        if !recovery_target_matches(
+            &target,
+            request_id,
+            &key,
+            &self.pending_remote,
+            self.stream_key.as_deref(),
+            self.current_remote_id.as_deref(),
+        ) {
+            // FIX-01: a stale answer for a track the user already left must not
+            // start a download or clear the in-flight flag of a newer request.
+            tracing::info!(
+                request_id,
+                expected = target.request_id,
+                %key,
+                expected_key = %target.key,
+                "ignoring stale stream recovery result"
+            );
+            return;
+        }
         self.recovery_inflight = false;
+        self.recovery_target = None;
+        self.recovery_deadline_ms = None;
         let now = now_ms() as i64;
         match result {
             Ok(info) => {
-                let Some((_, track, _)) = self.pending_remote.clone() else {
-                    self.toast("流式重取时曲目已切换");
-                    return;
-                };
                 self.next_fetch = self.next_fetch.wrapping_add(1);
                 let attempt = self.next_fetch;
-                self.pending_remote = Some((key.clone(), track, attempt));
+                self.pending_remote = Some((target.key.clone(), target.track.clone(), attempt));
                 self.stream_key = None;
                 self.stream_attempt = None;
                 self.stream_progress = None;
-                self.recovery_resume_ms = Some(position_ms);
-                let action = self
-                    .stream_recovery
-                    .on_refetch_result(now, true, None, position_ms);
+                if position_ms > 0 {
+                    self.pending_stream_seek = Some(PendingSeek {
+                        position_ms,
+                        source: SeekSource::Recovery,
+                        key: target.key.clone(),
+                        attempt,
+                    });
+                } else {
+                    self.pending_stream_seek = None;
+                }
+                let action =
+                    self.stream_recovery
+                        .on_refetch_result(now, true, None, position_ms, 0);
                 self.handle_recovery_action(action, position_ms);
                 let cache = self.cache.clone();
                 let fetch_tx = self.fetch_tx.clone();
                 let streaming = streaming_enabled();
-                if let Err(err) = spawn_fetch(cache, key, attempt, info, fetch_tx, streaming) {
+                if let Err(err) = spawn_fetch(
+                    cache,
+                    target.key.clone(),
+                    attempt,
+                    info,
+                    fetch_tx,
+                    streaming,
+                ) {
                     let message = err.to_string();
+                    self.pending_stream_seek = None;
                     let action = self.stream_recovery.on_refetch_result(
                         now,
                         false,
                         Some(message.as_str()),
                         position_ms,
+                        0,
                     );
                     self.handle_recovery_action(action, position_ms);
                 } else {
@@ -1871,9 +2496,13 @@ impl App {
                 }
             }
             Err(message) => {
-                let action =
-                    self.stream_recovery
-                        .on_refetch_result(now, false, Some(&message), position_ms);
+                let action = self.stream_recovery.on_refetch_result(
+                    now,
+                    false,
+                    Some(&message),
+                    position_ms,
+                    0,
+                );
                 self.handle_recovery_action(action, position_ms);
             }
         }
@@ -1881,12 +2510,48 @@ impl App {
 
     /// Periodic recovery tick (backoff timers) and progress sampling.
     fn tick_stream_recovery(&mut self) {
-        if self.state.now.state != mm_core::PlaybackState::Playing {
-            return;
+        // FIX-03: check the in-flight deadline before anything else, even when
+        // playback is paused/stopped, so a hung refetch can never wedge
+        // `recovery_inflight` forever.
+        let now_wall = now_ms();
+        if self.recovery_inflight
+            && self
+                .recovery_deadline_ms
+                .is_some_and(|deadline| now_wall >= deadline)
+        {
+            let position = self.state.now.position_ms;
+            self.recovery_inflight = false;
+            self.recovery_target = None;
+            self.recovery_deadline_ms = None;
+            let action = self.stream_recovery.on_refetch_result(
+                now_wall as i64,
+                false,
+                Some("恢复请求超时"),
+                position,
+                0,
+            );
+            self.handle_recovery_action(action, position);
         }
         let now = now_ms() as i64;
         let position = self.state.now.position_ms;
         let duration = self.state.now.duration_ms;
+        let bytes = self
+            .stream_progress
+            .as_ref()
+            .map(|progress| progress.len())
+            .unwrap_or(0);
+        let playing = self.state.now.state == mm_core::PlaybackState::Playing;
+        if !playing {
+            // Paused/stopped time never counts as a stall: keep moving the idle
+            // baseline and skip progress/stall detection entirely.
+            self.stream_recovery.mark_idle(now, position, bytes);
+            self.last_recovery_playing = false;
+            return;
+        }
+        if !self.last_recovery_playing {
+            self.stream_recovery.on_resume(now, position, bytes);
+            self.last_recovery_playing = true;
+        }
         // Near the end of the track a stalled position is the normal end, not a
         // network stall.
         if duration > 0 && position.saturating_add(1_500) >= duration {
@@ -1894,11 +2559,6 @@ impl App {
         }
         let active = self.stream_key.is_some() || self.remote_now.is_some();
         if active {
-            let bytes = self
-                .stream_progress
-                .as_ref()
-                .map(|progress| progress.len())
-                .unwrap_or(0);
             let action = self.stream_recovery.observe_progress(now, position, bytes);
             if !matches!(action, RecoveryAction::None) {
                 self.handle_recovery_action(action, position);
@@ -1911,45 +2571,47 @@ impl App {
     }
 
     /// Continue playback from the saved bucket of the currently open detail page.
+    ///
+    /// FIX-14: dispatch is mutually exclusive on the open page context — an
+    /// online detail mismatch never falls through to the local playlist branch.
     fn resume_current_bucket(&mut self) {
-        let Some(hint) = self.state.resume_hint.clone() else {
+        self.sync_resume_ui_context();
+        let Some(ctx) = self.resume_ui_context.clone() else {
             self.toast("当前页面没有可继续的播放记录");
             return;
         };
-        if let Some(detail) = self.state.online.detail.clone() {
-            let current_key = self
-                .detail_resume_context
-                .as_ref()
-                .map(|(ctx, _)| ctx.storage_key());
-            if current_key.as_deref() == Some(hint.context_key.as_str())
-                && !detail.tracks.is_empty()
-            {
-                let index = hint.track_index.min(detail.tracks.len() - 1);
-                self.play_remote_queue(detail.tracks.clone(), index);
-                if hint.position_ms > 0 {
-                    // The stream resolves asynchronously; on_stream_ready applies this
-                    // seek once the growing part file is ready.
-                    self.pending_play_seek_ms = Some(hint.position_ms);
-                }
-                self.toast(format!(
-                    "{} · 从 {} ms 继续",
-                    hint.label(),
-                    hint.position_ms
-                ));
+        let Some(hint) = self
+            .state
+            .resume_hint
+            .clone()
+            .filter(|hint| hint.context_key == ctx.storage_key())
+        else {
+            self.toast("当前页面没有可继续的播放记录");
+            return;
+        };
+        if ctx.kind.is_online() {
+            let detail_ok = self.state.online.detail.as_ref().is_some_and(|detail| {
+                !detail.tracks.is_empty()
+                    && self
+                        .detail_resume_context
+                        .as_ref()
+                        .map(|(ctx, _)| ctx.storage_key())
+                        == Some(ctx.storage_key())
+            });
+            let Some(detail) = self.state.online.detail.clone().filter(|_| detail_ok) else {
+                self.toast("当前详情页的曲目列表不可用，无法继续播放");
                 return;
-            }
-        }
-        if let Some(open) = self.state.library.playlist_open.clone()
-            && !open.tracks.is_empty()
-        {
-            let index = hint.track_index.min(open.tracks.len() - 1);
-            self.stop_fm_silent();
-            self.leave_remote_playback();
-            self.state.set_queue(open.tracks.clone());
-            self.state.queue_selection = index;
-            self.player.play_queue(open.tracks.clone(), index);
+            };
+            let index = if hint.missing_track {
+                0
+            } else {
+                hint.track_index.min(detail.tracks.len() - 1)
+            };
+            self.play_remote_queue(detail.tracks.clone(), index);
             if hint.position_ms > 0 {
-                self.player.seek(Duration::from_millis(hint.position_ms));
+                // The stream resolves asynchronously; on_stream_ready consumes
+                // this seek once the growing part file is ready.
+                self.defer_stream_seek(hint.position_ms, SeekSource::Bucket);
             }
             self.toast(format!(
                 "{} · 从 {} ms 继续",
@@ -1958,7 +2620,139 @@ impl App {
             ));
             return;
         }
-        self.toast("当前详情页的曲目列表不可用，无法继续播放");
+        // Local playlist page only (never use the online detail's track_index).
+        let Some(open) = self.state.library.playlist_open.clone() else {
+            self.toast("当前页面没有可继续的播放记录");
+            return;
+        };
+        if ctx != ResumeContext::local(ResumeContextKind::Playlist, open.id.to_string())
+            || open.tracks.is_empty()
+        {
+            self.toast("当前页面没有可继续的播放记录");
+            return;
+        }
+        let index = if hint.missing_track {
+            0
+        } else {
+            hint.track_index.min(open.tracks.len() - 1)
+        };
+        self.stop_fm_silent();
+        self.leave_remote_playback();
+        self.state.set_queue(open.tracks.clone());
+        self.state.queue_selection = index;
+        if hint.position_ms > 0 {
+            self.player
+                .play_queue_with_seek(open.tracks.clone(), index, hint.position_ms);
+        } else {
+            self.player.play_queue(open.tracks.clone(), index);
+        }
+        self.toast(format!(
+            "{} · 从 {} ms 继续",
+            hint.label(),
+            hint.position_ms
+        ));
+    }
+
+    /// Defer `position_ms` for the online track currently being resolved.
+    fn defer_stream_seek(&mut self, position_ms: u64, source: SeekSource) {
+        let Some((key, _, attempt)) = self.pending_remote.clone() else {
+            return;
+        };
+        self.pending_stream_seek = Some(PendingSeek {
+            position_ms,
+            source,
+            key,
+            attempt,
+        });
+    }
+
+    /// Consume the deferred seek if it belongs to `(key, attempt)` (FIX-05).
+    fn take_pending_seek_for(&mut self, key: &str, attempt: u64) -> Option<PendingSeek> {
+        take_pending_seek(&mut self.pending_stream_seek, key, attempt)
+    }
+
+    /// Resume context of the page currently open on screen (FIX-14).
+    fn current_ui_resume_context(&self) -> Option<ResumeContext> {
+        if self.state.active_screen() == mm_ui::Screen::Playlists
+            && let Some(open) = self.state.library.playlist_open.as_ref()
+        {
+            return Some(ResumeContext::local(
+                ResumeContextKind::Playlist,
+                open.id.to_string(),
+            ));
+        }
+        if self.state.active_screen() == mm_ui::Screen::Online
+            && self.state.online.detail.is_some()
+            && let Some((ctx, _)) = self.detail_resume_context.as_ref()
+        {
+            return Some(ctx.clone());
+        }
+        None
+    }
+
+    /// Keep `resume_ui_context` / `state.resume_hint` in step with the page that
+    /// is actually visible. Pages are closed inside `mm-ui` key handlers too, so
+    /// this runs from the periodic tick as the single source of truth.
+    fn sync_resume_ui_context(&mut self) {
+        let current = self.current_ui_resume_context();
+        if self.resume_ui_context == current {
+            return;
+        }
+        self.resume_ui_context = current;
+        let stale_hint = self.state.resume_hint.as_ref().is_some_and(|hint| {
+            self.resume_ui_context
+                .as_ref()
+                .map(|ctx| ctx.storage_key())
+                .as_deref()
+                != Some(hint.context_key.as_str())
+        });
+        if stale_hint {
+            self.state.resume_hint = None;
+        }
+        if self.resume_ui_context.is_some() {
+            self.rebuild_resume_hint();
+        }
+    }
+
+    /// Rebuild the page's resume hint from the saved bucket when missing.
+    fn rebuild_resume_hint(&mut self) {
+        let Some(ctx) = self.resume_ui_context.clone() else {
+            return;
+        };
+        if self
+            .state
+            .resume_hint
+            .as_ref()
+            .is_some_and(|hint| hint.context_key == ctx.storage_key())
+        {
+            return;
+        }
+        if ctx.kind == ResumeContextKind::Playlist {
+            if let Some(open) = self.state.library.playlist_open.clone() {
+                let keys: Vec<String> = open.tracks.iter().map(resume_track_key).collect();
+                let titles: Vec<String> = open
+                    .tracks
+                    .iter()
+                    .map(|track| track.title.clone())
+                    .collect();
+                let name = open.name.clone();
+                self.state.resume_hint =
+                    self.bucket_hint(&ctx, &name, &keys, &titles, Some(open.id));
+            }
+        } else if ctx.kind.is_online()
+            && let (Some((_, name)), Some(detail)) = (
+                self.detail_resume_context.clone(),
+                self.state.online.detail.clone(),
+            )
+        {
+            let keys: Vec<String> = detail.tracks.iter().map(resume_key_for_remote).collect();
+            let titles: Vec<String> = detail
+                .tracks
+                .iter()
+                .map(|track| track.title.clone())
+                .collect();
+            self.state.resume_hint = self.bucket_hint(&ctx, &name, &keys, &titles, None);
+        }
     }
 
     /// Account scope for online resume buckets (empty for guests).
@@ -1981,6 +2775,7 @@ impl App {
         let keys: Vec<String> = tracks.iter().map(resume_key_for_remote).collect();
         let titles: Vec<String> = tracks.iter().map(|track| track.title.clone()).collect();
         let hint = self.bucket_hint(&context, &display_name, &keys, &titles, None);
+        self.resume_ui_context = Some(context.clone());
         self.detail_resume_context = Some((context, display_name));
         self.state.resume_hint = hint;
     }
@@ -1997,21 +2792,7 @@ impl App {
         let key = context.storage_key();
         let buckets = self.library.get_resume_buckets().ok()?;
         let bucket = ResumeTracker::find_bucket(&buckets, context)?;
-        let mut index = bucket
-            .track_index_in_context
-            .min(keys.len().saturating_sub(1));
-        if let Some(found) = keys.iter().position(|item| item == &bucket.track_id_or_key) {
-            index = found;
-        }
-        let track_title = titles.get(index).cloned().unwrap_or_default();
-        Some(mm_ui::ResumeHint {
-            context_key: key,
-            display_name: display_name.to_string(),
-            track_key: bucket.track_id_or_key.clone(),
-            track_index: index,
-            position_ms: bucket.position_ms,
-            track_title,
-        })
+        resume_hint_from_bucket(key, display_name, bucket, keys, titles)
     }
 
     /// Start tracking the current context when the player starts a track.
@@ -2032,11 +2813,13 @@ impl App {
             index,
             now_ms() as i64,
         );
-        self.state.resume_hint = None;
+        // FIX-14: keep the page's resume hint visible while playing; it is
+        // refreshed by tick_resume_tracker and cleared when the page closes.
     }
 
     /// Accumulate real playback time and persist the bucket after 30 s (M5-08).
     fn tick_resume_tracker(&mut self) {
+        self.sync_resume_ui_context();
         if self.resume_context.is_none() {
             return;
         }
@@ -2056,6 +2839,16 @@ impl App {
                             && hint.context_key == bucket.context_key
                         {
                             hint.position_ms = bucket.position_ms;
+                            hint.track_key = bucket.track_id_or_key.clone();
+                            hint.track_index = bucket.track_index_in_context;
+                        } else if self
+                            .resume_ui_context
+                            .as_ref()
+                            .map(|ctx| ctx.storage_key())
+                            .as_deref()
+                            == Some(bucket.context_key.as_str())
+                        {
+                            self.rebuild_resume_hint();
                         }
                     }
                     Err(err) => {
@@ -2111,12 +2904,24 @@ impl App {
                 });
             }
             LibEvent::ScanDone(report) => {
+                let warning_part = if report.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!("，警告 {}", report.warnings.len())
+                };
                 self.toast(format!(
-                    "扫描完成：索引 {} 首，跳过 {}，错误 {}",
+                    "扫描完成：索引 {} 首，跳过 {}，错误 {}{warning_part}",
                     report.indexed,
                     report.skipped,
                     report.errors.len()
                 ));
+                for warning in report.warnings.iter().take(3) {
+                    tracing::warn!(
+                        path = %warning.path.display(),
+                        message = %warning.message,
+                        "library scan warning"
+                    );
+                }
                 self.state.scan = None;
                 self.scan_started = None;
                 self.reload_library();
@@ -2263,6 +3068,7 @@ impl App {
                 view.tracks = tracks;
                 self.state.online.detail = Some(view);
                 self.detail_resume_context = None;
+                self.resume_ui_context = None;
                 self.state.resume_hint = None;
                 if empty {
                     self.toast("榜单暂无可用歌曲");
@@ -2431,6 +3237,7 @@ impl App {
                                 modal.page = page.page;
                                 modal.total = page.total;
                                 modal.has_more = page.has_more;
+                                modal.unencrypted = page.unencrypted;
                                 modal.selection = 0;
                                 modal.offset = 0;
                                 modal.message = None;
@@ -2565,13 +3372,21 @@ impl App {
                     self.remember_lyrics(applied);
                 }
             }
-            ProviderEvent::LyricSearch { seq, result } => {
+            ProviderEvent::LyricSearch {
+                seq,
+                generation,
+                target_track_key,
+                result,
+            } => {
                 if self.lyrics_search_seq != seq {
                     return;
                 }
                 let Some(modal) = self.state.lyrics_search.as_mut() else {
                     return;
                 };
+                if modal.generation != generation || modal.target_track_key != target_track_key {
+                    return;
+                }
                 modal.loading = false;
                 match result {
                     Ok(candidates) if candidates.is_empty() => {
@@ -2598,13 +3413,21 @@ impl App {
                     }
                 }
             }
-            ProviderEvent::LyricPreview { seq, result } => {
+            ProviderEvent::LyricPreview {
+                seq,
+                generation,
+                target_track_key,
+                result,
+            } => {
                 if self.lyrics_preview_seq != seq {
                     return;
                 }
                 let Some(modal) = self.state.lyrics_search.as_mut() else {
                     return;
                 };
+                if modal.generation != generation || modal.target_track_key != target_track_key {
+                    return;
+                }
                 modal.preview_loading = false;
                 match result {
                     Ok(Some(document)) => {
@@ -2622,11 +3445,12 @@ impl App {
                 }
             }
             ProviderEvent::StreamRecovery {
+                request_id,
                 key,
                 attempt,
                 position_ms,
                 result,
-            } => self.on_stream_recovery_result(key, attempt, position_ms, result),
+            } => self.on_stream_recovery_result(request_id, key, attempt, position_ms, result),
             ProviderEvent::Quality {
                 key,
                 attempt,
@@ -2822,25 +3646,31 @@ impl App {
         track.path = Some(path);
         self.remote_now = Some(track.clone());
         self.trial_warned = false;
-        self.stream_key = Some(key);
+        self.stream_key = Some(key.clone());
         self.stream_attempt = Some(attempt);
         self.stream_progress = Some(Arc::clone(&progress));
         self.state.online.message = None;
-        self.player.load_stream(track.clone(), progress);
+        // FIX-05: consume the deferred seek (recovery or bucket resume) and pass
+        // it as the initial seek so playback never starts at 0 before jumping.
+        let pending = self.take_pending_seek_for(&key, attempt);
+        let initial_seek = initial_stream_seek(pending.as_ref());
+        self.player
+            .load_stream(track.clone(), progress, initial_seek);
         self.player.play();
         self.state.set_now_track(Some(track));
-        if let Some(position_ms) = self.recovery_resume_ms.take() {
-            if position_ms > 0 {
-                self.player.seek(Duration::from_millis(position_ms));
+        match pending {
+            Some(pending) if pending.position_ms > 0 => {
+                let message = match pending.source {
+                    SeekSource::Recovery => {
+                        format!("缓冲恢复，从 {} ms 继续播放", pending.position_ms)
+                    }
+                    SeekSource::Bucket => {
+                        format!("继续播放：从 {} ms 恢复", pending.position_ms)
+                    }
+                };
+                self.toast(message);
             }
-            self.toast(format!("缓冲恢复，从 {} ms 继续播放", position_ms));
-        } else if let Some(position_ms) = self.pending_play_seek_ms.take() {
-            if position_ms > 0 {
-                self.player.seek(Duration::from_millis(position_ms));
-            }
-            self.toast(format!("继续播放：从 {} ms 恢复", position_ms));
-        } else {
-            self.toast("正在缓冲播放");
+            _ => self.toast("正在缓冲播放"),
         }
     }
 
@@ -2875,6 +3705,13 @@ impl App {
             self.stream_key = None;
             self.stream_attempt = None;
             self.stream_progress = None;
+            // FIX-05: both completion branches consume any pending seek so no
+            // stale offset can leak into the next track.
+            if let Some(pending) = self.take_pending_seek_for(&key, attempt)
+                && pending.position_ms > 0
+            {
+                self.player.seek(Duration::from_millis(pending.position_ms));
+            }
             if self
                 .pending_remote
                 .as_ref()
@@ -2908,10 +3745,27 @@ impl App {
         self.remote_now = Some(track.clone());
         self.trial_warned = false;
         self.state.online.message = None;
-        self.player.load(track.clone());
-        self.player.play();
-        self.state.set_now_track(Some(track));
-        self.toast("正在播放在线曲目");
+        let pending = self.take_pending_seek_for(&key, attempt);
+        if let Some(pending) = pending.as_ref().filter(|pending| pending.position_ms > 0) {
+            // FIX-05: atomic load+seek so a full file never emits a frame at 0
+            // before the deferred resume position is applied.
+            self.player
+                .load_with_seek(track.clone(), pending.position_ms);
+            self.player.play();
+            self.state.set_now_track(Some(track));
+            let message = match pending.source {
+                SeekSource::Recovery => {
+                    format!("缓冲恢复，从 {} ms 继续播放", pending.position_ms)
+                }
+                SeekSource::Bucket => format!("继续播放：从 {} ms 恢复", pending.position_ms),
+            };
+            self.toast(message);
+        } else {
+            self.player.load(track.clone());
+            self.player.play();
+            self.state.set_now_track(Some(track));
+            self.toast("正在播放在线曲目");
+        }
     }
 
     /// The download died: unblock the decoder, forget the pending play and say why.
@@ -2931,6 +3785,13 @@ impl App {
             self.stream_key = None;
             self.stream_attempt = None;
             self.stream_progress = None;
+        }
+        if self
+            .pending_stream_seek
+            .as_ref()
+            .is_some_and(|pending| pending.key == key && pending.attempt == attempt)
+        {
+            self.pending_stream_seek = None;
         }
         if self
             .pending_remote
@@ -3019,15 +3880,12 @@ impl App {
                 // The settings editor already wrote the new value into the state snapshot.
                 let enabled = self.state.config.playback.stop_after_queue;
                 self.config.playback.stop_after_queue = enabled;
-                if enabled && self.config.playback.repeat != RepeatMode::Off {
-                    self.config.playback.repeat = RepeatMode::Off;
-                    self.player.set_repeat(RepeatMode::Off);
-                    self.state.repeat = RepeatMode::Off;
-                    self.state.config.playback.repeat = RepeatMode::Off;
-                }
+                // PART-01: a real engine-level stop at the end of the queue pass;
+                // the user's Repeat mode is left untouched.
+                self.player.set_stop_after_queue(enabled);
                 self.state.refresh_settings_rows();
                 self.toast(if enabled {
-                    "队列结束即停：开（循环已关闭）"
+                    "队列结束即停：开"
                 } else {
                     "队列结束即停：关"
                 });
@@ -3334,12 +4192,8 @@ impl App {
                 // The settings screen and the status bar read this snapshot.
                 self.state.config.playback.repeat = mode;
                 self.state.repeat = mode;
-                // "队列结束即停" and a loop cannot both hold; the loop the user just
-                // asked for wins, and the status bar stops claiming the queue stops.
-                if mode != RepeatMode::Off && self.config.playback.stop_after_queue {
-                    self.config.playback.stop_after_queue = false;
-                    self.state.set_stop_after_queue(false);
-                }
+                // PART-01: `stopAfterQueue` takes precedence over the loop mode
+                // at the end of the queue pass; the two settings are independent.
                 self.player.send(PlayerCommand::SetRepeat(mode));
                 self.state.refresh_settings_rows();
                 self.toast(format!("循环模式：{}", mm_ui::state::repeat_label(mode)));
@@ -3367,6 +4221,12 @@ impl App {
                 self.state.now.volume = volume;
                 self.player.send(PlayerCommand::SetVolume(volume));
             }
+            // FIX-03: pressing play while the recovery state machine is in its
+            // terminal error state retries the current online track instead of
+            // silently doing nothing.
+            PlayerCommand::Play | PlayerCommand::Toggle if self.stream_recovery.in_error() => {
+                self.manual_retry_stream();
+            }
             other => {
                 self.player.send(other);
             }
@@ -3384,6 +4244,24 @@ impl App {
         self.audition_secs = None;
         self.remote_queue.clear();
         self.remote_queue_index = 0;
+        // FIX-03/FIX-05: leaving online playback invalidates every recovery /
+        // deferred-seek piece of state so a late refetch answer can never
+        // affect the next online track.
+        self.recovery_inflight = false;
+        self.recovery_target = None;
+        self.recovery_deadline_ms = None;
+        self.pending_stream_seek = None;
+        self.last_recovery_playing = false;
+        self.stream_recovery = StreamRecovery::new(self.recovery_config());
+        let tracking_matches = self.resume_ui_context.as_ref().map(|ctx| ctx.storage_key())
+            == self
+                .resume_context
+                .as_ref()
+                .map(|ctx| ctx.context.storage_key());
+        if !tracking_matches {
+            self.resume_context = None;
+            self.resume_tracker.clear();
+        }
         if self.state.online.message.is_some() {
             self.state.online.message = None;
         }
@@ -3417,6 +4295,19 @@ impl App {
                         }
                     }
                     Err(err) => self.toast(format!("加入歌单失败：{err}")),
+                }
+            }
+            LibraryAction::RemoveUnsupportedFromIndex => {
+                match self.library.remove_unsupported_from_index() {
+                    Ok(0) => self.toast("没有格式不支持的曲目需要移出索引"),
+                    Ok(removed) => {
+                        self.toast(format!(
+                            "已移出 {removed} 首格式不支持曲目的索引（未删除磁盘文件）"
+                        ));
+                        self.reload_library();
+                        self.refresh();
+                    }
+                    Err(err) => self.toast(format!("移出索引失败：{err}")),
                 }
             }
             LibraryAction::ImportPlaylist(path) => match self.library.import_playlist_file(path) {
@@ -3530,6 +4421,12 @@ impl App {
                             ));
                         }
                     }
+                    // PART-12: backup v2 deliberately excludes machine-local
+                    // caches/effects; tell the user what still has to be
+                    // rebuilt or reconfigured on this machine after restoring.
+                    summary.push_str(
+                        "；需重建：曲库索引、封面缓存、EQ/音效、空间 IR 与外部 DSP 插件（备份不含，按本机重新配置）",
+                    );
                     if config_changed {
                         // Push the restored settings/roots into the live
                         // subsystems (theme, keymap, player, library worker,
@@ -3623,7 +4520,20 @@ impl App {
                 title,
                 artist,
                 duration_ms,
-            } => self.apply_lyric_choice(&id, &accesskey, &format, &title, &artist, duration_ms),
+                target_track_key,
+                pref_key,
+                generation,
+            } => self.apply_lyric_choice(
+                &id,
+                &accesskey,
+                &format,
+                &title,
+                &artist,
+                duration_ms,
+                &target_track_key,
+                &pref_key,
+                generation,
+            ),
             ProviderAction::RestoreAutoLyrics => self.restore_auto_lyrics(),
             ProviderAction::ResumeBucket => self.resume_current_bucket(),
             ProviderAction::NextPage => {
@@ -3707,9 +4617,17 @@ impl App {
 
     /// Validate and load (or unload) the configured external DSP provider.
     /// Returns false when validation failed (the caller disables the setting).
+    ///
+    /// FIX-08: the actual enabled state is decided by the `ExternalDspLoaded` /
+    /// `ExternalDspFailed` event carrying the matching `request_id`; a stale
+    /// event from an earlier toggle/provider switch is ignored.
     fn apply_external_dsp(&mut self) -> bool {
+        self.dsp_request_id = self.dsp_request_id.wrapping_add(1);
+        let request_id = self.dsp_request_id;
         if !self.config.dsp.enabled || self.config.dsp.provider.trim().is_empty() {
-            self.player.apply_external_dsp(None);
+            self.dsp_pending = None;
+            self.dsp_active_path = None;
+            self.player.apply_external_dsp(None, request_id);
             return true;
         }
         let path = mm_dsp_host::resolve_provider_path(self.paths.root(), &self.config.dsp.provider);
@@ -3717,20 +4635,15 @@ impl App {
         if !inspection.ok {
             let message = inspection.error.unwrap_or_else(|| "未知错误".to_string());
             self.toast(format!("外部 DSP 插件不可用：{message}"));
-            self.player.apply_external_dsp(None);
+            self.dsp_pending = None;
+            self.dsp_active_path = None;
+            self.player.apply_external_dsp(None, request_id);
             return false;
         }
-        self.player.apply_external_dsp(Some(path));
-        self.toast(format!(
-            "外部 DSP：{} {}（{}）",
-            inspection.name,
-            inspection.version,
-            if inspection.flags & mm_dsp_host::FLAG_REPLACES_MAIN_CHAIN != 0 {
-                "替代内置主链"
-            } else {
-                "附加诊断"
-            }
-        ));
+        self.dsp_pending = Some(path.clone());
+        self.dsp_active_path = None;
+        self.player.apply_external_dsp(Some(path), request_id);
+        self.toast("正在加载外部 DSP…");
         true
     }
 
@@ -3771,6 +4684,8 @@ impl App {
         self.player.set_shuffle(self.config.playback.shuffle);
         self.player
             .set_stop_after_current(self.config.playback.sleep_stop_after_current);
+        self.player
+            .set_stop_after_queue(self.config.playback.stop_after_queue);
         self.player
             .set_normalization(self.config.audio.normalization_gain);
         // audio.sampleRate / bufferMs / exclusive / crossfadeMs / gapless may
@@ -3849,12 +4764,7 @@ impl App {
                 let mode = parse_repeat(value);
                 self.config.playback.repeat = mode;
                 self.state.repeat = mode;
-                // "队列结束即停" and a loop cannot both hold; keep the Settings
-                // path in step with the r key / player-bar path.
-                if mode != RepeatMode::Off && self.config.playback.stop_after_queue {
-                    self.config.playback.stop_after_queue = false;
-                    self.state.set_stop_after_queue(false);
-                }
+                // PART-01: independent from `stopAfterQueue` (stop wins at queue end).
                 self.player.set_repeat(mode);
             }
             SettingsKey::Shuffle => {
@@ -3866,11 +4776,9 @@ impl App {
             SettingsKey::StopAfterQueue => {
                 let on = truthy(value);
                 self.config.playback.stop_after_queue = on;
-                if on && self.config.playback.repeat != RepeatMode::Off {
-                    self.config.playback.repeat = RepeatMode::Off;
-                    self.state.repeat = RepeatMode::Off;
-                    self.player.set_repeat(RepeatMode::Off);
-                }
+                self.state.set_stop_after_queue(on);
+                // PART-01: engine-level stop; never rewrites the Repeat mode.
+                self.player.set_stop_after_queue(on);
             }
             SettingsKey::SleepStopAfterCurrent => {
                 let on = truthy(value);
@@ -4146,6 +5054,17 @@ impl App {
                     return;
                 }
                 let selected = self.config.spatial.selected.clone();
+                if self
+                    .config
+                    .spatial
+                    .presets
+                    .iter()
+                    .any(|preset| preset.name != selected && preset.name == new_name)
+                {
+                    self.toast(format!("已存在同名空间预置：{new_name}"));
+                    self.state.refresh_settings_rows();
+                    return;
+                }
                 let Some(preset) = self
                     .config
                     .spatial
@@ -4158,11 +5077,12 @@ impl App {
                     return;
                 };
                 match mm_dsp::rename_spatial_preset(preset, &new_name) {
-                    Ok(()) => {
-                        let renamed = preset.name.clone();
-                        self.config.spatial.selected = renamed.clone();
+                    Ok(renamed) => {
+                        let final_name = renamed.name.clone();
+                        *preset = renamed;
+                        self.config.spatial.selected = final_name.clone();
                         self.apply_spatial_to_player();
-                        self.toast(format!("空间预置已重命名：{renamed}"));
+                        self.toast(format!("空间预置已重命名：{final_name}"));
                     }
                     Err(err) => {
                         self.toast(format!("重命名空间预置失败：{err}"));
@@ -4181,10 +5101,17 @@ impl App {
                         .iter()
                         .position(|preset| preset.name == selected)
                     {
-                        let preset = self.config.spatial.presets.remove(index);
-                        if let Err(err) = mm_dsp::delete_spatial_preset(&preset) {
+                        // FIX-13: remove the file first; on a real I/O error the
+                        // configuration stays untouched so no orphan entry remains.
+                        if let Err(err) =
+                            mm_dsp::delete_spatial_preset(&self.config.spatial.presets[index])
+                        {
                             tracing::warn!(error = %err, "cannot delete spatial preset file");
+                            self.toast(format!("删除 IR 文件失败：{err}"));
+                            self.state.refresh_settings_rows();
+                            return;
                         }
+                        let preset = self.config.spatial.presets.remove(index);
                         self.config.spatial.selected.clear();
                         self.apply_spatial_to_player();
                         self.toast(format!("已删除空间预置：{}", preset.name));
@@ -4246,7 +5173,21 @@ impl App {
                 self.sync_provider();
             }
             SettingsKey::Key(action) => {
-                self.config.keys.insert(action, value.to_string());
+                match validate_key_binding(&action, value, &self.config.keys) {
+                    Ok(None) => {
+                        // PART-02: clearing a binding drops the [keys] override
+                        // and restores the built-in default.
+                        self.config.keys.remove(&action);
+                    }
+                    Ok(Some(binding)) => {
+                        self.config.keys.insert(action, binding);
+                    }
+                    Err(message) => {
+                        self.toast(message);
+                        self.state.refresh_settings_rows();
+                        return;
+                    }
+                }
                 self.keymap = Keymap::from_config(&self.config.keys);
                 // Keep the UI snapshot (Help overlay, Home quick-action labels)
                 // in step with the rebinding that just took effect.
@@ -4512,7 +5453,18 @@ impl App {
             query = query.text(filter);
         }
         match self.library.tracks(query) {
-            Ok(tracks) => self.state.set_tracks(tracks),
+            Ok(tracks) => {
+                self.state.set_tracks(tracks);
+                if !self.unsupported_hint_shown && self.state.library.filter.trim().is_empty() {
+                    let count = self.state.library.unsupported_count();
+                    if count > 0 {
+                        self.unsupported_hint_shown = true;
+                        self.toast(format!(
+                            "发现 {count} 首格式不支持的旧曲目（按 x 仅看这些曲目，X 可仅移出索引）"
+                        ));
+                    }
+                }
+            }
             Err(err) => self.toast(format!("读取音乐库失败：{err}")),
         }
         self.refresh_collections();
@@ -4606,6 +5558,7 @@ impl App {
                     track_keys: keys.clone(),
                 });
                 self.detail_resume_context = None;
+                self.resume_ui_context = Some(ctx.clone());
                 self.state.resume_hint = self.bucket_hint(
                     &ctx,
                     &name,
@@ -4692,8 +5645,10 @@ impl App {
         track.source = mm_core::SourceKind::Remote;
         self.current_remote_id = Some(remote.id.clone());
         self.recovery_inflight = false;
-        self.recovery_resume_ms = None;
-        self.pending_play_seek_ms = None;
+        self.recovery_target = None;
+        self.recovery_deadline_ms = None;
+        self.pending_stream_seek = None;
+        self.last_recovery_playing = false;
         self.stream_recovery = StreamRecovery::new(self.recovery_config());
         self.next_fetch = self.next_fetch.wrapping_add(1);
         let attempt = self.next_fetch;
@@ -5626,8 +6581,17 @@ impl App {
         if url.trim().is_empty() {
             return;
         }
-        match spawn_external_opener(self.config.provider.mv_opener.as_deref(), url) {
-            Ok(()) => self.toast(format!("已在外部打开：{url}")),
+        match spawn_external_opener_with_grace(
+            self.config.provider.mv_opener.as_deref(),
+            url,
+            self.external_open_tx.clone(),
+            Arc::clone(&self.opener_stop),
+            Duration::from_millis(800),
+        ) {
+            // FIX-12: success/failure is reported by the monitor thread once the
+            // grace period (or an early exit) settles; open_url itself only
+            // handles a failure to spawn the process at all.
+            Ok(()) => {}
             Err(err) => {
                 tracing::warn!(%url, %err, "cannot open external URL");
                 self.copy_text(url);
@@ -5638,29 +6602,64 @@ impl App {
         }
     }
 
-    /// Copy text using the terminal clipboard escape (OSC 52).
-    fn copy_text(&mut self, text: &str) {
-        use std::io::Write as _;
-        let sequence = osc52_sequence(text);
-        let mut stdout = std::io::stdout();
-        if let Err(err) = stdout
-            .write_all(sequence.as_bytes())
-            .and_then(|_| stdout.flush())
-        {
-            let fallback = self.paths.root().join("clipboard-fallback.txt");
-            match std::fs::write(&fallback, text.as_bytes()) {
-                Ok(()) => self.toast(format!(
-                    "终端剪贴板不可用（{err}），已写入文件：{}",
-                    fallback.display()
-                )),
-                Err(write_err) => self.toast(format!(
-                    "复制到终端剪贴板失败：{err}；写入文件也失败：{write_err}"
-                )),
-            }
+    fn on_external_open_result(&mut self, result: ExternalOpenResult) {
+        if result.ok {
+            self.toast(format!("已在外部打开：{}", result.url));
             return;
         }
-        let preview: String = text.chars().take(24).collect();
-        self.toast(format!("已复制：{preview}"));
+        let reason = result
+            .reason
+            .unwrap_or_else(|| "外部打开器失败".to_string());
+        tracing::warn!(url = %result.url, %reason, "external opener failed");
+        self.copy_text(&result.url);
+        self.toast(format!(
+            "无法打开外部播放器（{reason}），链接已复制：{}",
+            result.url
+        ));
+    }
+
+    /// Copy text using the terminal clipboard escape (OSC 52).
+    ///
+    /// FIX-11: OSC 52 has no acknowledgement, so a terminal that silently
+    /// ignores it cannot be detected from stdout. Every copy therefore also
+    /// writes `<root>/clipboard-fallback.txt` atomically (temp file + rename);
+    /// the toast names that path so the user can fall back to it.
+    fn copy_text(&mut self, text: &str) {
+        use std::io::Write as _;
+        let fallback = self.paths.root().join("clipboard-fallback.txt");
+        let outcome = copy_via_osc52_with_fallback(text, &fallback, |bytes| {
+            let mut stdout = std::io::stdout();
+            stdout.write_all(bytes).and_then(|_| stdout.flush())
+        });
+        match outcome {
+            ClipboardOutcome::Sent {
+                fallback,
+                fallback_error: None,
+            } => self.toast(format!(
+                "已发送 OSC52；若终端未生效，可查看/复制 {}",
+                fallback.display()
+            )),
+            ClipboardOutcome::Sent {
+                fallback,
+                fallback_error: Some(err),
+            } => self.toast(format!(
+                "已发送 OSC52，但写入备用文件失败（{err}）：{}",
+                fallback.display()
+            )),
+            ClipboardOutcome::StdoutFailed {
+                error,
+                fallback: Ok(path),
+            } => self.toast(format!(
+                "终端剪贴板不可用（{error}），已写入文件：{}",
+                path.display()
+            )),
+            ClipboardOutcome::StdoutFailed {
+                error,
+                fallback: Err(write_err),
+            } => self.toast(format!(
+                "复制到终端剪贴板失败：{error}；写入文件也失败：{write_err}"
+            )),
+        }
     }
 
     /// Nudge or reset the current track's own lyric offset (M5-04).
@@ -5974,6 +6973,7 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        self.opener_stop.store(true, Ordering::Relaxed);
         self.persist_session();
         self.save_config();
         self.persist_eq();
@@ -6197,6 +7197,80 @@ fn is_liked_playlist(list: &PlaylistDetail) -> bool {
     list.is_default || list.name.trim() == "我喜欢" || list.name.trim() == "我喜歡"
 }
 
+/// Consume the deferred seek if it belongs to `(key, attempt)` (FIX-05).
+fn take_pending_seek(
+    pending: &mut Option<PendingSeek>,
+    key: &str,
+    attempt: u64,
+) -> Option<PendingSeek> {
+    match pending.take() {
+        Some(seek) if seek.key == key && seek.attempt == attempt => Some(seek),
+        other => {
+            *pending = other;
+            None
+        }
+    }
+}
+
+/// Initial seek passed to `load_stream` from a deferred seek (0 means none).
+fn initial_stream_seek(pending: Option<&PendingSeek>) -> Option<u64> {
+    pending
+        .map(|seek| seek.position_ms)
+        .filter(|position_ms| *position_ms > 0)
+}
+
+/// Build the UI hint for a saved bucket, flagging a saved track that is no
+/// longer in the context list (FIX-14).
+fn resume_hint_from_bucket(
+    context_key: String,
+    display_name: &str,
+    bucket: &mm_library::ResumeBucket,
+    keys: &[String],
+    titles: &[String],
+) -> Option<mm_ui::ResumeHint> {
+    if keys.is_empty() {
+        return None;
+    }
+    let (index, missing_track) = match keys.iter().position(|item| item == &bucket.track_id_or_key)
+    {
+        Some(found) => (found, false),
+        None => (0, true),
+    };
+    let track_title = titles
+        .get(index)
+        .cloned()
+        .or_else(|| titles.first().cloned())
+        .unwrap_or_default();
+    Some(mm_ui::ResumeHint {
+        context_key,
+        display_name: display_name.to_string(),
+        track_key: bucket.track_id_or_key.clone(),
+        track_index: index,
+        position_ms: bucket.position_ms,
+        track_title,
+        missing_track,
+    })
+}
+
+/// True when a recovery answer still belongs to the active recovery target and
+/// to the track the user is waiting for or hearing (FIX-01).
+fn recovery_target_matches(
+    target: &RecoveryTarget,
+    request_id: u64,
+    key: &str,
+    pending_remote: &Option<(String, Track, u64)>,
+    stream_key: Option<&str>,
+    current_remote_id: Option<&str>,
+) -> bool {
+    let current_key_matches = pending_remote
+        .as_ref()
+        .map(|(pending_key, _, _)| pending_key.as_str())
+        == Some(target.key.as_str())
+        || stream_key == Some(target.key.as_str());
+    let remote_id_matches = current_remote_id == Some(target.remote_id.as_str());
+    target.request_id == request_id && target.key == key && current_key_matches && remote_id_matches
+}
+
 /// Apply the provider answer for an optimistic online-heart toggle.
 fn apply_like_result(
     state: &mut AppState,
@@ -6235,63 +7309,275 @@ fn apply_search_answer(
 
 /// Build the external-opener command for a URL.
 ///
-/// A configured template is split on whitespace and passed straight to
-/// Command (never through a shell); {url} is replaced in any argument, or the
-/// URL is appended when the template has no placeholder. Empty templates use
-/// the platform default browser/opener.
-fn external_opener_command(opener: Option<&str>, url: &str) -> (String, Vec<String>) {
+/// FIX-12: a configured template is tokenized with double/single quotes and
+/// backslash escapes (never through a shell); `{url}` is substituted inside any
+/// argument, or the URL is appended when no argument contains the placeholder.
+/// Empty templates use the platform default opener. Windows uses
+/// `rundll32.exe url.dll,FileProtocolHandler <url>` directly instead of
+/// `cmd /C start` so `%`/`&` in the URL can never be interpreted by a shell.
+fn external_opener_command(
+    opener: Option<&str>,
+    url: &str,
+) -> Result<(String, Vec<String>), String> {
     if let Some(template) = opener.map(str::trim).filter(|text| !text.is_empty()) {
-        let mut parts = template.split_whitespace();
-        let program = parts.next().unwrap_or_default().to_string();
-        let rest: Vec<String> = parts.map(str::to_string).collect();
-        let has_placeholder = rest.iter().any(|part| part.contains("{url}"));
-        let mut args: Vec<String> = rest
+        let mut tokens = tokenize_opener_template(template)?;
+        if tokens.is_empty() {
+            return Err("外部打开命令为空".to_string());
+        }
+        let program = tokens.remove(0);
+        let has_placeholder = tokens.iter().any(|part| part.contains("{url}"));
+        let mut args: Vec<String> = tokens
             .into_iter()
             .map(|part| part.replace("{url}", url))
             .collect();
         if !has_placeholder {
             args.push(url.to_string());
         }
-        return (program, args);
+        return Ok((program, args));
     }
     #[cfg(target_os = "windows")]
     {
-        (
-            "cmd".to_string(),
-            vec![
-                "/C".to_string(),
-                "start".to_string(),
-                String::new(),
-                url.to_string(),
-            ],
-        )
+        Ok((
+            "rundll32.exe".to_string(),
+            vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()],
+        ))
     }
     #[cfg(target_os = "macos")]
     {
-        ("open".to_string(), vec![url.to_string()])
+        Ok(("open".to_string(), vec![url.to_string()]))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        ("xdg-open".to_string(), vec![url.to_string()])
+        Ok(("xdg-open".to_string(), vec![url.to_string()]))
     }
 }
 
-/// Spawn the external opener detached from the TUI without waiting for it.
-fn spawn_external_opener(opener: Option<&str>, url: &str) -> std::io::Result<()> {
-    let (program, args) = external_opener_command(opener, url);
+/// Tokenize an opener template: whitespace separates arguments, double/single
+/// quotes group text, and a backslash escapes the next character.
+fn tokenize_opener_template(template: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = template.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    return Err("外部打开命令模板以转义符结尾".to_string());
+                };
+                current.push(next);
+                in_token = true;
+            }
+            '"' | '\'' => {
+                if let Some(open) = quote {
+                    if open == ch {
+                        quote = None;
+                    } else {
+                        current.push(ch);
+                    }
+                } else {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+            }
+            c if c.is_whitespace() && quote.is_none() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                in_token = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("外部打开命令模板引号未闭合".to_string());
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+/// Validate a URL before handing it to an external opener (FIX-12): only
+/// http/https and no quote or control characters.
+fn validate_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("URL 为空".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c == '"' || c == '\n' || c == '\r' || c.is_control())
+    {
+        return Err("URL 含有不允许的引号或控制字符".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err("仅允许打开 http/https 链接".to_string());
+    }
+    Ok(())
+}
+
+/// Spawn the external opener and monitor it on a detached thread (FIX-12).
+///
+/// Within `grace`, a non-zero exit reports failure; a zero exit or a process
+/// still running after `grace` reports success. The monitor then keeps polling
+/// `try_wait` until the child exits (reaping it) or `stop` is set at app
+/// shutdown, so long-running players never leave zombies or block exit.
+fn spawn_external_opener_with_grace(
+    opener: Option<&str>,
+    url: &str,
+    tx: crossbeam_channel::Sender<ExternalOpenResult>,
+    stop: Arc<AtomicBool>,
+    grace: Duration,
+) -> std::io::Result<()> {
+    validate_external_url(url)
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+    let (program, args) = external_opener_command(opener, url)
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
     if program.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "外部打开命令为空",
         ));
     }
-    std::process::Command::new(program)
+    let mut child = std::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
+        .spawn()?;
+    let url_owned = url.to_string();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let mut reported = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !reported {
+                        if status.success() {
+                            let _ = tx.send(ExternalOpenResult {
+                                url: url_owned.clone(),
+                                ok: true,
+                                reason: None,
+                            });
+                        } else {
+                            let code = status
+                                .code()
+                                .map(|code| code.to_string())
+                                .unwrap_or_else(|| "未知".to_string());
+                            let _ = tx.send(ExternalOpenResult {
+                                url: url_owned.clone(),
+                                ok: false,
+                                reason: Some(format!("外部打开器退出码 {code}")),
+                            });
+                        }
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    if !reported && started.elapsed() >= grace {
+                        reported = true;
+                        let _ = tx.send(ExternalOpenResult {
+                            url: url_owned.clone(),
+                            ok: true,
+                            reason: None,
+                        });
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        // Leave a long-running opener to the OS at app exit.
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => {
+                    if !reported {
+                        let _ = tx.send(ExternalOpenResult {
+                            url: url_owned.clone(),
+                            ok: false,
+                            reason: Some(format!("无法等待外部打开器状态：{err}")),
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Outcome of an OSC 52 copy attempt with the fallback file (FIX-11).
+#[derive(Debug, PartialEq, Eq)]
+enum ClipboardOutcome {
+    Sent {
+        fallback: PathBuf,
+        fallback_error: Option<String>,
+    },
+    StdoutFailed {
+        error: String,
+        fallback: Result<PathBuf, String>,
+    },
+}
+
+/// Write `text` to `path` atomically (unique temp file in the same directory,
+/// then rename), so concurrent or interrupted copies never truncate the file.
+fn write_atomic_file(path: &Path, text: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("clipboard-fallback.txt");
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), unique));
+    {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    if let Err(err) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Send the OSC 52 sequence through `write_stdout` and always persist the
+/// fallback file, even when stdout accepts the sequence (terminals silently
+/// ignore OSC 52, so stdout success is not proof of a working clipboard).
+fn copy_via_osc52_with_fallback<F>(
+    text: &str,
+    fallback_path: &Path,
+    write_stdout: F,
+) -> ClipboardOutcome
+where
+    F: FnOnce(&[u8]) -> std::io::Result<()>,
+{
+    let sequence = osc52_sequence(text);
+    match write_stdout(sequence.as_bytes()) {
+        Ok(()) => match write_atomic_file(fallback_path, text) {
+            Ok(path) => ClipboardOutcome::Sent {
+                fallback: path,
+                fallback_error: None,
+            },
+            Err(err) => ClipboardOutcome::Sent {
+                fallback: fallback_path.to_path_buf(),
+                fallback_error: Some(err.to_string()),
+            },
+        },
+        Err(err) => ClipboardOutcome::StdoutFailed {
+            error: err.to_string(),
+            fallback: write_atomic_file(fallback_path, text).map_err(|err| err.to_string()),
+        },
+    }
 }
 
 fn online_key_current(
@@ -6587,11 +7873,15 @@ fn lyric_state_for_track(
 /// has already left.
 fn apply_lyric_result(
     state: &mut AppState,
-    pending: &mut Option<String>,
+    pending: &mut Option<PendingLyrics>,
     attempted: &mut HashMap<String, (bool, String)>,
     result: LyricsResult,
 ) -> Option<AppliedLyrics> {
-    if !lyric_result_applies(pending.as_deref(), &result.key) {
+    // FIX-10: both the track key and the request generation must match.
+    let matches = pending
+        .as_ref()
+        .is_some_and(|pending| pending.key == result.key && pending.seq == result.seq);
+    if !matches {
         return None;
     }
     *pending = None;
@@ -6645,15 +7935,6 @@ fn store_lyrics_document(
             documents.remove(&oldest);
         }
     }
-}
-
-/// Whether an answer that just arrived belongs to the lookup still awaited.
-///
-/// A track switch overwrites `pending` without cancelling the old thread, so two
-/// lookups can be in flight at once; this is what keeps the older answer from
-/// clobbering the newer track's lyrics.
-fn lyric_result_applies(pending: Option<&str>, key: &str) -> bool {
-    pending == Some(key)
 }
 
 /// Stable identity of a track for lyric bookkeeping.
@@ -7496,7 +8777,10 @@ mod tests {
         // rather than merely asserted about.
         let mut state = AppState::default();
         state.set_lyrics(mm_lyrics::parse_lrc("[00:01.00]当前曲目"));
-        let mut pending = Some("B".to_string());
+        let mut pending = Some(PendingLyrics {
+            key: "B".to_string(),
+            seq: 2,
+        });
         let mut attempted = HashMap::new();
 
         // The answer for the track the user left arrives late.
@@ -7509,13 +8793,39 @@ mod tests {
                 detail: "在线 KRC · 旧".to_string(),
                 error: None,
                 key: "A".to_string(),
+                seq: 1,
             },
         );
         assert!(dropped.is_none(), "a dropped result is not remembered");
         assert_eq!(state.lyrics.lines.len(), 1);
         assert_eq!(state.lyrics.lines[0].text, "当前曲目");
-        assert_eq!(pending.as_deref(), Some("B"), "the awaited key survives");
+        assert_eq!(
+            pending.as_ref().map(|pending| pending.key.as_str()),
+            Some("B"),
+            "the awaited key survives"
+        );
         assert!(attempted.is_empty(), "a dropped result is not remembered");
+
+        // FIX-10: same track but an older generation is also dropped.
+        let stale = apply_lyric_result(
+            &mut state,
+            &mut pending,
+            &mut attempted,
+            LyricsResult {
+                lyrics: Some(mm_lyrics::parse_lrc("[00:01.00]旧代际")),
+                detail: "在线 LRC · 旧".to_string(),
+                error: None,
+                key: "B".to_string(),
+                seq: 1,
+            },
+        );
+        assert!(stale.is_none(), "a stale generation is dropped");
+        assert_eq!(state.lyrics.lines[0].text, "当前曲目");
+        assert_eq!(
+            pending.as_ref().map(|pending| pending.seq),
+            Some(2),
+            "the awaited generation survives"
+        );
 
         // The answer that is awaited is applied, with its origin and detail.
         let applied = apply_lyric_result(
@@ -7527,6 +8837,7 @@ mod tests {
                 detail: "在线 KRC · 晴天 · 周杰伦".to_string(),
                 error: None,
                 key: "B".to_string(),
+                seq: 2,
             },
         )
         .expect("the awaited answer is applied");
@@ -7544,7 +8855,10 @@ mod tests {
         assert!(attempted.contains_key("B"));
 
         // A failure is remembered as one, so it is not retried automatically.
-        let mut pending = Some("C".to_string());
+        let mut pending = Some(PendingLyrics {
+            key: "C".to_string(),
+            seq: 3,
+        });
         assert!(
             apply_lyric_result(
                 &mut state,
@@ -7555,6 +8869,7 @@ mod tests {
                     detail: String::new(),
                     error: Some("网络错误".to_string()),
                     key: "C".to_string(),
+                    seq: 3,
                 },
             )
             .is_none(),
@@ -7918,6 +9233,7 @@ mod tests {
                 ..RemoteTrack::default()
             })],
             total: 1,
+            category_totals: Vec::new(),
             page: 1,
             has_more: false,
         };
@@ -7929,6 +9245,7 @@ mod tests {
                 ..RemoteTrack::default()
             })],
             total: 1,
+            category_totals: Vec::new(),
             page: 1,
             has_more: false,
         };
@@ -7942,20 +9259,250 @@ mod tests {
     #[test]
     fn external_opener_command_supports_templates_and_platform_default() {
         let url = "https://www.kugou.com/mv/117613.html";
-        let (program, args) = external_opener_command(Some("mpv --fs {url}"), url);
+        let (program, args) =
+            external_opener_command(Some("mpv --fs {url}"), url).expect("template should parse");
         assert_eq!(program, "mpv");
         assert_eq!(args, vec!["--fs".to_string(), url.to_string()]);
 
-        let (program, args) = external_opener_command(Some("firefox"), url);
+        let (program, args) =
+            external_opener_command(Some("firefox"), url).expect("program-only template parses");
         assert_eq!(program, "firefox");
         assert_eq!(args, vec![url.to_string()]);
 
-        let (program, args) = external_opener_command(None, url);
+        let (program, args) = external_opener_command(None, url).expect("default opener exists");
         assert!(!program.is_empty());
         assert_eq!(args.last().map(String::as_str), Some(url));
-        let (program_blank, args_blank) = external_opener_command(Some("   "), url);
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(program, "rundll32.exe");
+            assert_eq!(
+                args,
+                vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()]
+            );
+        }
+        let (program_blank, args_blank) =
+            external_opener_command(Some("   "), url).expect("blank template uses default");
         assert_eq!(program_blank, program);
         assert_eq!(args_blank, args);
+    }
+
+    #[test]
+    fn external_opener_template_tokenizes_quotes_and_escapes() {
+        let url = "https://example.com/a b?x=1&y=2";
+        let (program, args) = external_opener_command(
+            Some(r#"mpv --title="My \"Song\"" --url={url} 'literal space'"#),
+            url,
+        )
+        .expect("quoted template should parse");
+        assert_eq!(program, "mpv");
+        assert_eq!(
+            args,
+            vec![
+                r#"--title=My "Song""#.to_string(),
+                format!("--url={url}"),
+                "literal space".to_string(),
+            ],
+            "quoted args stay one token and {{url}} is substituted inside an argument"
+        );
+
+        // An escaped space keeps the argument together without quotes.
+        let (_, args) =
+            external_opener_command(Some(r"open --path=a\ b {url}"), url).expect("escape parses");
+        assert_eq!(args, vec!["--path=a b".to_string(), url.to_string()]);
+
+        assert!(external_opener_command(Some("mpv \"unterminated"), url).is_err());
+        assert!(external_opener_command(Some("mpv trailing\\"), url).is_err());
+    }
+
+    #[test]
+    fn external_url_validation_rejects_unsafe_schemes_and_characters() {
+        assert!(validate_external_url("https://example.com/watch?v=1").is_ok());
+        assert!(validate_external_url("http://example.com").is_ok());
+        assert!(validate_external_url("  https://example.com  ").is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com",
+            "https://example.com/\"quoted\"",
+            "https://example.com/\nnext",
+            "https://example.com/\rnext",
+            "https://example.com/\u{0007}bell",
+        ] {
+            assert!(validate_external_url(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn osc52_copy_always_writes_atomic_fallback_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "mm-app-clipboard-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let fallback = dir.join("clipboard-fallback.txt");
+
+        // stdout accepts OSC 52: the fallback file is still written atomically.
+        let outcome = copy_via_osc52_with_fallback("first text", &fallback, |bytes| {
+            assert!(bytes.starts_with(b"\x1b]52;c;"));
+            Ok(())
+        });
+        assert_eq!(
+            outcome,
+            ClipboardOutcome::Sent {
+                fallback: fallback.clone(),
+                fallback_error: None,
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&fallback).unwrap(), "first text");
+        assert_no_temp_files_left(&dir);
+
+        // A second copy replaces the previous content without truncating first.
+        let outcome = copy_via_osc52_with_fallback("second", &fallback, |_| Ok(()));
+        assert!(matches!(outcome, ClipboardOutcome::Sent { .. }));
+        assert_eq!(std::fs::read_to_string(&fallback).unwrap(), "second");
+
+        // stdout failure still leaves the text recoverable from the fallback.
+        let outcome = copy_via_osc52_with_fallback("third", &fallback, |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe"))
+        });
+        match outcome {
+            ClipboardOutcome::StdoutFailed { error, fallback } => {
+                assert!(error.contains("pipe"));
+                assert_eq!(fallback, Ok(fallback_path(&dir)));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&fallback).unwrap(), "third");
+
+        // An unwritable fallback location reports the error instead of panicking.
+        let missing = dir.join("missing-dir").join("clipboard-fallback.txt");
+        let outcome = copy_via_osc52_with_fallback("fourth", &missing, |_| Ok(()));
+        match outcome {
+            ClipboardOutcome::Sent {
+                fallback_error: Some(err),
+                ..
+            } => assert!(!err.is_empty()),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let outcome = copy_via_osc52_with_fallback("fifth", &missing, |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe"))
+        });
+        match outcome {
+            ClipboardOutcome::StdoutFailed { fallback, .. } => assert!(fallback.is_err()),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fallback_path(dir: &Path) -> PathBuf {
+        dir.join("clipboard-fallback.txt")
+    }
+
+    fn assert_no_temp_files_left(dir: &Path) {
+        for entry in std::fs::read_dir(dir).expect("read temp dir") {
+            let name = entry.expect("entry").file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.starts_with('.') && !name.ends_with(".tmp"),
+                "temporary file left behind: {name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_external_opener_reports_exit_status_within_grace() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = "https://example.com/mv";
+        spawn_external_opener_with_grace(
+            Some("/bin/sh -c 'exit 1'"),
+            url,
+            tx,
+            Arc::clone(&stop),
+            Duration::from_millis(500),
+        )
+        .expect("spawn failing opener");
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("failure report arrives");
+        assert!(!result.ok);
+        assert_eq!(result.url, url);
+        assert!(result.reason.unwrap_or_default().contains('1'));
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        spawn_external_opener_with_grace(
+            Some("/bin/sh -c 'exit 0'"),
+            url,
+            tx,
+            Arc::clone(&stop),
+            Duration::from_millis(500),
+        )
+        .expect("spawn successful opener");
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("success report arrives");
+        assert!(result.ok);
+        assert_eq!(result.url, url);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_external_opener_grace_accepts_running_child_and_stops_cleanly() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = "https://example.com/mv";
+        // The opener outlives the grace period: reported as success once grace
+        // elapses, and the monitor exits promptly when shutdown sets `stop`.
+        spawn_external_opener_with_grace(
+            Some("/bin/sh -c 'sleep 2'"),
+            url,
+            tx,
+            Arc::clone(&stop),
+            Duration::from_millis(80),
+        )
+        .expect("spawn long-running opener");
+        let started = std::time::Instant::now();
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("grace success report arrives");
+        assert!(result.ok);
+        assert!(
+            started.elapsed() >= Duration::from_millis(60),
+            "grace period should be honored"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(2)),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+            ),
+            "monitor thread exits after stop so no report is sent and the sender drops"
+        );
+    }
+
+    #[test]
+    fn spawn_external_opener_rejects_invalid_url_before_spawning() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let err = spawn_external_opener_with_grace(
+            Some("/bin/true"),
+            "file:///etc/passwd",
+            tx,
+            stop,
+            Duration::from_millis(50),
+        )
+        .expect_err("non-http URL is rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -8144,5 +9691,668 @@ mod v050_app_tests {
         assert_eq!(cfg.backoff_ms(3), 2_000);
         assert_eq!(cfg.backoff_ms(4), 4_000);
         assert_eq!(cfg.backoff_ms(5), 5_000);
+    }
+
+    #[test]
+    fn recovery_result_must_match_request_id_key_and_current_remote() {
+        let track = Track::local("/music/a.flac");
+        let target = RecoveryTarget {
+            key: "id-1-flac".into(),
+            remote_id: "id-1".into(),
+            track: track.clone(),
+            request_id: 9,
+        };
+        let pending = Some(("id-1-flac".to_string(), track.clone(), 3));
+        assert!(recovery_target_matches(
+            &target,
+            9,
+            "id-1-flac",
+            &pending,
+            None,
+            Some("id-1")
+        ));
+        // Stale request id from an earlier refetch.
+        assert!(!recovery_target_matches(
+            &target,
+            8,
+            "id-1-flac",
+            &pending,
+            None,
+            Some("id-1")
+        ));
+        // Track switched: pending now belongs to another remote id/key.
+        let other = Some(("id-2-flac".to_string(), Track::local("/music/b.flac"), 4));
+        assert!(!recovery_target_matches(
+            &target,
+            9,
+            "id-1-flac",
+            &other,
+            Some("id-2-flac"),
+            Some("id-2")
+        ));
+        // Playing stream (no pending_remote) still matches while key/remote match.
+        assert!(recovery_target_matches(
+            &target,
+            9,
+            "id-1-flac",
+            &None,
+            Some("id-1-flac"),
+            Some("id-1")
+        ));
+        // Key mismatch is rejected even with matching request id and remote id.
+        assert!(!recovery_target_matches(
+            &target,
+            9,
+            "other-key",
+            &pending,
+            None,
+            Some("id-1")
+        ));
+    }
+
+    #[test]
+    fn pending_seek_is_consumed_only_by_its_key_and_attempt() {
+        let mut pending = Some(PendingSeek {
+            position_ms: 1_500,
+            source: SeekSource::Recovery,
+            key: "k".into(),
+            attempt: 4,
+        });
+        assert!(take_pending_seek(&mut pending, "k", 3).is_none());
+        assert!(
+            pending.is_some(),
+            "mismatched attempt must not consume the seek"
+        );
+        assert_eq!(initial_stream_seek(pending.as_ref()), Some(1_500));
+        let consumed = take_pending_seek(&mut pending, "k", 4).expect("matching seek");
+        assert_eq!(consumed.position_ms, 1_500);
+        assert_eq!(consumed.source, SeekSource::Recovery);
+        assert!(pending.is_none());
+        assert_eq!(initial_stream_seek(None), None);
+        let zero = PendingSeek {
+            position_ms: 0,
+            source: SeekSource::Bucket,
+            key: "k".into(),
+            attempt: 1,
+        };
+        assert_eq!(initial_stream_seek(Some(&zero)), None);
+    }
+
+    #[test]
+    fn resume_hint_flags_missing_saved_track_and_clamps_to_list_start() {
+        let bucket = mm_library::ResumeBucket {
+            context_key: "local:playlist:7".into(),
+            display_name: "歌单".into(),
+            track_id_or_key: "gone".into(),
+            track_index_in_context: 5,
+            position_ms: 42_000,
+            updated_at: 0,
+            account_scope: String::new(),
+        };
+        let keys = vec!["a".to_string(), "b".to_string()];
+        let titles = vec!["A".to_string(), "B".to_string()];
+        let hint =
+            resume_hint_from_bucket("local:playlist:7".into(), "歌单", &bucket, &keys, &titles)
+                .expect("hint");
+        assert_eq!(hint.track_index, 0, "stale saved index must not be reused");
+        assert!(hint.missing_track);
+        assert_eq!(hint.track_title, "A");
+        assert_eq!(hint.position_ms, 42_000);
+        assert!(hint.label().contains("原曲目已不在列表"));
+
+        let mut present = bucket.clone();
+        present.track_id_or_key = "b".into();
+        let hint =
+            resume_hint_from_bucket("local:playlist:7".into(), "歌单", &present, &keys, &titles)
+                .expect("hint");
+        assert_eq!(hint.track_index, 1);
+        assert!(!hint.missing_track);
+        assert!(hint.label().contains("继续播放"));
+        assert!(
+            resume_hint_from_bucket("k".into(), "d", &present, &[], &[]).is_none(),
+            "empty list has no hint"
+        );
+    }
+
+    struct DspFixtures {
+        good: PathBuf,
+        flags0: PathBuf,
+        bad: PathBuf,
+    }
+
+    fn build_fixture(manifest_rel: &str, lib_name: &str) -> PathBuf {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let target_dir = manifest_dir.join("../../target/dsp-fixture-build");
+        let debug_dir = target_dir.join("debug");
+        let lib = debug_dir.join(lib_name);
+        if lib.is_file() {
+            return lib;
+        }
+        let manifest = manifest_dir.join(manifest_rel);
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let status = std::process::Command::new(cargo)
+            .args([
+                "build",
+                "--offline",
+                "--quiet",
+                "--manifest-path",
+                manifest.to_str().expect("manifest path"),
+                "--target-dir",
+                target_dir.to_str().expect("target dir"),
+            ])
+            .status()
+            .expect("run cargo build for dsp fixture");
+        assert!(status.success(), "building {manifest_rel} failed");
+        assert!(
+            lib.is_file(),
+            "fixture library not found at {}",
+            lib.display()
+        );
+        lib
+    }
+
+    fn dsp_fixtures() -> &'static DspFixtures {
+        use std::sync::OnceLock;
+        static FIXTURES: OnceLock<DspFixtures> = OnceLock::new();
+        FIXTURES.get_or_init(|| {
+            let prefix = if cfg!(target_os = "windows") {
+                ""
+            } else {
+                "lib"
+            };
+            let suffix = if cfg!(target_os = "windows") {
+                ".dll"
+            } else if cfg!(target_os = "macos") {
+                ".dylib"
+            } else {
+                ".so"
+            };
+            let lib_name = |crate_name: &str| format!("{prefix}{crate_name}{suffix}");
+            DspFixtures {
+                good: build_fixture(
+                    "../mm-dsp-host/tests/fixture_plugin/Cargo.toml",
+                    &lib_name("mm_dsp_test_plugin"),
+                ),
+                flags0: build_fixture(
+                    "../mm-dsp-host/tests/fixture_flags0/Cargo.toml",
+                    &lib_name("mm_dsp_test_plugin_flags0"),
+                ),
+                bad: build_fixture(
+                    "../mm-dsp-host/tests/fixture_bad/Cargo.toml",
+                    &lib_name("mm_dsp_test_plugin_bad"),
+                ),
+            }
+        })
+    }
+
+    fn write_ir_wav(path: &Path) {
+        let rate = 48_000u32;
+        let frames = 480u32;
+        let channels = 2u16;
+        let block_align = channels * 2;
+        let data_len = frames * u32::from(block_align);
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * u32::from(block_align)).to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for frame in 0..frames {
+            let (l, r) = if frame == 0 {
+                (0.8_f32, 0.7_f32)
+            } else if frame == 1 {
+                (0.2_f32, 0.15_f32)
+            } else {
+                (0.0, 0.0)
+            };
+            let l = (l * f32::from(i16::MAX)) as i16;
+            let r = (r * f32::from(i16::MAX)) as i16;
+            out.extend_from_slice(&l.to_le_bytes());
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        std::fs::write(path, out).expect("write ir wav");
+    }
+
+    fn test_signal(len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| (i as f32 * 0.07).sin() * 0.4 + (i as f32 * 0.13).cos() * 0.1)
+            .collect()
+    }
+
+    #[test]
+    fn dsp_adapter_rejects_flags_zero_provider_and_keeps_builtin_chain() {
+        let fx = dsp_fixtures();
+        let mut adapter = DspAdapter::new(48_000);
+        adapter
+            .apply_external_dsp(Some(&fx.flags0), 11)
+            .expect("flags=0 is a clean rejection, not an apply error");
+        assert!(!adapter.external_active);
+        assert!(adapter.host.is_none());
+        assert!(adapter.external_path.is_none());
+        let notes = adapter.drain_notifications();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        match &notes[0] {
+            mm_audio::dsp::AudioChainNotification::ExternalDspFailed {
+                request_id, reason, ..
+            } => {
+                assert_eq!(*request_id, 11);
+                assert!(
+                    reason.contains("FLAG_REPLACES_MAIN_CHAIN"),
+                    "reason should explain the missing flag: {reason}"
+                );
+            }
+            other => panic!("unexpected notification: {other:?}"),
+        }
+        assert!(
+            adapter.drain_notifications().is_empty(),
+            "notifications are drained once"
+        );
+
+        // The built-in chain remains bit-exact to a pristine adapter.
+        let input = test_signal(256);
+        let mut got = input.clone();
+        let mut plain = DspAdapter::new(48_000);
+        let mut want = input.clone();
+        adapter.process(&mut got, 48_000);
+        plain.process(&mut want, 48_000);
+        assert_eq!(
+            got, want,
+            "rejected provider must leave the built-in chain untouched"
+        );
+    }
+
+    #[test]
+    fn dsp_adapter_unloads_old_host_when_replacement_fails_or_is_rejected() {
+        let fx = dsp_fixtures();
+        let mut adapter = DspAdapter::new(48_000);
+        adapter
+            .apply_external_dsp(Some(&fx.good), 1)
+            .expect("load good provider");
+        assert!(adapter.external_active);
+        assert!(adapter.host.is_some());
+        let loaded = adapter.drain_notifications();
+        assert!(matches!(
+            &loaded[..],
+            [mm_audio::dsp::AudioChainNotification::ExternalDspLoaded {
+                request_id: 1,
+                replaces_main_chain: true,
+                ..
+            }]
+        ));
+
+        // Replace with a library whose ABI is incompatible: the old host must be gone.
+        adapter
+            .apply_external_dsp(Some(&fx.bad), 2)
+            .expect("bad library reports via notification");
+        assert!(!adapter.external_active);
+        assert!(adapter.host.is_none());
+        assert!(adapter.external_path.is_none());
+        let failed = adapter.drain_notifications();
+        assert!(matches!(
+            &failed[..],
+            [mm_audio::dsp::AudioChainNotification::ExternalDspFailed { request_id: 2, .. }]
+        ));
+
+        let input = test_signal(256);
+        let mut got = input.clone();
+        let mut plain = DspAdapter::new(48_000);
+        let mut want = input.clone();
+        adapter.process(&mut got, 48_000);
+        plain.process(&mut want, 48_000);
+        assert_eq!(
+            got, want,
+            "built-in chain restored bit-exact after failed replacement"
+        );
+
+        // Replace an active host with a flags=0 plugin: also unloads the old host.
+        adapter
+            .apply_external_dsp(Some(&fx.good), 3)
+            .expect("reload good provider");
+        let _ = adapter.drain_notifications();
+        assert!(adapter.external_active);
+        adapter
+            .apply_external_dsp(Some(&fx.flags0), 4)
+            .expect("flags0 rejection");
+        assert!(!adapter.external_active);
+        assert!(adapter.host.is_none());
+        let rejected = adapter.drain_notifications();
+        assert!(matches!(
+            &rejected[..],
+            [mm_audio::dsp::AudioChainNotification::ExternalDspFailed { request_id: 4, .. }]
+        ));
+    }
+
+    #[test]
+    fn dsp_adapter_process_failure_disables_provider_and_notifies() {
+        let fx = dsp_fixtures();
+        let mut adapter = DspAdapter::new(48_000);
+        adapter
+            .apply_external_dsp(Some(&fx.good), 7)
+            .expect("load good provider");
+        let _ = adapter.drain_notifications();
+        assert!(adapter.external_active);
+        adapter
+            .host
+            .as_mut()
+            .expect("host")
+            .set_parameter("fail_next", 1.0)
+            .expect("arm failure");
+
+        let input = test_signal(128);
+        let mut got = input.clone();
+        adapter.process(&mut got, 48_000);
+        assert!(!adapter.external_active, "failed provider must be disabled");
+        assert!(adapter.host.is_none());
+        let notes = adapter.drain_notifications();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        match &notes[0] {
+            mm_audio::dsp::AudioChainNotification::ExternalDspFailed {
+                request_id, reason, ..
+            } => {
+                assert_eq!(*request_id, 7);
+                assert!(!reason.is_empty());
+            }
+            other => panic!("unexpected notification: {other:?}"),
+        }
+
+        // The failing block and all later blocks go through the built-in chain.
+        let mut plain = DspAdapter::new(48_000);
+        let mut want = input.clone();
+        plain.process(&mut want, 48_000);
+        assert_eq!(
+            got, want,
+            "failing block must be processed by the built-in chain"
+        );
+        let mut next_got = test_signal(128);
+        let mut next_want = next_got.clone();
+        adapter.process(&mut next_got, 48_000);
+        plain.process(&mut next_want, 48_000);
+        assert_eq!(next_got, next_want);
+        assert!(
+            adapter.drain_notifications().is_empty(),
+            "failure is reported once"
+        );
+    }
+
+    #[test]
+    fn dsp_adapter_prepare_sample_rate_reloads_host_and_resamples_spatial_ir() {
+        let fx = dsp_fixtures();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ir_path = dir.path().join("ir.wav");
+        write_ir_wav(&ir_path);
+        let mut adapter = DspAdapter::new(48_000);
+        let spatial = mm_core::SpatialSettings {
+            enabled: true,
+            wet_percent: 60.0,
+            selected: "ir".to_string(),
+            presets: Vec::new(),
+        };
+        adapter
+            .apply_spatial(&spatial, Some(&ir_path))
+            .expect("apply spatial");
+        assert_eq!(adapter.chain.sample_rate(), 48_000);
+        assert_eq!(
+            adapter
+                .chain
+                .spatial_ir()
+                .expect("ir installed")
+                .sample_rate,
+            48_000
+        );
+        adapter
+            .apply_external_dsp(Some(&fx.good), 21)
+            .expect("load good provider");
+        let _ = adapter.drain_notifications();
+        assert!(adapter.external_active);
+
+        adapter.prepare_sample_rate(44_100).expect("prepare rate");
+        assert_eq!(adapter.chain.sample_rate(), 44_100);
+        assert!(adapter.external_active, "host reloaded at the new rate");
+        assert_eq!(adapter.host.as_ref().expect("host").sample_rate(), 44_100);
+        let ir = adapter.chain.spatial_ir().expect("spatial IR preserved");
+        assert_eq!(ir.sample_rate, 44_100, "IR resampled to the new rate");
+        assert!(adapter.spatial_settings.as_ref().expect("settings").enabled);
+        assert!(
+            adapter.drain_notifications().is_empty(),
+            "successful rate rebuild emits no failure"
+        );
+
+        let mut buf = test_signal(512);
+        adapter.process(&mut buf, 44_100);
+        assert!(buf.iter().all(|s| s.is_finite()));
+        assert!(buf.iter().any(|s| s.abs() > 0.0));
+    }
+
+    #[test]
+    fn dsp_adapter_rate_reload_failure_disables_external_and_notifies() {
+        let fx = dsp_fixtures();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lib_copy = dir
+            .path()
+            .join(fx.good.file_name().expect("fixture file name"));
+        std::fs::copy(&fx.good, &lib_copy).expect("copy fixture");
+        let mut adapter = DspAdapter::new(48_000);
+        adapter
+            .apply_external_dsp(Some(&lib_copy), 5)
+            .expect("load copied provider");
+        let _ = adapter.drain_notifications();
+        assert!(adapter.external_active);
+        std::fs::remove_file(&lib_copy).expect("remove library");
+
+        adapter.prepare_sample_rate(44_100).expect("prepare rate");
+        assert_eq!(adapter.chain.sample_rate(), 44_100);
+        assert!(
+            !adapter.external_active,
+            "failed reload must not stay active"
+        );
+        assert!(adapter.host.is_none());
+        let notes = adapter.drain_notifications();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        match &notes[0] {
+            mm_audio::dsp::AudioChainNotification::ExternalDspFailed {
+                request_id, reason, ..
+            } => {
+                assert_eq!(*request_id, 5);
+                assert!(reason.contains("重载失败"), "reason: {reason}");
+            }
+            other => panic!("unexpected notification: {other:?}"),
+        }
+        let mut buf = test_signal(256);
+        adapter.process(&mut buf, 44_100);
+        assert!(buf.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn dsp_adapter_feeder_rate_change_uses_cached_ir_without_disk_io() {
+        let fx = dsp_fixtures();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ir_path = dir.path().join("ir.wav");
+        write_ir_wav(&ir_path);
+        let lib_copy = dir
+            .path()
+            .join(fx.good.file_name().expect("fixture file name"));
+        std::fs::copy(&fx.good, &lib_copy).expect("copy fixture");
+        let mut adapter = DspAdapter::new(48_000);
+        let spatial = mm_core::SpatialSettings {
+            enabled: true,
+            wet_percent: 50.0,
+            selected: "ir".to_string(),
+            presets: Vec::new(),
+        };
+        adapter
+            .apply_spatial(&spatial, Some(&ir_path))
+            .expect("apply spatial");
+        adapter
+            .apply_external_dsp(Some(&lib_copy), 9)
+            .expect("load provider");
+        let _ = adapter.drain_notifications();
+        assert!(adapter.external_active);
+
+        // Delete both files: the feeder fallback must rely purely on cached data.
+        std::fs::remove_file(&ir_path).expect("remove ir");
+        std::fs::remove_file(&lib_copy).expect("remove library");
+
+        let mut buf = test_signal(512);
+        adapter.process(&mut buf, 44_100);
+        assert_eq!(adapter.chain.sample_rate(), 44_100);
+        assert!(
+            !adapter.external_active,
+            "feeder fallback never reloads libraries"
+        );
+        let notes = adapter.drain_notifications();
+        assert!(
+            notes.iter().any(|note| matches!(
+                note,
+                mm_audio::dsp::AudioChainNotification::ExternalDspFailed {
+                    request_id: 9,
+                    reason,
+                    ..
+                } if reason.contains("采样率")
+            )),
+            "feeder fallback must notify external failure: {notes:?}"
+        );
+        assert!(
+            !notes.iter().any(|note| matches!(
+                note,
+                mm_audio::dsp::AudioChainNotification::SpatialFailed { .. }
+            )),
+            "cached IR should resample in memory without failing: {notes:?}"
+        );
+        assert!(adapter.spatial_settings.as_ref().expect("settings").enabled);
+        let ir = adapter.chain.spatial_ir().expect("cached IR installed");
+        assert_eq!(ir.sample_rate, 44_100);
+        assert!(buf.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn dsp_adapter_feeder_rate_change_without_cached_ir_disables_spatial_and_notifies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ir_path = dir.path().join("ir.wav");
+        write_ir_wav(&ir_path);
+        let mut adapter = DspAdapter::new(48_000);
+        // Simulate a spatial configuration whose IR cache was never populated.
+        adapter.spatial_settings = Some(mm_core::SpatialSettings {
+            enabled: true,
+            wet_percent: 50.0,
+            selected: "ir".to_string(),
+            presets: Vec::new(),
+        });
+        adapter.spatial_ir_path = Some(ir_path);
+        adapter.spatial_ir = None;
+
+        let mut buf = test_signal(256);
+        adapter.process(&mut buf, 44_100);
+        assert_eq!(adapter.chain.sample_rate(), 44_100);
+        assert!(!adapter.spatial_settings.as_ref().expect("settings").enabled);
+        assert!(adapter.chain.spatial_ir().is_none());
+        let notes = adapter.drain_notifications();
+        assert!(
+            notes.iter().any(|note| matches!(
+                note,
+                mm_audio::dsp::AudioChainNotification::SpatialFailed { reason }
+                    if !reason.is_empty()
+            )),
+            "missing cache must notify SpatialFailed: {notes:?}"
+        );
+        assert!(buf.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn dsp_adapter_rate_change_stays_bit_exact_when_spatial_is_disabled_or_wet_zero() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ir_path = dir.path().join("ir.wav");
+        write_ir_wav(&ir_path);
+        let input = test_signal(512);
+
+        // Spatial disabled.
+        let mut adapter = DspAdapter::new(48_000);
+        adapter.prepare_sample_rate(44_100).expect("prepare");
+        let mut got = input.clone();
+        adapter.process(&mut got, 44_100);
+        let mut plain = DspAdapter::new(44_100);
+        let mut want = input.clone();
+        plain.process(&mut want, 44_100);
+        assert_eq!(
+            got, want,
+            "disabled spatial stays bit-exact after a rate change"
+        );
+
+        // Spatial enabled with wet = 0 (bypass).
+        let mut wet_zero = DspAdapter::new(48_000);
+        let spatial = mm_core::SpatialSettings {
+            enabled: true,
+            wet_percent: 0.0,
+            selected: "ir".to_string(),
+            presets: Vec::new(),
+        };
+        wet_zero
+            .apply_spatial(&spatial, Some(&ir_path))
+            .expect("apply spatial");
+        wet_zero.prepare_sample_rate(44_100).expect("prepare");
+        let mut got_zero = input.clone();
+        wet_zero.process(&mut got_zero, 44_100);
+        let mut plain_zero = DspAdapter::new(44_100);
+        let mut want_zero = input.clone();
+        plain_zero.process(&mut want_zero, 44_100);
+        assert_eq!(
+            got_zero, want_zero,
+            "wet=0 spatial stays bit-exact after a rate change"
+        );
+    }
+
+    #[test]
+    fn validate_key_binding_handles_rebind_clear_invalid_and_conflicts() {
+        let mut keys = std::collections::BTreeMap::new();
+        assert_eq!(
+            validate_key_binding("playPause", "x", &keys).expect("free chord"),
+            Some("x".to_string())
+        );
+        assert_eq!(
+            validate_key_binding("playPause", "   ", &keys).expect("blank clears"),
+            None
+        );
+        assert!(
+            validate_key_binding("playPause", "not-a-real-key", &keys).is_err(),
+            "unparsable chords are rejected"
+        );
+        assert!(
+            validate_key_binding("audio.volume", "x", &keys).is_err(),
+            "read-only rows cannot be bound"
+        );
+        // Conflicts with another action's default binding.
+        let err = validate_key_binding("playPause", "n", &keys).expect_err("n is next");
+        assert!(
+            err.contains("next"),
+            "error should name the conflicting action: {err}"
+        );
+        let err = validate_key_binding("playPause", "R", &keys).expect_err("R is rescan");
+        assert!(err.contains("rescan"), "{err}");
+        // Rebinding an action to its own current key is not a conflict with itself.
+        assert_eq!(
+            validate_key_binding("playPause", "space", &keys).expect("own default"),
+            Some("space".to_string())
+        );
+        // Conflicts with another action's override.
+        keys.insert("eq".to_string(), "ctrl-e".to_string());
+        let err = validate_key_binding("mute", "ctrl-e", &keys).expect_err("override conflict");
+        assert!(err.contains("eq"), "{err}");
+        // After clearing the override the chord becomes free again.
+        keys.remove("eq");
+        assert_eq!(
+            validate_key_binding("mute", "ctrl-e", &keys).expect("freed chord"),
+            Some("ctrl-e".to_string())
+        );
+        // Ctrl/Shift combinations that are not used by defaults are accepted.
+        assert_eq!(
+            validate_key_binding("mute", "ctrl-shift-m", &keys).expect("modified chord"),
+            Some("ctrl-shift-m".to_string())
+        );
     }
 }

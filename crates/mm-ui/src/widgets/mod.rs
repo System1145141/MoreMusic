@@ -10,7 +10,6 @@ pub mod online_modal;
 pub mod player_bar;
 pub mod progress;
 pub mod qr;
-pub mod scan;
 pub mod sidebar;
 pub mod spectrum;
 pub mod status_bar;

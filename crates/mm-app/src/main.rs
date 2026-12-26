@@ -493,7 +493,7 @@ fn play_online(
         // The `.part` file is still growing: hand the same progress slot to the
         // decoder so it waits for bytes instead of seeing an early end of stream.
         Some(progress) => {
-            player.load_stream(track, std::sync::Arc::clone(progress));
+            player.load_stream(track, std::sync::Arc::clone(progress), None);
         }
         None => {
             player.load(track);
@@ -527,6 +527,34 @@ fn play_online(
             Ok(PlayerEvent::State(state)) => println!("state: {state:?}"),
             Ok(PlayerEvent::Error(e)) => eprintln!("audio error: {e}"),
             Ok(PlayerEvent::Warning(w)) => println!("warning: {w}"),
+            Ok(PlayerEvent::ExternalDspLoaded {
+                path,
+                request_id,
+                name,
+                version,
+                replaces_main_chain,
+            }) => println!(
+                "external dsp loaded: {name} {version} ({}) request {request_id} replaces_main_chain={replaces_main_chain}",
+                path.display()
+            ),
+            Ok(PlayerEvent::ExternalDspFailed {
+                path,
+                request_id,
+                reason,
+            }) => eprintln!(
+                "external dsp failed: {} request {request_id}: {reason}",
+                path.display()
+            ),
+            Ok(PlayerEvent::SpatialFailed { reason }) => {
+                eprintln!("spatial audio disabled: {reason}")
+            }
+            Ok(PlayerEvent::StreamSeeking { target_ms }) => {
+                println!("stream seeking to {target_ms} ms")
+            }
+            Ok(PlayerEvent::StreamStalled {
+                position_ms,
+                duration_ms,
+            }) => println!("stream stalled at {position_ms}/{duration_ms} ms"),
             Ok(_) => {}
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -795,6 +823,9 @@ fn scan_only(paths: &AppPaths, config: &Config, cli: &cli::Cli) -> anyhow::Resul
     for error in report.errors.iter().take(10) {
         println!("  ! {error:?}");
     }
+    for warning in report.warnings.iter().take(10) {
+        println!("  ~ {warning:?}");
+    }
     println!("library now holds {} tracks", library.count_tracks()?);
     Ok(ExitCode::SUCCESS)
 }
@@ -843,6 +874,15 @@ fn capture_only(paths: &AppPaths, config: &Config, cli: &cli::Cli) -> anyhow::Re
             }
             Ok(PlayerEvent::Eq(settings)) => latest_eq = Some(*settings),
             Ok(PlayerEvent::Warning(message)) => eprintln!("warning: {message}"),
+            Ok(PlayerEvent::ExternalDspLoaded { name, version, .. }) => {
+                println!("external dsp loaded: {name} {version}")
+            }
+            Ok(PlayerEvent::ExternalDspFailed { reason, .. }) => {
+                eprintln!("external dsp failed: {reason}")
+            }
+            Ok(PlayerEvent::SpatialFailed { reason }) => {
+                eprintln!("spatial audio disabled: {reason}")
+            }
             Ok(_) => {}
             Err(_) => {}
         }

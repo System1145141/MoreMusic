@@ -32,7 +32,7 @@ pub use eq::{
 };
 pub use error::{MError, Result};
 pub use event::{PlayerEvent, SpectrumFrame};
-pub use lyrics::{LyricLine, LyricWord, Lyrics};
+pub use lyrics::{LyricLine, LyricWord, Lyrics, seek_ms_for_line};
 pub use paths::AppPaths;
 pub use presets::{
     BUILTIN_PRESETS, EFFECT_CATEGORIES, EFFECT_DEFS, PresetDef, effect_by_key, preset_by_key,

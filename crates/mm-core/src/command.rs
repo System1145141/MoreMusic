@@ -11,12 +11,30 @@ use crate::types::{RepeatMode, Track, TrackId};
 pub enum PlayerCommand {
     /// Replace the queue with a single track and start playing it.
     Load(Track),
+    /// Replace the queue with a single track and start it at `position_ms`
+    /// (seek is applied on the new source before playback starts).
+    LoadWithSeek {
+        /// Track to load.
+        track: Track,
+        /// Initial position in milliseconds.
+        position_ms: u64,
+    },
     /// Replace the queue and start at `start`.
     PlayQueue {
         /// New queue contents.
         tracks: Vec<Track>,
         /// Index to start at (clamped).
         start: usize,
+    },
+    /// Replace the queue and start at `start`, seeking atomically to `position_ms`
+    /// before the first audible frame (FIX-05).
+    PlayQueueWithSeek {
+        /// New queue contents.
+        tracks: Vec<Track>,
+        /// Index to start at (clamped).
+        start: usize,
+        /// Initial position in milliseconds.
+        position_ms: u64,
     },
     /// Append tracks to the queue.
     Enqueue(Vec<Track>),
@@ -71,6 +89,11 @@ pub enum PlayerCommand {
     /// Arm or cancel "stop after the current track" (one-shot, honoured in
     /// every repeat mode; the current track finishes and the player emits Eof).
     SetStopAfterCurrent(bool),
+    /// Arm or cancel "stop at the end of the current queue pass" (persistent
+    /// playback setting; takes precedence over Repeat-All/Shuffle wrapping and
+    /// Repeat-One looping, without modifying `SetRepeat`). Manual track skips
+    /// keep working and do not clear the setting.
+    SetStopAfterQueue(bool),
     /// Set the normalization gain in dB (None disables it).
     SetNormalization(Option<f32>),
     /// Replace the whole EQ state (cloned into the audio callback).
@@ -98,8 +121,14 @@ pub enum PlayerCommand {
         ir_path: Option<PathBuf>,
     },
     /// Enable or disable an external C-ABI DSP provider library; None restores
-    /// the built-in chain (M5-10).
-    SetExternalDsp(Option<PathBuf>),
+    /// the built-in chain (M5-10). `request_id` correlates the outcome events
+    /// (`PlayerEvent::ExternalDspLoaded` / `ExternalDspFailed`) with the request.
+    SetExternalDsp {
+        /// Provider library path (`None` unloads and restores the built-in chain).
+        path: Option<PathBuf>,
+        /// Monotonic request identifier assigned by the caller.
+        request_id: u64,
+    },
     /// Seek within the current stream, loading a new source file if needed.
     SwitchSource(PathBuf),
     /// Shut the player thread down and flush state.

@@ -595,6 +595,43 @@ pub fn map_api_error(value: &Value) -> Option<ProviderError> {
     }
 }
 
+/// Validate the business status of a write acknowledgement (like / FM
+/// feedback).
+///
+/// Unlike read endpoints, write endpoints can answer HTTP 200 with a failure
+/// marker such as `status: 0`, a non-zero `error_code`/`errcode`, a non-empty
+/// `error` text (even alongside `status: 1`), or no success marker at all.
+/// Any of those becomes an error so callers roll back their optimistic state
+/// instead of reporting a false success.
+pub fn write_ack_error(value: &Value) -> Option<ProviderError> {
+    if let Some(err) = map_api_error(value) {
+        return Some(err);
+    }
+    if !value.is_object() {
+        return Some(ProviderError::Decode("写操作响应格式无效".to_string()));
+    }
+    let status = integer_field(value, &["status"]);
+    let code = integer_field(value, &["error_code", "errcode"]);
+    let success_marker = matches!(status, Some(1) | Some(200)) || matches!(code, Some(0));
+    if success_marker {
+        // Some endpoints answer status 1 with a non-empty `error` text on a
+        // business rejection; never treat that as success.
+        if let Some(message) = string_field(value, &["error"]) {
+            return Some(ProviderError::Api {
+                code: code.or(status).unwrap_or(-1),
+                message,
+            });
+        }
+        return None;
+    }
+    let message = string_field(value, &["error", "errmsg", "message", "msg"])
+        .unwrap_or_else(|| "接口返回失败".to_string());
+    Some(ProviderError::Api {
+        code: code.or(status).unwrap_or(-1),
+        message,
+    })
+}
+
 fn integer_field(value: &Value, keys: &[&str]) -> Option<i64> {
     let obj = value.as_object()?;
     for key in keys {
@@ -666,6 +703,44 @@ mod tests {
                 assert_eq!(message, "参数错误");
             }
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn write_ack_error_accepts_success_and_rejects_failure_shapes() {
+        let ok: Value = serde_json::from_str(r#"{"status":1,"error_code":0,"data":{}}"#).unwrap();
+        assert!(write_ack_error(&ok).is_none());
+        let ok_no_status: Value = serde_json::from_str(r#"{"error_code":0,"error":""}"#).unwrap();
+        assert!(write_ack_error(&ok_no_status).is_none());
+
+        let status_fail: Value =
+            serde_json::from_str(r#"{"status":0,"error_code":20010,"error":"歌单不存在"}"#)
+                .unwrap();
+        match write_ack_error(&status_fail) {
+            Some(ProviderError::Api { code, message }) => {
+                assert_eq!(code, 20010);
+                assert_eq!(message, "歌单不存在");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let status_one_error: Value =
+            serde_json::from_str(r#"{"status":1,"error":"反馈过于频繁"}"#).unwrap();
+        match write_ack_error(&status_one_error) {
+            Some(ProviderError::Api { message, .. }) => {
+                assert!(message.contains("反馈过于频繁"), "{message}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        for raw in [
+            r#"{}"#,
+            r#"{"errmsg":"未登录"}"#,
+            r#"{"error":"token 已过期"}"#,
+            r#""ok""#,
+        ] {
+            let value: Value = serde_json::from_str(raw).unwrap();
+            assert!(write_ack_error(&value).is_some(), "{raw} must be rejected");
         }
     }
 

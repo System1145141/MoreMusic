@@ -286,7 +286,6 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
         Screen::Home => push_home(&mut map, state, main),
         Screen::Settings => push_settings(&mut map, state, main),
         Screen::Help => map.push((main, Target::HelpPanel)),
-        Screen::Scan => {}
     }
 
     // Floating tool windows sit above the main screen, stacked in open order.
@@ -1085,8 +1084,13 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
         }
         Pane::Lyrics => {
             if let Some(line) = state.lyrics.lines.get(state.lyrics_selection) {
-                return vec![Action::Player(PlayerCommand::Seek(Duration::from_millis(
+                let target = mm_core::seek_ms_for_line(
                     line.start_ms,
+                    state.lyrics.offset_ms,
+                    state.now.duration_ms,
+                );
+                return vec![Action::Player(PlayerCommand::Seek(Duration::from_millis(
+                    target,
                 )))];
             }
         }

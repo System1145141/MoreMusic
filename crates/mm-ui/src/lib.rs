@@ -457,6 +457,7 @@ mod v050_resume_hint_tests {
             track_index: 2,
             position_ms: 192_000,
             track_title: "晴天".to_string(),
+            missing_track: false,
         });
         let with = draw(&mut state);
         assert!(with.contains("继续播放"), "hint label missing: {with}");

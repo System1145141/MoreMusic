@@ -65,8 +65,6 @@ pub enum Screen {
     Settings,
     /// Key binding reference (overlay).
     Help,
-    /// Library scan progress (overlay).
-    Scan,
 }
 
 impl Screen {
@@ -99,7 +97,6 @@ impl Screen {
             Screen::Account => "account",
             Screen::Settings => "settings",
             Screen::Help => "help",
-            Screen::Scan => "scan",
         }
     }
 
@@ -119,7 +116,6 @@ impl Screen {
             Screen::Account => "账号",
             Screen::Settings => "设置",
             Screen::Help => "帮助",
-            Screen::Scan => "扫描",
         }
     }
 
@@ -139,7 +135,6 @@ impl Screen {
             Screen::Account => "☺",
             Screen::Settings => "⚙",
             Screen::Help => "?",
-            Screen::Scan => "…",
         }
     }
 
@@ -176,14 +171,13 @@ impl Screen {
             "account" => Some(Screen::Account),
             "settings" => Some(Screen::Settings),
             "help" => Some(Screen::Help),
-            "scan" => Some(Screen::Scan),
             _ => None,
         }
     }
 
     /// Overlays are drawn on top of the current screen and are not pushed.
     pub const fn is_overlay(self) -> bool {
-        matches!(self, Screen::Help | Screen::Scan)
+        matches!(self, Screen::Help)
     }
 
     /// True for the six sidebar tools that open as floating windows.
@@ -402,6 +396,8 @@ pub struct LibraryView {
     pub filter: String,
     /// True while the filter prompt owns the keyboard.
     pub filtering: bool,
+    /// Show only legacy rows whose format this build cannot decode (PART-07).
+    pub unsupported_only: bool,
     /// Active tab.
     pub tab: LibraryTab,
     /// Last tab selected inside 本地音乐 (Tracks/Albums/Artists/Folders).
@@ -458,9 +454,19 @@ impl LibraryView {
     /// Filtered tracks in stored order.
     pub fn filtered(&self) -> impl Iterator<Item = &Track> {
         let filter = self.filter.as_str();
+        let unsupported_only = self.unsupported_only;
+        self.tracks.iter().filter(move |t| {
+            LibraryView::matches(t, filter)
+                && (!unsupported_only || mm_core::formats::track_is_unsupported_format(t))
+        })
+    }
+
+    /// Number of loaded rows whose format this build cannot decode.
+    pub fn unsupported_count(&self) -> usize {
         self.tracks
             .iter()
-            .filter(move |t| LibraryView::matches(t, filter))
+            .filter(|track| mm_core::formats::track_is_unsupported_format(track))
+            .count()
     }
 
     /// Number of rows in the current tab.
@@ -880,6 +886,8 @@ pub struct SearchView {
     pub offset: usize,
     /// Total online hits.
     pub total: u64,
+    /// Per-category totals behind `total` for the merged 综合 view.
+    pub category_totals: Vec<(SearchCategory, u64)>,
     /// True when the local result list was cut off at its row cap.
     pub truncated: bool,
     /// Current online page.
@@ -1180,6 +1188,8 @@ pub struct CommentsModal {
     pub loading: bool,
     /// Status or error message.
     pub message: Option<String>,
+    /// True when the newest-comments request fell back to plaintext HTTP.
+    pub unencrypted: bool,
     /// Opened floor replies, if any.
     pub floor: Option<CommentFloor>,
 }
@@ -1204,6 +1214,7 @@ impl CommentsModal {
             offset: 0,
             loading: true,
             message: None,
+            unencrypted: false,
             floor: None,
         }
     }
@@ -3091,6 +3102,16 @@ pub fn build_section(
                 format_number(f64::from(config.audio.normalization_gain.unwrap_or(0.0))),
                 "0 表示关闭",
             );
+            push(
+                SettingsKey::Key("audio.volume".to_string()),
+                "音量 (只读)",
+                SettingKind::Info,
+                format!(
+                    "{:.0}%",
+                    (config.audio.volume.clamp(0.0, 1.0) * 100.0).round()
+                ),
+                "由 +/- 键、静音键或播放条调节；配置文件 audio.volume 只读展示",
+            );
         }
         SettingsSection::Playback => {
             push(
@@ -3470,6 +3491,17 @@ pub fn build_section(
                 "搜索、排行与歌单",
             );
             push(
+                SettingsKey::Key("provider.platform".to_string()),
+                "客户端平台 (只读)",
+                SettingKind::Info,
+                format!(
+                    "{} ({})",
+                    config.provider.platform.label(),
+                    config.provider.platform.slug()
+                ),
+                "仅 config.toml 的 provider.platform 可改（standard / lite），设置页只读",
+            );
+            push(
                 SettingsKey::ProviderQuality,
                 "音质",
                 SettingKind::Choice(vec![
@@ -3530,22 +3562,28 @@ pub fn build_section(
             );
         }
         SettingsSection::Keys => {
-            for (action, key) in keys {
+            push(
+                SettingsKey::Key("keys.section.global".to_string()),
+                "全局快捷键（按上下文分组）",
+                SettingKind::Info,
+                format!("{} 项", crate::keymap::DEFAULT_BINDINGS.len()),
+                "下列绑定均在全局上下文生效；Enter 编辑写入 [keys] override，留空恢复默认",
+            );
+            for (action, default_key) in crate::keymap::DEFAULT_BINDINGS {
+                let effective = keys
+                    .get(*action)
+                    .cloned()
+                    .unwrap_or_else(|| (*default_key).to_string());
+                let overridden = keys.get(*action).is_some_and(|value| value != default_key);
                 push(
-                    SettingsKey::Key(action.clone()),
+                    SettingsKey::Key((*action).to_string()),
                     action,
                     SettingKind::Text,
-                    key.clone(),
-                    "Enter 编辑，支持 Ctrl/Shift 组合",
-                );
-            }
-            if keys.is_empty() {
-                push(
-                    SettingsKey::Key("keys".to_string()),
-                    "暂时没有可编辑的绑定",
-                    SettingKind::Info,
-                    "默认".to_string(),
-                    "在 config.toml 的 [keys] 中添加",
+                    effective,
+                    &format!(
+                        "全局 · 默认 {default_key}{} · Enter 编辑，支持 Ctrl/Shift 组合；留空恢复默认",
+                        if overridden { " · 已重绑" } else { "" }
+                    ),
                 );
             }
         }
@@ -3596,6 +3634,8 @@ pub enum DialogKind {
     RenamePlaylist(i64),
     /// Remove one track from the current playlist.
     RemoveTrack(i64),
+    /// Remove unsupported-format rows from the library index only.
+    RemoveUnsupported,
     /// Start a library rescan.
     Rescan,
     /// Sign out of the concept-version account.
@@ -3880,6 +3920,18 @@ impl DialogState {
         dialog
     }
 
+    /// Confirm removing legacy unsupported-format rows from the index.
+    pub fn remove_unsupported(count: usize) -> Self {
+        Self::new(
+            DialogKind::RemoveUnsupported,
+            "移出格式不支持的曲目索引",
+            format!(
+                "将 {count} 首格式不支持的旧曲目移出曲库索引？只删除索引记录，不会删除磁盘上的文件。"
+            ),
+            vec!["取消".to_string(), "移出".to_string()],
+        )
+    }
+
     /// Confirm removing one entry from the play queue.
     pub fn remove_queue_entry(index: usize, title: &str) -> Self {
         Self::new(
@@ -3979,6 +4031,8 @@ pub enum DialogConfirm {
     RenamePlaylist { id: i64, name: String },
     /// Remove one track from a playlist (the track itself stays in the library).
     RemoveTrack { track: i64, playlist: i64 },
+    /// Remove unsupported-format rows from the library index only.
+    RemoveUnsupported,
     /// Start a library rescan.
     Rescan,
     /// Sign out of the concept-version account.
@@ -4026,6 +4080,9 @@ impl DialogConfirm {
                     track: TrackId(track),
                     playlist,
                 })]
+            }
+            DialogConfirm::RemoveUnsupported => {
+                vec![Action::Library(LibraryAction::RemoveUnsupportedFromIndex)]
             }
             DialogConfirm::Rescan => vec![Action::Rescan],
             DialogConfirm::Logout => vec![Action::Login(LoginAction::Logout)],
@@ -4562,6 +4619,12 @@ pub struct LyricsSearchModal {
     pub has_saved_choice: bool,
     /// Current track duration in ms, for the candidate duration-delta column.
     pub track_duration_ms: u64,
+    /// Lyric key of the track this modal was opened for (FIX-10).
+    pub target_track_key: String,
+    /// Per-track preference key of the modal target (FIX-10).
+    pub pref_key: String,
+    /// Generation of the modal target/search; stale answers are dropped (FIX-10).
+    pub generation: u64,
 }
 
 impl LyricsSearchModal {
@@ -4596,6 +4659,9 @@ pub struct ResumeHint {
     pub position_ms: u64,
     /// Track title for the hint line (when known).
     pub track_title: String,
+    /// True when the saved track is no longer in the list; resume restarts at
+    /// index 0 instead of the stale saved index (FIX-14).
+    pub missing_track: bool,
 }
 
 impl ResumeHint {
@@ -4607,6 +4673,14 @@ impl ResumeHint {
             self.track_title.clone()
         };
         let secs = self.position_ms / 1_000;
+        if self.missing_track {
+            return format!(
+                "原曲目已不在列表，从列表开头继续：{} {:02}:{:02}",
+                title,
+                secs / 60,
+                secs % 60
+            );
+        }
         format!("继续播放：{} {:02}:{:02}", title, secs / 60, secs % 60)
     }
 }
@@ -5451,6 +5525,7 @@ impl AppState {
                 // the caller instead of guessing with `playlists.first()`.
                 playlist: dialog_playlist.unwrap_or(0),
             },
+            DialogKind::RemoveUnsupported => DialogConfirm::RemoveUnsupported,
             DialogKind::Rescan => DialogConfirm::Rescan,
             DialogKind::Logout => DialogConfirm::Logout,
             DialogKind::ImportBackup => {
@@ -5697,6 +5772,7 @@ impl AppState {
         self.search.category = page.category;
         self.search.online.extend(page.items);
         self.search.total = page.total;
+        self.search.category_totals = page.category_totals.clone();
         self.search.page = page.page;
         self.search.has_more = page.has_more;
         self.search.loading = false;
@@ -5907,6 +5983,37 @@ impl AppState {
                     (position_ms / 1_000) % 60
                 );
                 self.set_toast("流式缓冲不足，等待恢复或自动重取");
+            }
+            PlayerEvent::StreamSeeking { target_ms } => {
+                self.status = format!(
+                    "正在流式定位到 {}:{:02}（解码跳转中）…",
+                    target_ms / 60_000,
+                    (target_ms / 1_000) % 60
+                );
+            }
+            PlayerEvent::ExternalDspLoaded {
+                name,
+                version,
+                replaces_main_chain,
+                ..
+            } => {
+                self.status = format!("外部 DSP 已启用：{name} {version}");
+                self.set_toast(format!(
+                    "外部 DSP 已启用：{name} {version}（{}）",
+                    if replaces_main_chain {
+                        "替代内置主链"
+                    } else {
+                        "附加处理"
+                    }
+                ));
+            }
+            PlayerEvent::ExternalDspFailed { reason, .. } => {
+                self.status = format!("外部 DSP 已回退内置链：{reason}");
+                self.set_toast(format!("外部 DSP 已自动禁用：{reason}"));
+            }
+            PlayerEvent::SpatialFailed { reason } => {
+                self.status = format!("空间音效已停用：{reason}");
+                self.set_toast(format!("空间音效已停用：{reason}"));
             }
             PlayerEvent::Error(message) => {
                 self.status = message.clone();
@@ -6519,12 +6626,17 @@ mod tests {
             category: SearchCategory::Song,
             items: vec![SearchHit::Track(track.clone())],
             total: 1,
+            category_totals: vec![(SearchCategory::Song, 1)],
             page: 1,
             has_more: false,
         };
         state.set_online_results(page.clone(), false);
         assert_eq!(state.search.online.len(), 1);
         assert_eq!(state.search.category, SearchCategory::Song);
+        assert_eq!(
+            state.search.category_totals,
+            vec![(SearchCategory::Song, 1)]
+        );
         assert!(!state.search.loading);
         state.set_online_results(page, true);
         assert_eq!(state.search.online.len(), 2);
@@ -7432,5 +7544,102 @@ mod v050_settings_tests {
             }
             other => panic!("theme row kind changed: {other:?}"),
         }
+    }
+
+    #[test]
+    fn keys_section_lists_every_default_binding_with_effective_values() {
+        let mut config = Config::default();
+        let keys = std::collections::BTreeMap::new();
+        let rows = build_section(SettingsSection::Keys, &config, &keys);
+        let heading = rows
+            .iter()
+            .find(|row| row.key == SettingsKey::Key("keys.section.global".to_string()))
+            .expect("group heading row");
+        assert_eq!(heading.kind, SettingKind::Info);
+        for (action, default_key) in crate::keymap::DEFAULT_BINDINGS {
+            let row = rows
+                .iter()
+                .find(|row| row.key == SettingsKey::Key((*action).to_string()))
+                .unwrap_or_else(|| panic!("missing keys row for {action}"));
+            assert_eq!(row.kind, SettingKind::Text);
+            assert_eq!(
+                row.value, *default_key,
+                "unoverridden row shows its default"
+            );
+            assert!(
+                row.hint.contains(&format!("默认 {default_key}")),
+                "hint should document the default: {}",
+                row.hint
+            );
+            assert!(!row.hint.contains("已重绑"));
+        }
+
+        config.keys.insert("eq".to_string(), "ctrl-e".to_string());
+        let rows = build_section(SettingsSection::Keys, &config, &config.keys);
+        let eq_row = rows
+            .iter()
+            .find(|row| row.key == SettingsKey::Key("eq".to_string()))
+            .expect("eq row");
+        assert_eq!(eq_row.value, "ctrl-e");
+        assert!(eq_row.hint.contains("已重绑"));
+        let play_row = rows
+            .iter()
+            .find(|row| row.key == SettingsKey::Key("playPause".to_string()))
+            .expect("playPause row");
+        assert_eq!(play_row.value, "space");
+    }
+
+    #[test]
+    fn audio_volume_and_provider_platform_are_read_only_rows() {
+        let mut config = Config::default();
+        config.audio.volume = 0.72;
+        let keys = std::collections::BTreeMap::new();
+        let audio = build_section(SettingsSection::Audio, &config, &keys);
+        let volume = audio
+            .iter()
+            .find(|row| row.key == SettingsKey::Key("audio.volume".to_string()))
+            .expect("volume read-only row");
+        assert_eq!(volume.kind, SettingKind::Info);
+        assert_eq!(volume.value, "72%");
+        assert!(volume.hint.contains("只读"));
+
+        let provider = build_section(SettingsSection::Provider, &config, &keys);
+        let platform = provider
+            .iter()
+            .find(|row| row.key == SettingsKey::Key("provider.platform".to_string()))
+            .expect("platform read-only row");
+        assert_eq!(platform.kind, SettingKind::Info);
+        assert!(platform.value.contains("lite"));
+        assert!(platform.hint.contains("只读"));
+    }
+
+    #[test]
+    fn unsupported_format_filter_and_cleanup_dialog() {
+        let mut state = AppState::default();
+        let mut ape = Track::local("/music/old.ape");
+        ape.format = Some("ape".into());
+        let mut flac = Track::local("/music/good.flac");
+        flac.format = Some("flac".into());
+        state.library.tracks = vec![ape, flac];
+        assert_eq!(state.library.unsupported_count(), 1);
+        state.library.unsupported_only = true;
+        let rows: Vec<_> = state.library.filtered().collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].format.as_deref(), Some("ape"));
+        let dialog = DialogState::remove_unsupported(1);
+        assert_eq!(dialog.kind, DialogKind::RemoveUnsupported);
+        assert!(dialog.message.contains("不会删除磁盘上的文件"));
+        assert!(matches!(
+            DialogConfirm::RemoveUnsupported.actions().as_slice(),
+            [Action::Library(LibraryAction::RemoveUnsupportedFromIndex)]
+        ));
+    }
+
+    #[test]
+    fn scan_screen_variant_is_gone_from_keys_and_overlays() {
+        assert!(Screen::from_key("scan").is_none());
+        assert!(Screen::from_key("help").is_some());
+        assert!(Screen::Help.is_overlay());
+        assert!(!Screen::Settings.is_overlay());
     }
 }

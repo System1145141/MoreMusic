@@ -2163,6 +2163,7 @@ impl RawCommentPage {
             page,
             total,
             has_more,
+            unencrypted: false,
         }
     }
 }
@@ -2296,35 +2297,129 @@ pub fn search_page(
         category,
         items,
         total,
+        category_totals: vec![(category, total)],
         page: page.min(u64::from(u32::MAX)) as u32,
         has_more,
     }
 }
+
+/// One category's contribution to the merged 综合 search page.
+#[derive(Debug, Clone)]
+pub struct AllSearchSlice {
+    /// Category that answered.
+    pub category: SearchCategory,
+    /// Hits for the requested page (already mapped).
+    pub items: Vec<SearchHit>,
+    /// Total hits reported by the category.
+    pub total: u64,
+    /// Whether the category reported more pages.
+    pub has_more: bool,
+}
+
+/// Display order of the categories inside the merged 综合 view.
+const ALL_SEARCH_ORDER: [SearchCategory; 5] = [
+    SearchCategory::Song,
+    SearchCategory::Playlist,
+    SearchCategory::Album,
+    SearchCategory::Artist,
+    SearchCategory::Mv,
+];
 
 /// Merge per-category hits into the 综合 view.
 ///
 /// The dedicated /v6/search/complex endpoint answers error_code 152
 /// (Parameter Error) for current guest sessions (see
 /// docs/research/kugou-capabilities-2026.md), so All is built locally from
-/// each category. Tracks come first, then playlists, albums, artists and MVs,
-/// each capped at per_category entries.
+/// each category. Hits are interleaved round-robin in category display order
+/// (single → playlist → album → artist → MV), capped at `per_category` per
+/// category, and deduped by `(kind, id)` while preserving the first position.
 pub fn merge_all_hits(
     groups: &[(SearchCategory, Vec<SearchHit>)],
     per_category: usize,
 ) -> Vec<SearchHit> {
+    let lists: Vec<Vec<SearchHit>> = ALL_SEARCH_ORDER
+        .iter()
+        .filter_map(|category| {
+            groups
+                .iter()
+                .find(|(kind, _)| kind == category)
+                .map(|(_, hits)| {
+                    // Dedupe before capping so duplicates never consume one of
+                    // the per-category slots.
+                    let mut seen: std::collections::HashSet<(&'static str, String)> =
+                        std::collections::HashSet::new();
+                    let mut capped = Vec::new();
+                    for hit in hits {
+                        if let Some((kind, id)) = hit.dedupe_key()
+                            && !seen.insert((kind, id.to_string()))
+                        {
+                            continue;
+                        }
+                        capped.push(hit.clone());
+                        if capped.len() >= per_category {
+                            break;
+                        }
+                    }
+                    capped
+                })
+        })
+        .collect();
+    let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
     let mut out = Vec::new();
-    for category in [
-        SearchCategory::Song,
-        SearchCategory::Playlist,
-        SearchCategory::Album,
-        SearchCategory::Artist,
-        SearchCategory::Mv,
-    ] {
-        if let Some((_, hits)) = groups.iter().find(|(kind, _)| *kind == category) {
-            out.extend(hits.iter().take(per_category).cloned());
+    let mut seen: std::collections::HashSet<(&'static str, String)> =
+        std::collections::HashSet::new();
+    for index in 0..longest {
+        for list in &lists {
+            let Some(hit) = list.get(index) else {
+                continue;
+            };
+            if let Some((kind, id)) = hit.dedupe_key()
+                && !seen.insert((kind, id.to_string()))
+            {
+                continue;
+            }
+            out.push(hit.clone());
         }
     }
     out
+}
+
+/// Assemble the merged 综合 page from the categories that answered.
+///
+/// `total` is the sum of the per-category totals and `category_totals` keeps
+/// the breakdown; `has_more` is true when at least one category reported more
+/// pages, so paging stays consistent with what the merged view can actually
+/// fetch next.
+pub fn merge_all_search_page(
+    slices: Vec<AllSearchSlice>,
+    per_category: usize,
+    page: u32,
+) -> CategorySearchPage {
+    let mut ordered: Vec<AllSearchSlice> = Vec::with_capacity(slices.len());
+    for category in ALL_SEARCH_ORDER {
+        if let Some(slice) = slices.iter().find(|slice| slice.category == category) {
+            ordered.push(slice.clone());
+        }
+    }
+    let groups: Vec<(SearchCategory, Vec<SearchHit>)> = ordered
+        .iter()
+        .map(|slice| (slice.category, slice.items.clone()))
+        .collect();
+    let items = merge_all_hits(&groups, per_category);
+    let category_totals: Vec<(SearchCategory, u64)> = ordered
+        .iter()
+        .map(|slice| (slice.category, slice.total))
+        .collect();
+    let total = ordered.iter().map(|slice| slice.total).sum();
+    let has_more = ordered.iter().any(|slice| slice.has_more);
+    CategorySearchPage {
+        category: SearchCategory::All,
+        items,
+        total,
+        category_totals,
+        page,
+        has_more,
+    }
 }
 
 #[cfg(test)]
@@ -2605,10 +2700,12 @@ mod discovery_model_tests {
                 SearchCategory::Song,
                 vec![
                     SearchHit::Track(RemoteTrack {
+                        id: "s1".into(),
                         title: "歌1".into(),
                         ..RemoteTrack::default()
                     }),
                     SearchHit::Track(RemoteTrack {
+                        id: "s2".into(),
                         title: "歌2".into(),
                         ..RemoteTrack::default()
                     }),
@@ -2628,6 +2725,126 @@ mod discovery_model_tests {
         assert_eq!(merged[0].kind_label(), "单曲");
         assert_eq!(merged[1].kind_label(), "歌手");
         assert_eq!(merged[2].kind_label(), "MV");
+    }
+
+    #[test]
+    fn merge_all_hits_interleaves_round_robin_and_dedupes_by_kind_and_id() {
+        let song = |id: &str, title: &str| {
+            SearchHit::Track(RemoteTrack {
+                id: id.into(),
+                title: title.into(),
+                ..RemoteTrack::default()
+            })
+        };
+        let album = |id: &str, name: &str| {
+            SearchHit::Album(AlbumSummary {
+                id: id.into(),
+                name: name.into(),
+                ..AlbumSummary::default()
+            })
+        };
+        let groups = vec![
+            (
+                SearchCategory::Song,
+                vec![song("s1", "歌1"), song("s1", "歌1 重复"), song("s2", "歌2")],
+            ),
+            (
+                SearchCategory::Album,
+                vec![album("al1", "专辑1"), album("al2", "专辑2")],
+            ),
+        ];
+        let merged = merge_all_hits(&groups, 2);
+        let titles: Vec<&str> = merged.iter().map(SearchHit::title).collect();
+        assert_eq!(titles, vec!["歌1", "专辑1", "歌2", "专辑2"]);
+        // Same id under a different kind is a different hit.
+        let same_id_groups = vec![
+            (SearchCategory::Song, vec![song("x", "单曲")]),
+            (SearchCategory::Album, vec![album("x", "专辑")]),
+        ];
+        assert_eq!(merge_all_hits(&same_id_groups, 4).len(), 2);
+    }
+
+    #[test]
+    fn all_search_page_totals_breakdown_and_paging_semantics() {
+        let song = |id: &str| {
+            SearchHit::Track(RemoteTrack {
+                id: id.into(),
+                title: id.into(),
+                ..RemoteTrack::default()
+            })
+        };
+        let playlist = |id: &str| {
+            SearchHit::Playlist(PlaylistDetail {
+                id: id.into(),
+                name: id.into(),
+                ..PlaylistDetail::default()
+            })
+        };
+        let page1 = merge_all_search_page(
+            vec![
+                AllSearchSlice {
+                    category: SearchCategory::Playlist,
+                    items: vec![playlist("p1")],
+                    total: 3,
+                    has_more: false,
+                },
+                AllSearchSlice {
+                    category: SearchCategory::Song,
+                    items: vec![song("s1"), song("s2")],
+                    total: 10,
+                    has_more: true,
+                },
+            ],
+            4,
+            1,
+        );
+        assert_eq!(page1.category, SearchCategory::All);
+        assert_eq!(page1.page, 1);
+        assert_eq!(page1.total, 13, "sum of per-category totals");
+        assert_eq!(
+            page1.category_totals,
+            vec![(SearchCategory::Song, 10), (SearchCategory::Playlist, 3)]
+        );
+        assert!(page1.has_more, "one category reported more pages");
+        let titles: Vec<&str> = page1.items.iter().map(SearchHit::title).collect();
+        assert_eq!(titles, vec!["s1", "p1", "s2"], "round-robin interleave");
+
+        let page2 = merge_all_search_page(
+            vec![AllSearchSlice {
+                category: SearchCategory::Song,
+                items: Vec::new(),
+                total: 10,
+                has_more: false,
+            }],
+            4,
+            2,
+        );
+        assert!(!page2.has_more, "no category has a next page");
+        assert_eq!(page2.total, 10);
+    }
+
+    #[test]
+    fn search_page_paging_is_consistent_across_the_last_page() {
+        let first = search_page(
+            SearchCategory::Song,
+            vec![SearchHit::Track(RemoteTrack {
+                id: "s1".into(),
+                title: "1".into(),
+                ..RemoteTrack::default()
+            })],
+            5,
+            1,
+            4,
+            1,
+            4,
+        );
+        assert_eq!(first.total, 5);
+        assert_eq!(first.category_totals, vec![(SearchCategory::Song, 5)]);
+        assert!(first.has_more);
+        let last = search_page(SearchCategory::Song, Vec::new(), 5, 2, 4, 2, 4);
+        assert!(!last.has_more, "2 * 4 >= 5");
+        assert_eq!(last.page, 2);
+        assert_eq!(last.category_totals, vec![(SearchCategory::Song, 5)]);
     }
 
     #[test]

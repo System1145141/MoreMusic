@@ -60,7 +60,7 @@
 | 账号 | 概念版扫码/短信 + QQ/微信登录（spike 先行，token 导入兜底）；多账号；本地曲库/歌单/评分/本地历史共享，在线身份/云歌单/我喜欢/统计/续播按账号隔离 |
 | 互动 | 评论只读、MV 仅元数据+外链/外部播放器；唯一新增写操作是酷狗红心/取消红心同步；不发评论、不点赞、不关注/私信 |
 | 系统集成 | 更新只做检查与提示（不自替换）；全局热键只接系统媒体键（经 SMTC/MPRIS），不注册任意组合键；DLNA 只做投放不做服务器 |
-| 歌词 | KRC 音译、OpenCC 5 档、手动搜索/多版本记忆、每曲偏移、过滤正则、复制/导出、终端主题；不做桌面歌词/壁纸 |
+| 歌词 | KRC 音译、OpenCC 6 档（原文+5 转换档）、手动搜索/多版本记忆、每曲偏移、过滤正则、复制/导出、终端主题；不做桌面歌词/壁纸 |
 | 插件 | 不做通用运行时；只做内部 provider/lyrics trait 化 |
 | 版本列车 | v0.2.1 Phase 0；v0.3.0 播放正确性与本地数据；v0.4.0 在线发现 P0；v0.5.0 歌词、播放体验与音效；v0.6.0 在线 P1 与系统集成；v0.7 可选 stretch |
 | 界面导航 | 保留 1–9 屏幕，在线新功能放入「探索发现」子栏目/详情页；评论/歌词选择/MV/标签编辑用弹层承载 |
@@ -73,7 +73,7 @@
 | 播放正确性 | 保调变速 0.1–5×、独占输出、暂停淡出、HLS live | 变速改音高、独占仅告警、格式与扫描清单不一致、暂停无淡出 | 保调变速、WASAPI 独占、格式矩阵、淡入淡出 | v0.3.0 |
 | 本地数据 | 无本地曲库/无下载 | 扫描/标签/封面/FTS5/歌单/收藏/历史/评分/监听/备份 | 标签编辑（单文件）、CUE 虚拟分轨、M3U/PLS、备份 v2、内嵌歌词索引 | v0.3.0 |
 | 在线发现 P0 | 搜索多类、歌手/专辑、推荐/每日、FM、评论、MV | 仅单曲搜索/榜单/歌单/账号歌单/专辑详情（tab 隐藏）/我喜欢 | 搜索扩展、歌手/专辑页、推荐与每日、私人 FM、评论只读、MV 外链、红心同步 | v0.4.0 |
-| 歌词 | LRC/A2 LRC/KRC、翻译/音译/注音、OpenCC 5 档、搜选/记忆、桌面/任务栏/壁纸 | LRC/KRC、翻译、简繁两档、全局偏移、在线获取 | 音译、OpenCC 5 档、手动搜索/多版本、每曲偏移、过滤正则、复制/导出、终端主题 | v0.5.0 |
+| 歌词 | LRC/A2 LRC/KRC、翻译/音译/注音、OpenCC 6 档（原文+5 转换档）、搜选/记忆、桌面/任务栏/壁纸 | LRC/KRC、翻译、简繁两档、全局偏移、在线获取 | 音译、OpenCC 6 档（原文+5 转换档）、手动搜索/多版本、每曲偏移、过滤正则、复制/导出、终端主题 | v0.5.0 |
 | 播放体验 | 5 档过渡、缓存恢复、卡死重取、多桶续播、传输 | gapless + 等功率 crossfade、流式渐进播放、会话恢复 | 自然衔接、参数化淡入淡出、缓冲恢复/卡死重取、多桶续播 | v0.5.0 |
 | 音效 DSP | 10 段 EQ、LUFS、IR 空间音效、DSP 引擎、音效市场 | 31 段 EQ 复刻、23 效果、35 预设、动态 EQ、真峰值、抖动、参考匹配 | 保持 31 段核心 + 本地 IR 卷积 + 可插拔 C ABI DSP | v0.5.0 |
 | 在线账号 P1 | 5 种登录、多账号、统计/排行、外部歌单导入 | 概念版扫码/短信、单账号、无统计、无导入 | QQ/微信登录（兜底 token 导入）、多账号隔离、听歌统计、5 平台歌单导入 | v0.6.0 |
@@ -222,7 +222,7 @@
     多 FILE、BOM/CRLF、行号错误）；schema v6（`audio_path`/`cue_path`/`segment_start_ms`/
     `segment_end_ms`）；扫描以 `image#cue=NN` 行替代镜像单曲，重扫/监听更新不重复并清理过期行；
     Decoder/Player 按区间播放、相对 seek、到下一 INDEX 01 结束并保持预载/gapless；不支持镜像格式按
-    M3-03 提示；详情显示 `[CUE start–end]`。限制：PREGAP 仅记录不补静音、非 UTF-8 lossy。
+    M3-03 提示；详情显示 `[CUE start–end]`。限制：PREGAP 仅记录不补静音（PART-03 留 v0.6）；非 UTF-8 文本 v0.5.0 起先尝试 GB18030/Shift-JIS，仍失败才 lossy 并给扫描警告。
   - M3-07 M3U/PLS 导入：解析（BOM/CRLF、EXTINF/注释、相对路径、PLS 乱序、重复/缺失/非法统计）+
     事务式 `Library::import_playlist_file`（重名生成 `name (2)`，失败回滚）；`i` 弹层 +
     `--import-playlist FILE`；fixtures/playlist_import_it 覆盖。
@@ -241,7 +241,7 @@
   `smoke test ok`）；真实 ffmpeg/python + 有声卡环境的复验仍是发布前手测项。
 - **未验证/顺延**：
   - Windows 真机 WASAPI 独占（设备占用回退、格式协商、事件驱动渲染）与主观音质/淡变听感未真机验证；
-  - CUE `PREGAP` 虚拟静音未播；非 UTF-8 CUE 文本 lossy；
+  - CUE `PREGAP` 虚拟静音未播（PART-03 留 v0.6）；非 UTF-8 CUE 文本已支持 GB18030/Shift-JIS 回退与 lossy 警告（不承诺覆盖所有编码）；
   - 在线 `m4a`/`aac`/`aiff` 仍整文件下载（渐进策略未扩展）。
 
 ---
@@ -305,7 +305,7 @@
     歌手详情/列表、新碟/推荐专辑、推荐歌单/歌曲、每日推荐、FM 重置/下一批/反馈、评论/楼层、歌曲 MV/MV 详情、
     红心同步/喜欢状态）；mm-provider 新增对应模型与酷狗实现（含平台盐 signParamsKey）；新增 20 个录制/裁剪
     fixtures 与映射测试、请求体单测、ignored 实时冒烟测试；结论写入 docs/research/kugou-capabilities-2026.md。
-    降级：/v6/search/complex 游客态返回 error_code 152，综合搜索改为合并 5 个分类接口（每类 4 条）。
+    降级：/v6/search/complex 游客态返回 error_code 152，综合搜索改为合并 5 个分类接口（每类最多 4 条，round-robin 交错并按 (kind,id) 去重；total 为各类 total 之和并在 `category_totals` 保留明细，header 标注“各类合计/每类最多 4 条”，has_more 为任一分类还有下一页）。
   - M4-02 导航框架：在线屏扩展为 排行榜/我的歌单/推荐/每日/FM/歌手/专辑 七栏（自适应标签宽度，80×24 含侧栏
     仍完整可见）；推荐栏二级切换条（推荐歌单/推荐歌曲，w 或鼠标）；详情支持歌手-专辑返回栈、统一 loading/
     错误/空态；评论与 MV 复用居中弹层组件（widgets/online_modal.rs）并带鼠标遮罩。
@@ -343,7 +343,7 @@
 - **验收测试**：KRC fixture 音译配对/语言字段顺序测试；无音译回退；开关渲染测试。
 - **风险 · 规模 · 级别**：KRC 变体与语言字段顺序 · M · Must。
 
-### M5-02 OpenCC 5 档简繁转换（Must · M） —— 已完成（2026-12-25）
+### M5-02 OpenCC 6 档（原文+5 转换档）简繁转换（Must · M） —— 已完成（2026-12-25）
 - **目标/行为**：ScriptVariant 扩展为原文 / 简体 / 繁体 / 异体繁体 / 台湾正体 / 香港正体；引入 OpenCC 字典数据或纯 Rust 转换实现，替换/适配现有简繁表；歌词页、在线歌词缓存、复制/导出均按设置转换且不丢原文；文档注明二进制体积影响。
 - **涉及/前置**：crates/mm-lyrics/src/script.rs（新 converter）、crates/mm-core/src/lyrics.rs + config.rs、crates/mm-ui/src/screens（歌词/设置）、Cargo 依赖。前置：无。
 - **验收测试**：每档转换 fixture 对照（常用字/异体/台湾/香港用词）；切换后恢复原文；转换性能与内存粗测。
@@ -417,6 +417,7 @@
   - 未在真实设备/真实账号手测：KRC 在线手动搜索与候选下载仅覆盖 fixture/请求映射与 ignored live 测试（本环境无真实账号）；空间音效 IR/外部 DSP 的听感与 Windows/macOS 动态库加载需真机手测（Linux 集成测试已真实加载测试 cdylib）；Windows WASAPI 独占、smoke reference capture 仍需有音频输出环境复验。
   - 非目标未引入：不做皮肤系统/动画、不做 BPM/节拍对齐、不做通用插件市场；外部 DSP 为可信本地动态库（进程内崩溃不可捕获，已在 ABI 文档声明），仅替代主链并保留安全尾链。
   - 版本发布：`Cargo.toml` workspace 0.5.0、`CHANGELOG.md [0.5.0]`、README/parity/settings/feature-plan 同步更新。
+  - **v0.5.0 remediation（FIX-01…15 / PART-01…12）**：完成 P0 正确性修复（流恢复请求身份/非阻塞 seek/恢复状态机/交叉淡化预取/延迟 seek、歌词偏移与导出、DSP flags/采样率重建/空间预置原子性、歌词代际、OSC52 原子回退、外部打开器宽限期与 Windows rundll32、多桶续播缺失曲目提示）及 P1 口径/体验修正（stopAfterQueue 引擎级停止、Keys 全量绑定与冲突校验、CUE GB18030/Shift-JIS 回退与扫描警告、综合搜索交错/去重/分页口径、写接口业务失败校验与 HTTPS 评论回退标注、旧库不支持格式标记/过滤/仅移出索引、Windows CI 集成步骤与无 ffmpeg headless smoke、只读设置行与移除 `Screen::Scan`、备份范围文档）；PART-03 精确 PREGAP/INDEX 00 留 v0.6，AIFF 渐进播放为 spike，歌单导出降为可选 v0.6；详见 `docs/parity.md` §8 与 `CHANGELOG.md`。
 
 ---
 

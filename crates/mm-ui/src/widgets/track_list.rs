@@ -179,6 +179,7 @@ pub fn row(
         Style::default().fg(theme.fg)
     };
     let dim = if selected { base } else { theme.dim_style() };
+    let unsupported = mm_core::formats::track_is_unsupported_format(track);
     let mut spans: Vec<Span<'static>> = Vec::new();
     if cols.index {
         let glyph = if playing { "▶" } else { " " };
@@ -193,13 +194,17 @@ pub fn row(
             },
         ));
     }
+    let title = if unsupported {
+        format!("⚠ {}", track.title)
+    } else {
+        track.title.clone()
+    };
     spans.push(Span::styled(
-        text::pad_right(
-            &text::truncate(&track.title, usize::from(tw)),
-            usize::from(tw),
-        ),
+        text::pad_right(&text::truncate(&title, usize::from(tw)), usize::from(tw)),
         if playing {
             Style::default().fg(theme.accent)
+        } else if unsupported {
+            Style::default().fg(theme.warning)
         } else {
             base
         },
@@ -548,6 +553,27 @@ mod tests {
                 t
             })
             .collect()
+    }
+
+    #[test]
+    fn unsupported_rows_carry_a_warning_marker_and_colour() {
+        let theme = Theme::dark();
+        let mut ape = Track::local("/music/old.ape");
+        ape.format = Some("ape".into());
+        let line = row(1, &ape, 100, &Columns::default(), &theme, false, false);
+        let text: String = line.spans.iter().map(|s| s.content.to_string()).collect();
+        assert!(text.contains("⚠"), "{text}");
+        assert!(
+            line.spans
+                .iter()
+                .any(|span| span.style.fg == Some(theme.warning)),
+            "warning colour expected"
+        );
+        let mut flac = Track::local("/music/good.flac");
+        flac.format = Some("flac".into());
+        let line = row(1, &flac, 100, &Columns::default(), &theme, false, false);
+        let text: String = line.spans.iter().map(|s| s.content.to_string()).collect();
+        assert!(!text.contains("⚠"), "{text}");
     }
 
     #[test]

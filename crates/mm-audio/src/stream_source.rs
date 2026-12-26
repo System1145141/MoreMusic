@@ -280,6 +280,9 @@ pub struct GrowableFile {
     progress: Arc<StreamProgress>,
     /// Our own read cursor (kept in step with the file cursor).
     pos: u64,
+    /// When set, reads and seeks past the published window return
+    /// `WouldBlock` immediately instead of waiting on the condvar (FIX-02).
+    nonblocking: Arc<AtomicBool>,
 }
 
 impl GrowableFile {
@@ -308,7 +311,30 @@ impl GrowableFile {
             file,
             progress,
             pos: 0,
+            nonblocking: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Enable or disable non-blocking reads and seeks (`WouldBlock` when the
+    /// published bytes run out before the download finished).
+    pub fn set_nonblocking(&mut self, enabled: bool) {
+        self.nonblocking.store(enabled, Ordering::Release);
+    }
+
+    /// Shared non-blocking flag handle, so [`crate::decode::Decoder`] can toggle
+    /// this file's mode after the source was moved into Symphonia.
+    pub fn nonblocking_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.nonblocking)
+    }
+
+    /// Replace the non-blocking flag with a shared handle owned by the caller.
+    pub fn set_nonblocking_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.nonblocking = flag;
+    }
+
+    /// True when non-blocking mode is active.
+    pub fn is_nonblocking(&self) -> bool {
+        self.nonblocking.load(Ordering::Acquire)
     }
 
     /// Bytes the download thread has published so far.
@@ -357,6 +383,14 @@ impl Read for GrowableFile {
                         .min(usize::try_from(available).unwrap_or(usize::MAX))
                 } else if self.progress.is_done() {
                     return Ok(0);
+                } else if self.nonblocking.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!(
+                            "stream produced no data at offset {}; non-blocking read yields",
+                            self.pos
+                        ),
+                    ));
                 } else {
                     let since = *stalled_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= stall_timeout {
@@ -392,6 +426,12 @@ impl Read for GrowableFile {
                 if self.progress.is_done() {
                     // Finished yet still shorter than published: clean EOF, not a hang.
                     return Ok(0);
+                }
+                if self.nonblocking.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "writer has not flushed published bytes; non-blocking read yields",
+                    ));
                 }
                 let since = *stalled_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= stall_timeout {
@@ -458,6 +498,14 @@ impl Seek for GrowableFile {
         if target > len {
             if self.progress.is_done() {
                 return Err(Self::seek_out_of_range(target, self.progress.len()));
+            }
+            if self.nonblocking.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "seek target {target} is beyond the {len} published bytes (non-blocking)"
+                    ),
+                ));
             }
             let stall_timeout = self.progress.stall_timeout();
             let started = Instant::now();
@@ -841,5 +889,85 @@ mod seek_wait_tests {
         progress.set_len(30);
         progress.finish();
         assert_eq!(file.position(), 0, "failed seek did not move the cursor");
+    }
+}
+
+#[cfg(test)]
+mod nonblocking_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::Instant;
+
+    #[test]
+    fn nonblocking_read_and_seek_yield_immediately_with_would_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("part.bin");
+        {
+            let mut f = File::create(&path).expect("create");
+            f.write_all(b"hello").expect("write");
+        }
+        let progress = StreamProgress::new();
+        progress.set_len(5);
+        // A long stall timeout would block for 10 s if the non-blocking flag were ignored.
+        progress.set_stall_timeout(Duration::from_secs(10));
+        let mut file = GrowableFile::open(&path, Arc::clone(&progress)).expect("open");
+        assert!(!file.is_nonblocking());
+        file.set_nonblocking(true);
+        assert!(file.is_nonblocking());
+
+        let mut buf = [0u8; 8];
+        let n = file.read(&mut buf).expect("published bytes are readable");
+        assert_eq!(n, 5);
+        assert_eq!(&buf[..5], b"hello");
+
+        let started = Instant::now();
+        let err = file.read(&mut buf).expect_err("no more published bytes");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "non-blocking read must not wait for the stall timeout"
+        );
+
+        let started = Instant::now();
+        let err = file
+            .seek(SeekFrom::Start(20))
+            .expect_err("seek beyond published bytes");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "non-blocking seek must not wait for the stall timeout"
+        );
+        assert_eq!(file.position(), 5, "failed seek keeps the cursor");
+
+        // A finished stream still reports clean EOF and exact seeks in non-blocking mode.
+        progress.set_len(11);
+        progress.finish();
+        assert_eq!(file.seek(SeekFrom::Start(5)).expect("seek finished"), 5);
+        let n = file.read(&mut buf).expect("read finished");
+        assert_eq!(n, 0, "finished stream reports EOF");
+
+        // Switching back to blocking mode restores the waiting semantics.
+        file.set_nonblocking(false);
+        assert!(!file.is_nonblocking());
+    }
+
+    #[test]
+    fn nonblocking_shared_flag_is_visible_through_decoder_handle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("part.bin");
+        std::fs::write(&path, b"abc").expect("write");
+        let progress = StreamProgress::new();
+        progress.set_len(3);
+        let mut file = GrowableFile::open(&path, Arc::clone(&progress)).expect("open");
+        let flag = file.nonblocking_flag();
+        assert!(!flag.load(Ordering::Acquire));
+        flag.store(true, Ordering::Release);
+        assert!(file.is_nonblocking());
+        let mut buf = [0u8; 4];
+        assert_eq!(file.read(&mut buf).expect("read"), 3);
+        assert_eq!(
+            file.read(&mut buf).expect_err("starved").kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }

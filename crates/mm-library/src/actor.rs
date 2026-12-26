@@ -317,6 +317,12 @@ impl LibraryHandle {
         self.request(move |lib| lib.delete_track(track).map(|_| ()))
     }
 
+    /// Remove legacy rows whose format this build cannot decode from the
+    /// library index only (files on disk stay untouched).
+    pub fn remove_unsupported_from_index(&self) -> Result<u64> {
+        self.request(|lib| lib.remove_unsupported_from_index())
+    }
+
     /// Write a JSON backup into `paths.backup_dir()` with default settings.
     pub fn backup(&self) -> Result<PathBuf> {
         let dir = self.inner.paths.backup_dir();

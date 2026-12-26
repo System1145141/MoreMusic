@@ -427,6 +427,19 @@ impl SearchHit {
         }
     }
 
+    /// Stable identity `(kind, id)` used to dedupe hits across categories.
+    /// Returns None when the provider left the id empty so such hits are kept.
+    pub fn dedupe_key(&self) -> Option<(&'static str, &str)> {
+        let (kind, id) = match self {
+            Self::Track(track) => ("track", track.id.as_str()),
+            Self::Playlist(list) => ("playlist", list.id.as_str()),
+            Self::Album(album) => ("album", album.id.as_str()),
+            Self::Artist(artist) => ("artist", artist.id.as_str()),
+            Self::Mv(mv) => ("mv", mv.id.as_str()),
+        };
+        (!id.trim().is_empty()).then_some((kind, id))
+    }
+
     /// Main title of the hit.
     pub fn title(&self) -> &str {
         match self {
@@ -500,10 +513,21 @@ pub struct CategorySearchPage {
     /// The hits.
     pub items: Vec<SearchHit>,
     /// Total hits across all pages.
+    ///
+    /// For a single category this is the provider-reported total. For
+    /// [SearchCategory::All] it is the sum of the per-category totals listed in
+    /// [CategorySearchPage::category_totals]; the merged page itself only shows
+    /// up to 4 hits per category per page, so `total` is not the number of rows
+    /// reachable by paging through the merged view.
     pub total: u64,
+    /// Per-category totals that make up [CategorySearchPage::total]. Single
+    /// category pages carry one entry; merged pages list every category that
+    /// answered successfully (in display order).
+    pub category_totals: Vec<(SearchCategory, u64)>,
     /// 1-based page the server answered.
     pub page: u32,
-    /// Whether another page exists.
+    /// Whether another page exists. For [SearchCategory::All] this is true
+    /// when at least one category reported more pages.
     pub has_more: bool,
 }
 
@@ -565,6 +589,9 @@ pub struct CommentPage {
     pub total: u64,
     /// Whether another page exists.
     pub has_more: bool,
+    /// True when the provider had to fall back to a plaintext HTTP endpoint
+    /// (currently only the newest-comments host, when HTTPS is unavailable).
+    pub unencrypted: bool,
 }
 
 /// Request for one comment's floor replies.

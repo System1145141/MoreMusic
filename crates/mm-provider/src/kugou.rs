@@ -17,18 +17,18 @@ use serde_json::{Value, json};
 use crate::auth::LoginClient;
 use crate::client::{
     DEFAULT_MID, HOST_GATEWAY, HOST_KRCS, HOST_OPENAPI, HOST_SEARCH, KugouClient, REFERER,
-    USER_AGENT, map_api_error, now_secs,
+    USER_AGENT, map_api_error, now_secs, write_ack_error,
 };
 use crate::lyric_codec;
 use crate::lyric_match::pick_candidate as pick_lyric_candidate;
 use crate::models::{
-    AlbumItem, AlbumSearchData, AlbumSong, AlbumSongsData, ArtistAlbumItem, ArtistDetailItem,
-    ArtistListData, ArtistSearchData, CloudPlaylistRef, CloudSong, CloudSongsData, DirectList,
-    Envelope, FmData, LyricCandidate, LyricDownload, LyricSearch, MvDetailItem, MvForSongItem,
-    MvSearchData, PlaylistItem, PlaylistSearchData, PlaylistSong, PlaylistSongsData,
-    QualityCandidate, RankAudioData, RankListData, RawCommentPage, SearchData, SongListData,
-    TopAlbumData, TopPlaylistData, TrackId, UrlItem, UserPlaylistsData, WebSong, merge_all_hits,
-    quality_rank, resolve_cover_url, search_page,
+    AlbumItem, AlbumSearchData, AlbumSong, AlbumSongsData, AllSearchSlice, ArtistAlbumItem,
+    ArtistDetailItem, ArtistListData, ArtistSearchData, CloudPlaylistRef, CloudSong,
+    CloudSongsData, DirectList, Envelope, FmData, LyricCandidate, LyricDownload, LyricSearch,
+    MvDetailItem, MvForSongItem, MvSearchData, PlaylistItem, PlaylistSearchData, PlaylistSong,
+    PlaylistSongsData, QualityCandidate, RankAudioData, RankListData, RawCommentPage, SearchData,
+    SongListData, TopAlbumData, TopPlaylistData, TrackId, UrlItem, UserPlaylistsData, WebSong,
+    merge_all_search_page, quality_rank, resolve_cover_url, search_page,
 };
 use crate::signing;
 
@@ -50,7 +50,8 @@ const ROUTER_EVERYDAY: &str = "everydayrec.service.kugou.com";
 const ROUTER_PERSNFM: &str = "persnfm.service.kugou.com";
 /// Router header for MV detail.
 const ROUTER_KMR_VIDEO: &str = "kmr.service.kugou.com";
-/// Host for the newest-comment rank endpoint.
+/// Plaintext fallback host for the newest-comment rank endpoint. HTTPS is
+/// always tried first (see [`newest_comment_hosts`]).
 const HOST_COMMENT_SERVICE: &str = "http://m.comment.service.kugou.com";
 /// Fixed comment pool code the web/app clients send.
 const MUSIC_COMMENT_CODE: &str = "fc4be23b4e972707f36b8a828a93ba8a";
@@ -814,6 +815,7 @@ impl KugouProvider {
                 category,
                 has_more: items.has_more,
                 total: items.total,
+                category_totals: vec![(category, items.total)],
                 page: items.page,
                 items: items.items.into_iter().map(SearchHit::Track).collect(),
             });
@@ -967,9 +969,7 @@ impl KugouProvider {
     fn search_all_one(&self, query: &str, page: u32) -> Result<CategorySearchPage, ProviderError> {
         let page = page.max(1);
         let page_size = ALL_SEARCH_PER_CATEGORY as u32;
-        let mut groups: Vec<(SearchCategory, Vec<SearchHit>)> = Vec::new();
-        let mut total = 0u64;
-        let mut has_more = false;
+        let mut slices: Vec<AllSearchSlice> = Vec::new();
         let mut succeeded = 0usize;
         let mut last_error = None;
         for category in [
@@ -982,9 +982,12 @@ impl KugouProvider {
             match self.search_category_one(query, category, page, page_size) {
                 Ok(result) => {
                     succeeded += 1;
-                    total = total.saturating_add(result.total);
-                    has_more |= result.has_more;
-                    groups.push((category, result.items));
+                    slices.push(AllSearchSlice {
+                        category,
+                        items: result.items,
+                        total: result.total,
+                        has_more: result.has_more,
+                    });
                 }
                 Err(err) => last_error = Some(err),
             }
@@ -992,14 +995,7 @@ impl KugouProvider {
         if succeeded == 0 {
             return Err(last_error.unwrap_or(ProviderError::NotFound));
         }
-        let items = merge_all_hits(&groups, ALL_SEARCH_PER_CATEGORY);
-        Ok(CategorySearchPage {
-            category: SearchCategory::All,
-            items,
-            total,
-            page,
-            has_more,
-        })
+        Ok(merge_all_search_page(slices, ALL_SEARCH_PER_CATEGORY, page))
     }
 
     /// Daily-recommendation request body (guest userid 0, account userid when signed in).
@@ -1750,7 +1746,7 @@ impl MusicProvider for KugouProvider {
 
     fn fm_feedback(&self, track: &RemoteTrack, feedback: FmFeedback) -> Result<(), ProviderError> {
         let body = self.fm_body(feedback.action(), Some(track));
-        self.post_signed(
+        let value = self.post_signed(
             HOST_GATEWAY,
             "/v2/personal_recommend",
             Some(ROUTER_PERSNFM),
@@ -1758,6 +1754,9 @@ impl MusicProvider for KugouProvider {
             &[],
             &body,
         )?;
+        if let Some(err) = write_ack_error(&value) {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1782,6 +1781,7 @@ impl MusicProvider for KugouProvider {
         };
         let page_text = page.to_string();
         let pagesize_text = pagesize.to_string();
+        let mut unencrypted = false;
         let value = match sort {
             CommentSort::Hot => {
                 let extra = [
@@ -1828,16 +1828,41 @@ impl MusicProvider for KugouProvider {
                     .iter()
                     .map(|(key, value)| (key.as_str(), value.as_str()))
                     .collect();
-                let url = self.client.signed_url(
-                    &format!("{HOST_COMMENT_SERVICE}/r/v1/rank/newest"),
-                    &pairs,
-                    b"",
-                );
-                let value = self.client.get_json(&url, None)?;
-                match map_api_error(&value) {
-                    Some(err) => return Err(err),
-                    None => value,
+                let mut fetched: Option<(Value, bool)> = None;
+                let mut last_error: Option<ProviderError> = None;
+                for (base, plaintext) in newest_comment_hosts() {
+                    let url =
+                        self.client
+                            .signed_url(&format!("{base}/r/v1/rank/newest"), &pairs, b"");
+                    match self.client.get_json(&url, None) {
+                        Ok(value) => match map_api_error(&value) {
+                            Some(err) => return Err(err),
+                            None => {
+                                fetched = Some((value, plaintext));
+                                break;
+                            }
+                        },
+                        Err(ProviderError::Network(message)) => {
+                            tracing::warn!(
+                                host = base,
+                                error = %message,
+                                "newest comments request failed; trying next host"
+                            );
+                            last_error = Some(ProviderError::Network(message));
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
+                let Some((value, plaintext)) = fetched else {
+                    return Err(last_error.unwrap_or_else(|| {
+                        ProviderError::Network("最新评论请求失败".to_string())
+                    }));
+                };
+                if plaintext {
+                    tracing::warn!("newest comments used the plaintext HTTP fallback host");
+                }
+                unencrypted = plaintext;
+                value
             }
         };
         let raw: RawCommentPage = serde_json::from_value(value).map_err(decode_error)?;
@@ -1847,7 +1872,9 @@ impl MusicProvider for KugouProvider {
                 message: raw.msg.to_string(),
             });
         }
-        Ok(raw.to_page(page, pagesize))
+        let mut page = raw.to_page(page, pagesize);
+        page.unencrypted = unencrypted;
+        Ok(page)
     }
 
     fn comment_replies(&self, request: &CommentReplyRequest) -> Result<CommentPage, ProviderError> {
@@ -2013,7 +2040,7 @@ impl MusicProvider for KugouProvider {
                 ("userid", userid_text.as_str()),
                 ("token", auth.token.as_str()),
             ];
-            self.post_signed(
+            let value = self.post_signed(
                 HOST_GATEWAY,
                 "/cloudlist.service/v6/add_song",
                 None,
@@ -2021,9 +2048,12 @@ impl MusicProvider for KugouProvider {
                 &[],
                 &body,
             )?;
+            if let Some(err) = write_ack_error(&value) {
+                return Err(err);
+            }
         } else {
             let body = liked_remove_body(&auth, reference.listid, &track_id);
-            self.post_signed(
+            let value = self.post_signed(
                 HOST_GATEWAY,
                 "/v4/delete_songs",
                 Some(ROUTER_CLOUDLIST),
@@ -2031,6 +2061,9 @@ impl MusicProvider for KugouProvider {
                 &[],
                 &body,
             )?;
+            if let Some(err) = write_ack_error(&value) {
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -2394,6 +2427,16 @@ fn liked_remove_body(auth: &AuthMaterial, listid: u64, track_id: &TrackId) -> Va
         "token": auth.token,
         "list_ver": 0,
     })
+}
+
+/// Ordered hosts for the newest-comments endpoint: HTTPS first, plaintext
+/// HTTP only as a fallback when the upstream host has no working TLS. The
+/// bool marks a plaintext response so the UI can label it.
+fn newest_comment_hosts() -> [(&'static str, bool); 2] {
+    [
+        ("https://m.comment.service.kugou.com", false),
+        (HOST_COMMENT_SERVICE, true),
+    ]
 }
 
 fn wire_quality(quality: AudioQuality) -> &'static str {
@@ -3647,6 +3690,116 @@ mod login_tests {
             serde_json::from_str(include_str!("../../../fixtures/kugou/like-success.json"))
                 .expect("like fixture");
         assert!(map_api_error(&value).is_none());
+    }
+
+    #[test]
+    fn write_failure_envelopes_are_rejected() {
+        let like_failure: Value =
+            serde_json::from_str(include_str!("../../../fixtures/kugou/like-failure.json"))
+                .expect("like failure fixture");
+        match write_ack_error(&like_failure) {
+            Some(ProviderError::Api { code, message }) => {
+                assert_eq!(code, 20010);
+                assert!(message.contains("歌单"), "{message}");
+            }
+            other => panic!("expected api error, got {other:?}"),
+        }
+        let fm_failure: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/kugou/fm-feedback-failure.json"
+        ))
+        .expect("fm failure fixture");
+        match write_ack_error(&fm_failure) {
+            Some(ProviderError::Api { message, .. }) => {
+                assert!(message.contains("反馈过于频繁"), "{message}");
+            }
+            other => panic!("expected api error, got {other:?}"),
+        }
+        let like_success: Value =
+            serde_json::from_str(include_str!("../../../fixtures/kugou/like-success.json"))
+                .expect("like success fixture");
+        assert!(write_ack_error(&like_success).is_none());
+    }
+
+    #[test]
+    fn write_failure_envelope_over_mock_http_is_rejected() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body = include_str!("../../../fixtures/kugou/like-failure.json").to_string();
+        let served = body.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                served.len()
+            );
+            stream.write_all(header.as_bytes()).expect("header");
+            stream.write_all(served.as_bytes()).expect("body");
+        });
+
+        let client = provider().client().clone();
+        let value = client
+            .post_json_body_with(
+                &format!("http://{addr}/cloudlist.service/v6/add_song"),
+                None,
+                "{}",
+                &[],
+            )
+            .expect("mock HTTP 200 envelope");
+        match write_ack_error(&value) {
+            Some(ProviderError::Api { code, message }) => {
+                assert_eq!(code, 20010);
+                assert!(message.contains("歌单"), "{message}");
+            }
+            other => panic!("expected api error, got {other:?}"),
+        }
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn newest_comment_hosts_prefer_https_and_mark_plaintext_fallback() {
+        let hosts = newest_comment_hosts();
+        assert!(hosts[0].0.starts_with("https://"), "{:?}", hosts[0]);
+        assert!(!hosts[0].1);
+        assert!(hosts[1].0.starts_with("http://"), "{:?}", hosts[1]);
+        assert!(hosts[1].1);
+    }
+
+    #[test]
+    fn live_like_write_roundtrip_when_account_env_is_set() {
+        let Ok(token) = std::env::var("MOREMUSIC_KUGOU_TOKEN") else {
+            return;
+        };
+        let userid = std::env::var("MOREMUSIC_KUGOU_USERID")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if token.trim().is_empty() || userid == 0 {
+            return;
+        }
+        let provider = provider();
+        let mut material = AuthMaterial::new(Platform::Lite, userid, token.trim(), device());
+        material.saved_at = now_secs().max(0) as u64;
+        provider.set_auth(Some(material));
+        let track = RemoteTrack {
+            id: "32100650|B3A52A7A958BF0AED0EBFBA2E9A818B7|1B56126A8A03924F1DD066259C095CBC|||966846"
+                .to_string(),
+            title: "晴天".to_string(),
+            ..RemoteTrack::default()
+        };
+        let before = provider.liked(&track).expect("liked state");
+        provider.set_track_liked(&track, true).expect("add like");
+        assert!(provider.liked(&track).expect("liked after add"));
+        if !before {
+            provider
+                .set_track_liked(&track, false)
+                .expect("restore unlike");
+        }
+        let _ = provider.fm_feedback(&track, FmFeedback::CancelLike);
     }
 
     #[test]

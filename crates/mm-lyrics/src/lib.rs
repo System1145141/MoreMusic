@@ -153,10 +153,16 @@ pub fn format_plain_text_with(
 
 /// Format the visible document as standard LRC text (M5-05 export).
 ///
-/// Includes `[mm:ss.xx]` stamps; translations/romanizations are written as
-/// additional lines at the same timestamp, which [`parse_lrc`] merges back
-/// into `translation` on a round-trip. Word-level timings are intentionally
-/// not exported (a standard LRC stays portable).
+/// FIX-07:
+/// * `offset_ms` is written as `[offset:{-offset_ms}]` (the parser bakes a
+///   positive tag into later line times, so the sign is negated) while line
+///   times stay untouched; when `|offset_ms| > 120_000` (beyond the parser
+///   clamp) the shift is baked into the line times and no tag is written.
+/// * Translations stay plain same-timestamp lines (standard LRC compatible);
+///   only a translation starting with a reserved marker is escaped as `[tr]…`.
+/// * Romanization uses the documented `[ro]…` extension.
+/// * Main text starting with `[ro]`/`[tr]`/`[tx]` is escaped as `[tx]…`.
+/// * Word-level timings are intentionally not exported (portable standard LRC).
 pub fn export_lrc_text(
     lyrics: &Lyrics,
     include_translation: bool,
@@ -168,10 +174,26 @@ pub fn export_lrc_text(
         let centis = (ms % 1_000) / 10;
         format!("[{minutes:02}:{seconds:02}.{centis:02}]")
     }
+    fn has_reserved_prefix(text: &str) -> bool {
+        text.starts_with("[ro]") || text.starts_with("[tr]") || text.starts_with("[tx]")
+    }
+    let offset = lyrics.offset_ms;
+    let bake_offset = offset.unsigned_abs() > 120_000;
     let mut out = String::new();
+    if offset != 0 && !bake_offset {
+        out.push_str(&format!("[offset:{}]\n", -(offset as i64)));
+    }
     for line in &lyrics.lines {
-        let tag = stamp(line.start_ms);
+        let start_ms = if bake_offset {
+            (line.start_ms as i64 - offset as i64).max(0) as u64
+        } else {
+            line.start_ms
+        };
+        let tag = stamp(start_ms);
         out.push_str(&tag);
+        if has_reserved_prefix(&line.text) {
+            out.push_str("[tx]");
+        }
         out.push_str(&line.text);
         out.push('\n');
         if include_translation
@@ -179,6 +201,9 @@ pub fn export_lrc_text(
             && !t.trim().is_empty()
         {
             out.push_str(&tag);
+            if has_reserved_prefix(t) {
+                out.push_str("[tr]");
+            }
             out.push_str(t);
             out.push('\n');
         }
@@ -187,6 +212,7 @@ pub fn export_lrc_text(
             && !r.trim().is_empty()
         {
             out.push_str(&tag);
+            out.push_str("[ro]");
             out.push_str(r);
             out.push('\n');
         }
@@ -516,10 +542,134 @@ mod export_tests {
         assert_eq!(parsed.lines[0].translation.as_deref(), Some("line one"));
         assert_eq!(parsed.lines[1].start_ms, 4_500);
         assert_eq!(parsed.lines[1].translation.as_deref(), Some("line two"));
+        // Standard LRC compatibility: a plain translation line carries no [tr].
+        assert!(lrc.contains("[00:01.00]line one"));
+        assert!(!lrc.contains("[tr]"));
         let with_roman = parse_lrc(&export_lrc_text(&doc, true, true));
+        // FIX-07: translation and romanization round-trip independently.
+        assert_eq!(with_roman.lines[0].translation.as_deref(), Some("line one"));
         assert_eq!(
-            with_roman.lines[0].translation.as_deref(),
-            Some("line one / di yi ju")
+            with_roman.lines[0].romanization.as_deref(),
+            Some("di yi ju")
         );
+    }
+
+    #[test]
+    fn lrc_export_round_trips_offsets_and_clamps() {
+        for offset in [5_000, -5_000, 60_000, -60_000, 120_000, -120_000, 0] {
+            let mut doc = parse_lrc("[02:10.00]第一句\n[02:15.00]第二句\n");
+            doc.lines[0].translation = Some("line one".to_string());
+            doc.lines[0].romanization = Some("di yi ju".to_string());
+            doc.offset_ms = offset;
+            let lrc = export_lrc_text(&doc, true, true);
+            if offset == 0 {
+                assert!(!lrc.contains("[offset:"));
+            } else {
+                assert!(
+                    lrc.contains(&format!("[offset:{}]", -offset)),
+                    "offset {offset} tag missing: {lrc}"
+                );
+            }
+            let parsed = parse_lrc(&lrc);
+            assert_eq!(parsed.lines.len(), 2, "offset {offset}");
+            assert_eq!(parsed.lines[0].text, "第一句");
+            assert_eq!(parsed.lines[0].translation.as_deref(), Some("line one"));
+            assert_eq!(parsed.lines[0].romanization.as_deref(), Some("di yi ju"));
+            // Re-imported times are baked: line time == original - offset.
+            let want = (130_000i64 - offset as i64).max(0) as u64;
+            assert_eq!(parsed.lines[0].start_ms, want, "offset {offset}");
+            // The re-imported document displays at the same timeline: at the
+            // playback position where the original view activates line 0, the
+            // parsed document activates it too.
+            let pos = want;
+            assert_eq!(parsed.active_index(pos), Some(0), "offset {offset}");
+            if pos > 0 {
+                assert_eq!(parsed.active_index(pos - 1), None, "offset {offset}");
+            }
+        }
+        // Beyond the ±120 s parser clamp the offset is baked into line times
+        // and no offset tag is emitted.
+        let mut doc = parse_lrc("[05:00.00]a\n[05:10.00]b\n");
+        doc.offset_ms = 200_000;
+        let lrc = export_lrc_text(&doc, true, false);
+        assert!(!lrc.contains("[offset:"), "{lrc}");
+        let parsed = parse_lrc(&lrc);
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].start_ms, 100_000);
+        assert_eq!(parsed.lines[1].start_ms, 110_000);
+    }
+
+    #[test]
+    fn lrc_export_escapes_reserved_prefixes_and_round_trips_them() {
+        let mut doc = Lyrics {
+            lines: vec![
+                mm_core::LyricLine {
+                    start_ms: 1_000,
+                    end_ms: 2_000,
+                    text: "[ro]literal main".to_string(),
+                    translation: Some("[tr]literal trans".to_string()),
+                    romanization: Some("[ro]literal roman".to_string()),
+                    ..mm_core::LyricLine::default()
+                },
+                mm_core::LyricLine {
+                    start_ms: 2_000,
+                    end_ms: 3_000,
+                    text: "plain".to_string(),
+                    translation: Some("[tx]trans looks like text".to_string()),
+                    romanization: None,
+                    ..mm_core::LyricLine::default()
+                },
+            ],
+            ..Lyrics::default()
+        };
+        let lrc = export_lrc_text(&doc, true, true);
+        assert!(lrc.contains("[00:01.00][tx][ro]literal main"), "{lrc}");
+        assert!(lrc.contains("[00:01.00][tr][tr]literal trans"), "{lrc}");
+        assert!(lrc.contains("[00:01.00][ro][ro]literal roman"), "{lrc}");
+        let parsed = parse_lrc(&lrc);
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].text, "[ro]literal main");
+        assert_eq!(
+            parsed.lines[0].translation.as_deref(),
+            Some("[tr]literal trans")
+        );
+        assert_eq!(
+            parsed.lines[0].romanization.as_deref(),
+            Some("[ro]literal roman")
+        );
+        assert_eq!(parsed.lines[1].text, "plain");
+        assert_eq!(
+            parsed.lines[1].translation.as_deref(),
+            Some("[tx]trans looks like text")
+        );
+        assert_eq!(parsed.lines[1].romanization, None);
+        // A plain translation that does not start with a marker stays unescaped.
+        doc.lines[0].translation = Some("ordinary".to_string());
+        let lrc = export_lrc_text(&doc, true, false);
+        assert!(lrc.contains("[00:01.00]ordinary"));
+    }
+
+    #[test]
+    fn lrc_parse_keeps_translation_and_romanization_independent() {
+        let doc = "[00:01.00]主歌词\n\
+                   [00:01.00]translation one\n\
+                   [00:01.00][tr]translation two\n\
+                   [00:01.00][ro]romaji one\n\
+                   [00:01.00][ro]romaji two\n\
+                   [00:02.00][tx][ro]literal\n";
+        let parsed = parse_lrc(doc);
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].text, "主歌词");
+        assert_eq!(
+            parsed.lines[0].translation.as_deref(),
+            Some("translation one / translation two")
+        );
+        assert_eq!(
+            parsed.lines[0].romanization.as_deref(),
+            Some("romaji one / romaji two")
+        );
+        assert_eq!(parsed.lines[1].text, "[ro]literal");
+        assert_eq!(parsed.lines[1].translation, None);
+        assert_eq!(parsed.lines[1].romanization, None);
     }
 }

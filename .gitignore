@@ -9,3 +9,5 @@ testmedia/
 music-tui/
 /crates/mm-dsp-host/tests/fixture_plugin/Cargo.lock
 /crates/mm-dsp-host/tests/fixture_bad/Cargo.lock
+/crates/mm-dsp-host/tests/fixture_flags0/Cargo.lock
+.workbuddy-ai/

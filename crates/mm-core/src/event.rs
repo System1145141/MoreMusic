@@ -62,6 +62,44 @@ pub enum PlayerEvent {
         /// Track duration in milliseconds (0 when unknown).
         duration_ms: u64,
     },
+    /// Non-blocking streaming seek is in progress; the position clock is held
+    /// until the seek target is reached (FIX-02).
+    StreamSeeking {
+        /// Target position in milliseconds being sought.
+        target_ms: u64,
+    },
+    /// An external DSP provider was loaded and activated (`FLAG_REPLACES_MAIN_CHAIN`
+    /// verified). Emitted by the player thread from chain notifications (FIX-08/09).
+    ExternalDspLoaded {
+        /// Library path that was loaded.
+        path: std::path::PathBuf,
+        /// Request identifier this outcome belongs to.
+        request_id: u64,
+        /// Plugin display name.
+        name: String,
+        /// Plugin version string.
+        version: String,
+        /// Whether the plugin replaces the built-in main chain (always true for
+        /// activated providers; false-only providers are rejected at load time).
+        replaces_main_chain: bool,
+    },
+    /// An external DSP provider failed to load, reload, or process (or lacked
+    /// `FLAG_REPLACES_MAIN_CHAIN`); the player already fell back to the built-in
+    /// chain. Emitted on every path so the app can persist `dsp.enabled = false`.
+    ExternalDspFailed {
+        /// Library path involved.
+        path: std::path::PathBuf,
+        /// Request identifier this failure belongs to (0 for unsolicited runtime failures).
+        request_id: u64,
+        /// Human-readable failure reason.
+        reason: String,
+    },
+    /// Spatial-effect IR load/resample failed on a rebuild path; spatial was
+    /// disabled so it never stays half-enabled (FIX-09).
+    SpatialFailed {
+        /// Human-readable failure reason.
+        reason: String,
+    },
     /// Fatal error; the player thread is going away.
     Error(String),
 }

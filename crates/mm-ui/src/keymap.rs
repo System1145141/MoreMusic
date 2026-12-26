@@ -451,7 +451,6 @@ fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
                         | KeyCode::End
                 )
         }
-        Screen::Scan => esc || enter || matches!(key.code, KeyCode::Char('?' | 'q')),
     }
 }
 
@@ -536,15 +535,6 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
         Screen::Account => account_key(state, key),
         Screen::Settings => settings_key(state, key),
         Screen::Help => help_key(state, key),
-        Screen::Scan => {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?')
-            ) {
-                state.back();
-            }
-            vec![Action::None]
-        }
     };
     if matches!(actions.as_slice(), [Action::None])
         && !owns_key
@@ -1298,11 +1288,9 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             }
         }
         KeyCode::Char('C') if state.library.playlist_open.is_some() => {
-            if state.resume_hint.is_some() {
-                vec![Action::Provider(ProviderAction::ResumeBucket)]
-            } else {
-                vec![Action::None]
-            }
+            // FIX-14: all context validation lives in the app; the keymap only
+            // requests resuming the current page's bucket.
+            vec![Action::Provider(ProviderAction::ResumeBucket)]
         }
         KeyCode::Char('J') | KeyCode::Char('K') => {
             // In an opened playlist J/K move the selected track down/up, like
@@ -1425,6 +1413,29 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             vec![Action::None]
         }
         KeyCode::Char('y') => vec![Action::Library(LibraryAction::ExportBackup)],
+        KeyCode::Char('x') if state.library.tab == LibraryTab::Tracks => {
+            state.library.unsupported_only = !state.library.unsupported_only;
+            state.library.selection = 0;
+            state.library.offset = 0;
+            if state.library.unsupported_only {
+                let count = state.library.unsupported_count();
+                state.set_toast(format!(
+                    "仅显示格式不支持的旧曲目（{count} 首）· 再按 x 取消"
+                ));
+            } else {
+                state.set_toast("已显示全部曲目");
+            }
+            vec![Action::None]
+        }
+        KeyCode::Char('X') if state.library.tab == LibraryTab::Tracks => {
+            let count = state.library.unsupported_count();
+            if count == 0 {
+                state.set_toast("没有格式不支持的曲目");
+            } else {
+                state.open_dialog(crate::state::DialogState::remove_unsupported(count));
+            }
+            vec![Action::None]
+        }
         KeyCode::Char('r') => {
             if state.screen == Screen::Favorites {
                 vec![Action::Provider(ProviderAction::LoadLikedPlaylist)]
@@ -1796,9 +1807,16 @@ fn lyrics_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             let index = crate::screens::lyrics::anchor(state);
             let line = state.lyrics.lines.get(index);
             match line {
-                Some(line) => vec![Action::Player(PlayerCommand::Seek(
-                    std::time::Duration::from_millis(line.start_ms),
-                ))],
+                Some(line) => {
+                    let target = mm_core::seek_ms_for_line(
+                        line.start_ms,
+                        state.lyrics.offset_ms,
+                        state.now.duration_ms,
+                    );
+                    vec![Action::Player(PlayerCommand::Seek(
+                        std::time::Duration::from_millis(target),
+                    ))]
+                }
                 None => vec![Action::None],
             }
         }
@@ -2015,6 +2033,9 @@ fn lyrics_search_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                     title: candidate.title,
                     artist: candidate.artist,
                     duration_ms: candidate.duration_ms,
+                    target_track_key: modal.target_track_key.clone(),
+                    pref_key: modal.pref_key.clone(),
+                    generation: modal.generation,
                 };
                 state.lyrics_search = None;
                 vec![Action::Provider(choice)]
@@ -2060,6 +2081,9 @@ fn lyrics_search_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                             title: candidate.title,
                             artist: candidate.artist,
                             duration_ms: candidate.duration_ms,
+                            target_track_key: modal.target_track_key.clone(),
+                            pref_key: modal.pref_key.clone(),
+                            generation: modal.generation,
                         };
                         state.lyrics_search = None;
                         vec![Action::Provider(choice)]
@@ -2886,11 +2910,9 @@ fn online_detail_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             vec![Action::None]
         }
         KeyCode::Char('C') => {
-            if state.resume_hint.is_some() {
-                vec![Action::Provider(ProviderAction::ResumeBucket)]
-            } else {
-                vec![Action::None]
-            }
+            // FIX-14: the app validates whether the current detail context has
+            // a saved bucket; the keymap always forwards the request.
+            vec![Action::Provider(ProviderAction::ResumeBucket)]
         }
         KeyCode::Char('c' | 'v' | 'h' | 'e') => context_track_action(state, key.code),
         KeyCode::Enter => {
@@ -6273,6 +6295,7 @@ mod v050_keymap_tests {
                     title,
                     artist,
                     duration_ms,
+                    ..
                 }),
             ] => {
                 assert_eq!(id, "88");
@@ -6314,6 +6337,7 @@ mod v050_keymap_tests {
             track_index: 0,
             position_ms: 12_000,
             track_title: "晴天".to_string(),
+            missing_track: false,
         };
         let mut state = test_state();
         state.navigate(Screen::Online);
@@ -6322,9 +6346,13 @@ mod v050_keymap_tests {
             "专辑",
             "周杰伦",
         ));
-        // Without a saved bucket C does nothing.
+        // FIX-14: even without a hint the keymap forwards ResumeBucket; the app
+        // decides whether the current page has a usable bucket.
         let actions = handle_key(&mut state, press(KeyCode::Char('C')), &keymap);
-        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Provider(ProviderAction::ResumeBucket)]
+        ));
         state.resume_hint = Some(hint);
         let actions = handle_key(&mut state, press(KeyCode::Char('C')), &keymap);
         assert!(matches!(
@@ -6344,5 +6372,24 @@ mod v050_keymap_tests {
             actions.as_slice(),
             [Action::Provider(ProviderAction::ResumeBucket)]
         ));
+    }
+
+    #[test]
+    fn library_x_toggles_unsupported_filter_and_shift_x_opens_cleanup_dialog() {
+        let keymap = Keymap::default();
+        let mut state = AppState::default();
+        state.navigate(Screen::Library);
+        let mut ape = mm_core::Track::local("/music/old.ape");
+        ape.format = Some("ape".into());
+        state.library.tracks = vec![ape];
+        let actions = handle_key(&mut state, press(KeyCode::Char('x')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        assert!(state.library.unsupported_only);
+        assert_eq!(state.library.filtered().count(), 1);
+        let actions = handle_key(&mut state, press(KeyCode::Char('X')), &keymap);
+        assert!(matches!(actions.as_slice(), [Action::None]));
+        let dialog = state.dialog.as_ref().expect("cleanup dialog");
+        assert_eq!(dialog.kind, crate::state::DialogKind::RemoveUnsupported);
+        assert!(dialog.message.contains("1 首"));
     }
 }

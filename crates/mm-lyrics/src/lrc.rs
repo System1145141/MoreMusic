@@ -52,18 +52,31 @@ pub fn parse_lrc(text: &str) -> Lyrics {
             continue;
         }
         let (body, words) = split_words(rest);
-        let body = body.trim().to_string();
+        let body = body.trim();
         if body.is_empty() {
+            continue;
+        }
+        // FIX-07: MoreMusic extension markers. `[ro]` -> romanization, `[tr]` ->
+        // translation, `[tx]` -> main text (strips the escape marker and keeps
+        // any literal `[ro]`/`[tr]`/`[tx]` after it). Anything else keeps the
+        // legacy rule: first plain line is the main text, later same-stamp plain
+        // lines become translations.
+        let (text, translation, romanization) = classify_body(body);
+        if text.is_empty() && translation.is_none() && romanization.is_none() {
             continue;
         }
         for stamp in stamps {
             raw.push(RawLine {
                 start_ms: stamp,
                 end_ms: None,
-                text: body.clone(),
-                words: words.clone(),
-                translation: None,
-                romanization: None,
+                text: text.clone(),
+                words: if text.is_empty() {
+                    Vec::new()
+                } else {
+                    words.clone()
+                },
+                translation: translation.clone(),
+                romanization: romanization.clone(),
             });
         }
     }
@@ -81,6 +94,31 @@ pub fn parse_lrc(text: &str) -> Lyrics {
     }
 }
 
+/// Split a timed line body into `(text, translation, romanization)` using the
+/// MoreMusic `[ro]`/`[tr]`/`[tx]` markers (FIX-07).
+fn classify_body(body: &str) -> (String, Option<String>, Option<String>) {
+    if let Some(rest) = body.strip_prefix("[ro]") {
+        let rest = rest.trim();
+        return (
+            String::new(),
+            None,
+            (!rest.is_empty()).then(|| rest.to_string()),
+        );
+    }
+    if let Some(rest) = body.strip_prefix("[tr]") {
+        let rest = rest.trim();
+        return (
+            String::new(),
+            (!rest.is_empty()).then(|| rest.to_string()),
+            None,
+        );
+    }
+    if let Some(rest) = body.strip_prefix("[tx]") {
+        return (rest.trim().to_string(), None, None);
+    }
+    (body.to_string(), None, None)
+}
+
 /// Sort, merge duplicate stamps and infer line/word ends.
 pub(crate) fn merge_and_finish(mut raw: Vec<RawLine>) -> Vec<LyricLine> {
     raw.sort_by_key(|l| l.start_ms);
@@ -88,15 +126,24 @@ pub(crate) fn merge_and_finish(mut raw: Vec<RawLine>) -> Vec<LyricLine> {
     for line in raw {
         match merged.last_mut() {
             Some(prev) if prev.start_ms == line.start_ms => {
-                if prev.text == line.text {
-                    continue;
-                }
-                match prev.translation.as_mut() {
-                    Some(existing) => {
-                        existing.push_str(" / ");
-                        existing.push_str(&line.text);
+                // Main text: first non-empty wins; a later distinct main text is
+                // merged into the translation to preserve the legacy behaviour.
+                if !line.text.is_empty() {
+                    if prev.text.is_empty() {
+                        prev.text = line.text.clone();
+                        prev.words = line.words.clone();
+                    } else if prev.text != line.text {
+                        push_joined(&mut prev.translation, &line.text);
+                    } else if line.translation.is_none() && line.romanization.is_none() {
+                        // Exact duplicate of the same plain line.
+                        continue;
                     }
-                    None => prev.translation = Some(line.text.clone()),
+                }
+                if let Some(translation) = line.translation {
+                    push_joined(&mut prev.translation, &translation);
+                }
+                if let Some(romanization) = line.romanization {
+                    push_joined(&mut prev.romanization, &romanization);
                 }
             }
             _ => merged.push(line),
@@ -116,6 +163,18 @@ pub(crate) fn merge_and_finish(mut raw: Vec<RawLine>) -> Vec<LyricLine> {
     }
     finish_ends(&mut out);
     out
+}
+
+/// Append `text` to an optional field, joining multiple same-stamp values with
+/// `" / "` (FIX-07).
+fn push_joined(slot: &mut Option<String>, text: &str) {
+    match slot {
+        Some(existing) if !existing.is_empty() => {
+            existing.push_str(" / ");
+            existing.push_str(text);
+        }
+        _ => *slot = Some(text.to_string()),
+    }
 }
 
 /// Propagate end times: line i ends where line i+1 starts, words end at the next word.
@@ -186,7 +245,9 @@ pub(crate) fn read_offset_tag(text: &str) -> i64 {
             continue;
         };
         if let Ok(ms) = value.trim().parse::<i64>() {
-            return ms.clamp(-60_000, 60_000);
+            // FIX-07: global (±60 s) + per-track (±60 s) offsets can stack to
+            // ±120 s; clamp there so a combined offset survives an export.
+            return ms.clamp(-120_000, 120_000);
         }
     }
     0

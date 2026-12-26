@@ -328,6 +328,43 @@ pub fn load_impulse_response(path: &Path, target_sr: u32) -> Result<ImpulseRespo
     })
 }
 
+/// Resample an already-decoded [`ImpulseResponse`] to `target_sr` entirely in
+/// memory (FIX-09): used on rate-change paths so spatial IRs are never re-read
+/// from disk by the audio feeder. Returns `None` for `target_sr == 0` or an empty
+/// kernel.
+pub fn resample_impulse_response(ir: &ImpulseResponse, target_sr: u32) -> Option<ImpulseResponse> {
+    if target_sr == 0 || ir.sample_rate == 0 || ir.left.is_empty() || ir.right.is_empty() {
+        return None;
+    }
+    if ir.sample_rate == target_sr {
+        let mut same = ir.clone();
+        same.duration_ms =
+            ((same.left.len() as f64 * 1_000.0) / f64::from(target_sr)).round() as u32;
+        return Some(same);
+    }
+    let resample = |plane: &Vec<f32>| {
+        if plane.is_empty() {
+            Vec::new()
+        } else {
+            resample_linear(plane, ir.sample_rate, target_sr)
+        }
+    };
+    let left = resample(&ir.left);
+    if left.is_empty() {
+        return None;
+    }
+    let duration_ms = ((left.len() as f64 * 1_000.0) / f64::from(target_sr)).round() as u32;
+    Some(ImpulseResponse {
+        left,
+        right: resample(&ir.right),
+        left_to_right: resample(&ir.left_to_right),
+        right_to_left: resample(&ir.right_to_left),
+        channels: ir.channels,
+        sample_rate: target_sr,
+        duration_ms,
+    })
+}
+
 /// Zero-latency hybrid convolver: direct time-domain head (first B taps) plus a
 /// partition-aligned uniform FFT tail (`PartitionedConvolver`). No allocation in
 /// `process_sample`.
@@ -571,6 +608,10 @@ impl SpatialStage {
         self.ir_path = None;
     }
 
+    pub fn ir(&self) -> Option<&ImpulseResponse> {
+        self.ir.as_ref()
+    }
+
     pub fn ir_path(&self) -> Option<&Path> {
         self.ir_path.as_deref()
     }
@@ -729,10 +770,14 @@ pub fn import_spatial_preset(
 }
 
 /// Rename a preset's display name and its on-disk file stem (keeps the extension).
+///
+/// `name` is set to the **sanitized file stem** (FIX-13), matching how
+/// [`import_spatial_preset`] names presets so `preset.name` always corresponds to
+/// `preset.path`'s file stem. Returns the updated preset; on error `preset` is unchanged.
 pub fn rename_spatial_preset(
     preset: &mut SpatialPreset,
     new_name: &str,
-) -> Result<(), SpatialError> {
+) -> Result<SpatialPreset, SpatialError> {
     if new_name.trim().is_empty() {
         return Err(SpatialError::Preset("预置名称不能为空".to_string()));
     }
@@ -756,9 +801,9 @@ pub fn rename_spatial_preset(
             source,
         })?;
     }
-    preset.name = new_name.trim().to_string();
+    preset.name = stem;
     preset.path = target;
-    Ok(())
+    Ok(preset.clone())
 }
 
 /// Delete a preset's backing file (missing files are ignored).
@@ -947,8 +992,9 @@ mod preset_tests {
         let data_dir = dir.path().join("data");
         let mut preset = import_spatial_preset(&data_dir, &source, None).expect("import");
         let old_path = preset.path.clone();
-        rename_spatial_preset(&mut preset, "大教堂").expect("rename");
+        let renamed = rename_spatial_preset(&mut preset, "大教堂").expect("rename");
         assert_eq!(preset.name, "大教堂");
+        assert_eq!(renamed, preset);
         assert!(!old_path.exists(), "old file moved");
         assert!(preset.path.is_file());
         assert_eq!(
@@ -962,5 +1008,104 @@ mod preset_tests {
         assert!(!preset.path.exists());
         // Deleting again (missing file) is a no-op success.
         delete_spatial_preset(&preset).expect("missing ok");
+    }
+
+    #[test]
+    fn rename_rejects_existing_target_and_sanitizes_to_matching_stem() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_a = dir.path().join("a.wav");
+        let source_b = dir.path().join("b.wav");
+        std::fs::write(&source_a, wav_bytes(48_000, 2, 1_200)).unwrap();
+        std::fs::write(&source_b, wav_bytes(48_000, 2, 1_200)).unwrap();
+        let data_dir = dir.path().join("data");
+        let mut first =
+            import_spatial_preset(&data_dir, &source_a, Some("Hall")).expect("import a");
+        let mut second =
+            import_spatial_preset(&data_dir, &source_b, Some("Room")).expect("import b");
+
+        // Renaming onto another preset's existing file is rejected, leaving both intact.
+        let before = first.clone();
+        let err = rename_spatial_preset(&mut first, &second.name).expect_err("duplicate target");
+        assert!(matches!(err, SpatialError::Preset(_)), "{err:?}");
+        assert_eq!(first, before, "failed rename keeps the preset unchanged");
+        assert!(first.path.is_file());
+        assert!(second.path.is_file());
+
+        // Same-stem rename is a no-op success (file stays put).
+        let same = rename_spatial_preset(&mut first, "Hall").expect("same stem");
+        assert_eq!(same, first);
+
+        // Special characters are sanitized and the display name matches the file stem.
+        let renamed = rename_spatial_preset(&mut first, "My/Hall IR").expect("sanitize");
+        assert_eq!(renamed.name, "My_Hall IR");
+        assert_eq!(first.name, "My_Hall IR");
+        assert_eq!(
+            first.path.file_stem().and_then(|s| s.to_str()),
+            Some("My_Hall IR")
+        );
+        assert!(first.path.is_file());
+
+        // A name that sanitizes to an existing stem collides and is rejected.
+        let err =
+            rename_spatial_preset(&mut second, "My_Hall IR").expect_err("sanitized collision");
+        assert!(matches!(err, SpatialError::Preset(_)), "{err:?}");
+        assert_eq!(second.name, "Room");
+    }
+
+    #[test]
+    fn delete_preset_reports_real_io_errors_and_ignores_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("not-a-file");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("child"), b"keep").unwrap();
+        let preset = SpatialPreset {
+            name: "folder".to_string(),
+            path: folder.clone(),
+        };
+        let err =
+            delete_spatial_preset(&preset).expect_err("directory cannot be removed as a file");
+        assert!(matches!(err, SpatialError::Io { .. }), "{err:?}");
+        assert!(folder.is_dir() && folder.join("child").is_file());
+
+        let missing = SpatialPreset {
+            name: "gone".to_string(),
+            path: dir.path().join("gone.wav"),
+        };
+        delete_spatial_preset(&missing).expect("NotFound is treated as already deleted");
+    }
+
+    #[test]
+    fn resample_impulse_response_keeps_duration_and_rate() {
+        let ir = ImpulseResponse {
+            left: vec![0.8, 0.4, 0.2, 0.1],
+            right: vec![0.7, 0.3, 0.15, 0.05],
+            left_to_right: Vec::new(),
+            right_to_left: Vec::new(),
+            channels: 2,
+            sample_rate: 48_000,
+            duration_ms: 1,
+        };
+        let up = resample_impulse_response(&ir, 96_000).expect("upsample");
+        assert_eq!(up.sample_rate, 96_000);
+        assert!(
+            up.left.len() >= 7 && up.left.len() <= 9,
+            "len {}",
+            up.left.len()
+        );
+        assert!(up.left.iter().all(|s| s.is_finite()));
+        assert!(up.duration_ms <= 1);
+
+        let down = resample_impulse_response(&ir, 24_000).expect("downsample");
+        assert_eq!(down.sample_rate, 24_000);
+        assert!(
+            !down.left.is_empty() && down.left.len() <= 3,
+            "len {}",
+            down.left.len()
+        );
+        assert!(down.left.iter().all(|s| s.is_finite()));
+
+        let same = resample_impulse_response(&ir, 48_000).expect("same rate");
+        assert_eq!(same.sample_rate, 48_000);
+        assert_eq!(same.left.len(), ir.left.len());
     }
 }

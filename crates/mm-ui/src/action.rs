@@ -199,6 +199,9 @@ pub enum LibraryAction {
     ExportBackup,
     /// Restore a JSON backup from this path.
     ImportBackup(PathBuf),
+    /// Remove legacy rows whose format this build cannot decode from the
+    /// library index only (never touches files on disk).
+    RemoveUnsupportedFromIndex,
 }
 
 /// Online-provider requests.
@@ -321,6 +324,12 @@ pub enum ProviderAction {
         artist: String,
         /// Candidate duration in milliseconds.
         duration_ms: u64,
+        /// Lyric key of the modal target track (FIX-10).
+        target_track_key: String,
+        /// Preference key of the modal target track (FIX-10).
+        pref_key: String,
+        /// Modal generation the choice was made in (FIX-10).
+        generation: u64,
     },
     /// Forget the manual lyric choice and resume automatic matching.
     RestoreAutoLyrics,

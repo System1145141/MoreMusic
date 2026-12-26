@@ -53,6 +53,8 @@ pub struct IncrementalReport {
     pub skipped: u64,
     /// Per-path failures.
     pub errors: Vec<scanner::ScanError>,
+    /// Non-fatal per-path warnings (for example legacy-encoded CUE sheets).
+    pub warnings: Vec<scanner::ScanError>,
 }
 
 impl IncrementalReport {
@@ -177,6 +179,21 @@ impl Library {
             prune_orphans_conn(&self.conn)?;
         }
         Ok(n > 0)
+    }
+
+    /// Remove every local track row whose format this build cannot decode from
+    /// the library index. Files on disk are never touched.
+    pub fn remove_unsupported_from_index(&mut self) -> Result<u64> {
+        let tracks = self.tracks(&TrackQuery::new())?;
+        let mut removed = 0u64;
+        for track in tracks {
+            if mm_core::formats::track_is_unsupported_format(&track)
+                && self.delete_track(track.id)?
+            {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Run a structured query.
@@ -701,6 +718,7 @@ impl Library {
                         report.removed += scan.removed;
                         report.skipped += scan.skipped;
                         report.errors.extend(scan.errors);
+                        report.warnings.extend(scan.warnings);
                     }
                     Err(err) => report.errors.push(scanner::ScanError {
                         path: path.clone(),
@@ -1231,6 +1249,33 @@ pub(crate) fn track_id_by_path(conn: &Connection, path: &str) -> Result<Option<T
 mod tests {
     use super::remove_under;
     use std::path::Path;
+
+    #[test]
+    fn remove_unsupported_from_index_drops_only_undecodable_local_rows() {
+        use super::*;
+        use crate::query::TrackQuery;
+        use mm_core::AppPaths;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::at(dir.path());
+        paths.ensure().expect("paths");
+        let mut lib = Library::open_in_memory(paths).expect("library");
+        lib.conn()
+            .execute(
+                "INSERT INTO tracks (path, title, format) VALUES \
+                 ('/music/a.ape', 'ape row', 'ape'), \
+                 ('/music/b.flac', 'flac row', 'flac'), \
+                 ('/music/c.opus', 'opus row', 'opus')",
+                [],
+            )
+            .expect("seed rows");
+        let removed = lib.remove_unsupported_from_index().expect("cleanup");
+        assert_eq!(removed, 2);
+        let tracks = lib.tracks(&TrackQuery::new()).expect("tracks");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "flac row");
+        assert_eq!(tracks[0].format.as_deref(), Some("flac"));
+    }
 
     #[test]
     fn remove_under_matches_both_path_separators() {

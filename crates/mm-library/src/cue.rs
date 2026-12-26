@@ -9,9 +9,14 @@
 //!
 //! * Text is normalised before parsing: CRLF and lone CR become LF and a
 //!   leading UTF-8 BOM is stripped. [parse_cue_file] and [parse_cue_bytes]
-//!   accept arbitrary bytes; invalid UTF-8 is decoded lossily (U+FFFD
-//!   replacement) and sets [CueSheet::lossy_utf8]. UTF-16 files with a BOM are
-//!   rejected with a clear error instead of producing mojibake.
+//!   accept arbitrary bytes: strict UTF-8 (with or without BOM) is tried
+//!   first; when that fails, legacy GB18030 (covers GBK/GB2312) and Shift-JIS
+//!   are attempted and the better-scoring error-free decode is used, recorded
+//!   in [CueSheet::legacy_encoding]. When no legacy encoding decodes cleanly,
+//!   invalid UTF-8 is decoded lossily (U+FFFD replacement) and sets
+//!   [CueSheet::lossy_utf8]. [CueSheet::decoding_warning] exposes a message
+//!   for scan status/logs. UTF-16 files with a BOM are rejected with a clear
+//!   error instead of producing mojibake.
 //! * Commands are case-insensitive and may be indented. Arguments are split
 //!   into quoted tokens (escaped quote, backslash, newline, tab and CR
 //!   escapes; other backslash sequences are kept verbatim so Windows paths
@@ -86,9 +91,25 @@ pub struct CueSheet {
     pub tracks: Vec<CueTrack>,
     /// True when the source bytes were not valid UTF-8 and were decoded lossily.
     pub lossy_utf8: bool,
+    /// Legacy encoding that decoded the source bytes cleanly ("GB18030" or
+    /// "Shift_JIS"), when the sheet was not valid UTF-8. None for UTF-8 input
+    /// and for lossy fallbacks.
+    pub legacy_encoding: Option<&'static str>,
 }
 
 impl CueSheet {
+    /// Human-readable decoding warning for scan status and logs, when the
+    /// source bytes were not UTF-8 (either decoded through a legacy encoding
+    /// or lossily). None when the sheet was valid UTF-8.
+    pub fn decoding_warning(&self) -> Option<String> {
+        if self.lossy_utf8 {
+            Some("CUE 编码无法识别，已按 UTF-8 lossy 解码".to_string())
+        } else {
+            self.legacy_encoding
+                .map(|encoding| format!("CUE 文件非 UTF-8，已按 {encoding} 解码"))
+        }
+    }
+
     /// Iterate over tracks whose type was AUDIO (data tracks are skipped).
     pub fn audio_tracks(&self) -> impl Iterator<Item = &CueTrack> + '_ {
         self.tracks.iter().filter(|track| track.is_audio)
@@ -229,14 +250,18 @@ pub fn timestamp_ms(timestamp: &str) -> Option<u64> {
 /// complete rule set. [CueSheet::lossy_utf8] is always false here; use
 /// [parse_cue_bytes] or [parse_cue_file] for untrusted byte input.
 pub fn parse_cue(text: &str) -> Result<CueSheet, CueError> {
-    parse_cue_inner(text, false)
+    parse_cue_inner(text, false, None)
 }
 
 /// Decode raw .cue bytes and parse them into a [CueSheet].
 ///
-/// Invalid UTF-8 is decoded lossily with U+FFFD replacements and sets
-/// [CueSheet::lossy_utf8]. UTF-16 bytes with a little- or big-endian BOM are
-/// rejected with a clear error.
+/// Strict UTF-8 (with or without BOM) is tried first. Non-UTF-8 input is then
+/// attempted with GB18030 (which covers GBK/GB2312) and Shift-JIS; the
+/// error-free decode with the better text-plausibility score wins and is
+/// recorded in [CueSheet::legacy_encoding]. When neither legacy encoding
+/// decodes the bytes cleanly, invalid UTF-8 is decoded lossily with U+FFFD
+/// replacements and sets [CueSheet::lossy_utf8]. UTF-16 bytes with a little-
+/// or big-endian BOM are rejected with a clear error.
 pub fn parse_cue_bytes(bytes: &[u8]) -> Result<CueSheet, CueError> {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return Err(CueError::at(
@@ -244,10 +269,13 @@ pub fn parse_cue_bytes(bytes: &[u8]) -> Result<CueSheet, CueError> {
             "不支持的 UTF-16 编码 CUE 文件，请转换为 UTF-8",
         ));
     }
-    match std::str::from_utf8(bytes) {
-        Ok(text) => parse_cue_inner(text, false),
-        Err(_) => parse_cue_inner(&String::from_utf8_lossy(bytes), true),
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return parse_cue_inner(text, false, None);
     }
+    if let Some((encoding, text)) = decode_legacy(bytes) {
+        return parse_cue_inner(&text, false, Some(encoding));
+    }
+    parse_cue_inner(&String::from_utf8_lossy(bytes), true, None)
 }
 
 /// Read a .cue file from disk and parse it into a [CueSheet].
@@ -262,6 +290,60 @@ pub fn parse_cue_file(path: &Path) -> Result<CueSheet, CueError> {
 }
 
 // ------------------------------------------------------------------- internals
+
+/// Try legacy CJK encodings (GB18030 covers GBK/GB2312) and return the
+/// error-free decode with the highest plausibility score. Returns None when
+/// every candidate has replacement characters, leaving the caller to fall back
+/// to lossy UTF-8.
+fn decode_legacy(bytes: &[u8]) -> Option<(&'static str, String)> {
+    let mut best: Option<(&'static str, String, i64)> = None;
+    for (name, encoding) in [
+        ("GB18030", encoding_rs::GB18030),
+        ("Shift_JIS", encoding_rs::SHIFT_JIS),
+    ] {
+        let Some(decoded) = encoding.decode_without_bom_handling_and_without_replacement(bytes)
+        else {
+            continue;
+        };
+        let score = legacy_text_score(&decoded);
+        if best
+            .as_ref()
+            .is_none_or(|(_, _, best_score)| score > *best_score)
+        {
+            best = Some((name, decoded.into_owned(), score));
+        }
+    }
+    best.map(|(name, text, _)| (name, text))
+}
+
+/// Rough plausibility score used to pick between candidate legacy decodings.
+///
+/// Correct Chinese/Japanese text yields CJK ideographs and (for Japanese)
+/// kana; a wrong decoding typically produces half-width katakana, private-use
+/// characters, control characters or stray symbols. Kana are weighted higher
+/// than ideographs because GBK bytes decoded as Shift-JIS mostly surface as
+/// half-width katakana, while Shift-JIS kana decoded as GB18030 look like
+/// ordinary ideographs; the asymmetry lets Japanese kana win while keeping
+/// GBK Chinese the default for kanji-only text.
+fn legacy_text_score(text: &str) -> i64 {
+    let mut score = 0i64;
+    for ch in text.chars() {
+        score += match ch as u32 {
+            0x3040..=0x30FF => 4, // Hiragana / Katakana
+            0x4E00..=0x9FFF => 2, // CJK unified ideographs
+            0x3400..=0x4DBF => 1, // CJK extension A
+            0x3000..=0x303F => 1, // CJK punctuation
+            0xFF01..=0xFF5E => 1, // Fullwidth forms
+            0x20..=0x7E => 1,     // Printable ASCII
+            0x09 | 0x0A | 0x0D => 0,
+            0xFF61..=0xFF9F => -1, // Half-width katakana: typical GBK-as-SJIS noise
+            0xE000..=0xF8FF => -10, // Private use
+            0x00..=0x1F | 0x7F => -10,
+            _ => -3,
+        };
+    }
+    score
+}
 
 /// Per-FILE block scope: options declared after FILE and before its first TRACK.
 struct CurrentFile {
@@ -466,7 +548,11 @@ fn close_track(
     Ok(())
 }
 
-fn parse_cue_inner(text: &str, lossy_utf8: bool) -> Result<CueSheet, CueError> {
+fn parse_cue_inner(
+    text: &str,
+    lossy_utf8: bool,
+    legacy_encoding: Option<&'static str>,
+) -> Result<CueSheet, CueError> {
     let normalised = normalise_text(text);
     let mut sheet = CueSheet {
         title: None,
@@ -478,6 +564,7 @@ fn parse_cue_inner(text: &str, lossy_utf8: bool) -> Result<CueSheet, CueError> {
         rem: Vec::new(),
         tracks: Vec::new(),
         lossy_utf8,
+        legacy_encoding,
     };
     let mut tracks: Vec<CueTrack> = Vec::new();
     let mut current_file: Option<CurrentFile> = None;
@@ -1318,12 +1405,19 @@ FILE \"album.wav\" WAVE
         let bom_text = b"\xEF\xBB\xBFTITLE \"Bom\"\r\nPERFORMER \"P\"\r\nFILE \"a.flac\" WAVE\r\n  TRACK 01 AUDIO\r\n    INDEX 01 00:00:00\r\n";
         let sheet = parse_cue_bytes(bom_text).expect("bom bytes");
         assert!(!sheet.lossy_utf8);
+        assert_eq!(sheet.legacy_encoding, None);
+        assert_eq!(sheet.decoding_warning(), None);
         assert_eq!(sheet.title.as_deref(), Some("Bom"));
         assert_eq!(sheet.tracks.len(), 1);
 
         let lossy = b"TITLE \"Bad \xFF Band\"\nPERFORMER \"X\"\nFILE \"a.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n";
         let sheet = parse_cue_bytes(lossy).expect("lossy bytes");
         assert!(sheet.lossy_utf8);
+        assert_eq!(sheet.legacy_encoding, None);
+        assert_eq!(
+            sheet.decoding_warning().as_deref(),
+            Some("CUE 编码无法识别，已按 UTF-8 lossy 解码")
+        );
         assert_eq!(sheet.title.as_deref(), Some("Bad \u{fffd} Band"));
         assert_eq!(sheet.tracks.len(), 1);
 
@@ -1336,7 +1430,47 @@ FILE \"album.wav\" WAVE
         std::fs::write(&path, lossy).expect("write");
         let sheet = parse_cue_file(&path).expect("parse lossy file");
         assert!(sheet.lossy_utf8);
+        assert_eq!(sheet.legacy_encoding, None);
         assert_eq!(sheet.title.as_deref(), Some("Bad \u{fffd} Band"));
+    }
+
+    #[test]
+    fn parse_cue_bytes_decodes_gbk_and_shift_jis_with_warnings() {
+        // TITLE "晴天" / PERFORMER "周杰伦" encoded as GBK.
+        let mut gbk = b"TITLE \"".to_vec();
+        gbk.extend_from_slice(&[0xC7, 0xE7, 0xCC, 0xEC]);
+        gbk.extend_from_slice(b"\"\nPERFORMER \"");
+        gbk.extend_from_slice(&[0xD6, 0xDC, 0xBD, 0xDC, 0xC2, 0xD7]);
+        gbk.extend_from_slice(
+            b"\"\nFILE \"a.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
+        );
+        let sheet = parse_cue_bytes(&gbk).expect("gbk");
+        assert!(!sheet.lossy_utf8);
+        assert_eq!(sheet.legacy_encoding, Some("GB18030"));
+        assert_eq!(sheet.title.as_deref(), Some("晴天"));
+        assert_eq!(sheet.performer.as_deref(), Some("周杰伦"));
+        assert_eq!(
+            sheet.decoding_warning().as_deref(),
+            Some("CUE 文件非 UTF-8，已按 GB18030 解码")
+        );
+
+        // TITLE "晴天の約束" / PERFORMER "坂本真綾" encoded as Shift-JIS.
+        let mut sjis = b"TITLE \"".to_vec();
+        sjis.extend_from_slice(&[0x90, 0xB0, 0x93, 0x56, 0x82, 0xCC, 0x96, 0xF1, 0x91, 0xA9]);
+        sjis.extend_from_slice(b"\"\nPERFORMER \"");
+        sjis.extend_from_slice(&[0x8D, 0xE2, 0x96, 0x7B, 0x90, 0x5E, 0x88, 0xBB]);
+        sjis.extend_from_slice(
+            b"\"\nFILE \"a.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
+        );
+        let sheet = parse_cue_bytes(&sjis).expect("sjis");
+        assert!(!sheet.lossy_utf8);
+        assert_eq!(sheet.legacy_encoding, Some("Shift_JIS"));
+        assert_eq!(sheet.title.as_deref(), Some("晴天の約束"));
+        assert_eq!(sheet.performer.as_deref(), Some("坂本真綾"));
+        assert_eq!(
+            sheet.decoding_warning().as_deref(),
+            Some("CUE 文件非 UTF-8，已按 Shift_JIS 解码")
+        );
     }
 
     #[test]

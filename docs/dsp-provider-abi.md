@@ -9,7 +9,12 @@ MoreMusic 支持从 `<config_dir>/dsp-providers/` 加载外部 DSP 动态库（`
   `loader.rs` / `host.rs`，其余业务 crate 保持 `#![forbid(unsafe_code)]`）
 - 诊断命令：`moremusic --list-dsp-providers`、`moremusic --inspect-dsp <name|path>`
 - 配置：`config.toml` 中 `[dsp] enabled = true`、`provider = "库文件名或 stem"`；
-  设置页「外部 DSP 引擎」行可查看/启用/停用；加载或处理失败自动禁用并提示 + 日志。
+  设置页「外部 DSP 引擎」行可查看/启用/停用；加载或处理失败自动禁用并提示 + 日志
+  （持久化禁用状态，并通过 `ExternalDspFailed { request_id, reason }` 通知界面；旧宿主在替换失败/被拒绝时卸载，不残留）。
+- 插件必须声明 `flags & MM_DSP_FLAG_REPLACES_MAIN_CHAIN`；`flags = 0` 的库会被 `DspAdapter`
+  拒绝并回退内置主链（`ExternalDspFailed` 原因含 `FLAG_REPLACES_MAIN_CHAIN`）。
+- 采样率变化时宿主会重新加载插件库（`create` 以新采样率调用）并把缓存的空间 IR 线性重采样到新采样率；
+  音频 feeder 线程不读磁盘，重载失败会禁用外部 DSP 并通知 `ExternalDspFailed`，缺少缓存 IR 时禁用空间音效并通知 `SpatialFailed`。
 
 ## 1. 导出符号
 
@@ -67,9 +72,13 @@ typedef struct MmDspPluginApi {
 - 一个实例只允许单线程独占使用；宿主类型 `DspHost` 为 `Send` 但非 `Sync`，创建在界面/构建线程，
   随后移交给音频 feeder 线程，不会并发调用同一 handle。
 - 外部库在**进程内**运行：插件崩溃/死循环无法被宿主捕获，只能加载可信库。
-- 宿主在以下情况自动禁用当前实例并回退内置链（同时 toast + `tracing` 日志）：
-  - 加载失败、符号缺失、ABI/结构大小不匹配、元数据非法、`create` 返回 `NULL`；
-  - `process` 返回非 `0`（后续调用返回 `Disabled` 直到重新加载）；
+- 宿主在以下情况自动禁用当前实例并回退内置链（同时 toast + `tracing` 日志，并发送带匹配
+  `request_id` 的 `ExternalDspFailed`）：
+  - 加载失败、符号缺失、ABI/结构大小不匹配、元数据非法、`flags` 缺少
+    `FLAG_REPLACES_MAIN_CHAIN`、`create` 返回 `NULL`；
+  - `process` 返回非 `0`：当前块与后续块立即回退内置链并保持 bit-exact，后续调用返回 `Disabled`
+    直到重新加载（或采样率变化时按新采样率重载库）；
+  - 采样率变化重载失败（库缺失/加载失败）；
   - 参数调用失败仅返回错误，不会破坏音频输出。
 - 推荐把外部引擎的增益控制在合理范围（宿主仍以限幅/真峰值/dither 尾链保护输出）；
   插件应自行处理 `f32` 非有限值（宿主不会替其清洗）。
@@ -123,13 +132,19 @@ MM_DSP_EXPORT const MmDspPluginApi *moremusic_dsp_entry_v1(void) { return &EQ_AP
 - `struct_size` 必须严格等于宿主编译时的 `sizeof(MmDspPluginApi)`；新增字段属于破坏性变更（提升版本）。
 - 参数 key 是开放集合（如 `gain`、`bypass` 等由插件定义）；宿主提供 `set_parameter`/`get_parameter`
   原语，插件应返回明确错误码拒绝未知 key。
-- 插件声明 `flags & 1`（`FLAG_REPLACES_MAIN_CHAIN`）表示可替代内置主链；未设置时宿主仍可加载用于
-  诊断，但默认不使用。
+- 插件声明 `flags & 1`（`MM_DSP_FLAG_REPLACES_MAIN_CHAIN`）表示可替代内置主链；宿主
+  `DspAdapter` **要求**该位必须置位，未设置时拒绝加载并回退内置主链（`inspect_provider` 仍可用于
+  诊断）。`tests/fixture_flags0` 是专门的 `flags = 0` 回归 fixture。
+- 采样率变化（设备重开/设置修改）会以新采样率重新 `create` 实例：宿主重新加载动态库并重采样缓存
+  IR；若插件加载失败，禁用外部 DSP 并通知 `ExternalDspFailed`，空间音效按缓存 IR 继续或按缺失
+  情况通知 `SpatialFailed`。
 
 ## 6. 测试用插件
 
 `crates/mm-dsp-host/tests/fixture_plugin` 是一个独立的 `cdylib`（与主 workspace 隔离），
 导出 `moremusic_dsp_entry_v1`，提供 `gain`（默认 1.0）与 `fail_next` 参数、64 帧延迟报告，
 用于 CI 覆盖加载、参数读写、处理、失败禁用与卸载重载；`tests/fixture_bad` 返回 `abi_version=99`
-用于验证 ABI 不匹配拒绝。集成测试 `crates/mm-dsp-host/tests/loader_it.rs` 通过 `cargo build --offline`
-构建测试动态库后加载。
+用于验证 ABI 不匹配拒绝；`tests/fixture_flags0` 声明 `flags = 0` 用于验证主链替换标志拒绝。
+集成测试 `crates/mm-dsp-host/tests/loader_it.rs` 通过 `cargo build --offline`
+构建测试动态库后加载；`mm-app` 的 `DspAdapter` 测试覆盖 flags0 拒绝、旧宿主卸载、process 失败
+回退、采样率重载/重采样与 feeder 不读盘。

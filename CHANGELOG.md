@@ -7,6 +7,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **v0.5.0 remediation P0（FIX-01…FIX-15）** — stream recovery answers carry a
+  monotonic `request_id` + captured target and stale answers never clear a newer
+  in-flight flag (FIX-01); streaming seek is incremental/non-blocking with exact
+  landing and retryable `WouldBlock` classification (FIX-02); recovery timeout is
+  checked even while paused/stopped and manual retry exits the error state (FIX-03);
+  crossfade prefetch is non-blocking and distinguishes waiting vs EOF, mixing partial
+  buffers without consuming the outgoing track (FIX-04); deferred seeks are keyed by
+  `(key, attempt)` and passed as initial seek / consumed on whole-file Done (FIX-05);
+  lyric line jump stacks global + per-track offset (FIX-06); LRC export round-trips
+  offset/translation/romanization (FIX-07); external DSP rejects `flags` without
+  `FLAG_REPLACES_MAIN_CHAIN`, unloads old hosts, disables on process failure with
+  `ExternalDspFailed`, reloads the host library and resamples the cached spatial IR on
+  sample-rate changes while the feeder stays disk-free (FIX-08/09/13); lyric requests
+  carry a generation and the search modal stays bound to its track (FIX-10); OSC52 copy
+  always writes an atomic fallback file when the terminal rejects the sequence (FIX-11);
+  MV external open validates http/https URLs, tokenizes templates without a shell,
+  monitors the child for a grace window, falls back to copying and uses
+  `rundll32.exe url.dll,FileProtocolHandler` on Windows (FIX-12); spatial preset
+  rename/delete/apply are atomic with real I/O errors surfaced (FIX-13); resume hints
+  flag a missing saved track and restart at index 0 with mutually exclusive page
+  context matching (FIX-14); docs aligned with the fixed behaviour (FIX-15).
+- **Online write-ack validation & newest-comments HTTPS (PART-06)** — `add_song`,
+  `delete_songs` and FM feedback acknowledgements now map business failures
+  (`status`/`error_code`/`error`, including `status:1` with non-empty `error` or missing
+  success markers) to errors so optimistic hearts roll back; failure fixtures, a mock
+  HTTP integration test and an env-gated live account test
+  (`MOREMUSIC_KUGOU_TOKEN`/`MOREMUSIC_KUGOU_USERID`, early-return when unset) added.
+  Newest comments try HTTPS first and fall back to plaintext HTTP with an explicit
+  `未加密` modal label; errors stay visible instead of becoming an empty list.
+
+### Added
+
+- **stopAfterQueue engine-level stop（PART-01）** — `Queue::stop_after_queue` /
+  `SetStopAfterQueue` stop at the end of the current pass in every repeat mode
+  (Repeat-One stops after the current track, shuffle at the pass end, linear at the
+  last entry) without rewriting the repeat setting; manual next/prev still wraps.
+- **Keys settings full bindings & conflict validation（PART-02）** — the Keys section
+  lists every `DEFAULT_BINDINGS` action with its effective value and default hint;
+  editing writes the override, empty restores the default, section reset clears
+  overrides, invalid chords/conflicts are rejected with a toast naming the conflict.
+- **CUE legacy encoding fallback（PART-04）** — non-UTF-8 cue files are decoded with
+  GB18030/Shift-JIS (plausibility-scored, error-free) before falling back to lossy
+  UTF-8; `CueSheet::legacy_encoding` / `decoding_warning` surface scan warnings
+  (`ScanReport::warnings`, scan toast/CLI output); GBK/Shift-JIS fixtures and tests.
+- **Merged search semantics（PART-05）** — 综合 results round-robin interleave the five
+  category endpoints at up to 4 hits per category and dedupe by `(kind, id)` before
+  capping; `CategorySearchPage.category_totals` records per-category totals, `total`
+  is their sum, `has_more` matches real paging, and the header shows the breakdown.
+- **Legacy unsupported-format rows（PART-07）** — old APE/DSF/WV/Opus rows carry a `⚠`
+  marker and detail reason, `x` filters to them, `X` opens a confirm dialog to remove
+  them from the library index only (`Library::remove_unsupported_from_index`, files
+  untouched), and a one-time startup toast points them out.
+- **Read-only settings rows（PART-11）** — `audio.volume` and `provider.platform` are
+  shown as read-only info rows; dead `Screen::Scan` variant/screen/widget removed.
+- **Headless smoke & Windows CI gates（PART-09）** — `scripts/smoke.sh`/`smoke.ps1`
+  generate WAV fixtures without ffmpeg and skip reference capture unless
+  `MOREMUSIC_SMOKE_AUDIO=1`; CI adds a headless smoke job and explicit Windows
+  integration steps for tag-edit rollback, DSP DLL loading and platform logic.
+- **Backup scope & docs（PART-12/FIX-15）** — documented v2 backup boundaries and
+  restore reminders; `docs/formats.md`, `docs/settings.md`, `docs/parity.md`,
+  `docs/feature-plan.md`, `docs/dsp-provider-abi.md` and README updated.
+
+### Changed
+
+- `docs/settings.md` `audio.crossfadeMs` now states the 12 000 ms **upper bound**
+  (`.min(12_000)`, not a minimum); OpenCC is documented as 原文 + 5 conversion
+  profiles (6 total) across docs.
+- Deferred with documented limits: CUE `PREGAP`/`INDEX 00` exact boundaries (schema
+  change, v0.6 PART-03), AIFF progressive playback (spike), m4a/mp4/aac progressive
+  (backlog), playlist export (optional v0.6 PART-10), `/v6/search/complex` login
+  retry (spike).
+
 ## [0.5.0] - 2026-12-25
 
 ### Added

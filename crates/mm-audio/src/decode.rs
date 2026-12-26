@@ -18,14 +18,16 @@
 //! channel count when the container does not carry them (a truncated MP3, for instance).
 
 use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mm_core::{MError, Result as MResult, Track};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
-use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
@@ -37,12 +39,16 @@ use crate::stream_source::{GrowableFile, StreamProgress};
 /// Sample rate assumed when neither the container nor the first decoded packet declares one.
 const FALLBACK_SAMPLE_RATE: u32 = 44_100;
 
+fn is_retryable_io(err: &MError) -> bool {
+    matches!(err, MError::Io(io_err) if matches!(io_err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted))
+}
+
 /// Bytes a growing stream should have before a probe is attempted.
 ///
 /// Probes read a header plus a little look-ahead; starting on a nearly empty file makes some
 /// demuxers give up too early. The wait is bounded by [`STREAM_PROBE_TIMEOUT`] so a slow start
 /// delays playback by at most that long.
-const STREAM_PROBE_BYTES: u64 = 16 * 1024;
+pub(crate) const STREAM_PROBE_BYTES: u64 = 16 * 1024;
 
 /// Upper bound on how long [`Decoder::open_stream`] waits for [`STREAM_PROBE_BYTES`].
 const STREAM_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -104,6 +110,11 @@ pub struct Decoder {
     scratch: Vec<f32>,
     path: PathBuf,
     format: String,
+    /// Shared with the underlying [`GrowableFile`] when this is a stream decoder
+    /// (FIX-02); false for local file decoders.
+    nonblocking: Arc<AtomicBool>,
+    /// True when opened through [`Decoder::open_stream`] / [`Decoder::open_stream_nonblocking`].
+    streaming: bool,
 }
 
 impl std::fmt::Debug for Decoder {
@@ -199,15 +210,70 @@ impl Decoder {
 
         let mut first_error = None;
         if let Some(ext) = extension.as_deref() {
-            match Self::probe_stream(path, Some(ext), &progress) {
+            match Self::probe_stream(path, Some(ext), &progress, Arc::new(AtomicBool::new(false))) {
                 Ok(decoder) => return Ok(decoder),
                 Err(err) => first_error = Some(err),
             }
         }
-        match Self::probe_stream(path, None, &progress) {
+        match Self::probe_stream(path, None, &progress, Arc::new(AtomicBool::new(false))) {
             Ok(decoder) => Ok(decoder),
             Err(err) => Err(first_error.unwrap_or(err)),
         }
+    }
+
+    /// Open a growing stream in **non-blocking** mode (FIX-02).
+    ///
+    /// Does not pre-wait for [`STREAM_PROBE_BYTES`] and never blocks waiting for
+    /// bytes: once the published bytes run out, reads and seeks report
+    /// `WouldBlock` (`MError::Io` with [`std::io::ErrorKind::WouldBlock`]). Used by
+    /// incremental streaming seeks and prefetch so the player/feeder thread can
+    /// yield immediately while bytes are still downloading.
+    pub fn open_stream_nonblocking(path: &Path, progress: Arc<StreamProgress>) -> MResult<Self> {
+        let nonblocking = Arc::new(AtomicBool::new(true));
+        let extension = Self::extension_hint(path);
+
+        let mut first_error = None;
+        if let Some(ext) = extension.as_deref() {
+            match Self::probe_stream(path, Some(ext), &progress, Arc::clone(&nonblocking)) {
+                Ok(decoder) => return Ok(decoder),
+                Err(err) => first_error = Some(err),
+            }
+        }
+        match Self::probe_stream(path, None, &progress, nonblocking) {
+            Ok(decoder) => Ok(decoder),
+            Err(err) => {
+                if is_retryable_io(&err) {
+                    Err(err)
+                } else {
+                    match first_error {
+                        Some(first) if is_retryable_io(&first) => Err(first),
+                        _ => Err(err),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Switch the shared `GrowableFile` non-blocking flag (`true` = yield with
+    /// `WouldBlock` when out of published bytes, `false` = block up to the stall timeout).
+    pub fn set_nonblocking(&self, enabled: bool) {
+        self.nonblocking.store(enabled, Ordering::Release);
+    }
+
+    /// True when non-blocking mode is active on this decoder's stream file.
+    pub fn is_nonblocking(&self) -> bool {
+        self.nonblocking.load(Ordering::Acquire)
+    }
+
+    /// True when this decoder reads from a growing/fetching stream source.
+    pub fn is_streaming(&self) -> bool {
+        self.streaming
+    }
+
+    /// Bytes an in-progress stream ideally has before probing (informational for
+    /// incremental seek's "header not arrived yet" retry decision).
+    pub fn stream_probe_bytes() -> u64 {
+        STREAM_PROBE_BYTES
     }
 
     /// File extension as a lower-case probe hint, if there is one.
@@ -239,7 +305,13 @@ impl Decoder {
     fn probe(path: &Path, extension: Option<&str>) -> MResult<Self> {
         let file = File::open(path)
             .map_err(|err| MError::Decode(format!("cannot open {}: {err}", path.display())))?;
-        Self::probe_source(path, extension, Box::new(file))
+        Self::probe_source(
+            path,
+            extension,
+            Box::new(file),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        )
     }
 
     /// [`Decoder::probe`] for a source that a download thread is still writing.
@@ -247,10 +319,16 @@ impl Decoder {
         path: &Path,
         extension: Option<&str>,
         progress: &Arc<StreamProgress>,
+        nonblocking: Arc<AtomicBool>,
     ) -> MResult<Self> {
-        let file = GrowableFile::open(path, Arc::clone(progress))
-            .map_err(|err| MError::Decode(format!("cannot open {}: {err}", path.display())))?;
-        Self::probe_source(path, extension, Box::new(file))
+        let mut file = GrowableFile::open(path, Arc::clone(progress)).map_err(|err| {
+            MError::Io(io::Error::new(
+                err.kind(),
+                format!("cannot open {}: {err}", path.display()),
+            ))
+        })?;
+        file.set_nonblocking_flag(Arc::clone(&nonblocking));
+        Self::probe_source(path, extension, Box::new(file), nonblocking, true)
     }
 
     /// Probe any media source; shared by the local-file and the growing-stream paths.
@@ -258,6 +336,8 @@ impl Decoder {
         path: &Path,
         extension: Option<&str>,
         source: Box<dyn MediaSource>,
+        nonblocking: Arc<AtomicBool>,
+        streaming: bool,
     ) -> MResult<Self> {
         let stream = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
         let mut hint = Hint::new();
@@ -326,6 +406,8 @@ impl Decoder {
             scratch: Vec::new(),
             path: path.to_path_buf(),
             format,
+            nonblocking,
+            streaming,
         };
 
         if declared_rate == 0 || channels == 0 {
@@ -351,6 +433,23 @@ impl Decoder {
         match err {
             SymphoniaError::Unsupported(feature) => {
                 MError::Unsupported(format!("{}: unsupported {}", path.display(), feature))
+            }
+            // Preserve the io::ErrorKind (`TimedOut`, `WouldBlock`, ...) instead of
+            // flattening it into a stringly `Decode` error, so the player can tell
+            // recoverable streaming starvation/seek-pending apart from real decode failures.
+            SymphoniaError::IoError(err) => MError::Io(io::Error::new(
+                err.kind(),
+                format!("{}: {err}", path.display()),
+            )),
+            // A growing stream reports `is_seekable() == false` (or ForwardOnly): a seek
+            // cannot run yet, which is a recoverable "try later / decode-skip" condition.
+            SymphoniaError::SeekError(kind)
+                if matches!(kind, SeekErrorKind::ForwardOnly | SeekErrorKind::Unseekable) =>
+            {
+                MError::Io(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("{}: stream seek pending ({kind:?})", path.display()),
+                ))
             }
             other => MError::Decode(format!("{}: {other}", path.display())),
         }
@@ -496,6 +595,45 @@ impl Decoder {
         Ok(())
     }
 
+    /// Decode and discard audio forward to `target_ms` (absolute in the file),
+    /// decoding at most `max_blocks` packets per call (FIX-02 incremental seek).
+    ///
+    /// Returns `Ok(true)` when the playhead reached `target_ms` (or hit EOF);
+    /// overshoot samples from the last decoded packet are kept in `self.pending`
+    /// so the next [`Decoder::read`] starts at the target sample. Propagates
+    /// `MError::Io(WouldBlock)` / `TimedOut` unchanged when a non-blocking stream
+    /// has not published the bytes yet.
+    pub fn discard_to(&mut self, target_ms: u64, max_blocks: usize) -> MResult<bool> {
+        let mut buf = Vec::with_capacity(8_192);
+        for _ in 0..max_blocks.max(1) {
+            if self.position_ms + 0.5 >= target_ms as f64 || self.eof {
+                return Ok(true);
+            }
+            let before_ms = self.position_ms;
+            buf.clear();
+            let frames = self.read(&mut buf)?;
+            if frames == 0 {
+                return Ok(true);
+            }
+            let after_ms = self.position_ms;
+            if after_ms + 0.5 >= target_ms as f64 && after_ms > before_ms {
+                // Freshly decoded block crossed the target: keep only the tail
+                // samples at/after target_ms for the next read.
+                let rate = f64::from(self.sample_rate.max(1));
+                let block_start_ms = after_ms - frames as f64 * 1_000.0 / rate;
+                let skip_ms = (target_ms as f64 - block_start_ms).max(0.0);
+                let skip_frames = ((skip_ms * rate / 1_000.0).ceil() as usize).min(frames);
+                if skip_frames < frames {
+                    self.pending
+                        .splice(0..0, buf[skip_frames * 2..].iter().copied());
+                }
+                self.position_ms = target_ms as f64;
+                return Ok(true);
+            }
+        }
+        Ok(self.position_ms + 0.5 >= target_ms as f64 || self.eof)
+    }
+
     /// Read the next decoded block as stereo interleaved f32.
     ///
     /// Returns the number of **frames** appended to `out`; `0` means end of file.
@@ -533,10 +671,17 @@ impl Decoder {
                     self.eof = true;
                     return Ok(0);
                 }
-                // M5-07: a streaming source that ran dry reports TimedOut. Keep
-                // the error kind (MError::Io) so the player can pause and wait
-                // for buffering/re-fetch instead of treating it as a fatal decode error.
-                Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+                // M5-07 / FIX-02: a streaming source that ran dry reports TimedOut, and in
+                // non-blocking mode WouldBlock. Keep the error kind (MError::Io) so the
+                // player can pause/wait or retry instead of treating it as fatal.
+                Err(SymphoniaError::IoError(err))
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
                     return Err(MError::Io(err));
                 }
                 Err(SymphoniaError::ResetRequired) => {
@@ -564,7 +709,14 @@ impl Decoder {
                     self.eof = true;
                     return Ok(0);
                 }
-                Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+                Err(SymphoniaError::IoError(err))
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
                     return Err(MError::Io(err));
                 }
                 Err(err) => return Err(Self::decode_error(&self.path, &err)),
@@ -1114,5 +1266,169 @@ mod v050_stream_starvation_tests {
             total <= RATE as usize + 2_000,
             "resume must not duplicate audio: total {total}"
         );
+    }
+}
+
+#[cfg(test)]
+mod v050_stream_decode_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    fn wav_bytes(seconds: f32, rate: u32) -> Vec<u8> {
+        let frames = (seconds * rate as f32) as u32;
+        let channels = 2u16;
+        let block_align = channels * 2;
+        let data_len = frames * u32::from(block_align);
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * block_align as u32).to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for n in 0..frames {
+            let t = n as f32 / rate as f32;
+            let sample = ((std::f32::consts::TAU * 440.0 * t).sin() * 0.4 * i16::MAX as f32) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn decode_error_preserves_io_kind_and_maps_unseekable_to_would_block() {
+        let path = Path::new("stream.wav");
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+        ] {
+            let err = SymphoniaError::IoError(io::Error::new(kind, "io"));
+            match Decoder::decode_error(path, &err) {
+                MError::Io(io_err) => assert_eq!(io_err.kind(), kind),
+                other => panic!("expected Io({kind:?}), got {other:?}"),
+            }
+        }
+        for kind in [SeekErrorKind::ForwardOnly, SeekErrorKind::Unseekable] {
+            let label = format!("{kind:?}");
+            let err = SymphoniaError::SeekError(kind);
+            match Decoder::decode_error(path, &err) {
+                MError::Io(io_err) => assert_eq!(io_err.kind(), io::ErrorKind::WouldBlock),
+                other => panic!("expected WouldBlock for {label}, got {other:?}"),
+            }
+        }
+        let decode = SymphoniaError::DecodeError("corrupt");
+        assert!(matches!(
+            Decoder::decode_error(path, &decode),
+            MError::Decode(_)
+        ));
+    }
+
+    #[test]
+    fn nonblocking_open_does_not_wait_for_missing_header_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("stream.wav");
+        {
+            let mut file = File::create(&path).expect("create");
+            file.write_all(b"RIFF").expect("partial header");
+        }
+        let progress = StreamProgress::new();
+        progress.set_len(4);
+        progress.set_stall_timeout(Duration::from_secs(10));
+        let started = Instant::now();
+        let result = Decoder::open_stream_nonblocking(&path, Arc::clone(&progress));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "non-blocking open must not wait for the stall timeout"
+        );
+        match result {
+            Ok(_) => panic!("incomplete header must not probe successfully"),
+            Err(MError::Io(err)) => assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::UnexpectedEof
+                ),
+                "unexpected io kind: {err:?}"
+            ),
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn incremental_discard_to_yields_on_starvation_and_finishes_when_bytes_arrive() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("growing.wav");
+        let all = wav_bytes(2.0, RATE);
+        let first_len = 44 + 4_200 * 4; // >16 KiB probe window (~0.53 s of stereo 16-bit PCM)
+        {
+            let mut file = File::create(&path).expect("create");
+            file.write_all(&all[..first_len]).expect("first chunk");
+        }
+        let progress = StreamProgress::new();
+        progress.set_len(first_len as u64);
+        progress.set_stall_timeout(Duration::from_secs(10));
+        let mut decoder = Decoder::open_stream(&path, Arc::clone(&progress)).expect("open stream");
+        decoder.set_nonblocking(true);
+
+        // Target is 1.5 s: beyond the published 0.5 s.
+        let started = Instant::now();
+        let mut hit_would_block = false;
+        for _ in 0..64 {
+            match decoder.discard_to(1_500, 2) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(MError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {
+                    hit_would_block = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(
+            hit_would_block,
+            "incremental discard must yield when the stream runs dry"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "discard_to must not block on missing bytes"
+        );
+
+        // Publish the rest and finish; the same seek continues from the current position.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("append");
+            file.write_all(&all[first_len..]).expect("remaining");
+        }
+        progress.set_len(all.len() as u64);
+        progress.finish();
+        let mut done = false;
+        for _ in 0..512 {
+            if decoder.discard_to(1_500, 2).expect("resume discard") {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "discard_to must reach the target after bytes arrive");
+        assert!(
+            (decoder.position_ms() as i64 - 1_500).abs() <= 5,
+            "position {} should be at the target",
+            decoder.position_ms()
+        );
+        let mut block = Vec::new();
+        let frames = decoder.read(&mut block).expect("read after seek");
+        assert!(frames > 0, "audio must continue from the target");
+        assert!(block.iter().all(|s| s.is_finite()));
     }
 }

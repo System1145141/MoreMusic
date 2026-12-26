@@ -66,10 +66,24 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             format!("共 {} 项", state.search.total)
         }
     } else {
+        let breakdown = if state.search.category == SearchCategory::All
+            && !state.search.category_totals.is_empty()
+        {
+            let parts: Vec<String> = state
+                .search
+                .category_totals
+                .iter()
+                .map(|(category, total)| format!("{} {}", category.title(), total))
+                .collect();
+            format!("（各类合计：{}；每类最多 4 条）", parts.join(" · "))
+        } else {
+            String::new()
+        };
         format!(
-            "{} · 共 {} 项 · 第 {} 页{}",
+            "{} · 共 {} 项{} · 第 {} 页{}",
             state.search.category.title(),
             state.search.total,
+            breakdown,
             state.search.page.max(1),
             if state.search.loading {
                 " · 加载中"

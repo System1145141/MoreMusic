@@ -177,11 +177,16 @@ pub fn render_comments(frame: &mut Frame, area: Rect, modal: &CommentsModal, the
         )
     } else {
         format!(
-            "顺序 {} · 第 {} 页 · 共 {} 条{}",
+            "顺序 {} · 第 {} 页 · 共 {} 条{}{}",
             modal.sort.title(),
             modal.page.max(1),
             modal.total,
-            if modal.loading { " · 加载中" } else { "" }
+            if modal.loading { " · 加载中" } else { "" },
+            if modal.unencrypted {
+                " · 未加密"
+            } else {
+                ""
+            }
         )
     };
     frame.render_widget(

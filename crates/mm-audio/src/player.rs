@@ -51,9 +51,9 @@ use mm_core::event::{PlayerEvent, SpectrumFrame};
 use mm_core::paths::AppPaths;
 use mm_core::types::{PlaybackState, RepeatMode, Track};
 
-use crate::decode::Decoder;
+use crate::decode::{Decoder, STREAM_PROBE_BYTES};
 use crate::device::{self, OutputConfig, OutputStream};
-use crate::dsp::{AudioChain, PassthroughChain, SPECTRUM_BINS};
+use crate::dsp::{AudioChain, AudioChainNotification, PassthroughChain, SPECTRUM_BINS};
 use crate::queue::Queue;
 use crate::reference::{self, SpectrumAverage};
 use crate::resample::Resampler;
@@ -505,6 +505,8 @@ enum Control {
         track: Track,
         /// Download progress of the file behind `track`.
         progress: Arc<StreamProgress>,
+        /// Optional initial position (resume / recovery seek) in milliseconds.
+        initial_seek_ms: Option<u64>,
     },
     /// Promote a streaming queue entry from its growing `.part` path to the
     /// cache file's final name once the download has been renamed.
@@ -545,10 +547,25 @@ impl PlayerHandle {
     /// playback starts as soon as the header is readable. [`StreamProgress::finish`] turns the end
     /// of the file into a normal end of track; [`StreamProgress::fail`] surfaces as a
     /// [`PlayerEvent::Error`].
-    pub fn load_stream(&self, track: Track, progress: Arc<StreamProgress>) -> bool {
+    pub fn load_stream(
+        &self,
+        track: Track,
+        progress: Arc<StreamProgress>,
+        initial_seek_ms: Option<u64>,
+    ) -> bool {
         self.tx
-            .send(Control::LoadStream { track, progress })
+            .send(Control::LoadStream {
+                track,
+                progress,
+                initial_seek_ms,
+            })
             .is_ok()
+    }
+
+    /// Replace the queue with one track and start it atomically at `position_ms`
+    /// (no intermediate position-0 audio; FIX-05).
+    pub fn load_with_seek(&self, track: Track, position_ms: u64) -> bool {
+        self.send(PlayerCommand::LoadWithSeek { track, position_ms })
     }
 
     /// Point a streaming queue entry at the cache file's final name after the
@@ -560,6 +577,15 @@ impl PlayerHandle {
     /// Replace the queue and start at `start`.
     pub fn play_queue(&self, tracks: Vec<Track>, start: usize) -> bool {
         self.send(PlayerCommand::PlayQueue { tracks, start })
+    }
+
+    /// Replace the queue and start at `start`, atomically seeking to `position_ms`.
+    pub fn play_queue_with_seek(&self, tracks: Vec<Track>, start: usize, position_ms: u64) -> bool {
+        self.send(PlayerCommand::PlayQueueWithSeek {
+            tracks,
+            start,
+            position_ms,
+        })
     }
 
     /// Append tracks to the queue.
@@ -669,6 +695,11 @@ impl PlayerHandle {
         self.send(PlayerCommand::SetStopAfterCurrent(enabled))
     }
 
+    /// Enable or disable the persistent "stop after queue" setting (PART-01).
+    pub fn set_stop_after_queue(&self, enabled: bool) -> bool {
+        self.send(PlayerCommand::SetStopAfterQueue(enabled))
+    }
+
     /// Set the normalization gain in dB.
     pub fn set_normalization(&self, gain_db: Option<f32>) -> bool {
         self.send(PlayerCommand::SetNormalization(gain_db))
@@ -724,8 +755,10 @@ impl PlayerHandle {
     }
 
     /// Load (Some) or unload (None) an external DSP provider library (M5-10).
-    pub fn apply_external_dsp(&self, path: Option<PathBuf>) -> bool {
-        self.send(PlayerCommand::SetExternalDsp(path))
+    ///
+    /// `request_id` correlates `PlayerEvent::ExternalDspLoaded` / `ExternalDspFailed`.
+    pub fn apply_external_dsp(&self, path: Option<PathBuf>, request_id: u64) -> bool {
+        self.send(PlayerCommand::SetExternalDsp { path, request_id })
     }
 
     /// Play a different file inside the current queue entry.
@@ -784,6 +817,43 @@ pub fn spawn_with_chain(
     (handle, event_rx)
 }
 
+/// Direction chosen for an incremental non-blocking streaming seek (FIX-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeekDirection {
+    /// Target is ahead of the current decoder position: decode and discard forward.
+    Forward,
+    /// Target is behind (or restart requested): decode from a fresh non-blocking source.
+    Restart,
+}
+
+/// In-progress incremental streaming seek on [`Source`]. `scan` is boxed so the
+/// recursive `Source` type has a finite size.
+struct StreamSeekState {
+    target_ms: u64,
+    direction: SeekDirection,
+    /// Temporary scan source for `Restart` seeks (None while header bytes are still arriving).
+    scan: Option<Box<Source>>,
+}
+
+/// Non-blocking prefetch outcome for crossfade mixing (FIX-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefetchOutcome {
+    /// Audio is buffered; `frames` is how many stereo frames are immediately readable.
+    Ready {
+        /// Immediately readable device-rate stereo frames.
+        frames: usize,
+    },
+    /// Decoder reached end of stream and all buffered audio has been consumed.
+    Eof,
+    /// No frames are available right now (stream starved / bytes not downloaded yet).
+    Waiting,
+}
+
+/// Maximum decode blocks per non-blocking seek / prefetch slice (keeps each feeder
+/// step well under a few milliseconds).
+const SEEK_BLOCKS_PER_PUMP: usize = 2;
+const PREFETCH_BLOCKS_PER_CALL: usize = 8;
+
 /// One playable file: decoder → pitch-preserving tempo stage (source rate) → sample-rate
 /// resampler → device-rate stereo frames.
 struct Source {
@@ -810,6 +880,12 @@ struct Source {
     stream: Option<Arc<StreamProgress>>,
     /// The file this source plays.
     path: PathBuf,
+    /// Track template this source was opened from (used by non-blocking restart seeks).
+    track: Track,
+    /// Output device rate this source resamples into.
+    device_rate: u32,
+    /// Active non-blocking streaming seek, if any (FIX-02).
+    seek_state: Option<StreamSeekState>,
 }
 
 impl Source {
@@ -820,6 +896,10 @@ impl Source {
     }
 
     /// Open `track` from a file the download thread is still writing.
+    ///
+    /// Initial probing is blocking (bounded by `STREAM_PROBE_TIMEOUT`), then the
+    /// underlying `GrowableFile` is switched to non-blocking mode so feeder reads
+    /// and seeks never block the player loop waiting for bytes (FIX-02).
     fn new_stream(
         track: &Track,
         device_rate: u32,
@@ -829,8 +909,31 @@ impl Source {
         let path = track.playback_path().ok_or_else(|| {
             MError::Unsupported(format!("track {} has no local file", track.title))
         })?;
-        let mut decoder = Decoder::open_stream(path, Arc::clone(&progress))?;
+        let decoder = Decoder::open_stream(path, Arc::clone(&progress))?;
+        Self::build_stream(track, device_rate, speed, progress, decoder)
+    }
+
+    /// Non-blocking stream open from byte 0 (used by Restart incremental seeks).
+    fn new_stream_nonblocking(
+        path: &Path,
+        track: &Track,
+        device_rate: u32,
+        speed: f32,
+        progress: Arc<StreamProgress>,
+    ) -> MResult<Self> {
+        let decoder = Decoder::open_stream_nonblocking(path, Arc::clone(&progress))?;
+        Self::build_stream(track, device_rate, speed, progress, decoder)
+    }
+
+    fn build_stream(
+        track: &Track,
+        device_rate: u32,
+        speed: f32,
+        progress: Arc<StreamProgress>,
+        mut decoder: Decoder,
+    ) -> MResult<Self> {
         decoder.apply_track_hints(track);
+        decoder.set_nonblocking(true);
         Self::from_decoder(track, device_rate, speed, decoder, Some(progress))
     }
 
@@ -874,14 +977,19 @@ impl Source {
                 .playback_path()
                 .map(Path::to_path_buf)
                 .unwrap_or_default(),
+            track: track.clone(),
+            device_rate,
+            seek_state: None,
         })
     }
 
     /// True while this source is waiting for bytes the download has not delivered yet.
     fn is_waiting_for_data(&self) -> bool {
-        self.stream
-            .as_ref()
-            .is_some_and(|progress| !progress.is_done())
+        self.seek_state.is_some()
+            || self
+                .stream
+                .as_ref()
+                .is_some_and(|progress| !progress.is_done())
     }
 
     /// Duration of the source in milliseconds.
@@ -901,7 +1009,28 @@ impl Source {
 
     /// True when the decoder is done and everything has been read out.
     fn exhausted(&self) -> bool {
-        self.eof && self.buffered_frames() == 0
+        self.seek_state.is_none() && self.eof && self.buffered_frames() == 0
+    }
+
+    fn is_seeking(&self) -> bool {
+        self.seek_state.is_some()
+    }
+
+    /// Decode, time-stretch and resample one source block into `self.pending`.
+    fn decode_into_pending(&mut self) -> MResult<usize> {
+        self.raw.clear();
+        let got = self.decoder.read(&mut self.raw)?;
+        if got == 0 {
+            self.eof = true;
+            self.flush_tail();
+            return Ok(0);
+        }
+        let stretched = self.tempo.process(&self.raw);
+        if !stretched.is_empty() {
+            let produced = self.resampler.process(&stretched);
+            self.pending.extend_from_slice(&produced);
+        }
+        Ok(got)
     }
 
     /// Decode, time-stretch and resample until `frames` device frames are buffered or the file
@@ -914,20 +1043,63 @@ impl Source {
             if guard > 4_096 {
                 break;
             }
-            self.raw.clear();
-            let got = self.decoder.read(&mut self.raw)?;
-            if got == 0 {
-                self.eof = true;
-                self.flush_tail();
+            if self.decode_into_pending()? == 0 {
                 break;
-            }
-            let stretched = self.tempo.process(&self.raw);
-            if !stretched.is_empty() {
-                let produced = self.resampler.process(&stretched);
-                self.pending.extend_from_slice(&produced);
             }
         }
         Ok(())
+    }
+
+    /// Non-blocking prefetch for crossfade (FIX-04): decodes into `self.pending`
+    /// without consuming any frames. Returns `Waiting` when no frames can be
+    /// produced right now, `Eof` only when the source truly reached end of stream
+    /// (`exhausted`), and `Ready { frames }` with the immediately available count.
+    fn try_prefetch(&mut self, frames: usize) -> MResult<PrefetchOutcome> {
+        if self.seek_state.is_some() {
+            return Ok(PrefetchOutcome::Waiting);
+        }
+        if self.stream.is_some() {
+            self.decoder.set_nonblocking(true);
+        }
+        let target = frames.max(1);
+        for _ in 0..PREFETCH_BLOCKS_PER_CALL {
+            if self.eof || self.buffered_frames() >= target {
+                break;
+            }
+            match self.decode_into_pending() {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if self.stream.is_some() && is_stream_starvation(&err) => break,
+                Err(err) => return Err(err),
+            }
+        }
+        if self.exhausted() {
+            return Ok(PrefetchOutcome::Eof);
+        }
+        let available = self.buffered_frames();
+        if available > 0 {
+            Ok(PrefetchOutcome::Ready {
+                frames: available.min(target),
+            })
+        } else {
+            Ok(PrefetchOutcome::Waiting)
+        }
+    }
+
+    /// Copy already-buffered frames without running the decoder (used after `try_prefetch`).
+    fn read_buffered(&mut self, want: usize, out: &mut [f32]) -> usize {
+        let n = want.min(self.buffered_frames()).min(out.len() / 2);
+        if n > 0 {
+            let start = self.offset;
+            let end = start + n * 2;
+            out[..n * 2].copy_from_slice(&self.pending[start..end]);
+            self.offset = end;
+            if self.offset >= 8_192 && self.offset * 2 >= self.pending.len() {
+                self.pending.drain(..self.offset);
+                self.offset = 0;
+            }
+        }
+        n
     }
 
     /// Hand over the tempo stage's and then the resampler's buffered tails once the decoder hit
@@ -957,7 +1129,7 @@ impl Source {
     /// Read up to `want` frames into `out` (interleaved stereo). Returns the frames written.
     fn read(&mut self, want: usize, out: &mut [f32]) -> MResult<usize> {
         let want = want.min(out.len() / 2);
-        if want == 0 {
+        if want == 0 || self.seek_state.is_some() {
             return Ok(0);
         }
         self.ensure(want)?;
@@ -976,9 +1148,16 @@ impl Source {
         Ok(n)
     }
 
-    /// Seek to `ms` of the source. The tempo stage resets its buffers but keeps its speed.
+    /// Synchronous seek to `ms` (local files and finished downloads). Clears any
+    /// in-progress incremental stream seek and restores the non-blocking default
+    /// afterwards (FIX-02 / FIX-04).
     fn seek(&mut self, ms: u64) -> MResult<()> {
-        self.decoder.seek(ms)?;
+        self.seek_state = None;
+        self.decoder.set_nonblocking(false);
+        let result = self.decoder.seek(ms);
+        self.decoder
+            .set_nonblocking(self.stream.as_ref().is_some_and(|p| !p.is_done()));
+        result?;
         self.tempo.reset();
         self.resampler.reset();
         self.pending.clear();
@@ -986,6 +1165,139 @@ impl Source {
         self.eof = false;
         self.tail_flushed = false;
         Ok(())
+    }
+
+    /// Start a non-blocking incremental stream seek (FIX-02).
+    ///
+    /// Drops pre-seek `pending` samples immediately so no old audio plays after the
+    /// seek, then decodes and discards in small slices from `pump_stream_seek`.
+    fn start_stream_seek(&mut self, target_ms: u64) {
+        let target = if self.duration_ms > 0 {
+            target_ms.min(self.duration_ms)
+        } else {
+            target_ms
+        };
+        let cur = self.decoder.position_ms();
+        let direction = if target >= cur {
+            SeekDirection::Forward
+        } else {
+            SeekDirection::Restart
+        };
+        self.decoder.set_nonblocking(true);
+        self.pending.clear();
+        self.offset = 0;
+        self.eof = false;
+        self.tail_flushed = false;
+        self.seek_state = Some(StreamSeekState {
+            target_ms: target,
+            direction,
+            scan: None,
+        });
+    }
+
+    fn seek_target_ms(&self) -> u64 {
+        self.seek_state
+            .as_ref()
+            .map(|state| state.target_ms)
+            .unwrap_or(self.decoder.position_ms())
+    }
+
+    /// Advance an in-progress streaming seek by one bounded slice. Returns `Ok(true)`
+    /// once the seek completed (decoder positioned at target, tempo/resampler reset).
+    fn pump_stream_seek(&mut self) -> MResult<bool> {
+        let Some(state) = self.seek_state.as_ref() else {
+            return Ok(true);
+        };
+        let target_ms = state.target_ms;
+        let direction = state.direction;
+        match direction {
+            SeekDirection::Forward => {
+                self.decoder.set_nonblocking(true);
+                if self.decoder.discard_to(target_ms, SEEK_BLOCKS_PER_PUMP)? {
+                    self.tempo.reset();
+                    self.resampler.reset();
+                    self.pending.clear();
+                    self.offset = 0;
+                    self.eof = false;
+                    self.tail_flushed = false;
+                    self.seek_state = None;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            SeekDirection::Restart => {
+                let needs_open = self
+                    .seek_state
+                    .as_ref()
+                    .is_none_or(|state| state.scan.is_none());
+                if needs_open {
+                    let Some(progress) = self.stream.clone() else {
+                        // Not a streaming source after all: sync seek once.
+                        self.seek(target_ms)?;
+                        return Ok(true);
+                    };
+                    let scan_path = self.path.clone();
+                    let speed = self.tempo.speed();
+                    match Self::new_stream_nonblocking(
+                        &scan_path,
+                        &self.track,
+                        self.device_rate,
+                        speed,
+                        Arc::clone(&progress),
+                    ) {
+                        Ok(scan) => {
+                            if let Some(state) = self.seek_state.as_mut() {
+                                state.scan = Some(Box::new(scan));
+                            }
+                        }
+                        Err(err) => {
+                            if progress.is_done() {
+                                // Download finished and still cannot open: real error.
+                                self.seek_state = None;
+                                return Err(err);
+                            }
+                            if is_stream_seek_retryable(&err)
+                                || is_stream_starvation(&err)
+                                || progress.len() < STREAM_PROBE_BYTES * 8
+                            {
+                                return Ok(false);
+                            }
+                            self.seek_state = None;
+                            return Err(err);
+                        }
+                    }
+                }
+                let done = match self
+                    .seek_state
+                    .as_mut()
+                    .and_then(|state| state.scan.as_mut())
+                {
+                    Some(scan) => {
+                        scan.decoder.set_nonblocking(true);
+                        scan.decoder.discard_to(target_ms, SEEK_BLOCKS_PER_PUMP)?
+                    }
+                    None => false,
+                };
+                if done
+                    && let Some(mut state) = self.seek_state.take()
+                    && let Some(scan) = state.scan.take()
+                {
+                    let mut fresh = *scan;
+                    fresh.tempo.reset();
+                    fresh.resampler.reset();
+                    fresh.pending.clear();
+                    fresh.offset = 0;
+                    fresh.eof = false;
+                    fresh.tail_flushed = false;
+                    fresh.seek_state = None;
+                    fresh.track = self.track.clone();
+                    fresh.path = self.path.clone();
+                    *self = fresh;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+        }
     }
 
     /// Apply a new playback speed (pitch-preserving, clamped to `MIN_SPEED`..=`MAX_SPEED`).
@@ -1247,6 +1559,9 @@ impl Player {
 
     /// One loop iteration: keep the ring full, publish position and spectrum.
     fn tick(&mut self) -> MResult<()> {
+        // Drain chain notifications on EVERY player loop, including paused/stopped
+        // loops and iterations where `produced == 0` (FIX-08 / FIX-09).
+        self.drain_chain_notifications();
         // A stream that has not finished can legitimately leave the ring empty: the callback must
         // not count those short reads as underruns (see `SharedOutput::waiting_for_data`).
         self.shared.waiting_for_data.store(
@@ -1256,7 +1571,9 @@ impl Player {
         if self.shared.stream_lost.swap(false, Ordering::Relaxed) {
             self.recover_stream()?;
         }
-        if self.state == PlaybackState::Playing {
+        if self.stream_seek_active() {
+            self.pump_stream_seek()?;
+        } else if self.state == PlaybackState::Playing {
             self.maintain()?;
             self.pump()?;
             self.check_end()?;
@@ -1440,88 +1757,182 @@ impl Player {
         Ok(produced)
     }
 
-    /// Mix the tail of the current source with the head of the next one.
+    /// Mix the tail of the current source with the head of the next one (FIX-04).
+    ///
+    /// Both sides are prefetched non-blockingly first (`try_prefetch`), so a
+    /// starved incoming stream never consumes outgoing frames, never fails the
+    /// player on recoverable starvation, and never advances `crossfade.done`
+    /// until both reads succeed. A side that is `Eof` (only when `exhausted`)
+    /// contributes silence instead of being mistaken for starvation.
     fn mix_crossfade(&mut self, want: usize, out: &mut [f32]) -> MResult<usize> {
         let Some(state) = self.crossfade else {
             return Ok(0);
         };
         let (done, total) = (state.done, state.total);
         let natural = state.natural;
-        let mut env_a = state.env_a;
-        let mut env_b = state.env_b;
-        let mut env_started = state.env_started;
         let remaining = total.saturating_sub(done);
         let mut a = std::mem::take(&mut self.block_a);
         let mut b = std::mem::take(&mut self.block_b);
-        let limit = want.min(remaining).min(a.len() / 2).min(b.len() / 2);
-        let mut result = Ok(0);
+        let limit = want
+            .min(remaining)
+            .min(a.len() / 2)
+            .min(b.len() / 2)
+            .min(BLOCK_FRAMES);
         if limit == 0 {
             self.block_a = a;
             self.block_b = b;
-            return result;
+            return Ok(0);
         }
-        a[..limit * 2].fill(0.0);
-        b[..limit * 2].fill(0.0);
-        let src_streaming = self
+
+        let a_streaming = self
             .src
             .as_ref()
             .is_some_and(|source| source.stream.is_some());
-        match read_into(&mut self.src, limit, &mut a[..limit * 2]) {
-            Ok(_) => match read_into(&mut self.next, limit, &mut b[..limit * 2]) {
-                Ok(_) => {
-                    for frame in 0..limit {
-                        let al = a[frame * 2];
-                        let ar = a[frame * 2 + 1];
-                        let bl = b[frame * 2];
-                        let br = b[frame * 2 + 1];
-                        let t = (done + frame) as f32 / total.max(1) as f32;
-                        let (l, r) = if natural {
-                            mix_natural_frame(
-                                t,
-                                (al, ar),
-                                (bl, br),
-                                &mut env_a,
-                                &mut env_b,
-                                &mut env_started,
-                            )
-                        } else {
-                            let (o, i) = crossfade_gains(t);
-                            (al * o + bl * i, ar * o + br * i)
-                        };
-                        out[frame * 2] = l;
-                        out[frame * 2 + 1] = r;
+        let b_streaming = self
+            .next
+            .as_ref()
+            .is_some_and(|source| source.stream.is_some());
+
+        let prefetch_side = |slot: &mut Option<Source>,
+                             streaming: bool|
+         -> MResult<PrefetchOutcome> {
+            match slot.as_mut() {
+                Some(source) => match source.try_prefetch(limit) {
+                    Ok(outcome) => Ok(outcome),
+                    Err(err)
+                        if streaming
+                            && (is_stream_starvation(&err) || is_stream_seek_retryable(&err)) =>
+                    {
+                        Ok(PrefetchOutcome::Waiting)
                     }
-                    if let Some(crossfade) = self.crossfade.as_mut() {
-                        crossfade.done += limit;
-                        crossfade.env_a = env_a;
-                        crossfade.env_b = env_b;
-                        crossfade.env_started = env_started;
-                    }
-                    result = Ok(limit);
-                }
-                Err(err) => result = Err(err),
-            },
-            Err(err) if src_streaming && is_stream_starvation(&err) => {
-                // Keep the crossfade state so the mix resumes at the same
-                // offset once bytes arrive again.
-                self.note_stream_stall();
-                result = Ok(0);
+                    Err(err) => Err(err),
+                },
+                None => Ok(PrefetchOutcome::Eof),
             }
-            Err(err) => result = Err(err),
+        };
+
+        let outcome_a = prefetch_side(&mut self.src, a_streaming)?;
+        let outcome_b = prefetch_side(&mut self.next, b_streaming)?;
+
+        let available = |outcome: PrefetchOutcome, slot: &Option<Source>| match outcome {
+            PrefetchOutcome::Ready { frames } => {
+                frames.min(slot.as_ref().map_or(0, Source::buffered_frames))
+            }
+            PrefetchOutcome::Eof | PrefetchOutcome::Waiting => 0,
+        };
+        let a_eof =
+            outcome_a == PrefetchOutcome::Eof && self.src.as_ref().is_none_or(Source::exhausted);
+        let b_eof =
+            outcome_b == PrefetchOutcome::Eof && self.next.as_ref().is_none_or(Source::exhausted);
+        let avail_a = available(outcome_a, &self.src);
+        let avail_b = available(outcome_b, &self.next);
+
+        // Both sides hit true EOF with nothing left to mix: finish the crossfade
+        // into `next` (or end) and let normal end-of-track handling run.
+        if a_eof && b_eof {
+            self.block_a = a;
+            self.block_b = b;
+            if self.next.is_some() {
+                self.finish_crossfade()?;
+            } else {
+                self.crossfade = None;
+            }
+            return Ok(0);
+        }
+
+        let waiting = (!a_eof && (outcome_a == PrefetchOutcome::Waiting || avail_a == 0))
+            || (!b_eof && (outcome_b == PrefetchOutcome::Waiting || avail_b == 0));
+        if waiting {
+            self.block_a = a;
+            self.block_b = b;
+            if (a_streaming && !a_eof && avail_a == 0) || (b_streaming && !b_eof && avail_b == 0) {
+                self.note_stream_stall();
+            }
+            // Do not consume anything and do not advance the fade clock.
+            return Ok(0);
+        }
+
+        let n = match (a_eof, b_eof) {
+            (true, false) => avail_b.min(limit),
+            (false, true) => avail_a.min(limit),
+            (false, false) => avail_a.min(avail_b).min(limit),
+            (true, true) => 0,
+        };
+        if n == 0 {
+            self.block_a = a;
+            self.block_b = b;
+            return Ok(0);
+        }
+
+        a[..n * 2].fill(0.0);
+        b[..n * 2].fill(0.0);
+        // Both sides already have `n` frames buffered (non-blocking slice copy only):
+        // neither read can fail or consume more than `n`.
+        let read_a = if a_eof {
+            n
+        } else {
+            self.src
+                .as_mut()
+                .map(|source| source.read_buffered(n, &mut a[..n * 2]))
+                .unwrap_or(0)
+        };
+        let read_b = if b_eof {
+            n
+        } else {
+            self.next
+                .as_mut()
+                .map(|source| source.read_buffered(n, &mut b[..n * 2]))
+                .unwrap_or(0)
+        };
+        if read_a != n || read_b != n {
+            self.block_a = a;
+            self.block_b = b;
+            return Ok(0);
+        }
+
+        let mut env_a = state.env_a;
+        let mut env_b = state.env_b;
+        let mut env_started = state.env_started;
+        for frame in 0..n {
+            let al = a[frame * 2];
+            let ar = a[frame * 2 + 1];
+            let bl = b[frame * 2];
+            let br = b[frame * 2 + 1];
+            let t = (done + frame) as f32 / total.max(1) as f32;
+            let (l, r) = if natural {
+                mix_natural_frame(
+                    t,
+                    (al, ar),
+                    (bl, br),
+                    &mut env_a,
+                    &mut env_b,
+                    &mut env_started,
+                )
+            } else {
+                let (o, i) = crossfade_gains(t);
+                (al * o + bl * i, ar * o + br * i)
+            };
+            out[frame * 2] = l;
+            out[frame * 2 + 1] = r;
         }
         self.block_a = a;
         self.block_b = b;
-        if result.is_ok() {
-            let finished = self
-                .crossfade
-                .as_ref()
-                .map(|crossfade| crossfade.done >= crossfade.total)
-                .unwrap_or(false);
-            if finished {
-                self.finish_crossfade()?;
-            }
+        if let Some(crossfade) = self.crossfade.as_mut() {
+            crossfade.done += n;
+            crossfade.env_a = env_a;
+            crossfade.env_b = env_b;
+            crossfade.env_started = env_started;
         }
-        result
+        self.clear_stream_stall();
+        let finished = self
+            .crossfade
+            .as_ref()
+            .map(|crossfade| crossfade.done >= crossfade.total)
+            .unwrap_or(false);
+        if finished {
+            self.finish_crossfade()?;
+        }
+        Ok(n)
     }
 
     /// Swap in the crossfaded source once the ramp is complete.
@@ -1832,17 +2243,44 @@ impl Player {
 
     /// Load `track` into the decoder, flush the ring and start playing.
     fn start_track(&mut self, track: &Track) -> MResult<()> {
+        self.start_track_at(track, None)
+    }
+
+    fn start_track_at(&mut self, track: &Track, initial_seek_ms: Option<u64>) -> MResult<()> {
         let source = self.open_source(track);
-        self.start_source(track, source)
+        self.start_source_at(track, source, initial_seek_ms)
     }
 
     /// Install an already opened source (local file or growing stream) and start playing it.
     ///
     /// A source that failed to open is reported as [`PlayerEvent::Error`] and leaves the player
     /// stopped; it never panics and never leaves the thread waiting.
-    fn start_source(&mut self, track: &Track, source: MResult<Source>) -> MResult<()> {
+    fn start_source_at(
+        &mut self,
+        track: &Track,
+        source: MResult<Source>,
+        initial_seek_ms: Option<u64>,
+    ) -> MResult<()> {
+        let mut deferred_seek_ms = None;
+        let mut initial_position_ms = 0u64;
         let source = match source {
-            Ok(source) => source,
+            Ok(mut source) => {
+                if let Some(ms) = initial_seek_ms.filter(|ms| *ms > 0) {
+                    let target = if source.duration_ms() > 0 {
+                        ms.min(source.duration_ms())
+                    } else {
+                        ms
+                    };
+                    if source.stream.as_ref().is_some_and(|p| !p.is_done()) {
+                        source.start_stream_seek(target);
+                        deferred_seek_ms = Some(target);
+                    } else {
+                        source.seek(target)?;
+                        initial_position_ms = target;
+                    }
+                }
+                source
+            }
             Err(err) => {
                 // Unload the old source too: leaving it installed would let a
                 // later Play resume the previous song while the queue and UI
@@ -1891,18 +2329,105 @@ impl Player {
         self.request_flush();
         self.chain.reset();
         self.refresh_gain();
-        self.base_ms = 0.0;
+        self.base_ms = initial_position_ms as f64;
         self.base_played = self.shared.played();
         self.state = PlaybackState::Playing;
         // A new track starts from silence and fades in (never a hard step from the previous one).
         self.shared.open_gate(true);
         self.emit(PlayerEvent::Track(Some(track.clone())));
-        self.emit(PlayerEvent::Position {
-            position_ms: 0,
-            duration_ms: self.duration_ms(),
-        });
+        if let Some(target_ms) = deferred_seek_ms {
+            self.emit(PlayerEvent::StreamSeeking { target_ms });
+        } else {
+            self.emit(PlayerEvent::Position {
+                position_ms: initial_position_ms,
+                duration_ms: self.duration_ms(),
+            });
+        }
         self.emit(PlayerEvent::State(PlaybackState::Playing));
         Ok(())
+    }
+
+    fn stream_seek_active(&self) -> bool {
+        self.src.as_ref().is_some_and(Source::is_seeking)
+    }
+
+    /// Drive one incremental stream-seek slice from the player thread.
+    fn pump_stream_seek(&mut self) -> MResult<bool> {
+        if !self.stream_seek_active() {
+            return Ok(true);
+        }
+        let target_ms = self
+            .src
+            .as_ref()
+            .map(Source::seek_target_ms)
+            .unwrap_or_default();
+        let result = self
+            .src
+            .as_mut()
+            .map(Source::pump_stream_seek)
+            .unwrap_or(Ok(true));
+        match result {
+            Ok(true) => {
+                self.stream_stalled = false;
+                self.base_ms = target_ms as f64;
+                self.base_played = self.shared.played();
+                self.pending_eof = false;
+                self.request_flush();
+                self.chain.reset();
+                if self.state == PlaybackState::Playing {
+                    self.shared.open_gate(true);
+                }
+                self.shared.waiting_for_data.store(
+                    self.src.as_ref().is_some_and(Source::is_waiting_for_data),
+                    Ordering::Relaxed,
+                );
+                self.emit_position();
+                Ok(true)
+            }
+            Ok(false) => {
+                self.note_stream_stall();
+                Ok(false)
+            }
+            Err(err) if is_stream_seek_retryable(&err) || is_stream_starvation(&err) => {
+                self.note_stream_stall();
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Drain chain notifications and translate them into player events (FIX-08/09).
+    fn drain_chain_notifications(&mut self) {
+        let notifications = self.chain.drain_notifications();
+        for note in notifications {
+            match note {
+                AudioChainNotification::ExternalDspLoaded {
+                    path,
+                    request_id,
+                    name,
+                    version,
+                    replaces_main_chain,
+                } => self.emit(PlayerEvent::ExternalDspLoaded {
+                    path,
+                    request_id,
+                    name,
+                    version,
+                    replaces_main_chain,
+                }),
+                AudioChainNotification::ExternalDspFailed {
+                    path,
+                    request_id,
+                    reason,
+                } => self.emit(PlayerEvent::ExternalDspFailed {
+                    path,
+                    request_id,
+                    reason,
+                }),
+                AudioChainNotification::SpatialFailed { reason } => {
+                    self.emit(PlayerEvent::SpatialFailed { reason });
+                }
+            }
+        }
     }
 
     /// Reopen the current queue entry at `position_ms` (device change, source switch).
@@ -1911,8 +2436,14 @@ impl Player {
             return Ok(());
         };
         let mut source = self.open_source(&track)?;
+        let mut deferred_seek = false;
         if position_ms > 1.0 {
-            source.seek(position_ms as u64)?;
+            if source.stream.as_ref().is_some_and(|p| !p.is_done()) {
+                source.start_stream_seek(position_ms as u64);
+                deferred_seek = true;
+            } else {
+                source.seek(position_ms as u64)?;
+            }
         }
         self.src = Some(source);
         self.next = None;
@@ -1927,7 +2458,7 @@ impl Player {
         // stream, not to the audio we are about to produce (contracts.md:66).
         self.chain.reset();
         self.refresh_gain();
-        self.base_ms = position_ms;
+        self.base_ms = if deferred_seek { 0.0 } else { position_ms };
         self.base_played = self.shared.played();
         self.state = if resume {
             PlaybackState::Playing
@@ -2049,6 +2580,12 @@ impl Player {
 
     /// Audible position in milliseconds (0 when nothing is loaded).
     fn position_ms(&self) -> f64 {
+        // While an incremental stream seek is running, hold the clock at `base_ms`
+        // instead of letting `played` advance it past audio that has not been
+        // produced yet; on completion `base_ms` jumps once to the target (FIX-02).
+        if self.stream_seek_active() {
+            return self.base_ms;
+        }
         if self.src.is_none() {
             return self.base_ms;
         }
@@ -2137,6 +2674,10 @@ impl Player {
                 self.device = Some(outcome.stream.device_name().to_string());
                 self.device_rate = rate.max(8_000);
                 self.shared.set_sample_rate(self.device_rate);
+                // Control-thread rate preparation (reload external DSP / spatial IR
+                // for the negotiated rate before `process` runs at that rate).
+                let _ = self.chain.prepare_sample_rate(self.device_rate);
+                self.drain_chain_notifications();
                 self.shared.reset_gate_ack();
                 self.shared.flush_ack.store(
                     self.shared.flush_seq.load(Ordering::Relaxed),
@@ -2349,12 +2890,17 @@ impl Player {
     fn handle(&mut self, control: Control) -> bool {
         let result = match control {
             Control::Command(command) => self.dispatch(command),
-            Control::LoadStream { track, progress } => self.load_stream(track, progress),
+            Control::LoadStream {
+                track,
+                progress,
+                initial_seek_ms,
+            } => self.load_stream(track, progress, initial_seek_ms),
             Control::UpdateTrackPath { from, to } => {
                 self.update_track_path(from, to);
                 Ok(())
             }
         };
+        self.drain_chain_notifications();
         if let Err(err) = result {
             self.fail(&err);
         }
@@ -2363,13 +2909,19 @@ impl Player {
 
     /// Queue a single growing file and start decoding it (`[`Control::LoadStream`]`).
     ///
-    /// Same prepare flow as [`PlayerCommand::Load`], only the decoder differs.
-    fn load_stream(&mut self, track: Track, progress: Arc<StreamProgress>) -> MResult<()> {
+    /// Same prepare flow as [`PlayerCommand::Load`], only the decoder differs and
+    /// `initial_seek_ms` seeks via the non-blocking seek state machine (FIX-02/05).
+    fn load_stream(
+        &mut self,
+        track: Track,
+        progress: Arc<StreamProgress>,
+        initial_seek_ms: Option<u64>,
+    ) -> MResult<()> {
         self.queue.replace(vec![track.clone()]);
         self.queue.jump(0);
         self.emit(PlayerEvent::Queue(self.queue.tracks().to_vec()));
         let source = Source::new_stream(&track, self.device_rate, self.speed, progress);
-        self.start_source(&track, source)
+        self.start_source_at(&track, source, initial_seek_ms)
     }
 
     /// Promote a streaming queue entry from its `.part` path to the final cache
@@ -2440,6 +2992,12 @@ impl Player {
                 self.emit(PlayerEvent::Queue(self.queue.tracks().to_vec()));
                 self.start_track(&track)?;
             }
+            PlayerCommand::LoadWithSeek { track, position_ms } => {
+                self.queue.replace(vec![track.clone()]);
+                self.queue.jump(0);
+                self.emit(PlayerEvent::Queue(self.queue.tracks().to_vec()));
+                self.start_track_at(&track, Some(position_ms))?;
+            }
             PlayerCommand::PlayQueue { tracks, start } => {
                 let empty = tracks.is_empty();
                 self.queue.replace(tracks);
@@ -2450,6 +3008,24 @@ impl Player {
                 }
                 let index = start.min(self.queue.len().saturating_sub(1));
                 self.start_index(index)?;
+            }
+            PlayerCommand::PlayQueueWithSeek {
+                tracks,
+                start,
+                position_ms,
+            } => {
+                let empty = tracks.is_empty();
+                self.queue.replace(tracks);
+                self.emit(PlayerEvent::Queue(self.queue.tracks().to_vec()));
+                if empty {
+                    self.stop();
+                    return Ok(());
+                }
+                let index = start.min(self.queue.len().saturating_sub(1));
+                self.queue.jump(index);
+                if let Some(track) = self.queue.current().cloned() {
+                    self.start_track_at(&track, Some(position_ms))?;
+                }
             }
             PlayerCommand::Enqueue(tracks) => {
                 self.queue.extend(tracks);
@@ -2545,6 +3121,14 @@ impl Player {
                     self.drop_prepared();
                 }
             }
+            PlayerCommand::SetStopAfterQueue(enabled) => {
+                self.queue.set_stop_after_queue(enabled);
+                if enabled {
+                    // Do not crossfade or pre-open into a wrap-around track that
+                    // would play past the end of this queue pass.
+                    self.drop_prepared();
+                }
+            }
             PlayerCommand::SetNormalization(gain_db) => {
                 self.settings.normalization_gain = gain_db.filter(|db| db.is_finite());
                 // Live: the callback picks the new gain up on its next frame.
@@ -2577,8 +3161,9 @@ impl Player {
                     self.emit(PlayerEvent::Warning(format!("空间音效加载失败：{err}")));
                 }
             }
-            PlayerCommand::SetExternalDsp(path) => {
-                let result = self.chain.apply_external_dsp(path.as_deref());
+            PlayerCommand::SetExternalDsp { path, request_id } => {
+                let result = self.chain.apply_external_dsp(path.as_deref(), request_id);
+                self.drain_chain_notifications();
                 if let Err(err) = result {
                     tracing::warn!(%err, "external DSP provider load failed; staying on built-in chain");
                     self.emit(PlayerEvent::Warning(format!(
@@ -2673,6 +3258,27 @@ impl Player {
     fn seek_ms(&mut self, ms: u64) -> MResult<()> {
         let duration = self.duration_ms();
         let target = if duration > 0 { ms.min(duration) } else { ms };
+        let unfinished_stream = self
+            .src
+            .as_ref()
+            .is_some_and(|source| source.stream.as_ref().is_some_and(|p| !p.is_done()));
+        if unfinished_stream {
+            // Non-blocking incremental decode-skip: cancel crossfade/next preload
+            // and drop ring/pre-seek samples, keep clock frozen until completion.
+            self.crossfade = None;
+            self.next = None;
+            self.next_index = None;
+            self.next_blocked = None;
+            self.pending_eof = false;
+            self.cancel_reference();
+            self.request_flush();
+            self.chain.reset();
+            if let Some(source) = self.src.as_mut() {
+                source.start_stream_seek(target);
+            }
+            self.emit(PlayerEvent::StreamSeeking { target_ms: target });
+            return Ok(());
+        }
         if let Some(source) = self.src.as_mut() {
             source.seek(target)?;
         }
@@ -2950,14 +3556,6 @@ impl Player {
     }
 }
 
-/// Read from an optional source, zero-padding short reads.
-fn read_into(source: &mut Option<Source>, want: usize, out: &mut [f32]) -> MResult<usize> {
-    match source.as_mut() {
-        Some(source) => source.read(want, out),
-        None => Ok(0),
-    }
-}
-
 /// The realtime callback: pop stereo frames, apply gain and the fade envelope, count frames.
 ///
 /// Everything it touches is pre-allocated (no locks, no allocation, no logging). The flush epoch
@@ -3110,10 +3708,22 @@ fn build_callback(
 }
 
 /// True when a decode error is a recoverable streaming starvation (buffer ran
-/// dry / download stalled): the source can wait and continue from the same
-/// position instead of failing the track.
+/// dry / download stalled / non-blocking `WouldBlock` yield): the source can
+/// wait and continue instead of failing the track.
 pub fn is_stream_starvation(err: &MError) -> bool {
-    matches!(err, MError::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut)
+    is_stream_seek_retryable(err)
+}
+
+/// True when an error during streaming seek/read is recoverable by retrying later
+/// (`TimedOut`, non-blocking `WouldBlock`, or `Interrupted`, including `SeekError`
+/// mapped to `Io(WouldBlock)`).
+pub fn is_stream_seek_retryable(err: &MError) -> bool {
+    matches!(err, MError::Io(io_err) if matches!(
+        io_err.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+    ))
 }
 
 /// Whether moving from `a` to `b` changes a field that shapes the opened
@@ -4144,7 +4754,7 @@ mod tests {
         player.queue.set_repeat(RepeatMode::One);
         let track = Track::local(part_path.clone());
         player
-            .load_stream(track, Arc::clone(&progress))
+            .load_stream(track, Arc::clone(&progress), None)
             .expect("stream source");
         assert_eq!(
             player.queue.tracks()[0].path.as_deref(),
@@ -4346,7 +4956,7 @@ mod tests {
         player.queue.set_repeat(RepeatMode::One);
         let track = Track::local(part_path.clone());
         player
-            .load_stream(track, Arc::clone(&progress))
+            .load_stream(track, Arc::clone(&progress), None)
             .expect("stream source");
         let _ = events.try_iter().count();
 
@@ -4574,12 +5184,22 @@ mod v050_tests {
     }
 
     #[test]
-    fn stream_starvation_is_only_timed_out_io() {
+    fn stream_starvation_covers_timeout_and_nonblocking_yield() {
         let timed = MError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "stall"));
         assert!(is_stream_starvation(&timed));
+        assert!(is_stream_seek_retryable(&timed));
         let blocked = MError::Io(std::io::Error::new(std::io::ErrorKind::WouldBlock, "busy"));
-        assert!(!is_stream_starvation(&blocked));
+        assert!(is_stream_starvation(&blocked));
+        assert!(is_stream_seek_retryable(&blocked));
+        let interrupted = MError::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "interrupted",
+        ));
+        assert!(is_stream_seek_retryable(&interrupted));
         assert!(!is_stream_starvation(&MError::Decode("bad".to_string())));
+        assert!(!is_stream_seek_retryable(&MError::Decode(
+            "bad".to_string()
+        )));
     }
 }
 
@@ -4756,5 +5376,847 @@ mod v050_transition_integration_tests {
             player.next.is_none(),
             "changed transition settings drop stale preload"
         );
+    }
+
+    fn wav_bytes(seconds: f32, rate: u32, hz: f32) -> Vec<u8> {
+        let frames = (seconds * rate as f32) as u32;
+        let channels = 2u16;
+        let block_align = channels * 2;
+        let data_len = frames * u32::from(block_align);
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * block_align as u32).to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for n in 0..frames {
+            let t = n as f32 / rate as f32;
+            let sample = ((std::f32::consts::TAU * hz * t).sin() * 0.5 * i16::MAX as f32) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    fn append_from(path: &Path, all: &[u8], from: usize) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("append");
+        file.write_all(&all[from..]).expect("append rest");
+    }
+
+    fn partial_stream(
+        dir: &Path,
+        name: &str,
+        all: &[u8],
+        published: usize,
+    ) -> (Track, Arc<StreamProgress>, PathBuf) {
+        let part = dir.join(name);
+        std::fs::write(&part, &all[..published]).expect("write partial");
+        let progress = StreamProgress::new();
+        progress.set_len(published as u64);
+        let track = Track::local(part.clone());
+        (track, progress, part)
+    }
+
+    fn drain_to_waiting(source: &mut Source) {
+        let mut scratch = Vec::new();
+        for _ in 0..64 {
+            match source.try_prefetch(64).expect("prefetch") {
+                PrefetchOutcome::Ready { frames } => {
+                    scratch.resize(frames * 2, 0.0);
+                    assert_eq!(source.read_buffered(frames, &mut scratch), frames);
+                }
+                _ => break,
+            }
+        }
+        assert_eq!(
+            source.try_prefetch(64).expect("prefetch"),
+            PrefetchOutcome::Waiting
+        );
+    }
+
+    fn equal_power_mix(a: &[f32], b: &[f32], done: usize, total: usize) -> Vec<f32> {
+        let frames = a.len() / 2;
+        let mut out = vec![0.0_f32; frames * 2];
+        for frame in 0..frames {
+            let t = (done + frame) as f32 / total as f32;
+            let (o, i) = crossfade_gains(t);
+            out[frame * 2] = a[frame * 2] * o + b[frame * 2] * i;
+            out[frame * 2 + 1] = a[frame * 2 + 1] * o + b[frame * 2 + 1] * i;
+        }
+        out
+    }
+
+    #[test]
+    fn streaming_seek_forward_yields_without_blocking_then_lands_exactly() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let all = wav_bytes(2.0, RATE, 440.0);
+        let published = 20_044; // header + ~0.625 s
+        let (track, progress, part) = partial_stream(dir.path(), "song.wav.part", &all, published);
+        let (mut player, events) = player_for_test(dir.path());
+        player
+            .load_stream(track, Arc::clone(&progress), None)
+            .expect("stream source");
+        assert!(player.src.is_some());
+        let _ = events.try_iter().collect::<Vec<_>>();
+
+        player.seek_ms(1_500).expect("start seek");
+        assert!(player.stream_seek_active());
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, PlayerEvent::StreamSeeking { target_ms: 1_500 })),
+            "seeking must emit StreamSeeking and keep the clock frozen"
+        );
+
+        let started = std::time::Instant::now();
+        let done = player.pump_stream_seek().expect("pump while starved");
+        assert!(!done, "seek cannot finish before the bytes arrive");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "feeder seek slice must not block (took {:?})",
+            started.elapsed()
+        );
+        assert!(
+            player.stream_stalled,
+            "starvation must be reported as a stall"
+        );
+
+        // Publish the rest of the download: the same incremental seek completes.
+        append_from(&part, &all, published);
+        progress.set_len(all.len() as u64);
+        let mut finished = false;
+        for _ in 0..2_000 {
+            if player.pump_stream_seek().expect("pump with data") {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "incremental seek must complete once bytes arrive");
+        assert!(!player.stream_seek_active());
+        assert!(!player.stream_stalled, "completion clears the stall flag");
+        let position = player.src.as_ref().expect("src").decoder.position_ms();
+        assert!(
+            (position as i64 - 1_500).abs() <= 5,
+            "decoder landed at {position} ms, want 1500"
+        );
+        let mut block = vec![0.0_f32; 512 * 2];
+        let produced = player
+            .fill_block(256, &mut block)
+            .expect("produce after seek");
+        assert_eq!(produced, 256, "audio must continue from the seek target");
+        assert!(block.iter().all(|s| s.is_finite()));
+
+        // Once the download finished the stream is seekable synchronously.
+        progress.finish();
+        let _ = events.try_iter().collect::<Vec<_>>();
+        player.seek_ms(1_200).expect("sync seek on finished stream");
+        let position = player.src.as_ref().expect("src").decoder.position_ms();
+        assert!(
+            (position as i64 - 1_200).abs() <= 5,
+            "finished stream sync seek landed at {position} ms"
+        );
+        assert!(
+            events.try_iter().any(|event| matches!(
+                event,
+                PlayerEvent::Position {
+                    position_ms: 1_200,
+                    ..
+                }
+            )),
+            "finished stream seek reports the new position immediately"
+        );
+    }
+
+    #[test]
+    fn streaming_seek_backward_restarts_from_zero_and_plays() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let all = wav_bytes(2.0, RATE, 440.0);
+        // Full bytes published but the download is still "running" so the source
+        // keeps its non-blocking streaming semantics.
+        let (track, progress, _part) = partial_stream(dir.path(), "song.wav.part", &all, all.len());
+        let (mut player, events) = player_for_test(dir.path());
+        player
+            .load_stream(track, Arc::clone(&progress), None)
+            .expect("stream source");
+        let _ = events.try_iter().collect::<Vec<_>>();
+
+        player.seek_ms(1_500).expect("forward seek");
+        for _ in 0..2_000 {
+            if player.pump_stream_seek().expect("forward pump") {
+                break;
+            }
+        }
+        assert!(!player.stream_seek_active());
+        let position = player.src.as_ref().expect("src").decoder.position_ms();
+        assert!(
+            (position as i64 - 1_500).abs() <= 5,
+            "forward at {position}"
+        );
+
+        // Seeking backwards takes the Restart path (fresh non-blocking source from 0).
+        player.seek_ms(300).expect("backward seek");
+        assert!(player.stream_seek_active());
+        let mut finished = false;
+        for _ in 0..2_000 {
+            if player.pump_stream_seek().expect("restart pump") {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "restart seek must complete without error");
+        assert!(!player.stream_seek_active());
+        let position = player.src.as_ref().expect("src").decoder.position_ms();
+        assert!(
+            (position as i64 - 300).abs() <= 5,
+            "restart seek landed at {position} ms, want 300"
+        );
+        let mut block = vec![0.0_f32; 512 * 2];
+        let produced = player
+            .fill_block(256, &mut block)
+            .expect("produce after restart");
+        assert_eq!(produced, 256, "restart seek must keep playing");
+        assert!(block.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn seeking_again_during_a_pending_stream_seek_cancels_the_old_target() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let all = wav_bytes(2.0, RATE, 440.0);
+        let published = 20_044; // ~0.625 s published
+        let (track, progress, _part) = partial_stream(dir.path(), "song.wav.part", &all, published);
+        let (mut player, _events) = player_for_test(dir.path());
+        player
+            .load_stream(track, Arc::clone(&progress), None)
+            .expect("stream source");
+
+        // First seek forward beyond the published bytes, then immediately seek back.
+        player.seek_ms(1_500).expect("forward seek");
+        assert!(player.pump_stream_seek().is_ok());
+        assert!(player.stream_seek_active());
+        player.seek_ms(300).expect("second seek cancels the first");
+        let mut finished = false;
+        for _ in 0..2_000 {
+            if player.pump_stream_seek().expect("pump restart") {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "the newer restart seek completes");
+        let position = player.src.as_ref().expect("src").decoder.position_ms();
+        assert!(
+            (position as i64 - 300).abs() <= 5,
+            "the cancelled 1500 ms target must not win: landed at {position}"
+        );
+        let mut block = vec![0.0_f32; 512 * 2];
+        assert_eq!(player.fill_block(128, &mut block).expect("fill"), 128);
+    }
+
+    #[test]
+    fn initial_seek_on_load_stream_uses_deferred_path_or_sync_seek() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let all = wav_bytes(2.0, RATE, 440.0);
+
+        // Unfinished stream: initial seek is deferred through StreamSeeking.
+        let (track, progress, _part) =
+            partial_stream(dir.path(), "unfinished.wav.part", &all, all.len());
+        let (mut player, events) = player_for_test(dir.path());
+        player
+            .load_stream(track, Arc::clone(&progress), Some(500))
+            .expect("load stream with seek");
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, PlayerEvent::StreamSeeking { target_ms: 500 })),
+            "initial seek on an unfinished stream is deferred"
+        );
+        assert!(player.stream_seek_active());
+        for _ in 0..2_000 {
+            if player.pump_stream_seek().expect("pump initial seek") {
+                break;
+            }
+        }
+        assert!(!player.stream_seek_active());
+        let position = player.src.as_ref().expect("src").decoder.position_ms();
+        assert!(
+            (position as i64 - 500).abs() <= 5,
+            "initial seek at {position}"
+        );
+
+        // Finished stream: initial seek is applied synchronously before playback.
+        let (track, progress, _part) =
+            partial_stream(dir.path(), "finished.wav.part", &all, all.len());
+        progress.finish();
+        let (mut player, events) = player_for_test(dir.path());
+        player
+            .load_stream(track, Arc::clone(&progress), Some(500))
+            .expect("load finished stream with seek");
+        assert!(!player.stream_seek_active());
+        let position = player.src.as_ref().expect("src").decoder.position_ms();
+        assert!(
+            (position as i64 - 500).abs() <= 5,
+            "sync initial seek at {position}"
+        );
+        assert!(
+            events.try_iter().any(|event| matches!(
+                event,
+                PlayerEvent::Position {
+                    position_ms: 500,
+                    ..
+                }
+            )),
+            "finished stream initial seek reports Position 500"
+        );
+    }
+
+    #[test]
+    fn try_prefetch_reports_waiting_without_blocking_and_resumes() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let all = wav_bytes(1.0, RATE, 440.0);
+        // One WAV packet is 1152 frames; publish exactly one packet.
+        let published = 44 + 1_152 * 4;
+        let (track, progress, part) =
+            partial_stream(dir.path(), "prefetch.wav.part", &all, published);
+        let mut source =
+            Source::new_stream_nonblocking(&part, &track, RATE, 1.0, Arc::clone(&progress))
+                .expect("non-blocking stream source");
+
+        let started = std::time::Instant::now();
+        let outcome = source.try_prefetch(1_024).expect("prefetch");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "try_prefetch must not block"
+        );
+        assert_eq!(outcome, PrefetchOutcome::Ready { frames: 1_024 });
+        let mut buf = vec![0.0_f32; 1_024 * 2];
+        assert_eq!(source.read_buffered(1_024, &mut buf), 1_024);
+        assert!(buf.iter().any(|s| s.abs() > 0.0));
+
+        // The rest of the decoded packet is still readable, then the stream runs dry.
+        assert_eq!(
+            source.try_prefetch(1_024).expect("remaining packet"),
+            PrefetchOutcome::Ready { frames: 128 }
+        );
+        let mut rest = vec![0.0_f32; 128 * 2];
+        assert_eq!(source.read_buffered(128, &mut rest), 128);
+
+        let started = std::time::Instant::now();
+        assert_eq!(
+            source.try_prefetch(1_024).expect("starved prefetch"),
+            PrefetchOutcome::Waiting
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "waiting prefetch yields immediately"
+        );
+
+        // More bytes arrive: the buffered frames continue without loss.
+        append_from(&part, &all, published);
+        progress.set_len(all.len() as u64);
+        progress.finish();
+        assert_eq!(
+            source.try_prefetch(256).expect("prefetch after data"),
+            PrefetchOutcome::Ready { frames: 256 }
+        );
+    }
+
+    #[test]
+    fn crossfade_incoming_waiting_does_not_consume_outgoing_or_advance_fade() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("out.wav");
+        let all_in = wav_bytes(1.0, RATE, 660.0);
+        std::fs::write(&out_path, wav_bytes(1.0, RATE, 440.0)).expect("write out");
+        let published = 44 + 100 * 4;
+        let (in_track, progress, in_part) =
+            partial_stream(dir.path(), "in.wav.part", &all_in, published);
+        let (mut player, events) = player_for_test(dir.path());
+        player
+            .queue
+            .replace(vec![Track::local(out_path.clone()), in_track.clone()]);
+        player.queue.jump(0);
+        player.start_current().expect("start outgoing");
+
+        let mut incoming = Source::new_stream_nonblocking(
+            &in_part,
+            &in_track,
+            player.device_rate,
+            player.speed,
+            Arc::clone(&progress),
+        )
+        .expect("incoming stream");
+        drain_to_waiting(&mut incoming);
+        player.next = Some(incoming);
+        player.next_index = Some(1);
+        player.crossfade = Some(Crossfade {
+            done: 0,
+            total: 1_000,
+            natural: false,
+            env_a: 0.0,
+            env_b: 0.0,
+            env_started: false,
+        });
+
+        // Prefetch the outgoing side and remember how much is buffered.
+        player
+            .src
+            .as_mut()
+            .expect("src")
+            .try_prefetch(512)
+            .expect("prefetch outgoing");
+        let buffered_before = player.src.as_ref().expect("src").buffered_frames();
+        let offset_before = player.src.as_ref().expect("src").offset;
+        assert!(buffered_before >= 512);
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        let n = player.mix_crossfade(512, &mut out).expect("waiting mix");
+        assert_eq!(n, 0, "starved incoming must not produce a partial mix");
+        assert_eq!(
+            player.crossfade.expect("crossfade stays armed").done,
+            0,
+            "fade clock must not advance while waiting"
+        );
+        let src = player.src.as_ref().expect("src");
+        assert_eq!(
+            src.buffered_frames(),
+            buffered_before,
+            "outgoing not consumed"
+        );
+        assert_eq!(src.offset, offset_before, "outgoing read cursor unchanged");
+        assert!(
+            player.stream_stalled,
+            "waiting streaming side notes a stall"
+        );
+
+        // A second waiting round must not spam StreamStalled.
+        let n = player
+            .mix_crossfade(512, &mut out)
+            .expect("waiting mix again");
+        assert_eq!(n, 0);
+        let stalls = events
+            .try_iter()
+            .filter(|event| matches!(event, PlayerEvent::StreamStalled { .. }))
+            .count();
+        assert_eq!(stalls, 1, "stall notification is deduplicated");
+
+        // Publish the rest: the mix now proceeds and clears the stall.
+        append_from(&in_part, &all_in, published);
+        progress.set_len(all_in.len() as u64);
+        progress.finish();
+        let n = player.mix_crossfade(512, &mut out).expect("mix after data");
+        assert_eq!(n, 512);
+        assert_eq!(player.crossfade.expect("armed").done, 512);
+        assert!(
+            !player.stream_stalled,
+            "producing frames clears the stall flag"
+        );
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(out.iter().any(|s| s.abs() > 0.0));
+    }
+
+    #[test]
+    fn crossfade_outgoing_eof_contributes_silence_and_mixes_incoming() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("tiny.wav");
+        let in_path = dir.path().join("in.wav");
+        std::fs::write(&out_path, wav_bytes(0.02, RATE, 440.0)).expect("write tiny");
+        std::fs::write(&in_path, wav_bytes(1.0, RATE, 660.0)).expect("write in");
+
+        for natural in [false, true] {
+            let mut outgoing =
+                Source::new(&Track::local(out_path.clone()), RATE, 1.0).expect("outgoing source");
+            // Drain the tiny outgoing track completely so it is truly EOF.
+            let mut scratch = Vec::new();
+            for _ in 0..64 {
+                match outgoing.try_prefetch(512).expect("drain outgoing") {
+                    PrefetchOutcome::Ready { frames } => {
+                        scratch.resize(frames * 2, 0.0);
+                        outgoing.read_buffered(frames, &mut scratch);
+                    }
+                    PrefetchOutcome::Eof => break,
+                    PrefetchOutcome::Waiting => panic!("local source cannot wait"),
+                }
+            }
+            assert!(outgoing.exhausted(), "outgoing must be EOF with no frames");
+            assert_eq!(outgoing.buffered_frames(), 0);
+
+            let mut incoming =
+                Source::new(&Track::local(in_path.clone()), RATE, 1.0).expect("incoming source");
+            // Reference frames for the same incoming stream.
+            let mut reference_source =
+                Source::new(&Track::local(in_path.clone()), RATE, 1.0).expect("reference source");
+            let mut b_ref = vec![0.0_f32; 256 * 2];
+            match reference_source.try_prefetch(256).expect("ref prefetch") {
+                PrefetchOutcome::Ready { frames } => {
+                    assert!(frames >= 256);
+                    reference_source.read_buffered(256, &mut b_ref);
+                }
+                other => panic!("unexpected ref outcome {other:?}"),
+            }
+            let _ = incoming.try_prefetch(256);
+
+            let (mut player, _events) = player_for_test(dir.path());
+            player.queue.replace(vec![
+                Track::local(out_path.clone()),
+                Track::local(in_path.clone()),
+            ]);
+            player.queue.jump(0);
+            player.src = Some(outgoing);
+            player.next = Some(incoming);
+            player.next_index = Some(1);
+            let done = 250;
+            let total = 1_000;
+            player.crossfade = Some(Crossfade {
+                done,
+                total,
+                natural,
+                env_a: 0.0,
+                env_b: 0.0,
+                env_started: false,
+            });
+            let mut out = vec![0.0_f32; 256 * 2];
+            let n = player
+                .mix_crossfade(256, &mut out)
+                .expect("eof outgoing mix");
+            assert_eq!(n, 256, "incoming frames must drive the mix");
+            assert_eq!(player.crossfade.expect("armed").done, done + 256);
+
+            if natural {
+                let mut env_a = 0.0;
+                let mut env_b = 0.0;
+                let mut env_started = false;
+                for frame in 0..n {
+                    let t = (done + frame) as f32 / total as f32;
+                    let (l, r) = mix_natural_frame(
+                        t,
+                        (0.0, 0.0),
+                        (b_ref[frame * 2], b_ref[frame * 2 + 1]),
+                        &mut env_a,
+                        &mut env_b,
+                        &mut env_started,
+                    );
+                    assert!(
+                        (out[frame * 2] - l).abs() < 1e-5 && (out[frame * 2 + 1] - r).abs() < 1e-5,
+                        "natural outgoing-EOF sample mismatch at frame {frame}"
+                    );
+                }
+            } else {
+                let expected = equal_power_mix(&vec![0.0; 256 * 2], &b_ref, done, total);
+                for (got, want) in out.iter().zip(&expected) {
+                    assert!(
+                        (got - want).abs() < 1e-5,
+                        "outgoing EOF must contribute silence: got {got}, want {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crossfade_incoming_eof_contributes_silence_and_mixes_outgoing() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("out.wav");
+        let in_path = dir.path().join("tiny.wav");
+        std::fs::write(&out_path, wav_bytes(1.0, RATE, 440.0)).expect("write out");
+        std::fs::write(&in_path, wav_bytes(0.02, RATE, 660.0)).expect("write tiny");
+
+        let mut outgoing =
+            Source::new(&Track::local(out_path.clone()), RATE, 1.0).expect("outgoing source");
+        let mut a_ref = vec![0.0_f32; 256 * 2];
+        match outgoing.try_prefetch(256).expect("prefetch outgoing") {
+            PrefetchOutcome::Ready { frames } => {
+                assert!(frames >= 256);
+                outgoing.read_buffered(256, &mut a_ref);
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+
+        let mut incoming =
+            Source::new(&Track::local(in_path.clone()), RATE, 1.0).expect("incoming source");
+        let mut scratch = Vec::new();
+        for _ in 0..64 {
+            match incoming.try_prefetch(512).expect("drain incoming") {
+                PrefetchOutcome::Ready { frames } => {
+                    scratch.resize(frames * 2, 0.0);
+                    incoming.read_buffered(frames, &mut scratch);
+                }
+                PrefetchOutcome::Eof => break,
+                PrefetchOutcome::Waiting => panic!("local source cannot wait"),
+            }
+        }
+        assert!(incoming.exhausted());
+
+        let (mut player, _events) = player_for_test(dir.path());
+        player.queue.replace(vec![
+            Track::local(out_path.clone()),
+            Track::local(in_path.clone()),
+        ]);
+        player.queue.jump(0);
+        // The player's outgoing source is a fresh copy; seed its buffer so its
+        // frames match `a_ref` (both decode the same file deterministically).
+        let mut player_out = Source::new(&Track::local(out_path), RATE, 1.0).expect("player out");
+        let _ = player_out.try_prefetch(256);
+        player.src = Some(player_out);
+        player.next = Some(incoming);
+        player.next_index = Some(1);
+        let total = 1_000;
+        player.crossfade = Some(Crossfade {
+            done: 0,
+            total,
+            natural: false,
+            env_a: 0.0,
+            env_b: 0.0,
+            env_started: false,
+        });
+        let mut out = vec![0.0_f32; 256 * 2];
+        let n = player
+            .mix_crossfade(256, &mut out)
+            .expect("eof incoming mix");
+        assert_eq!(n, 256, "outgoing frames must drive the mix");
+        assert_eq!(player.crossfade.expect("armed").done, 256);
+        let expected = equal_power_mix(&a_ref, &vec![0.0; 256 * 2], 0, total);
+        for (got, want) in out.iter().zip(&expected) {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "incoming EOF must contribute silence: got {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn crossfade_partial_buffers_mix_min_available_and_continue() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("out.wav");
+        let in_path = dir.path().join("short.wav");
+        std::fs::write(&out_path, wav_bytes(1.0, RATE, 440.0)).expect("write out");
+        // 1300 frames = 1152 (first packet) + 148 (second packet).
+        std::fs::write(&in_path, wav_bytes(1_300.0 / RATE as f32, RATE, 660.0))
+            .expect("write short");
+
+        let (mut player, _events) = player_for_test(dir.path());
+        player.queue.replace(vec![
+            Track::local(out_path.clone()),
+            Track::local(in_path.clone()),
+        ]);
+        player.queue.jump(0);
+        let outgoing =
+            Source::new(&Track::local(out_path.clone()), RATE, 1.0).expect("outgoing source");
+        player.src = Some(outgoing);
+
+        // Prepare the incoming source so exactly 276 frames remain buffered
+        // (fewer than the 512-frame mix limit): 1152 + 148 - 1024 = 276.
+        let mut incoming =
+            Source::new(&Track::local(in_path.clone()), RATE, 1.0).expect("incoming source");
+        let mut scratch = vec![0.0_f32; 1_024 * 2];
+        match incoming.try_prefetch(1_024).expect("prime incoming") {
+            PrefetchOutcome::Ready { frames } => assert_eq!(frames, 1_024),
+            other => panic!("unexpected prime outcome {other:?}"),
+        }
+        assert_eq!(incoming.read_buffered(1_024, &mut scratch), 1_024);
+        match incoming.try_prefetch(1_024).expect("tail incoming") {
+            PrefetchOutcome::Ready { frames } => assert_eq!(frames, 276),
+            other => panic!("unexpected tail outcome {other:?}"),
+        }
+
+        // Reference frames from fresh sources at the same device rate.
+        let mut a_ref = vec![0.0_f32; 276 * 2];
+        let mut a_source =
+            Source::new(&Track::local(out_path.clone()), RATE, 1.0).expect("ref outgoing");
+        match a_source.try_prefetch(276).expect("ref prefetch") {
+            PrefetchOutcome::Ready { frames } => {
+                assert!(frames >= 276);
+                a_source.read_buffered(276, &mut a_ref);
+            }
+            other => panic!("unexpected ref outcome {other:?}"),
+        }
+        let mut b_ref = vec![0.0_f32; 276 * 2];
+        let mut b_source =
+            Source::new(&Track::local(in_path.clone()), RATE, 1.0).expect("ref incoming");
+        let _ = b_source.try_prefetch(1_024).expect("ref prime");
+        let mut scratch2 = vec![0.0_f32; 1_024 * 2];
+        assert_eq!(b_source.read_buffered(1_024, &mut scratch2), 1_024);
+        match b_source.try_prefetch(1_024).expect("ref tail") {
+            PrefetchOutcome::Ready { frames } => assert_eq!(frames, 276),
+            other => panic!("unexpected ref tail outcome {other:?}"),
+        }
+        assert_eq!(b_source.read_buffered(276, &mut b_ref), 276);
+
+        player.next = Some(incoming);
+        player.next_index = Some(1);
+        let total = 5_000;
+        player.crossfade = Some(Crossfade {
+            done: 0,
+            total,
+            natural: false,
+            env_a: 0.0,
+            env_b: 0.0,
+            env_started: false,
+        });
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        let n = player
+            .mix_crossfade(512, &mut out)
+            .expect("partial buffer mix");
+        assert_eq!(n, 276, "must mix the available frames, not wait for limit");
+        assert_eq!(player.crossfade.expect("armed").done, 276);
+        let expected = equal_power_mix(&a_ref, &b_ref, 0, total);
+        for (got, want) in out[..276 * 2].iter().zip(&expected) {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "partial-buffer overlap mismatch: got {got}, want {want}"
+            );
+        }
+
+        // The incoming side is now exhausted; the outgoing side continues alone.
+        let n = player
+            .mix_crossfade(512, &mut out)
+            .expect("continuation mix");
+        assert_eq!(n, 512);
+        assert_eq!(player.crossfade.expect("armed").done, 276 + 512);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn crossfade_seek_cancels_fade_and_drops_preloaded_frames() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a_path = dir.path().join("a.wav");
+        let b_path = dir.path().join("b.wav");
+        std::fs::write(&a_path, wav_bytes(1.0, RATE, 440.0)).expect("write a");
+        std::fs::write(&b_path, wav_bytes(1.0, RATE, 660.0)).expect("write b");
+        let (mut player, _events) = player_for_test(dir.path());
+        player.queue.replace(vec![
+            Track::local(a_path.clone()),
+            Track::local(b_path.clone()),
+        ]);
+        player.queue.jump(0);
+        player.start_current().expect("start");
+        player.prepare_next().expect("prepare next");
+        assert!(player.next.is_some());
+        let _ = player.next.as_mut().expect("next").try_prefetch(256);
+        assert!(player.next.as_ref().expect("next").buffered_frames() > 0);
+        player.crossfade = Some(Crossfade {
+            done: 100,
+            total: 1_000,
+            natural: false,
+            env_a: 0.0,
+            env_b: 0.0,
+            env_started: false,
+        });
+        let _ = player.src.as_mut().expect("src").try_prefetch(256);
+
+        player.seek_ms(200).expect("seek cancels crossfade");
+        assert!(player.crossfade.is_none(), "crossfade must be cancelled");
+        assert!(
+            player.next.is_none(),
+            "preloaded incoming source is dropped"
+        );
+        assert!(player.next_index.is_none());
+        let src = player.src.as_ref().expect("src");
+        assert_eq!(
+            src.buffered_frames(),
+            0,
+            "pre-seek buffered frames must be discarded"
+        );
+        assert_eq!(src.offset, 0);
+        assert!(!src.is_seeking());
+        let mut block = vec![0.0_f32; 256 * 2];
+        let produced = player.fill_block(128, &mut block).expect("play after seek");
+        assert_eq!(produced, 128);
+        assert!(block.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn stop_after_queue_stops_at_pass_end_in_all_repeat_modes_and_emits_one_eof() {
+        const RATE: u32 = 8_000;
+        for repeat in [RepeatMode::Off, RepeatMode::All, RepeatMode::One] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let first = dir.path().join("one.wav");
+            let second = dir.path().join("two.wav");
+            std::fs::write(&first, wav_bytes(0.05, RATE, 440.0)).expect("write one");
+            std::fs::write(&second, wav_bytes(0.05, RATE, 660.0)).expect("write two");
+            let (mut player, events) = player_for_test(dir.path());
+            player.queue.replace(vec![
+                Track::local(first.clone()),
+                Track::local(second.clone()),
+            ]);
+            player.queue.set_repeat(repeat);
+            player.queue.jump(0);
+            player.start_current().expect("start");
+            player.queue.set_stop_after_queue(true);
+
+            let mut block = vec![0.0_f32; 512 * 2];
+            for _ in 0..2_000 {
+                if player.state == PlaybackState::Stopped {
+                    break;
+                }
+                let _ = player.fill_block(512, &mut block).expect("fill");
+                player.check_end().expect("check end");
+            }
+            assert_eq!(
+                player.state,
+                PlaybackState::Stopped,
+                "queue must stop at the end in {repeat:?}"
+            );
+            assert_eq!(
+                player.queue.repeat(),
+                repeat,
+                "stop-after-queue must not rewrite the repeat mode"
+            );
+            let eofs = events
+                .try_iter()
+                .filter(|event| matches!(event, PlayerEvent::Eof))
+                .count();
+            assert_eq!(eofs, 1, "Eof must be emitted exactly once in {repeat:?}");
+            if repeat == RepeatMode::One {
+                assert_eq!(player.queue.current_index(), Some(0));
+            } else {
+                assert_eq!(player.queue.current_index(), Some(1));
+            }
+        }
+    }
+
+    #[test]
+    fn stop_after_queue_disabled_restores_repeat_all_wrapping() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("one.wav");
+        let second = dir.path().join("two.wav");
+        std::fs::write(&first, wav_bytes(0.05, RATE, 440.0)).expect("write one");
+        std::fs::write(&second, wav_bytes(0.05, RATE, 660.0)).expect("write two");
+        let (mut player, _events) = player_for_test(dir.path());
+        player.queue.replace(vec![
+            Track::local(first.clone()),
+            Track::local(second.clone()),
+        ]);
+        player.queue.set_repeat(RepeatMode::All);
+        player.queue.jump(1);
+        player.queue.set_stop_after_queue(true);
+        player.prepare_next().expect("prepare with stop armed");
+        assert!(
+            player.next.is_none(),
+            "stop-after-queue must not preload past the end of the pass"
+        );
+        player.queue.set_stop_after_queue(false);
+        player.prepare_next().expect("prepare with stop cleared");
+        assert_eq!(player.next_index, Some(0), "repeat-all wraps again");
     }
 }

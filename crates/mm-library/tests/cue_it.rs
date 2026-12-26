@@ -74,7 +74,29 @@ fn temp_files_cover_lossy_utf8_and_missing_path() {
     .expect("write");
     let sheet = parse_cue_file(&lossy).expect("lossy");
     assert!(sheet.lossy_utf8);
+    assert_eq!(sheet.legacy_encoding, None);
+    assert_eq!(
+        sheet.decoding_warning().as_deref(),
+        Some("CUE 编码无法识别，已按 UTF-8 lossy 解码")
+    );
     assert_eq!(sheet.title.as_deref(), Some("Caf\u{fffd}"));
+
+    // GBK-encoded titles decode without replacement and carry a warning.
+    let gbk_path = dir.path().join("gbk.cue");
+    let mut gbk = b"TITLE \"".to_vec();
+    gbk.extend_from_slice(&[0xC7, 0xE7, 0xCC, 0xEC]);
+    gbk.extend_from_slice(
+        b"\"\r\nFILE \"a.flac\" WAVE\r\n  TRACK 01 AUDIO\r\n    INDEX 01 00:00:00\r\n",
+    );
+    std::fs::write(&gbk_path, gbk).expect("write gbk");
+    let sheet = parse_cue_file(&gbk_path).expect("gbk");
+    assert!(!sheet.lossy_utf8);
+    assert_eq!(sheet.legacy_encoding, Some("GB18030"));
+    assert_eq!(sheet.title.as_deref(), Some("晴天"));
+    assert_eq!(
+        sheet.decoding_warning().as_deref(),
+        Some("CUE 文件非 UTF-8，已按 GB18030 解码")
+    );
 
     let err = parse_cue_file(&dir.path().join("absent.cue")).expect_err("absent");
     assert!(err.to_string().contains("无法读取 CUE 文件"), "{}", err);

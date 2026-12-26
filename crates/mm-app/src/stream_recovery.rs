@@ -199,6 +199,54 @@ impl StreamRecovery {
         }
     }
 
+    /// Pause/idle baseline (FIX-03): move the progress timestamp to `now_ms`
+    /// without counting the idle period as a stall. Called while playback is not
+    /// running so a long pause does not trigger a refetch on resume.
+    pub fn mark_idle(&mut self, now_ms: i64, position_ms: u64, bytes_written: u64) {
+        if self.in_error() {
+            return;
+        }
+        self.last_progress_at_ms = Some(now_ms);
+        let _ = (position_ms, bytes_written);
+    }
+
+    /// Resume baseline (FIX-03): playback returned to `Playing`, restart the
+    /// stall timer from the current position/byte counters without treating
+    /// counters left over from before the pause as new progress.
+    pub fn on_resume(&mut self, now_ms: i64, position_ms: u64, bytes_written: u64) {
+        if self.in_error() {
+            return;
+        }
+        self.last_position_ms = position_ms;
+        self.last_bytes = bytes_written;
+        self.last_progress_at_ms = Some(now_ms);
+        self.last_stall_position_ms = position_ms;
+    }
+
+    /// Manual recovery exit from the terminal `Error` state (FIX-03): reset the
+    /// counters and schedule an immediate refetch from `position_ms`.
+    pub fn manual_retry(&mut self, now_ms: i64, position_ms: u64) -> RecoveryAction {
+        if !self.in_error() {
+            return RecoveryAction::None;
+        }
+        self.state = RecoveryState::Normal;
+        self.attempts = 0;
+        self.refetch_pending = false;
+        self.last_position_ms = position_ms;
+        self.last_bytes = 0;
+        self.last_progress_at_ms = Some(now_ms);
+        self.last_stall_position_ms = position_ms;
+        self.attempts = 1;
+        self.refetch_pending = true;
+        self.state = RecoveryState::Refetching { attempt: 1 };
+        RecoveryAction::Refetch {
+            attempt: 1,
+            backoff_ms: 0,
+            position_ms,
+            bypass_cache: true,
+        }
+    }
+
     /// Handle a detected stall (from the player's `StreamStalled` event or the
     /// timeout above). Returns the action to execute.
     pub fn on_stall(&mut self, now_ms: i64, position_ms: u64, reason: &str) -> RecoveryAction {
@@ -300,6 +348,7 @@ impl StreamRecovery {
         ok: bool,
         message: Option<&str>,
         position_ms: u64,
+        bytes_written: u64,
     ) -> RecoveryAction {
         if self.in_error() {
             return RecoveryAction::None;
@@ -307,7 +356,14 @@ impl StreamRecovery {
         if ok {
             self.refetch_pending = false;
             self.state = RecoveryState::Normal;
+            // FIX-03: a new `.part` file starts at byte 0. Reset the baseline to
+            // the new attempt's counters instead of keeping the old high-water
+            // marks, otherwise bytes from 0 up to the old mark never count as
+            // progress and a healthy download is mistaken for a stall.
+            self.last_bytes = bytes_written;
+            self.last_position_ms = position_ms;
             self.last_progress_at_ms = Some(now_ms);
+            self.last_stall_position_ms = position_ms;
             return RecoveryAction::None;
         }
         let detail = message.unwrap_or("重新解析播放地址失败");
@@ -419,7 +475,7 @@ mod tests {
         );
         // Refetch result failed -> attempt 2 scheduled with doubled backoff.
         assert_eq!(
-            rec.on_refetch_result(1_600, false, Some("HTTP 403"), 2_000),
+            rec.on_refetch_result(1_600, false, Some("HTTP 403"), 2_000, 0),
             RecoveryAction::Wait
         );
         assert_eq!(
@@ -440,7 +496,7 @@ mod tests {
         );
         // Second refetch ok, but no progress yet: a stall again must not reset attempts.
         assert_eq!(
-            rec.on_refetch_result(2_700, true, None, 2_000),
+            rec.on_refetch_result(2_700, true, None, 2_000, 0),
             RecoveryAction::None
         );
         assert_eq!(rec.state(), &RecoveryState::Normal);
@@ -463,7 +519,7 @@ mod tests {
             }
         );
         // Third refetch fails -> attempts (3) >= max (3) -> terminal.
-        let action = rec.on_refetch_result(4_900, false, Some("still 403"), 2_000);
+        let action = rec.on_refetch_result(4_900, false, Some("still 403"), 2_000, 0);
         assert!(
             matches!(action, RecoveryAction::EnterError { .. }),
             "{action:?}"
@@ -495,7 +551,7 @@ mod tests {
             }
         );
         assert_eq!(
-            rec.on_refetch_result(700, false, Some("404"), 0),
+            rec.on_refetch_result(700, false, Some("404"), 0, 0),
             RecoveryAction::SkipNextTrack
         );
         assert!(rec.in_error());
@@ -535,5 +591,85 @@ mod tests {
         assert!(!rec.in_error());
         assert_eq!(rec.state(), &RecoveryState::Normal);
         assert_eq!(rec.attempts(), 0);
+    }
+
+    #[test]
+    fn new_part_bytes_from_zero_are_not_suppressed_by_old_high_water() {
+        let mut rec = StreamRecovery::new(cfg());
+        rec.reset(0, 1_000);
+        // Old attempt had already downloaded 50 KB.
+        assert_eq!(
+            rec.observe_progress(10, 1_000, 50_000),
+            RecoveryAction::None
+        );
+        assert_eq!(rec.on_stall(20, 1_000, "stall"), RecoveryAction::Wait);
+        // Refetch succeeds with a fresh .part at byte 0.
+        assert_eq!(
+            rec.on_refetch_result(30, true, None, 1_000, 0),
+            RecoveryAction::None
+        );
+        // Growth from 0 is real progress and clears the attempt counter.
+        assert_eq!(rec.observe_progress(40, 1_000, 500), RecoveryAction::None);
+        assert_eq!(rec.attempts(), 0);
+        assert_eq!(rec.state(), &RecoveryState::Normal);
+    }
+
+    #[test]
+    fn idle_pause_does_not_count_as_stall() {
+        let mut rec = StreamRecovery::new(cfg());
+        rec.reset(0, 1_000);
+        assert_eq!(
+            rec.observe_progress(5_000, 1_000, 100),
+            RecoveryAction::None
+        );
+        // Paused for longer than stall_timeout: mark_idle keeps pushing the baseline.
+        rec.mark_idle(14_000, 1_000, 100);
+        assert_eq!(
+            rec.observe_progress(20_000, 1_000, 100),
+            RecoveryAction::None
+        );
+        assert_eq!(rec.state(), &RecoveryState::Normal);
+    }
+
+    #[test]
+    fn resume_resets_progress_baseline() {
+        let mut rec = StreamRecovery::new(cfg());
+        rec.reset(0, 1_000);
+        rec.observe_progress(1_000, 1_000, 500);
+        // Resumed from an earlier position with a fresh part file.
+        rec.on_resume(2_000, 0, 0);
+        assert_eq!(rec.observe_progress(2_000, 0, 0), RecoveryAction::None);
+        assert_eq!(rec.observe_progress(2_100, 300, 0), RecoveryAction::None);
+    }
+
+    #[test]
+    fn manual_retry_exits_error_and_schedules_immediate_refetch() {
+        let mut c = cfg();
+        c.max_retries = 0;
+        let mut rec = StreamRecovery::new(c);
+        rec.reset(0, 0);
+        assert!(matches!(
+            rec.on_stall(1, 500, "x"),
+            RecoveryAction::EnterError { .. }
+        ));
+        assert!(rec.in_error());
+        let action = rec.manual_retry(10, 500);
+        assert_eq!(
+            action,
+            RecoveryAction::Refetch {
+                attempt: 1,
+                backoff_ms: 0,
+                position_ms: 500,
+                bypass_cache: true,
+            }
+        );
+        assert!(!rec.in_error());
+        assert_eq!(rec.state(), &RecoveryState::Refetching { attempt: 1 });
+        assert_eq!(rec.manual_retry(11, 500), RecoveryAction::None);
+        assert_eq!(
+            rec.on_refetch_result(20, true, None, 500, 0),
+            RecoveryAction::None
+        );
+        assert_eq!(rec.state(), &RecoveryState::Normal);
     }
 }

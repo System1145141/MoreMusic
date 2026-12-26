@@ -37,6 +37,32 @@ pub fn is_decodable_extension(ext: &str) -> bool {
     normalise_extension(ext).is_some_and(|ext| DECODABLE_EXTENSIONS.contains(&ext.as_str()))
 }
 
+/// True when a local library row points at a container this build cannot
+/// decode (for example legacy APE/DSF/WV/Opus rows indexed by older versions).
+///
+/// Remote tracks are never reported as unsupported here; their playback goes
+/// through the provider and the online streaming policy instead.
+pub fn track_is_unsupported_format(track: &crate::types::Track) -> bool {
+    if track.source != crate::types::SourceKind::Local {
+        return false;
+    }
+    let ext = track
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|ext| !ext.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            track
+                .path
+                .as_deref()
+                .and_then(|path| path.extension())
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase)
+        });
+    ext.is_some_and(|ext| !is_decodable_extension(&ext))
+}
+
 /// The default scan whitelist as owned lowercase strings.
 pub fn decodable_extensions() -> Vec<String> {
     DECODABLE_EXTENSIONS
@@ -118,6 +144,27 @@ mod tests {
             );
             assert!(unsupported_reason(unsupported).is_some());
         }
+    }
+
+    #[test]
+    fn legacy_rows_are_flagged_by_format_or_path_extension() {
+        use crate::types::{SourceKind, Track};
+        let mut ape = Track::local("/music/old.ape");
+        ape.format = Some("ape".to_string());
+        assert!(track_is_unsupported_format(&ape));
+
+        let mut opus = Track::local("/music/old.opus");
+        opus.format = None;
+        assert!(track_is_unsupported_format(&opus));
+
+        let mut flac = Track::local("/music/good.flac");
+        flac.format = Some("flac".to_string());
+        assert!(!track_is_unsupported_format(&flac));
+
+        let mut remote = Track::local("/music/remote");
+        remote.source = SourceKind::Remote;
+        remote.format = Some("ape".to_string());
+        assert!(!track_is_unsupported_format(&remote));
     }
 
     #[test]

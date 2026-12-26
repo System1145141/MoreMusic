@@ -39,6 +39,10 @@ pub struct Queue {
     seed: u64,
     order: Vec<usize>,
     history: Vec<usize>,
+    /// Persistent "stop after this pass of the queue" setting (PART-01):
+    /// takes priority over Repeat-All wrapping and Repeat-One looping without
+    /// rewriting `repeat`; manual `next_index_manual` ignores it.
+    stop_after_queue: bool,
 }
 
 impl Default for Queue {
@@ -63,7 +67,18 @@ impl Queue {
             seed,
             order: Vec::new(),
             history: Vec::new(),
+            stop_after_queue: false,
         }
+    }
+
+    /// Set the "stop after queue" setting without changing `repeat`.
+    pub fn set_stop_after_queue(&mut self, enabled: bool) {
+        self.stop_after_queue = enabled;
+    }
+
+    /// Whether "stop after queue" is enabled.
+    pub fn stop_after_queue(&self) -> bool {
+        self.stop_after_queue
     }
 
     /// Number of entries.
@@ -353,7 +368,7 @@ impl Queue {
             return None;
         }
         if self.repeat != RepeatMode::One {
-            return self.next_index();
+            return self.next_index_inner(true);
         }
         if self.shuffle {
             let pos = self.order.iter().position(|slot| *slot == cur)?;
@@ -372,9 +387,31 @@ impl Queue {
 
     /// The index that should play after the current one, honouring repeat and shuffle.
     pub fn next_index(&self) -> Option<usize> {
+        self.next_index_inner(false)
+    }
+
+    fn next_index_inner(&self, manual: bool) -> Option<usize> {
         let cur = self.current?;
         if self.tracks.is_empty() {
             return None;
+        }
+        if self.stop_after_queue && !manual {
+            // End of the current pass: Repeat-One stops after this track; shuffle
+            // stops at the end of the current shuffled permutation; linear modes
+            // stop at the last queue entry. Never wrap to the start.
+            if self.repeat == RepeatMode::One {
+                return None;
+            }
+            if self.shuffle {
+                let pos = self.order.iter().position(|slot| *slot == cur)?;
+                return self.order.get(pos + 1).copied();
+            }
+            let after = cur + 1;
+            return if after < self.tracks.len() {
+                Some(after)
+            } else {
+                None
+            };
         }
         if self.repeat == RepeatMode::One {
             return Some(cur.min(self.tracks.len() - 1));
@@ -811,6 +848,117 @@ mod tests {
         assert!(
             !queue.update_path(Path::new("/cache/missing.part"), Path::new("/cache/x")),
             "a missing old path is a no-op"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stop_after_queue_tests {
+    use super::*;
+    use mm_core::types::TrackId;
+
+    fn queue_of(count: i64) -> Queue {
+        let mut queue = Queue::new();
+        queue.extend((0..count).map(|n| {
+            let mut track = Track::local(format!("/music/{n}.flac"));
+            track.id = TrackId(n);
+            track.title = format!("Track {n}");
+            track
+        }));
+        queue
+    }
+
+    #[test]
+    fn stop_after_queue_stops_at_the_end_in_linear_modes_without_touching_repeat() {
+        for repeat in [RepeatMode::Off, RepeatMode::All] {
+            let mut queue = queue_of(3);
+            queue.set_repeat(repeat);
+            queue.set_stop_after_queue(true);
+            assert_eq!(
+                queue.repeat(),
+                repeat,
+                "stop-after-queue must not rewrite repeat"
+            );
+
+            queue.jump(0);
+            assert_eq!(queue.next_index(), Some(1));
+            queue.jump(1);
+            assert_eq!(queue.next_index(), Some(2));
+            queue.jump(2);
+            assert_eq!(
+                queue.next_index(),
+                None,
+                "the current pass ends at the last entry even in repeat-all"
+            );
+            assert_eq!(
+                queue.repeat(),
+                repeat,
+                "repeat mode stays intact after stopping"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_after_queue_stops_repeat_one_after_the_current_track() {
+        let mut queue = queue_of(3);
+        queue.set_repeat(RepeatMode::One);
+        queue.set_stop_after_queue(true);
+        queue.jump(1);
+        assert_eq!(
+            queue.next_index(),
+            None,
+            "repeat-one must not loop when stop-after-queue is armed"
+        );
+        assert_eq!(queue.repeat(), RepeatMode::One);
+        assert_eq!(
+            queue.next_index_manual(),
+            Some(2),
+            "manual next ignores stop-after-queue"
+        );
+    }
+
+    #[test]
+    fn stop_after_queue_finishes_the_shuffled_pass_without_wrapping() {
+        let mut queue = queue_of(5);
+        queue.set_repeat(RepeatMode::Shuffle);
+        queue.set_stop_after_queue(true);
+        let order = queue.order().to_vec();
+        queue.jump(order[0]);
+        for window in order.windows(2) {
+            assert_eq!(queue.next_index(), Some(window[1]));
+            queue.jump(window[1]);
+        }
+        assert_eq!(
+            queue.next_index(),
+            None,
+            "shuffle pass must stop at the end of the permutation"
+        );
+        assert_eq!(
+            queue.next_index_manual(),
+            Some(order[0]),
+            "manual next still wraps in shuffle mode"
+        );
+    }
+
+    #[test]
+    fn stop_after_queue_can_be_toggled_off_and_manual_next_still_wraps() {
+        let mut queue = queue_of(3);
+        queue.set_repeat(RepeatMode::All);
+        queue.set_stop_after_queue(true);
+        queue.jump(2);
+        assert_eq!(queue.next_index(), None);
+        assert_eq!(
+            queue.next_index_manual(),
+            Some(0),
+            "manual next wraps even with stop-after-queue enabled"
+        );
+        assert!(queue.stop_after_queue());
+        queue.set_stop_after_queue(false);
+        assert!(!queue.stop_after_queue());
+        assert_eq!(
+            queue.next_index(),
+            Some(0),
+            "normal repeat-all wrapping resumes"
         );
     }
 }

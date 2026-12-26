@@ -83,6 +83,9 @@ pub struct ScanReport {
     pub removed: u64,
     /// Every per-file failure, in walk order.
     pub errors: Vec<ScanError>,
+    /// Non-fatal warnings, in walk order (for example a CUE sheet decoded
+    /// through a legacy encoding or with lossy UTF-8 fallback).
+    pub warnings: Vec<ScanError>,
     /// Start time (Unix milliseconds).
     pub started_at: i64,
     /// Finish time (Unix milliseconds).
@@ -104,8 +107,13 @@ impl ScanReport {
 
     /// One-line summary for logs and the status bar.
     pub fn summary(&self) -> String {
+        let warning_part = if self.warnings.is_empty() {
+            String::new()
+        } else {
+            format!("，警告 {}", self.warnings.len())
+        };
         format!(
-            "扫描完成：{} 个文件，新增/更新 {}，跳过 {}，移除 {}，错误 {}（{:.1}s）",
+            "扫描完成：{} 个文件，新增/更新 {}，跳过 {}，移除 {}，错误 {}{warning_part}（{:.1}s）",
             self.seen,
             self.indexed,
             self.skipped,
@@ -163,6 +171,7 @@ pub fn scan(
     for cue_path in find_cue_files(&roots, settings) {
         let outcome = plan_cue_file(&cue_path);
         report.errors.extend(outcome.errors);
+        report.warnings.extend(outcome.warnings);
         if let Some(plan) = outcome.plan {
             for image in &plan.referenced_images {
                 referenced_images.insert(image.clone());
@@ -687,6 +696,7 @@ struct PlannedCue {
 struct CuePlanOutcome {
     plan: Option<PlannedCue>,
     errors: Vec<ScanError>,
+    warnings: Vec<ScanError>,
 }
 
 /// Resolve one track's FILE relative to the sheet directory.
@@ -740,9 +750,18 @@ fn plan_cue_file(cue_path: &Path) -> CuePlanOutcome {
                     path: cue_path.to_path_buf(),
                     message: format!("CUE 解析失败：{err}"),
                 }],
+                warnings: Vec::new(),
             };
         }
     };
+    let warnings = sheet
+        .decoding_warning()
+        .map(|message| ScanError {
+            path: cue_path.to_path_buf(),
+            message,
+        })
+        .into_iter()
+        .collect();
     let mut items = Vec::new();
     let mut referenced_images = Vec::new();
     let mut errors = Vec::new();
@@ -801,6 +820,7 @@ fn plan_cue_file(cue_path: &Path) -> CuePlanOutcome {
             referenced_images,
         }),
         errors,
+        warnings,
     }
 }
 

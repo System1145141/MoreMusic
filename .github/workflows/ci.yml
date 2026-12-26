@@ -59,3 +59,35 @@ jobs:
       # --test-threads=2: concurrent file handles are a common source of flakes on Windows.
       - name: Test
         run: cargo test --workspace -- --test-threads=2
+
+      # PART-09: real Windows runner coverage for the platform-specific paths
+      # (tag-edit .bak rollback, mm-dsp-host DLL loading, WASAPI logic).
+      - name: Windows platform integration tests
+        if: runner.os == 'Windows'
+        run: |
+          cargo test -p mm-library --test tags_it -- --test-threads=1
+          cargo test -p mm-dsp-host --test loader_it -- --test-threads=1
+          cargo test -p mm-platform --lib -- --test-threads=1
+
+  smoke:
+    name: smoke (ubuntu-latest, headless, no ffmpeg)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build CLI
+        run: cargo build -p mm-app
+
+      - name: Headless smoke test (no ffmpeg, no audio device)
+        run: bash scripts/smoke.sh

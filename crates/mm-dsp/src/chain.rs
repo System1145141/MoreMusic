@@ -241,6 +241,38 @@ impl Chain {
         self.spatial.clear_ir();
     }
 
+    /// Atomically apply spatial settings and optional IR path (FIX-13).
+    ///
+    /// With `Some(path)` the IR is loaded and validated **first** at the chain's
+    /// sample rate; if loading or installation fails, neither the previous IR
+    /// nor the previous settings are touched. Only after a successful IR install
+    /// (or when clearing via `None`) are the new settings applied. Disabled or
+    /// `wet_percent == 0` remains bit-exact dry.
+    pub fn apply_spatial_atomic(
+        &mut self,
+        settings: &SpatialSettings,
+        ir_path: Option<&std::path::Path>,
+    ) -> Result<(), SpatialError> {
+        match ir_path {
+            Some(path) => {
+                let ir = load_impulse_response(path, self.sample_rate as u32)?;
+                self.spatial.set_ir(ir, Some(path.to_path_buf()))?;
+                self.spatial.set_settings(settings);
+                Ok(())
+            }
+            None => {
+                self.spatial.clear_ir();
+                self.spatial.set_settings(settings);
+                Ok(())
+            }
+        }
+    }
+
+    /// Currently loaded impulse response, if any (for caching across rate rebuilds).
+    pub fn spatial_ir(&self) -> Option<&ImpulseResponse> {
+        self.spatial.ir()
+    }
+
     /// Path of the currently loaded impulse response, if any.
     pub fn spatial_ir_path(&self) -> Option<&std::path::Path> {
         self.spatial.ir_path()
@@ -1313,5 +1345,123 @@ mod spatial_chain_tests {
         );
         // The previous IR remains installed after a failed swap.
         assert_eq!(chain.spatial_ir_path(), Some(good.as_path()));
+    }
+
+    #[test]
+    fn apply_spatial_atomic_failure_keeps_previous_settings_and_ir_bit_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let ir_a = dir.path().join("a.wav");
+        let ir_b = dir.path().join("b.wav");
+        let corrupt = dir.path().join("corrupt.wav");
+        let missing = dir.path().join("missing.wav");
+        std::fs::write(&ir_a, wav_bytes(48_000, 2, 480)).unwrap();
+        std::fs::write(&ir_b, wav_bytes(48_000, 2, 960)).unwrap();
+        std::fs::write(&corrupt, b"definitely not a wav").unwrap();
+        let first = SpatialSettings {
+            enabled: true,
+            wet_percent: 80.0,
+            selected: "a".to_string(),
+            presets: Vec::new(),
+        };
+        let second = SpatialSettings {
+            enabled: true,
+            wet_percent: 30.0,
+            selected: "b".to_string(),
+            presets: Vec::new(),
+        };
+        let mut chain = Chain::new(48_000);
+        chain.set_settings(&EqSettings::default());
+        chain
+            .apply_spatial_atomic(&first, Some(&ir_a))
+            .expect("install first IR");
+        assert_eq!(chain.spatial_ir_path(), Some(ir_a.as_path()));
+        let mut reference = Chain::new(48_000);
+        reference.set_settings(&EqSettings::default());
+        reference
+            .apply_spatial_atomic(&first, Some(&ir_a))
+            .expect("reference IR");
+        let warmup = signal(2048);
+        assert_eq!(
+            process_in_blocks(&mut chain, &warmup, 512),
+            process_in_blocks(&mut reference, &warmup, 512),
+            "identical setup must match bit-exact before the failed swap"
+        );
+
+        for bad in [&missing, &corrupt] {
+            let err = chain
+                .apply_spatial_atomic(&second, Some(bad))
+                .expect_err("bad IR must fail");
+            assert!(
+                matches!(err, SpatialError::Io { .. } | SpatialError::NotWav(_)),
+                "unexpected error: {err:?}"
+            );
+            assert_eq!(
+                chain.spatial_ir_path(),
+                Some(ir_a.as_path()),
+                "failed swap must keep the old IR"
+            );
+            let probe = signal(1024);
+            assert_eq!(
+                process_in_blocks(&mut chain, &probe, 512),
+                process_in_blocks(&mut reference, &probe, 512),
+                "failed swap must keep old settings, old IR and state bit-exact"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_spatial_atomic_installs_new_ir_and_none_clears_to_bit_exact_dry() {
+        let dir = tempfile::tempdir().unwrap();
+        let ir_a = dir.path().join("a.wav");
+        let ir_b = dir.path().join("b.wav");
+        std::fs::write(&ir_a, wav_bytes(48_000, 2, 480)).unwrap();
+        std::fs::write(&ir_b, wav_bytes(48_000, 2, 960)).unwrap();
+        let settings = SpatialSettings {
+            enabled: true,
+            wet_percent: 35.0,
+            selected: "b".to_string(),
+            presets: Vec::new(),
+        };
+        let mut chain = Chain::new(48_000);
+        chain.set_settings(&EqSettings::default());
+        chain
+            .apply_spatial_atomic(&settings, Some(&ir_b))
+            .expect("install new IR");
+        assert_eq!(chain.spatial_ir_path(), Some(ir_b.as_path()));
+        assert!(!chain.spatial_bypassed(), "enabled wet spatial is active");
+        let mut fresh = Chain::new(48_000);
+        fresh.set_settings(&EqSettings::default());
+        fresh
+            .apply_spatial_atomic(&settings, Some(&ir_b))
+            .expect("fresh reference");
+        let input = signal(1024);
+        assert_eq!(
+            process_in_blocks(&mut chain, &input, 512),
+            process_in_blocks(&mut fresh, &input, 512)
+        );
+
+        // Passing None clears the IR and the disabled settings restore dry bypass.
+        let off = SpatialSettings {
+            enabled: false,
+            wet_percent: 35.0,
+            selected: String::new(),
+            presets: Vec::new(),
+        };
+        chain.apply_spatial_atomic(&off, None).expect("clear IR");
+        assert!(chain.spatial_ir().is_none());
+        assert!(chain.spatial_ir_path().is_none());
+        assert!(chain.spatial_bypassed());
+        let mut plain = Chain::new(48_000);
+        plain.set_settings(&EqSettings::default());
+        // Reset both so earlier processing history (limiter/delay state) does
+        // not obscure the dry-path comparison.
+        chain.reset();
+        plain.reset();
+        let probe = signal(1024);
+        assert_eq!(
+            process_in_blocks(&mut chain, &probe, 512),
+            process_in_blocks(&mut plain, &probe, 512),
+            "cleared spatial stage must be bit-exact dry"
+        );
     }
 }

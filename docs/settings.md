@@ -25,7 +25,7 @@ tag editor (old config files with `writeTags` only get the unknown-key warning).
 | `audio.sampleRate` | 采样率 (Choice) | `apply_setting` ("自动" → `None`) → `SetAudioSettings` → player stream reopen | wired |
 | `audio.bufferMs` | 缓冲 (ms) | `apply_setting` (clamp 10–500) → `SetAudioSettings` | wired |
 | `audio.exclusive` | 独占模式 (Toggle) | `apply_setting` → `SetAudioSettings` → `OutputStream` reopen; on Windows `mm-audio/src/device.rs` tries `mm-platform::open_exclusive` (WASAPI exclusive, PCM 16/24/32-bit negotiation) and falls back to shared with an explicit warning (`ExclusiveError::fallback_warning`); status bar shows `设备 · 独占/共享` (player `Device` label). Non-Windows hint states current platform is shared-only (Windows WASAPI exclusive, Linux ALSA planned v0.6.0) | wired on Windows (cross-checked `x86_64-pc-windows-gnu`, not verified on real hardware); shared-only else |
-| `audio.crossfadeMs` | 淡入淡出 (ms) | `apply_setting` (min 12 000) → `SetAudioSettings` → queue-level crossfade | wired |
+| `audio.crossfadeMs` | 淡入淡出 (ms) | `apply_setting` clamps to the **upper bound 12 000 ms** (`.min(12_000)`; it is a maximum, not a minimum) → `SetAudioSettings` → queue-level crossfade | wired |
 | `audio.gapless` | 无缝播放 (Toggle) | `apply_setting` → `SetAudioSettings` → gapless preload | wired |
 | `audio.ditherOutput` | 输出抖动 (Toggle) | `apply_setting` → `SetAudioSettings` → DSP chain dither | wired |
 | `audio.normalizationGain` | 音量归一 (dB) | `apply_setting` → `SetNormalization` + ReplayGain tag gain | wired |
@@ -38,10 +38,10 @@ tag editor (old config files with `writeTags` only get the unknown-key warning).
 | `spatial.wetPercent` | 空间干湿比 (%) | `apply_setting` clamp 0–100 → `ApplySpatial` → `Chain::set_spatial`; EQ tab h/l ±5% | wired |
 | `spatial.selected` | 空间预置 (Choice 无 + names) | `apply_setting` resolves selected preset path → `ApplySpatial`; EQ tab j/k cycles it; missing selection falls back to 无 | wired |
 | `spatial.import` | 导入 IR 文件 (Text) | `apply_setting` → `mm_dsp::import_spatial_preset(root)` validates WAV/IRS (≤8 s, mono/stereo/4ch), copies to `<root>/spatial-presets/` with collision suffix, appends to `spatial.presets` and selects it; invalid path/file toasts the error | action row (text) |
-| `spatial.rename` | 重命名空间预置 (Text) | `apply_setting` → `mm_dsp::rename_spatial_preset` moves file + renames preset + updates selected | action row (text) |
-| `spatial.delete` | 删除当前空间预置 (Toggle→action) | `apply_setting` on true → `mm_dsp::delete_spatial_preset` removes file + config entry + clears selected | action row (toggle) |
+| `spatial.rename` | 重命名空间预置 (Text) | `apply_setting` → `mm_dsp::rename_spatial_preset` moves the IR file first; only on success does it replace the config entry and update `spatial.selected` (I/O failure keeps the old name/file) | action row (text) |
+| `spatial.delete` | 删除当前空间预置 (Toggle→action) | `apply_setting` on true → `mm_dsp::delete_spatial_preset` removes the file first; a real I/O error leaves the config entry untouched; missing files are treated as already gone; success removes the entry and clears `selected` | action row (toggle) |
 | `spatial.presets` | — (list managed by rows above) | persisted in `config.toml` `[spatial] presets`; reset audio section resets enabled/wet/selected but keeps user preset files/entries | wired (config storage) |
-| `dsp.enabled` | 外部 DSP 引擎 (Toggle, **v0.5.0 M5-10**) | `apply_setting` → `App::apply_external_dsp`: `mm_dsp_host::resolve_provider_path` + `inspect_provider` validation (invalid → toast + auto-disable) → `PlayerCommand::SetExternalDsp` → `DspAdapter` loads `DspHost` and bypasses built-in main-chain EQ/effects while keeping limiter/true-peak/dither; process failure disables and falls back | wired (Linux loader integration tested; Windows/macOS hand-test pending) |
+| `dsp.enabled` | 外部 DSP 引擎 (Toggle, **v0.5.0 M5-10**) | `apply_setting` → `App::apply_external_dsp`: `mm_dsp_host::resolve_provider_path` + `inspect_provider` validation (invalid → toast + auto-disable) → `PlayerCommand::SetExternalDsp` → `DspAdapter` loads `DspHost` and bypasses built-in main-chain EQ/effects while keeping limiter/true-peak/dither. FIX-08/09/13: providers whose ABI `flags` lack `FLAG_REPLACES_MAIN_CHAIN` are rejected (old host unloaded, built-in chain stays bit-exact); a `process` failure disables the provider, falls back to the built-in chain for that and later blocks, and emits `ExternalDspFailed{request_id}`; sample-rate changes reload the host library and resample the cached IR (missing cached IR disables spatial with `SpatialFailed`); failures are persisted as disabled | wired (Linux loader integration tested; Windows/macOS hand-test pending) |
 | `dsp.provider` | DSP 插件 (Text) | `apply_setting` trims + resolves name/path inside `<root>/dsp-providers/` → same validation/load path; `--list-dsp-providers` / `--inspect-dsp` diagnose | wired |
 
 ### 1.2 播放 (Playback)
@@ -53,7 +53,7 @@ tag editor (old config files with `writeTags` only get the unknown-key warning).
 | `playback.shuffle` | 随机播放 (Toggle) | `apply_setting` → `SetShuffle`; `s` key | wired |
 | `playback.resumeOnStart` | 启动时继续 (Toggle) | `restore_plan` / `resume_session` (restore queue) | wired |
 | `playback.rememberPosition` | 记住进度 (Toggle) | `restore_plan` / `resume_session` (position) | wired |
-| `playback.stopAfterQueue` | 队列结束停止 (Toggle) | `apply_setting` / `Action::ToggleStopAfterQueue`: switches repeat to Off and shows the status-bar marker; the Settings Repeat row and the `r`/player-bar repeat paths both keep the two mutually exclusive; natural EOF ends playback | wired (semantics: repeat-off guard + indicator, not a separate engine stop) |
+| `playback.stopAfterQueue` | 队列结束停止 (Toggle) | `apply_setting` / `Action::ToggleStopAfterQueue`: engine-level `SetStopAfterQueue` (`Queue::stop_after_queue`); playback stops at the end of the current pass in every repeat mode without rewriting the repeat setting (Repeat-One stops after the current track, shuffle stops at the end of the shuffled pass, linear stops at the last entry); manual next/prev still wraps; status-bar marker | wired (PART-01 engine stop) |
 | `playback.sleepTimerMin` | 定时停止 (分) | `settings_action` → `Action::SetSleepTimer` → `AppState::sleep_deadline_ms`; `enforce_sleep_timer` pauses at deadline; `player_bar`/`status_bar` label; non-zero value is re-armed on startup and `reapply_config` clears the deadline when a reset zeroes it | wired |
 | `playback.sleepStopAfterCurrent` | 本首结束后停止 (Toggle, **added in v0.2.1**) | `settings_action` → `apply_setting` → `PlayerCommand::SetStopAfterCurrent`; `Player::check_end` ends the queue after the current track in every repeat mode (preload/crossfade cancelled); `PlayerEvent::Eof` clears the one-shot, toasts 已在曲末停止, saves config; status-bar marker | wired |
 
@@ -66,13 +66,13 @@ tag editor (old config files with `writeTags` only get the unknown-key warning).
 | `library.scanOnStart` | 启动时扫描 (Toggle) | `restore_session` → `library.scan(roots)` | wired |
 | `library.followSymlinks` | 跟随符号链接 (Toggle) | `sync_library` → scanner / watcher settings | wired |
 | `library.ignoreHidden` | 忽略隐藏文件 (Toggle) | `sync_library` → scanner / watcher settings | wired |
-| `library.extensions` | 扫描扩展名 (Text) | `parse_extensions_checked` (lowercase, strip dot, whitespace/,/; split, dedupe, rejected undecodable tokens → toast/log notice, empty accepted list → decodable defaults) → `sync_library` + `sync_watch` → scanner/watch (`normalised_extensions` also filters old configs' ape/dsf/wv/opus) | wired — single source `mm_core::formats::DECODABLE_EXTENSIONS` = mp3/flac/m4a/aac/ogg/wav/aiff (`docs/formats.md`) |
+| `library.extensions` | 扫描扩展名 (Text) | `parse_extensions_checked` (lowercase, strip dot, whitespace/,/; split, dedupe, rejected undecodable tokens → toast/log notice, empty accepted list → decodable defaults) → `sync_library` + `sync_watch` → scanner/watch (`normalised_extensions` also filters old configs' ape/dsf/wv/opus). Legacy indexed rows in unsupported formats keep their DB entries but are marked `⚠` in the library list, filterable with `x` (tracks tab); `X` opens the confirm dialog to remove them from the index only (`Library::remove_unsupported_from_index`, files on disk untouched); a one-time startup toast points at them | wired — single source `mm_core::formats::DECODABLE_EXTENSIONS` = mp3/flac/m4a/aac/ogg/wav/aiff (`docs/formats.md`) |
 | `library.minDurationSecs` | 最短时长 (秒) | `sync_library` → scanner min-duration filter | wired |
 | `library.pruneMissing` | 扫描后清理缺失曲目 (Toggle) | `keymap` mirrors state snapshot; `sync_library` → scanner prune (virtual CUE rows survive while image + `.cue` exist; image/`.cue` existence drives pruning) | wired |
 | `library.indexEmbeddedLyrics` | 索引内嵌歌词 (Toggle) | `apply_setting` → config + `sync_library`; scanner/watched ingest extract USLT/UNSYNCEDLYRICS into `track_lyrics` (schema v5) and backfill unchanged files; app `local_lyric_source` reads the cache first when on and reads the tag on demand when off; enabling queues `reindex_embedded_lyrics_async`; reset_section resets the row | wired (M3-08) |
 | action.rescan | 立即扫描 (Action) | `Action::Rescan` → scan or first-run add-folder dialog | action row |
 | action.backupExport | 导出备份 (Action) | `LibraryAction::ExportBackup` → `Library::export_backup_with(&config)` writes schemaVersion 2 `<config-dir>/backups/moremusic-backup-*.json`: scrubbed settings (no session/cookie/proxy/audio device), `libraryRoots`, playlists, favourites, history, ratings; no index/cover cache/EQ | action row (v2; v1 read-compatible) |
-| action.backupImport | 恢复备份 (Action) | `DialogState::import_backup` → `LibraryAction::ImportBackup` → `import_backup_with` merges user data transactionally, returns settings/roots; app applies `import_settings` (secret/machine fields preserved), non-empty roots, `reapply_config` + `save_config`, toast counts | action row |
+| action.backupImport | 恢复备份 (Action) | `DialogState::import_backup` → `LibraryAction::ImportBackup` → `import_backup_with` merges user data transactionally, returns settings/roots; app applies `import_settings` (secret/machine fields preserved), non-empty roots, `reapply_config` + `save_config`, toast counts. PART-12: backup schema v2 still excludes the library index, cover cache, EQ/effects, login/cookie/proxy/device; after restore the toast reminds which machine-local items (library index/cover cache/EQ/DSP/IR paths) must be rebuilt or reconfigured | action row (v2; v1 read-compatible) |
 
 ### 1.4 界面 (UI)
 
@@ -123,16 +123,18 @@ tag editor (old config files with `writeTags` only get the unknown-key warning).
 
 Every rebindable action id (`DEFAULT_BINDINGS` in `crates/mm-ui/src/keymap.rs`) is a
 `SettingsKey::Key(id)` row; `apply_setting` inserts `config.keys[id]`, rebuilds
-`Keymap::from_config` and updates the Help/Home labels. Status: wired. Limitation: the
-Keys section renders the overrides currently present in `config.keys`; to rebind a
-default that has no override yet, add it under `[keys]` in `config.toml` first (then it
-appears as an editable row).
+`Keymap::from_config` and updates the Help/Home labels. Status: wired. PART-02: the Keys
+section renders the full `DEFAULT_BINDINGS` set with each action's effective binding
+(override or default) and a `全局 · 默认 X` hint; editing a row writes the override,
+leaving it empty removes the override (restores default), `reset_section(Keys)` clears
+all overrides; invalid chords and same-context conflicts are rejected with a toast
+naming the conflicting action; read-only info rows reject edits.
 
 ## 2. Alternate control (consumed, deliberately no Settings row)
 
 | Config key | Control | Consumer | Status |
 | --- | --- | --- | --- |
-| `audio.volume` | `+`/`-` keys, player-bar volume drag; saved in config/session | `on_player_command(SetVolume)` updates config + `PlayerCommand::SetVolume`; `restore_session` restores | wired (not duplicated as a Settings row) |
+| `audio.volume` | `+`/`-` keys, player-bar volume drag; saved in config/session; Settings shows a read-only `audio.volume` info row (PART-11) | `on_player_command(SetVolume)` updates config + `PlayerCommand::SetVolume`; `restore_session` restores | wired (read-only row, not editable in Settings) |
 | per-track lyric offset & manual choice | Lyrics/NowPlaying: `,`/`.` nudge ±100 ms, `0` reset; modal `s` search/apply, `Ctrl+R` restore auto; `Shift+C` resume detail bucket | `Action::LyricsTrackOffset` → `LibraryHandle::{set,clear}_track_lyric_offset` kv `lyrics:offset:` + `apply_lyrics_settings`; `ProviderAction::{SearchLyrics,PreviewLyrics,ApplyLyricChoice,RestoreAutoLyrics}` → provider + kv `lyrics:choice:`; `ProviderAction::ResumeBucket` → `play_remote_queue`/`PlayQueue` + seek | wired (v0.5.0 M5-03/M5-04/M5-08) |
 | lyric copy/export & EQ spatial tab | Lyrics/NowPlaying `y`/`Y` copy (OSC52, file fallback), `e` export `.lrc`/`.txt`; EQ 「空间音效」tab Enter/j/k/h/l | `ProviderAction::CopyText` → `App::copy_text`; `Action::ExportLyrics` → `write_lyrics_exports`; `eq_spatial_key` → `SettingsEdit::Set(SpatialEnabled/SpatialPreset/SpatialWetPercent)` | wired (v0.5.0 M5-05/M5-09) |
 
@@ -140,8 +142,8 @@ appears as an editable row).
 
 | Config key | Where set | Consumer | Status |
 | --- | --- | --- | --- |
-| `provider.platform` | `config.toml` (advanced; default `lite` concept app) | `KugouClient::new` → `appid`/`clientver`/`pid`/`page_id`/signing salt | wired, config-only |
-| `provider.mvOpener` | `config.toml` (optional string; e.g. "mpv --fs {url}" or "firefox") | `open_url` → `spawn_external_opener` for MV web links; `{url}` is replaced when present, otherwise the URL is appended; empty uses xdg-open (Linux) / open (macOS) / cmd start (Windows) | wired, config-only |
+| `provider.platform` | `config.toml` (advanced; default `lite` concept app); Settings shows a read-only `provider.platform` info row (PART-11) | `KugouClient::new` → `appid`/`clientver`/`pid`/`page_id`/signing salt | wired, config-only (read-only row) |
+| `provider.mvOpener` | `config.toml` (optional string; e.g. "mpv --fs {url}" or "firefox") | `open_url` → `spawn_external_opener` for MV web links; `{url}` is replaced when present, otherwise the URL is appended; templates are tokenized without a shell (quotes/backslash escapes), only http/https URLs are accepted; empty uses `xdg-open` (Linux) / `open` (macOS) / `rundll32.exe url.dll,FileProtocolHandler <url>` (Windows); failures fall back to copying the link | wired, config-only |
 | `keys.*` | `config.toml` `[keys]` or Settings 快捷键 section | `Keymap::from_config` | wired (rows exist in Keys section) |
 | `session.*` | legacy config placeholder (kept for `config.toml` schema compatibility) | nothing reads it; real sessions are saved/restored through `session.json` (`session.rs`, `persist_session` / `resume_session`) | legacy placeholder (unused) |
 | `eq_preset` | `persist_eq` | EQ preset identity mirror of `eq.json` | internal state |
@@ -164,7 +166,9 @@ appears as an editable row).
 - Backup v2 still excludes the library index, cover cache and EQ state; restored
   settings keep the current session/cookie/proxy/audio device/roots-if-empty.
 - CUE virtual tracks cannot be tag-edited (edit the image or the `.cue` sheet);
-  `PREGAP` is recorded but not played as extra silence; non-UTF-8 cue text is lossy.
+  `PREGAP` is recorded but not played as extra silence (exact `PREGAP`/`INDEX 00`
+  boundaries are deferred to v0.6 PART-03); non-UTF-8 cue text tries GB18030/Shift-JIS
+  and falls back to lossy UTF-8 with a scan warning.
 - Tag editing is single-file only (no batch), MP3/FLAC/M4A/OGG, PNG/JPEG covers
   ≤8 MB / ≤8192 px.
 

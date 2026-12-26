@@ -179,6 +179,40 @@ fn watched_cue_or_image_changes_reindex_the_sheet_without_creating_a_single() {
 }
 
 #[test]
+fn legacy_encoded_cue_scans_with_warning_and_decoded_metadata() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).expect("music");
+    write_wav(&music.join("image.wav"), 1);
+    let mut cue_bytes = b"PERFORMER \"".to_vec();
+    cue_bytes.extend_from_slice(&[0xD6, 0xDC, 0xBD, 0xDC, 0xC2, 0xD7]); // 周杰伦
+    cue_bytes.extend_from_slice(b"\"\nTITLE \"");
+    cue_bytes.extend_from_slice(&[0xC7, 0xE7, 0xCC, 0xEC]); // 晴天
+    cue_bytes.extend_from_slice(b"\"\nFILE \"image.wav\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"");
+    cue_bytes.extend_from_slice(&[0xC7, 0xE7, 0xCC, 0xEC]);
+    cue_bytes.extend_from_slice(b"\"\n    INDEX 01 00:00:00\n");
+    std::fs::write(music.join("legacy.cue"), cue_bytes).expect("cue");
+
+    let mut lib = open_library(&dir.path().join("data"));
+    let settings = settings_for(&music);
+    let report =
+        scanner::scan(&mut lib, std::slice::from_ref(&music), &settings, &|_| {}).expect("scan");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].message.contains("GB18030"),
+        "{}",
+        report.warnings[0].message
+    );
+    assert!(report.summary().contains("警告 1"), "{}", report.summary());
+    let tracks = lib.tracks(&mm_library::TrackQuery::new()).expect("tracks");
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].title, "晴天");
+    assert_eq!(tracks[0].album, "晴天");
+    assert_eq!(tracks[0].artist, "周杰伦");
+}
+
+#[test]
 fn cue_with_an_unsupported_image_format_is_rejected_with_a_reason() {
     let dir = tempfile::tempdir().expect("tempdir");
     let music = dir.path().join("music");

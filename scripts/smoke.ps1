@@ -17,8 +17,36 @@ try {
   if (-not ($selftest -match "31")) { Fail "selftest did not report 31 bands" }
 
   Step "generate test media"
-  & ffmpeg -v error -f lavfi -i "sine=frequency=440:duration=14" -ac 2 -ar 44100 (Join-Path $tmp "media/sine.wav")
-  & ffmpeg -v error -f lavfi -i "sine=frequency=880:duration=6" -ac 2 -ar 48000 (Join-Path $tmp "media/tone.flac")
+  function Write-SineWav([string]$path, [double]$hz, [int]$seconds, [int]$rate) {
+    $frames = $rate * $seconds
+    $dataLen = $frames * 4
+    $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Create)
+    $bw = New-Object System.IO.BinaryWriter($fs)
+    try {
+      $bw.Write([System.Text.Encoding]::ASCII.GetBytes("RIFF"))
+      $bw.Write([int](36 + $dataLen))
+      $bw.Write([System.Text.Encoding]::ASCII.GetBytes("WAVEfmt "))
+      $bw.Write([int]16)
+      $bw.Write([int16]1)
+      $bw.Write([int16]2)
+      $bw.Write([int]$rate)
+      $bw.Write([int]($rate * 4))
+      $bw.Write([int16]4)
+      $bw.Write([int16]16)
+      $bw.Write([System.Text.Encoding]::ASCII.GetBytes("data"))
+      $bw.Write([int]$dataLen)
+      for ($i = 0; $i -lt $frames; $i++) {
+        $sample = [int16](12000 * [math]::Sin(2 * [math]::PI * $hz * $i / $rate))
+        $bw.Write($sample)
+        $bw.Write($sample)
+      }
+    } finally {
+      $bw.Close()
+      $fs.Close()
+    }
+  }
+  Write-SineWav (Join-Path $tmp "media/sine.wav") 440 14 44100
+  Write-SineWav (Join-Path $tmp "media/tone.wav") 880 6 48000
 
   Step "scan"
   $scan = & $bin --scan (Join-Path $tmp "media")
@@ -42,10 +70,15 @@ try {
   if ([math]::Abs($back.qValues[17] - 2.0) -gt 1e-6) { Fail "Q did not round-trip" }
   Write-Host "round-trip ok" -ForegroundColor Green
 
-  Step "reference capture"
-  $capture = & $bin --capture (Join-Path $tmp "media/sine.wav")
-  $capture | Out-Host
-  if (-not ($capture -match "^captured [1-9][0-9]* bins")) { Fail "no reference profile captured" }
+  if ($env:MOREMUSIC_SMOKE_AUDIO -eq "1") {
+    Step "reference capture"
+    $capture = & $bin --capture (Join-Path $tmp "media/sine.wav")
+    $capture | Out-Host
+    if (-not ($capture -match "^captured [1-9][0-9]* bins")) { Fail "no reference profile captured" }
+  } else {
+    Step "reference capture (skipped)"
+    Write-Host "SKIP: reference capture needs a real audio output device; set MOREMUSIC_SMOKE_AUDIO=1 to exercise it."
+  }
 
   Step "list devices"
   & $bin --list-devices | Select-Object -First 5 | Out-Host

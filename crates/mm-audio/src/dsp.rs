@@ -9,7 +9,48 @@
 //! The chain is driven from the feeder thread (not the CPAL callback), so an implementation may
 //! allocate inside `meters()`; `process()` itself should stay allocation free for a block.
 
+use std::path::PathBuf;
+
 use mm_core::EqSettings;
+
+/// Notifications produced by an [`AudioChain`] for the player thread to drain
+/// and forward as `PlayerEvent`s (FIX-08 / FIX-09).
+///
+/// The chain runs on the player/feeder thread, so notifications are queued
+/// synchronously and drained on every player loop iteration — including when
+/// `produced == 0`, the output is paused, or playback is stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioChainNotification {
+    /// An external DSP provider was loaded and activated (it declared
+    /// `FLAG_REPLACES_MAIN_CHAIN`).
+    ExternalDspLoaded {
+        /// Library path that was loaded.
+        path: PathBuf,
+        /// Correlating request identifier.
+        request_id: u64,
+        /// Plugin display name.
+        name: String,
+        /// Plugin version string.
+        version: String,
+        /// Always true for activated providers (non-replacing plugins are rejected).
+        replaces_main_chain: bool,
+    },
+    /// External DSP failed to load, reload on rate change, or process (or lacked
+    /// the replacement flag); the chain already restored the built-in chain.
+    ExternalDspFailed {
+        /// Library path involved.
+        path: PathBuf,
+        /// Correlating request identifier (`0` for unsolicited runtime failures).
+        request_id: u64,
+        /// Failure description.
+        reason: String,
+    },
+    /// Spatial IR reload/resample failed; spatial has been disabled on the chain.
+    SpatialFailed {
+        /// Failure description.
+        reason: String,
+    },
+}
 
 /// Number of spectrum bins in every [`Meters`] snapshot (the UI visualiser is 64 bands wide).
 pub const SPECTRUM_BINS: usize = 64;
@@ -123,9 +164,30 @@ pub trait AudioChain: Send {
     }
 
     /// Load (Some) or unload (None) an external DSP provider library (M5-10).
-    fn apply_external_dsp(&mut self, path: Option<&std::path::Path>) -> Result<(), String> {
-        let _ = path;
+    ///
+    /// `request_id` correlates notifications with the caller's request.
+    fn apply_external_dsp(
+        &mut self,
+        path: Option<&std::path::Path>,
+        request_id: u64,
+    ) -> Result<(), String> {
+        let _ = (path, request_id);
         Ok(())
+    }
+
+    /// Prepare the chain for a new device sample rate on the **control thread**
+    /// (before `process` is called at the new rate). Implementations may reload
+    /// filters, spatial IRs and external DSP hosts here; failure should disable
+    /// the failing stage and push an [`AudioChainNotification`] rather than
+    /// stopping audio playback.
+    fn prepare_sample_rate(&mut self, sample_rate: u32) -> Result<(), String> {
+        let _ = sample_rate;
+        Ok(())
+    }
+
+    /// Drain queued [`AudioChainNotification`]s (called on every player loop).
+    fn drain_notifications(&mut self) -> Vec<AudioChainNotification> {
+        Vec::new()
     }
 
     /// Reset all order-sensitive state (seek, track change, device change).

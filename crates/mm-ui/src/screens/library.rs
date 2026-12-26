@@ -148,14 +148,19 @@ fn render_tracks(frame: &mut Frame, area: Rect, state: &mut AppState) {
     } else {
         &state.library.tracks
     };
+    let mode = if state.library.unsupported_only {
+        " · 仅格式不支持"
+    } else {
+        ""
+    };
     let title = if filtering {
         format!(
-            "曲目 · 筛选 {} · {} 命中",
+            "曲目 · 筛选 {} · {} 命中{mode}",
             state.library.filter.trim(),
             tracks.len()
         )
     } else {
-        format!("曲目 ({})", tracks.len())
+        format!("曲目 ({}){mode}", tracks.len())
     };
     let cols = track_list::Columns::for_width(list_area.width);
     let playing = state.now.track.as_ref().map(|track| track.id.0);
@@ -247,7 +252,21 @@ fn render_detail(frame: &mut Frame, area: Rect, state: &AppState) {
         ("流派", track.genre.clone().unwrap_or_else(|| "—".into())),
         ("时长", text::duration(track.duration_ms)),
         ("音质", quality),
-        ("格式", track.format.clone().unwrap_or_else(|| "—".into())),
+        (
+            "格式",
+            match &track.format {
+                Some(format) if mm_core::formats::track_is_unsupported_format(track) => {
+                    let reason = mm_core::formats::unsupported_reason(format)
+                        .unwrap_or("当前版本不支持解码");
+                    format!("{format}（格式不支持：{reason}）")
+                }
+                Some(format) => format.clone(),
+                None if mm_core::formats::track_is_unsupported_format(track) => {
+                    "（格式不支持）".to_string()
+                }
+                None => "—".into(),
+            },
+        ),
         ("播放次数", track.play_count.to_string()),
         ("评分", stars),
         ("路径", text::truncate(&displayed_path, room)),

@@ -36,7 +36,8 @@ pub use presets_store::{CustomPreset, PresetError, PresetStore};
 pub use sharecode::{ALL_SHARE_GROUPS, ShareCodeError, ShareGroup, decode, encode};
 pub use spatial::{
     ImpulseResponse, SPATIAL_FADE_MS, SPATIAL_PRESETS_DIR, SpatialError, delete_spatial_preset,
-    import_spatial_preset, load_impulse_response, rename_spatial_preset, spatial_presets_dir,
+    import_spatial_preset, load_impulse_response, rename_spatial_preset, resample_impulse_response,
+    spatial_presets_dir,
 };
 
 /// Crate identity, useful in the --selftest output.
