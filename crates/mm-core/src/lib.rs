@@ -19,7 +19,10 @@ pub mod presets;
 pub mod provider;
 pub mod types;
 
-pub use account::{AccountFile, AuthMaterial, DeviceIdentity, mid_from_guid};
+pub use account::{
+    ACCOUNTS_VERSION, AccountFile, AccountStore, AuthMaterial, DeviceIdentity, SavedAccountInfo,
+    mid_from_guid,
+};
 pub use command::{CommandAck, PlayerCommand, QueueEntryId};
 pub use config::{
     AudioSettings, COVER_MODES, Config, DspProviderSettings, LibrarySettings, LyricsSettings,

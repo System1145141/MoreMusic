@@ -13,6 +13,9 @@ pub mod theme;
 pub mod widgets;
 pub mod window;
 
+#[cfg(test)]
+mod v060_tests;
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -21,18 +24,22 @@ use ratatui::widgets::{Clear, Paragraph};
 use ratatui_image::picker::Picker;
 
 pub use action::{
-    Action, EditCover, EditLyrics, LibraryAction, LoginAction, ProviderAction, SettingsEdit,
-    SettingsKey, TagEditSubmission,
+    Action, CastAction, EditCover, EditLyrics, LibraryAction, LoginAction, PlaylistImportAction,
+    ProviderAction, SettingsEdit, SettingsKey, TagEditSubmission,
 };
-pub use keymap::{DEFAULT_BINDINGS, KeyChord, Keymap, handle_key};
+pub use keymap::{DEFAULT_BINDINGS, KeyChord, Keymap, handle_key, handle_paste};
 pub use mouse::{MouseRuntime, Pane, TabKind, Target, build_hit_map, handle_mouse};
 pub use state::{
-    AccountField, AccountTab, AccountView, AdvancedItem, AdvancedKey, AppState, CommentFloor,
-    CommentsModal, DetailFocus, DetailKind, DialogConfirm, DialogKind, DialogState, EqPanel, EqTab,
-    FmView, LibraryTab, LibraryView, LyricOrigin, LyricsSearchFocus, LyricsSearchModal,
-    LyricsStatus, MvModal, OnlineDetail, OnlineTab, OnlineView, QUICK_ACTIONS, QrStatus, QrView,
-    RecommendKind, ResumeHint, ScanPhase, ScanProgress, Screen, SearchTab, SearchView,
-    SettingsSection, SettingsView, TextEdit, clamp_index, scroll_window,
+    AccountField, AccountQrKind, AccountTab, AccountView, AdvancedItem, AdvancedKey, AppState,
+    CastDeviceView, CastUiPhase, CastView, CommentFloor, CommentsModal, DayActivityView,
+    DetailFocus, DetailKind, DialogConfirm, DialogKind, DialogState, EqPanel, EqTab, FmView,
+    HistoryPage, ImportConflictPolicy, ImportItemStatus, ImportPreviewItem, ImportSourceKind,
+    LibraryTab, LibraryView, ListeningStatsView, LyricOrigin, LyricsSearchFocus, LyricsSearchModal,
+    LyricsStatus, MvModal, OnlineDetail, OnlineTab, OnlineView, PlaylistImportFocus,
+    PlaylistImportModal, PlaylistImportStage, QUICK_ACTIONS, QrStatus, QrView, RecommendKind,
+    ResumeHint, SavedAccountSummary, ScanPhase, ScanProgress, Screen, SearchTab, SearchView,
+    SettingsSection, SettingsView, StatsRowView, TextEdit, clamp_index, heatmap_level,
+    scroll_window,
 };
 pub use theme::{StatusKind, THEME_KEYS, THEME_NAMES, Theme};
 pub use widgets::cover::CoverState;
@@ -107,6 +114,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     }
     if let Some(modal) = state.lyrics_search.as_ref() {
         widgets::lyrics_search::render(frame, area, modal, &theme);
+    }
+    if let Some(modal) = state.playlist_import.as_ref() {
+        widgets::playlist_import::render(frame, area, modal, &theme);
+    }
+    if state.cast.picker_open {
+        widgets::cast::render(frame, area, &state.cast, &theme);
     }
     let hint_visible = match state.active_screen() {
         Screen::Online => state.online.detail.is_some(),

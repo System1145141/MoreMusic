@@ -17,14 +17,15 @@
 //!
 //! ## Exclusive mode
 //!
-//! On Windows, `AudioSettings::exclusive` opens a real WASAPI exclusive stream through
+//! On Windows, `AudioSettings::exclusive` opens a WASAPI exclusive stream through
 //! [`mm_platform::open_exclusive`] (stereo PCM 16/24/32-bit, event-driven, format negotiated
-//! from the requested rate / device mix rate / standard rates). When that fails (device busy,
-//! missing, or no supported format) a Chinese warning is added and the existing shared CPAL
-//! stream is opened instead. On other platforms the request adds a platform notice and stays
-//! shared (Linux ALSA exclusive is planned for v0.6.0). [`OutputStream::is_exclusive`] and
-//! [`OpenOutcome::is_exclusive`] report which backend actually opened the stream;
-//! `DeviceInfo::is_exclusive_capable` still describes the *host* in principle.
+//! from the requested rate / device mix rate / standard rates). On Linux, it opens a physical
+//! ALSA `hw` PCM via the same `open_exclusive` API. When that fails (device busy, missing, or
+//! no supported format) a Chinese warning is added and the existing shared CPAL stream is
+//! opened instead. On other platforms the request adds a platform notice and stays shared.
+//! [`OutputStream::is_exclusive`] and [`OpenOutcome::is_exclusive`] report which backend
+//! actually opened the stream; `DeviceInfo::is_exclusive_capable` still describes the *host*
+//! in principle.
 //!
 //! ## Realtime discipline
 //!
@@ -129,10 +130,9 @@ impl OutputConfig {
 /// Which backend actually opened the stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
-    /// Shared CPAL stream (every platform; the only real mode on non-Windows).
+    /// Shared CPAL stream (every platform).
     Shared,
-    /// Windows WASAPI exclusive stream from `mm-platform`.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Exclusive stream from `mm-platform` (WASAPI on Windows, ALSA `hw` on Linux).
     Exclusive,
 }
 
@@ -142,10 +142,9 @@ impl OutputMode {
     }
 }
 
-/// The opened backend: shared CPAL or (on Windows) WASAPI exclusive.
+/// The opened backend: shared CPAL or WASAPI/ALSA exclusive from `mm-platform`.
 enum Backend {
     Shared(cpal::Stream),
-    #[cfg_attr(not(windows), allow(dead_code))]
     Exclusive(mm_platform::ExclusiveStream),
 }
 
@@ -209,8 +208,8 @@ impl OutputStream {
         self.paused.load(Ordering::Relaxed)
     }
 
-    /// Whether the stream opened in real exclusive mode (Windows WASAPI). Shared CPAL streams
-    /// and every non-Windows stream report `false`.
+    /// Whether the stream opened in real exclusive mode (Windows WASAPI or Linux ALSA `hw`).
+    /// Shared CPAL streams report `false`.
     pub fn is_exclusive(&self) -> bool {
         self.mode.is_exclusive()
     }
@@ -305,7 +304,30 @@ pub fn list_output_devices() -> Vec<DeviceInfo> {
             .cmp(&a.is_default)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
+    append_hardware_pcm_entries(&mut devices, mm_platform::hardware_pcm_devices());
     devices
+}
+
+/// Append physical ALSA `hw` devices (Linux) so users can pick one explicitly for exclusive mode.
+/// Labels embed `hw:...` in brackets so `mm-platform` can extract the exact PCM id.
+fn append_hardware_pcm_entries(
+    devices: &mut Vec<DeviceInfo>,
+    hw_devices: Vec<mm_platform::HardwarePcmDevice>,
+) {
+    let capable = exclusive_capable_host();
+    for hw in hw_devices {
+        let name = format!("{} [ALSA {}]", hw.description, hw.pcm_id);
+        if devices.iter().any(|existing| existing.name == name) {
+            continue;
+        }
+        devices.push(DeviceInfo {
+            name,
+            is_default: false,
+            channels: 2,
+            sample_rates: Vec::new(),
+            is_exclusive_capable: capable,
+        });
+    }
 }
 
 /// Name of the system default output device, if any.
@@ -339,8 +361,8 @@ pub fn find_output_device(name: &str) -> Option<cpal::Device> {
 
 /// Whether the active host can do exclusive mode in principle.
 ///
-/// Advisory only: real exclusive output is implemented on Windows through `mm-platform`;
-/// other hosts still play shared (see module docs).
+/// Advisory only: real exclusive output is implemented on Windows (WASAPI) and Linux (ALSA
+/// `hw`) through `mm-platform`; other hosts still play shared (see module docs).
 pub fn exclusive_capable_host() -> bool {
     let id = format!("{:?}", cpal::default_host().id()).to_ascii_lowercase();
     matches!(
@@ -356,24 +378,24 @@ enum ExclusiveAttempt {
     Shared,
     /// Exclusive mode was requested but this platform has no exclusive backend.
     PlatformUnsupported,
-    /// Try the Windows WASAPI exclusive backend first.
+    /// Try the platform exclusive backend (`mm-platform`) first.
     Try,
 }
 
-/// Decide the exclusive-mode path for a request on a platform (`is_windows` is a parameter so
-/// the rule is unit-testable without a real audio device).
-fn exclusive_attempt(exclusive: bool, is_windows: bool) -> ExclusiveAttempt {
+/// Decide the exclusive-mode path for a request on a platform (`is_windows`/`is_linux` are
+/// parameters so the rule is unit-testable without a real audio device).
+fn exclusive_attempt(exclusive: bool, is_windows: bool, is_linux: bool) -> ExclusiveAttempt {
     if !exclusive {
         ExclusiveAttempt::Shared
-    } else if is_windows {
+    } else if is_windows || is_linux {
         ExclusiveAttempt::Try
     } else {
         ExclusiveAttempt::PlatformUnsupported
     }
 }
 
-/// Chinese warning emitted when the Windows exclusive attempt fails and shared mode takes over.
-#[cfg(any(windows, test))]
+/// Chinese warning emitted when an exclusive attempt fails and shared mode takes over.
+#[cfg(any(windows, target_os = "linux", test))]
 fn exclusive_fallback_warning(err: &mm_platform::ExclusiveError) -> String {
     err.fallback_warning()
 }
@@ -400,13 +422,13 @@ where
     let mut warnings = Vec::new();
     let mut fallback_error = None;
 
-    match exclusive_attempt(cfg.exclusive, cfg!(windows)) {
+    match exclusive_attempt(cfg.exclusive, cfg!(windows), cfg!(target_os = "linux")) {
         ExclusiveAttempt::Shared => {}
         ExclusiveAttempt::PlatformUnsupported => {
             warnings.push(mm_platform::PLATFORM_SHARED_NOTICE.to_string());
         }
         ExclusiveAttempt::Try => {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             match try_open_exclusive(cfg, &shared, &on_error) {
                 Ok((stream, exclusive_warnings)) => {
                     warnings.extend(exclusive_warnings);
@@ -418,9 +440,9 @@ where
                 }
                 Err(err) => warnings.push(exclusive_fallback_warning(&err)),
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
-                // `exclusive_attempt` never returns `Try` on non-Windows; keep the arm total.
+                // `exclusive_attempt` never returns `Try` elsewhere; keep the arm total.
                 warnings.push(mm_platform::PLATFORM_SHARED_NOTICE.to_string());
             }
         }
@@ -612,12 +634,13 @@ fn resolve_config(
     })
 }
 
-/// Try the Windows WASAPI exclusive backend and adapt it to [`OutputStream`].
+/// Try the platform exclusive backend (WASAPI on Windows, ALSA `hw` on Linux) and adapt it to
+/// [`OutputStream`].
 ///
 /// The `fill` closure is wrapped so it only removes the caller's closure from `shared` on its
 /// first block: if opening fails before playback the closure stays available for the shared
 /// CPAL fallback.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn try_open_exclusive<F>(
     cfg: &OutputConfig,
     shared: &Arc<Mutex<Option<F>>>,
@@ -920,16 +943,55 @@ mod tests {
 
     #[test]
     fn exclusive_request_plan_depends_on_platform() {
-        assert_eq!(exclusive_attempt(false, true), ExclusiveAttempt::Shared);
-        assert_eq!(exclusive_attempt(false, false), ExclusiveAttempt::Shared);
-        assert_eq!(exclusive_attempt(true, true), ExclusiveAttempt::Try);
         assert_eq!(
-            exclusive_attempt(true, false),
+            exclusive_attempt(false, true, false),
+            ExclusiveAttempt::Shared
+        );
+        assert_eq!(
+            exclusive_attempt(false, false, true),
+            ExclusiveAttempt::Shared
+        );
+        assert_eq!(exclusive_attempt(true, true, false), ExclusiveAttempt::Try);
+        assert_eq!(exclusive_attempt(true, false, true), ExclusiveAttempt::Try);
+        assert_eq!(
+            exclusive_attempt(true, false, false),
             ExclusiveAttempt::PlatformUnsupported
         );
-        assert!(mm_platform::PLATFORM_SHARED_NOTICE.contains("当前平台仅支持共享输出"));
+        assert!(mm_platform::PLATFORM_SHARED_NOTICE.contains("当前平台支持共享输出"));
         assert!(mm_platform::PLATFORM_SHARED_NOTICE.contains("Windows 支持 WASAPI 独占"));
-        assert!(mm_platform::PLATFORM_SHARED_NOTICE.contains("v0.6.0"));
+        assert!(mm_platform::PLATFORM_SHARED_NOTICE.contains("Linux 支持 ALSA hw 独占"));
+    }
+
+    #[test]
+    fn hardware_pcm_entries_are_appended_with_extractable_hw_labels() {
+        let mut devices = vec![DeviceInfo {
+            name: "Default CPAL Device".to_string(),
+            is_default: true,
+            channels: 2,
+            sample_rates: vec![48_000],
+            is_exclusive_capable: true,
+        }];
+        append_hardware_pcm_entries(
+            &mut devices,
+            vec![
+                mm_platform::HardwarePcmDevice {
+                    pcm_id: "hw:0,0".to_string(),
+                    description: "内置音频".to_string(),
+                },
+                mm_platform::HardwarePcmDevice {
+                    pcm_id: "hw:0,0".to_string(),
+                    description: "内置音频".to_string(),
+                },
+            ],
+        );
+        assert_eq!(devices.len(), 2);
+        assert!(devices[0].is_default);
+        assert_eq!(devices[1].name, "内置音频 [ALSA hw:0,0]");
+        assert_eq!(
+            mm_platform::extract_hw_token(&devices[1].name),
+            Some("hw:0,0".to_string())
+        );
+        assert!(devices[1].supports_rate(48_000));
     }
 
     #[test]

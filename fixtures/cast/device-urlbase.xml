@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <URLBase>http://192.168.1.60:49152/base/</URLBase>
+  <device>
+    <friendlyName>Kitchen Speaker</friendlyName>
+    <modelName>MiniCast</modelName>
+    <UDN>uuid:kitchen-speaker</UDN>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:2</serviceType>
+        <controlURL>../ctrl/AVTransport</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>

@@ -1,30 +1,37 @@
-//! Platform-specific audio output backends for MoreMusic.
+//! Platform-specific audio output and media-session backends for MoreMusic.
 //!
-//! Today this crate provides one capability: opening a **Windows WASAPI exclusive-mode**
-//! render stream with format negotiation, while every other platform compiles to a stub that
-//! reports [`ExclusiveErrorKind::Unsupported`].
+//! This crate provides:
+//! - Exclusive-mode render streams via [`open_exclusive`]: WASAPI on Windows (`windows.rs`) and
+//!   ALSA `hw` on Linux (`alsa.rs`), with stereo PCM 16/24/32-bit format negotiation and fallback
+//!   to shared CPAL handled by `mm-audio::device`.
+//! - Unified cross-platform media-session facade in [`media`] (also re-exported at the crate
+//!   root): [`MediaCommand`], [`MediaPlayback`], [`MediaSnapshot`], [`SmtcSession`] (Windows SMTC,
+//!   `smtc.rs`) and [`MprisSession`] (Linux MPRIS over D-Bus, `mpris.rs`). Both session types have
+//!   identical safe signatures on every OS and return `Ok(None)` when unsupported/unavailable.
 //!
 //! `mm-audio::device` owns device selection and shared-mode playback (CPAL). When
-//! `AudioSettings::exclusive` is on and the platform is Windows, it asks this crate first and
-//! falls back to the shared CPAL stream when exclusive mode is unavailable (device busy,
-//! unsupported format, no device, ...). The fallback reason is a human-readable Chinese message.
+//! `AudioSettings::exclusive` is on and the platform supports exclusive output, it asks this
+//! crate first and falls back to the shared CPAL stream when exclusive mode is unavailable
+//! (device busy, unsupported format, no device, ...). The fallback reason is a Chinese message.
 //!
 //! ## Safety boundary
 //!
-//! The crate allows `unsafe` at the crate root, but all OS calls live in the
-//! `#[cfg(windows)]` module `windows` (source: `src/windows.rs`). Everything exported here —
-//! [`open_exclusive`], [`ExclusiveStream`], the request/error types and the pure format/PCM
-//! helpers — is a safe API. All COM objects (`IMMDeviceEnumerator`, `IAudioClient`,
-//! `IAudioRenderClient`) are created, used and dropped on the dedicated render thread (MTA),
-//! so no COM interface pointer crosses a thread boundary.
+//! The crate allows `unsafe` at the crate root, but OS/WinRT/COM `unsafe` calls are isolated in
+//! Windows-only modules (`windows.rs`, `smtc.rs`) and FFI-free safe wrappers elsewhere (`alsa.rs`,
+//! `mpris.rs`). Everything exported here is a safe API. All COM objects
+//! (`IMMDeviceEnumerator`, `IAudioClient`, `IAudioRenderClient`) are created, used and dropped on
+//! the dedicated render thread (MTA), and all WinRT SMTC objects are created and dropped on a
+//! dedicated MTA thread. On Linux, ALSA `PCM` handles and `zbus` connections likewise live and
+//! drop on their owning threads.
 //!
 //! ## Platform support
 //!
-//! - **Windows**: WASAPI exclusive mode, stereo PCM 16/24/32-bit, event-driven render thread,
-//!   format candidates derived from the requested rate / device mix rate / standard rates.
+//! - **Windows**: WASAPI exclusive mode (stereo PCM 16/24/32-bit, event-driven render thread) and
+//!   SMTC via `SmtcSession`.
+//! - **Linux**: ALSA physical `hw` exclusive mode (`S24_3LE` for 24-bit) and MPRIS2 via
+//!   `MprisSession` (gracefully returns `Ok(None)` if no session bus is present).
 //! - **Other platforms**: [`open_exclusive`] returns [`ExclusiveErrorKind::Unsupported`] with
-//!   [`PLATFORM_SHARED_NOTICE`]; shared output remains the only option (Linux ALSA exclusive is
-//!   planned for v0.6.0).
+//!   [`PLATFORM_SHARED_NOTICE`]; session `start` methods return `Ok(None)`.
 //!
 //! ## Real-time discipline
 //!
@@ -56,13 +63,27 @@
 
 use std::fmt;
 
+#[cfg(target_os = "linux")]
+mod alsa;
+pub mod media;
+pub mod mpris;
+pub mod smtc;
 #[cfg(windows)]
 mod windows;
+
+pub use media::{MediaCommand, MediaPlayback, MediaSnapshot};
+pub use mpris::MprisSession;
+pub use smtc::SmtcSession;
+
+#[cfg(target_os = "linux")]
+pub use alsa::{extract_hw_token, is_hardware_pcm_name};
+
+#[cfg(target_os = "linux")]
+use alsa::StreamInner as ImpStream;
+#[cfg(not(any(windows, target_os = "linux")))]
+use stub::StreamInner as ImpStream;
 #[cfg(windows)]
 use windows::StreamInner as ImpStream;
-
-#[cfg(not(windows))]
-use stub::StreamInner as ImpStream;
 
 /// Crate identity, reported by `--selftest`.
 pub const CRATE: &str = "mm-platform";
@@ -89,7 +110,7 @@ pub const STANDARD_RATES: [u32; 11] = [
 
 /// Explanation surfaced when exclusive output is requested on a platform without it.
 pub const PLATFORM_SHARED_NOTICE: &str =
-    "当前平台仅支持共享输出；Windows 支持 WASAPI 独占，Linux ALSA 独占计划见 v0.6.0";
+    "当前平台支持共享输出；Windows 支持 WASAPI 独占，Linux 支持 ALSA hw 独占";
 
 /// WASAPI / COM `AUDCLNT_E_DEVICE_IN_USE`.
 pub const HRESULT_DEVICE_IN_USE: u32 = 0x8889_000A;
@@ -266,8 +287,8 @@ impl ExclusiveStream {
         &self.info.device_name
     }
 
-    /// Whether this stream is a real exclusive-mode handle (always `true` on Windows; a stub
-    /// stream can never be constructed on other platforms).
+    /// Whether this stream is a real exclusive-mode handle (always `true` for streams opened on
+    /// Windows or Linux; a stub stream can never be constructed on other platforms).
     pub fn is_exclusive(&self) -> bool {
         self.inner.is_exclusive()
     }
@@ -291,7 +312,10 @@ impl fmt::Debug for ExclusiveStream {
 /// receives human-readable Chinese messages when the stream is invalidated (device removed,
 /// exclusive grab, driver reset). The stream starts stopped; use [`ExclusiveStream::resume`].
 ///
-/// On non-Windows platforms this always returns an [`ExclusiveErrorKind::Unsupported`] error.
+/// Supported on Windows (WASAPI exclusive) and Linux (ALSA physical `hw` exclusive). On other
+/// platforms this always returns an [`ExclusiveErrorKind::Unsupported`] error. On Linux,
+/// `req.device_name` may be `None` (first physical `hw` device), a `hw:...` id, a label embedding
+/// `hw:...` (e.g. `"Built-in [ALSA hw:0,0]"`), or a substring of an enumerated `hw` description.
 pub fn open_exclusive<F, E>(
     req: ExclusiveRequest,
     fill: F,
@@ -306,10 +330,36 @@ where
         let (info, inner) = windows::open_inner(req, fill, on_error)?;
         Ok(ExclusiveStream { info, inner })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let (info, inner) = alsa::open_inner(req, fill, on_error)?;
+        Ok(ExclusiveStream { info, inner })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let (info, inner) = stub::open_inner(req, fill, on_error)?;
         Ok(ExclusiveStream { info, inner })
+    }
+}
+
+/// A physical ALSA `hw` output device (not a `plughw`/software-plugin PCM).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwarePcmDevice {
+    /// Canonical ALSA PCM identifier, e.g. `hw:0,0` or `hw:CARD=Generic,DEV=0`.
+    pub pcm_id: String,
+    /// Human-readable first-line description reported by ALSA.
+    pub description: String,
+}
+
+/// Physical `hw:` output devices on Linux; always empty on other platforms.
+pub fn hardware_pcm_devices() -> Vec<HardwarePcmDevice> {
+    #[cfg(target_os = "linux")]
+    {
+        alsa::list_hardware_pcms()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
     }
 }
 
@@ -429,7 +479,7 @@ fn quantize(sample: f32, bits: u16) -> i64 {
     (clamped * scale).round().clamp(min, max) as i64
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod stub {
     use super::{ExclusiveError, ExclusiveRequest, StreamInfo};
 
@@ -653,14 +703,25 @@ mod tests {
         assert_eq!(busy.to_string(), "设备被占用");
         let unsupported = ExclusiveError::platform_unsupported();
         assert_eq!(unsupported.kind, ExclusiveErrorKind::Unsupported);
-        assert!(unsupported.message.contains("当前平台仅支持共享输出"));
+        assert!(unsupported.message.contains("当前平台支持共享输出"));
         assert!(unsupported.message.contains("Windows 支持 WASAPI 独占"));
-        assert!(unsupported.message.contains("v0.6.0"));
+        assert!(unsupported.message.contains("Linux 支持 ALSA hw 独占"));
     }
 
-    #[cfg(not(windows))]
     #[test]
-    fn non_windows_open_exclusive_reports_unsupported() {
+    fn hardware_pcm_devices_are_physical_hw_ids() {
+        for dev in hardware_pcm_devices() {
+            #[cfg(target_os = "linux")]
+            assert!(is_hardware_pcm_name(&dev.pcm_id));
+            assert!(!dev.description.is_empty());
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(hardware_pcm_devices().is_empty());
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    #[test]
+    fn non_exclusive_platform_open_exclusive_reports_unsupported() {
         let err = open_exclusive(
             ExclusiveRequest {
                 device_name: None,

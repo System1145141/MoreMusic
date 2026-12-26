@@ -7,11 +7,33 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use crate::state::{AccountField, AccountTab, AppState, QrStatus, QrView, now_ms};
+use crate::state::{
+    AccountField, AccountQrKind, AccountTab, AppState, QrStatus, QrView, clamp_index, now_ms,
+    scroll_window,
+};
 use crate::theme::Theme;
 use crate::widgets::{self, text};
 
 use super::{pane, vsplit, vsplit_bottom};
+
+/// Row area of the `Accounts` tab's saved-account list for a given screen area.
+///
+/// Shared with `mouse.rs` so a click lands on the drawn row.
+pub fn accounts_list_area(area: Rect) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return Rect { height: 0, ..area };
+    }
+    let body = Rect::new(
+        area.x,
+        area.y + 2.min(area.height),
+        area.width,
+        area.height.saturating_sub(3),
+    );
+    let inner = widgets::inner(body);
+    let y = inner.y.saturating_add(1);
+    let height = inner.bottom().saturating_sub(y).saturating_sub(1);
+    Rect::new(inner.x, y, inner.width, height)
+}
 
 /// Draw the account screen.
 pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
@@ -53,9 +75,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let tab_body = widgets::tabs::render(frame, tab_row, &titles, active, &theme);
     let body = if tab_body.height == 0 { body } else { tab_body };
     match state.account.tab {
-        AccountTab::Qr => render_qr_tab(frame, body, state),
+        AccountTab::Qr => render_qr_tab(frame, body, state, AccountTab::Qr),
+        AccountTab::Qq => render_qr_tab(frame, body, state, AccountTab::Qq),
+        AccountTab::WeChat => render_qr_tab(frame, body, state, AccountTab::WeChat),
         AccountTab::Phone => render_phone_tab(frame, body, state),
         AccountTab::Info => render_info_tab(frame, body, state),
+        AccountTab::Accounts => render_accounts_tab(frame, body, state),
     }
     render_footer(frame, foot, state);
 }
@@ -63,18 +88,26 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     let theme = state.theme;
     let hints: Vec<widgets::Hint> = match state.account.tab {
-        AccountTab::Qr => vec![
+        AccountTab::Qr | AccountTab::Qq | AccountTab::WeChat => vec![
             widgets::Hint {
                 key: "r",
-                label: "刷新二维码",
+                label: "获取/刷新",
+            },
+            widgets::Hint {
+                key: "c",
+                label: "取消",
+            },
+            widgets::Hint {
+                key: "i",
+                label: "导入token",
+            },
+            widgets::Hint {
+                key: "l",
+                label: "退出保留",
             },
             widgets::Hint {
                 key: "Tab",
                 label: "切换",
-            },
-            widgets::Hint {
-                key: "Esc",
-                label: "返回",
             },
         ],
         AccountTab::Phone => vec![
@@ -91,67 +124,95 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
                 label: "发送验证码",
             },
             widgets::Hint {
+                key: "I",
+                label: "导入token",
+            },
+            widgets::Hint {
                 key: "Esc",
                 label: "返回",
             },
         ],
-        AccountTab::Info => {
-            if state.account.is_logged_in() {
-                vec![
-                    widgets::Hint {
-                        key: "r",
-                        label: "刷新令牌",
-                    },
-                    widgets::Hint {
-                        key: "l",
-                        label: "登出",
-                    },
-                    widgets::Hint {
-                        key: "Esc",
-                        label: "返回",
-                    },
-                ]
-            } else {
-                vec![
-                    widgets::Hint {
-                        key: "Tab",
-                        label: "扫码登录",
-                    },
-                    widgets::Hint {
-                        key: "Esc",
-                        label: "返回",
-                    },
-                ]
-            }
-        }
+        AccountTab::Accounts => vec![
+            widgets::Hint {
+                key: "Enter",
+                label: "切换账号",
+            },
+            widgets::Hint {
+                key: "i",
+                label: "导入token",
+            },
+            widgets::Hint {
+                key: "d",
+                label: "删除凭据",
+            },
+            widgets::Hint {
+                key: "l/L",
+                label: "退出保留/删除",
+            },
+        ],
+        AccountTab::Info => vec![
+            widgets::Hint {
+                key: "i",
+                label: "导入token",
+            },
+            widgets::Hint {
+                key: "l",
+                label: "退出保留",
+            },
+            widgets::Hint {
+                key: "L",
+                label: "删除凭据退出",
+            },
+            widgets::Hint {
+                key: "Tab",
+                label: "账号列表",
+            },
+        ],
     };
     let mut spans = vec![Span::styled(" ", Style::default())];
     spans.extend(widgets::hint_spans(&hints, &theme));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_qr_tab(frame: &mut Frame, area: Rect, state: &AppState) {
+fn expected_qr_kind(tab: AccountTab) -> AccountQrKind {
+    match tab {
+        AccountTab::Qq => AccountQrKind::Qq,
+        AccountTab::WeChat => AccountQrKind::WeChat,
+        _ => AccountQrKind::Kugou,
+    }
+}
+
+fn render_qr_tab(frame: &mut Frame, area: Rect, state: &AppState, tab: AccountTab) {
     let theme = state.theme;
     let account = &state.account;
-    let inner = pane(frame, area, "扫码登录", true, &theme);
+    let kind = expected_qr_kind(tab);
+    let title = tab.title();
+    let inner = pane(frame, area, title, true, &theme);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
     let (matrix_area, caption_area) = vsplit_bottom(inner, 2.min(inner.height));
 
-    if let Some(qr) = account.qr.as_ref() {
+    // Only draw a QR matrix belonging to THIS login method: showing Kugou's
+    // code under a QQ or WeChat heading misleads the user into scanning the
+    // wrong app.
+    let matching_qr = account.qr.as_ref().filter(|_| account.qr_kind == kind);
+    if let Some(qr) = matching_qr {
         if area.width < 70 || qr.size > usize::from(inner.width) {
             render_login_url(frame, matrix_area, qr, &theme);
         } else {
             widgets::qr::render_qr(frame, matrix_area, qr, &theme);
         }
     } else {
+        let prompt = match kind {
+            AccountQrKind::Kugou => "按 r 获取二维码",
+            AccountQrKind::Qq => "按 r 获取 QQ 登录二维码",
+            AccountQrKind::WeChat => "按 r 获取微信登录二维码",
+        };
         let (message, style) = if account.busy {
             ("正在获取二维码…", theme.dim_style())
-        } else if account.is_logged_in() {
-            ("已登录", theme.accent_style())
         } else {
-            ("按 r 获取二维码", theme.dim_style())
+            (prompt, theme.dim_style())
         };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(message, style)))
@@ -161,7 +222,16 @@ fn render_qr_tab(frame: &mut Frame, area: Rect, state: &AppState) {
         );
     }
 
-    let (caption, style) = qr_caption(account.qr_status.clone(), account.account.as_ref(), &theme);
+    let (caption, style) = if account.qr_kind == kind {
+        qr_caption(
+            account.qr_status.clone(),
+            account.account.as_ref(),
+            kind,
+            &theme,
+        )
+    } else {
+        ("按 r 获取本方式的登录二维码".to_string(), theme.dim_style())
+    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(caption, style)))
             .alignment(Alignment::Center)
@@ -193,9 +263,21 @@ fn render_login_url(frame: &mut Frame, area: Rect, qr: &QrView, theme: &Theme) {
     );
 }
 
-fn qr_caption(status: QrStatus, account: Option<&AuthMaterial>, theme: &Theme) -> (String, Style) {
+fn qr_caption(
+    status: QrStatus,
+    account: Option<&AuthMaterial>,
+    kind: AccountQrKind,
+    theme: &Theme,
+) -> (String, Style) {
     match status {
-        QrStatus::Waiting => ("等待扫码".to_string(), theme.dim_style()),
+        QrStatus::Waiting => {
+            let text = match kind {
+                AccountQrKind::Kugou => "等待扫码",
+                AccountQrKind::Qq => "请使用 QQ 扫码",
+                AccountQrKind::WeChat => "请使用微信扫码",
+            };
+            (text.to_string(), theme.dim_style())
+        }
         QrStatus::Scanned => (
             "已扫码，请在手机确认".to_string(),
             Style::default()
@@ -216,6 +298,7 @@ fn qr_caption(status: QrStatus, account: Option<&AuthMaterial>, theme: &Theme) -
             (caption, Style::default().fg(theme.success))
         }
         QrStatus::Expired => ("二维码已过期".to_string(), Style::default().fg(theme.error)),
+        QrStatus::Cancelled => ("已取消扫码，按 r 重新获取".to_string(), theme.dim_style()),
         QrStatus::Error(message) => (
             format!("二维码获取失败：{message}"),
             Style::default().fg(theme.error),
@@ -331,6 +414,10 @@ fn render_info_tab(frame: &mut Frame, area: Rect, state: &AppState) {
                 )),
                 Line::default(),
                 Line::from(Span::styled("按 Tab 切换到扫码登录", theme.dim_style())),
+                Line::from(Span::styled(
+                    "按 i 导入 token，按 Tab 到「账号列表」管理多账号",
+                    theme.dim_style(),
+                )),
             ])
             .alignment(Alignment::Center)
             .style(theme.base()),
@@ -378,9 +465,101 @@ fn render_info_tab(frame: &mut Frame, area: Rect, state: &AppState) {
     }
     lines.push(Line::default());
     lines.push(Line::from(Span::styled(
-        " r 刷新令牌    l 登出",
+        " r 刷新令牌   l 保留退出   L 删除凭据   i 导入token",
         theme.dim_style(),
     )));
+    lines.push(Line::from(Span::styled(
+        "按 Tab 到「账号列表」管理多账号与导入",
+        theme.dim_style(),
+    )));
+    frame.render_widget(Paragraph::new(lines).style(theme.base()), inner);
+}
+
+fn render_accounts_tab(frame: &mut Frame, area: Rect, state: &AppState) {
+    let theme = state.theme;
+    let inner = pane(frame, area, "账号列表", true, &theme);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let account = &state.account;
+    let current_name = account.nickname().map(str::to_string).unwrap_or_else(|| {
+        if account.is_logged_in() {
+            "已登录"
+        } else {
+            "未登录"
+        }
+        .to_string()
+    });
+    let saved = &account.saved_accounts;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(" 当前：", theme.dim_style()),
+        Span::styled(
+            text::truncate(&current_name, 18),
+            Style::default().fg(theme.fg),
+        ),
+        Span::styled(
+            format!("  ·  已保存 {} 个账号", saved.len()),
+            theme.dim_style(),
+        ),
+    ]));
+    if saved.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            " 暂无已保存账号，可在 QQ/微信/扫码页登录，或按 i 导入 token",
+            theme.dim_style(),
+        )));
+        frame.render_widget(Paragraph::new(lines).style(theme.base()), inner);
+        return;
+    }
+
+    let rows_area = accounts_list_area(area);
+    let visible = usize::from(rows_area.height);
+    if visible > 0 {
+        let selection = clamp_index(state.account_selected, saved.len());
+        let offset = scroll_window(0, selection, visible, saved.len());
+        for (index, item) in saved.iter().enumerate().skip(offset).take(visible) {
+            let selected = index == selection;
+            let marker = if item.is_current {
+                "▶ "
+            } else if selected {
+                "› "
+            } else {
+                "  "
+            };
+            let row = format!(
+                "{marker}{}  [{}]  ID {}  {}",
+                item.display_name(),
+                item.vip_label(),
+                item.masked_userid(),
+                if item.is_current {
+                    "当前"
+                } else {
+                    "Enter 切换"
+                }
+            );
+            let style = if selected {
+                Style::default()
+                    .fg(theme.highlight_fg)
+                    .bg(theme.highlight_bg)
+            } else if item.is_current {
+                Style::default().fg(theme.accent)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            lines.push(
+                Line::from(Span::styled(
+                    text::truncate(&row, usize::from(inner.width)),
+                    style,
+                ))
+                .style(if selected {
+                    theme.row_style(true)
+                } else {
+                    theme.base()
+                }),
+            );
+        }
+    }
     frame.render_widget(Paragraph::new(lines).style(theme.base()), inner);
 }
 

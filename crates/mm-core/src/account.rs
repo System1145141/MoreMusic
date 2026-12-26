@@ -384,6 +384,362 @@ impl AccountFile {
     }
 }
 
+/// Current `accounts.json` schema version (multi-account store).
+pub const ACCOUNTS_VERSION: u32 = 2;
+
+/// Non-secret summary of one saved account, for account pickers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAccountInfo {
+    /// Numeric user id.
+    pub userid: u64,
+    /// Display name from the last known profile.
+    pub nickname: Option<String>,
+    /// Avatar URL from the last known profile.
+    pub avatar: Option<String>,
+    /// VIP kind (0 = none).
+    pub vip_type: i64,
+    /// Unix seconds when the credential was stored.
+    pub saved_at: u64,
+    /// Unix milliseconds when this account was last used or saved.
+    pub last_used_at: u64,
+}
+
+/// On-disk entry in `accounts.json`; the token only ever exists inside `data`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountEntry {
+    userid: u64,
+    enc: String,
+    data: String,
+    #[serde(default)]
+    last_used_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountsFile {
+    version: u32,
+    #[serde(default)]
+    current: Option<u64>,
+    #[serde(default)]
+    accounts: Vec<AccountEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct StoredAccount {
+    material: AuthMaterial,
+    last_used_at: u64,
+}
+
+/// Multi-account credential store persisted at `accounts.json` (version 2).
+///
+/// Each account's [`AuthMaterial`] is sealed independently (DPAPI per current
+/// Windows user, or plaintext only when DPAPI is unsupported). Summaries are
+/// derived from the unsealed in-memory entries so metadata can never disagree
+/// with the credentials. Legacy `account.json` is never written by this store.
+#[derive(Debug, Clone)]
+pub struct AccountStore {
+    path: std::path::PathBuf,
+    current: Option<u64>,
+    accounts: std::collections::BTreeMap<u64, StoredAccount>,
+}
+
+impl AccountStore {
+    /// Load `accounts.json`, migrating legacy `account.json` on first use.
+    ///
+    /// A corrupt `accounts.json` (or unopenable entries) is copied to
+    /// `accounts.json.bak` and the recoverable entries are kept; parsing errors
+    /// never panic. Legacy migration copies `account.json` to
+    /// `account.json.v1.bak`, preserves `account.json` itself and never deletes
+    /// an existing `account.json.bak`.
+    pub fn load(paths: &AppPaths) -> Result<Self> {
+        let file = paths.accounts_file();
+        if file.exists() {
+            return Ok(Self::load_v2(&file));
+        }
+
+        let mut store = Self {
+            path: file,
+            current: None,
+            accounts: std::collections::BTreeMap::new(),
+        };
+        match AccountFile::load(paths) {
+            Ok(Some(material)) => {
+                let account_json = paths.account_file();
+                let v1_bak = paths.root().join("account.json.v1.bak");
+                if let Err(err) = std::fs::copy(&account_json, &v1_bak) {
+                    tracing::warn!("cannot copy account.json to {}: {err}", v1_bak.display());
+                }
+                let legacy_bak = account_json.with_extension("json.bak");
+                if !legacy_bak.exists()
+                    && let Err(err) = std::fs::copy(&account_json, &legacy_bak)
+                {
+                    tracing::warn!("cannot preserve {}: {err}", legacy_bak.display());
+                }
+                let userid = material.userid;
+                let now = now_millis();
+                store.accounts.insert(
+                    userid,
+                    StoredAccount {
+                        material,
+                        last_used_at: now,
+                    },
+                );
+                store.current = Some(userid);
+                store.persist(true)?;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!("legacy account.json could not be migrated: {err}");
+            }
+        }
+        Ok(store)
+    }
+
+    fn load_v2(file: &Path) -> Self {
+        let mut store = Self {
+            path: file.to_path_buf(),
+            current: None,
+            accounts: std::collections::BTreeMap::new(),
+        };
+        let mut dirty = false;
+        let parsed = std::fs::read(file)
+            .map_err(|err| err.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<AccountsFile>(&bytes).map_err(|err| err.to_string())
+            });
+        match parsed {
+            Ok(doc) => {
+                for entry in doc.accounts {
+                    let decoded = open_entry(&entry);
+                    match decoded {
+                        Ok(material) if material.userid == entry.userid => {
+                            store.accounts.insert(
+                                entry.userid,
+                                StoredAccount {
+                                    material,
+                                    last_used_at: entry.last_used_at,
+                                },
+                            );
+                        }
+                        Ok(_) => {
+                            tracing::warn!(
+                                entry.userid,
+                                "accounts.json entry userid mismatch; skipping"
+                            );
+                            dirty = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!(entry.userid, "skipping bad account entry: {err}");
+                            dirty = true;
+                        }
+                    }
+                }
+                store.current = doc.current.filter(|uid| store.accounts.contains_key(uid));
+            }
+            Err(err) => {
+                tracing::warn!("accounts.json is unreadable ({err}); starting empty");
+                dirty = true;
+            }
+        }
+        if dirty {
+            if let Err(err) = std::fs::copy(file, file.with_extension("json.bak")) {
+                tracing::warn!("cannot back up corrupt accounts.json: {err}");
+            }
+            // Rewrite a clean file without replacing the .bak we just wrote.
+            if let Err(err) = store.persist(false) {
+                tracing::warn!("cannot persist recovered accounts.json: {err}");
+            }
+        }
+        store
+    }
+
+    /// Decrypted material of the active account, or `None` for guest session.
+    pub fn current_auth(&self) -> Option<AuthMaterial> {
+        self.current
+            .and_then(|uid| self.accounts.get(&uid))
+            .map(|stored| stored.material.clone())
+    }
+
+    /// Active account userid, or `None` for guest session.
+    pub fn current_userid(&self) -> Option<u64> {
+        self.current.filter(|uid| self.accounts.contains_key(uid))
+    }
+
+    /// Saved account summaries, most recently used first (ties by userid asc).
+    pub fn infos(&self) -> Vec<SavedAccountInfo> {
+        let mut list: Vec<SavedAccountInfo> = self
+            .accounts
+            .values()
+            .map(|stored| SavedAccountInfo {
+                userid: stored.material.userid,
+                nickname: stored.material.nickname.clone(),
+                avatar: stored.material.avatar.clone(),
+                vip_type: stored.material.vip_type,
+                saved_at: stored.material.saved_at,
+                last_used_at: stored.last_used_at,
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            b.last_used_at
+                .cmp(&a.last_used_at)
+                .then(a.userid.cmp(&b.userid))
+        });
+        list
+    }
+
+    /// Insert or update `material` and return the refreshed summaries.
+    ///
+    /// Sets `last_used_at` to now. Sets `current` to this userid when
+    /// `make_current` is true or when no account is currently active. Never
+    /// touches legacy `account.json` or its backups.
+    pub fn save_account(
+        &mut self,
+        material: &AuthMaterial,
+        make_current: bool,
+    ) -> Result<Vec<SavedAccountInfo>> {
+        let last_used_at = self.next_timestamp();
+        self.accounts.insert(
+            material.userid,
+            StoredAccount {
+                material: material.clone(),
+                last_used_at,
+            },
+        );
+        if make_current || self.current.is_none() {
+            self.current = Some(material.userid);
+        }
+        self.persist(true)?;
+        Ok(self.infos())
+    }
+
+    /// Switch to saved account `userid`, returning its credentials if found.
+    ///
+    /// When `userid` is not in the store, returns `Ok(None)` and leaves both
+    /// `current` and the file unchanged.
+    pub fn activate(&mut self, userid: u64) -> Result<Option<AuthMaterial>> {
+        if !self.accounts.contains_key(&userid) {
+            return Ok(None);
+        }
+        let now = self.next_timestamp();
+        if let Some(stored) = self.accounts.get_mut(&userid) {
+            stored.last_used_at = now;
+        }
+        self.current = Some(userid);
+        self.persist(true)?;
+        Ok(self.current_auth())
+    }
+
+    /// Switch to a guest session (`current = None`) while keeping saved logins.
+    pub fn deactivate(&mut self) -> Result<()> {
+        self.current = None;
+        self.persist(true)
+    }
+
+    /// Delete saved account `userid` and return the material now active.
+    ///
+    /// If `userid` was not current, returns `Ok(None)` with no active switch.
+    /// If `userid` was current: when `switch_to_next` is true and another
+    /// account exists, activates the most recently used other account and
+    /// returns its material; otherwise sets guest (`current = None`).
+    ///
+    /// Removal never writes a `.bak` containing the deleted token: any existing
+    /// `accounts.json.bak` is deleted and the new file is written without a
+    /// backup. Legacy `account.json` is left untouched for rollback, so callers
+    /// that also want the legacy credential gone must call `AccountFile::clear`.
+    pub fn remove(&mut self, userid: u64, switch_to_next: bool) -> Result<Option<AuthMaterial>> {
+        self.accounts.remove(&userid);
+        let mut switched: Option<AuthMaterial> = None;
+        if self.current == Some(userid) {
+            if switch_to_next {
+                let next = self
+                    .accounts
+                    .iter()
+                    .max_by(|(aid, a), (bid, b)| {
+                        a.last_used_at.cmp(&b.last_used_at).then(bid.cmp(aid))
+                    })
+                    .map(|(uid, _)| *uid);
+                self.current = next;
+                switched = self.current_auth();
+            } else {
+                self.current = None;
+            }
+        }
+        // Drop any backup that may still hold the removed account's token.
+        let bak = self.path.with_extension("json.bak");
+        if bak.exists() {
+            let _ = std::fs::remove_file(&bak);
+        }
+        self.persist(false)?;
+        Ok(switched)
+    }
+
+    fn next_timestamp(&self) -> u64 {
+        let max_seen = self
+            .accounts
+            .values()
+            .map(|stored| stored.last_used_at)
+            .max()
+            .unwrap_or(0);
+        now_millis().max(max_seen.saturating_add(1))
+    }
+
+    fn persist(&self, keep_backup: bool) -> Result<()> {
+        let entries: Vec<AccountEntry> = self
+            .accounts
+            .values()
+            .map(|stored| seal_entry(&stored.material, stored.last_used_at))
+            .collect::<Result<Vec<_>>>()?;
+        let doc = AccountsFile {
+            version: ACCOUNTS_VERSION,
+            current: self.current_userid(),
+            accounts: entries,
+        };
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|err| MError::Auth(format!("accounts.json 无法序列化: {err}")))?;
+        if keep_backup {
+            backup(&self.path);
+        }
+        write_atomic(&self.path, text.as_bytes()).map_err(MError::Io)?;
+        restrict(&self.path);
+        Ok(())
+    }
+}
+
+fn seal_entry(material: &AuthMaterial, last_used_at: u64) -> Result<AccountEntry> {
+    let plain = serde_json::to_vec(material)
+        .map_err(|err| MError::Auth(format!("凭据无法序列化: {err}")))?;
+    let (enc, blob) = match mm_secret::protect(&plain) {
+        Ok(sealed) => (mm_secret::SCHEME.to_string(), sealed),
+        Err(mm_secret::SecretError::Unsupported) => {
+            tracing::warn!("当前平台没有 DPAPI，accounts.json 中的凭据将以明文保存");
+            (mm_secret::PLAIN_SCHEME.to_string(), plain)
+        }
+        Err(err) => return Err(MError::Auth(err.to_string())),
+    };
+    Ok(AccountEntry {
+        userid: material.userid,
+        enc,
+        data: to_hex(&blob),
+        last_used_at,
+    })
+}
+
+fn open_entry(entry: &AccountEntry) -> Result<AuthMaterial> {
+    let raw = from_hex(&entry.data)
+        .ok_or_else(|| MError::Auth("accounts.json 的 data 不是合法十六进制".to_string()))?;
+    let plain = if entry.enc == mm_secret::SCHEME {
+        mm_secret::unprotect(&raw).map_err(|err| MError::Auth(err.to_string()))?
+    } else if entry.enc == mm_secret::PLAIN_SCHEME {
+        raw
+    } else {
+        return Err(MError::Auth(format!("未知的凭据加密方式: {}", entry.enc)));
+    };
+    serde_json::from_slice(&plain)
+        .map_err(|err| MError::Auth(format!("accounts.json 凭据无法解析: {err}")))
+}
+
 /// Copy an existing file to `<name>.bak` before it is replaced.
 fn backup(file: &Path) {
     if !file.exists() {
@@ -721,5 +1077,207 @@ mod tests {
             "logout must not leave stored credentials behind"
         );
         assert!(AccountFile::load(&paths).unwrap().is_none());
+    }
+
+    fn test_material(userid: u64, token: &str) -> AuthMaterial {
+        let mut material =
+            AuthMaterial::new(Platform::Lite, userid, token, DeviceIdentity::generate());
+        material.nickname = Some(format!("user{userid}"));
+        material.saved_at = 1_700_000_000 + userid;
+        material
+    }
+
+    #[test]
+    fn store_migrates_v1_and_preserves_legacy_files() {
+        let (_dir, paths) = temp_paths();
+        let first = test_material(11, "legacy-token-11");
+        AccountFile::save(&paths, &first).unwrap();
+        let second = test_material(12, "legacy-token-12");
+        AccountFile::save(&paths, &second).unwrap();
+        let original_bytes = std::fs::read(paths.account_file()).unwrap();
+
+        let store = AccountStore::load(&paths).unwrap();
+        assert_eq!(store.current_userid(), Some(12));
+        assert_eq!(store.current_auth(), Some(second));
+        assert!(paths.accounts_file().exists());
+        assert_eq!(
+            std::fs::read(paths.account_file()).unwrap(),
+            original_bytes,
+            "account.json must be left untouched"
+        );
+        assert_eq!(
+            std::fs::read(paths.root().join("account.json.v1.bak")).unwrap(),
+            original_bytes
+        );
+        assert!(paths.account_file().with_extension("json.bak").exists());
+
+        // Later v2 saves never touch account.json or its backups.
+        let v1_bak_bytes = std::fs::read(paths.root().join("account.json.v1.bak")).unwrap();
+        let mut store = store;
+        store
+            .save_account(&test_material(13, "tok-13"), true)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(paths.root().join("account.json.v1.bak")).unwrap(),
+            v1_bak_bytes
+        );
+        assert_eq!(std::fs::read(paths.account_file()).unwrap(), original_bytes);
+        // Reloading accounts.json does not re-run migration.
+        let reloaded = AccountStore::load(&paths).unwrap();
+        assert_eq!(reloaded.infos().len(), 2);
+        assert_eq!(reloaded.current_userid(), Some(13));
+    }
+
+    #[test]
+    fn store_roundtrip_upsert_activate_deactivate_and_ordering() {
+        let (_dir, paths) = temp_paths();
+        let mut store = AccountStore::load(&paths).unwrap();
+        assert_eq!(store.current_userid(), None);
+        store
+            .save_account(&test_material(1, "secret-one"), false)
+            .unwrap();
+        store
+            .save_account(&test_material(2, "secret-two"), true)
+            .unwrap();
+        let mut updated = test_material(1, "secret-one-new");
+        updated.vip_type = 2;
+        store.save_account(&updated, false).unwrap();
+        assert_eq!(store.current_userid(), Some(2));
+        assert_eq!(store.infos().len(), 2);
+        assert_eq!(
+            store.infos()[0].userid,
+            1,
+            "most recently saved sorts first"
+        );
+        assert_eq!(store.infos()[0].vip_type, 2);
+
+        // Raw file must not contain plaintext tokens in hex either.
+        let raw = std::fs::read_to_string(paths.accounts_file()).unwrap();
+        assert!(!raw.contains("secret-one-new"));
+        assert_eq!(raw.contains("dpapi-current-user"), mm_secret::available());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(paths.accounts_file())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let mut reloaded = AccountStore::load(&paths).unwrap();
+        assert_eq!(reloaded.current_userid(), Some(2));
+        assert_eq!(reloaded.current_auth().unwrap().token, "secret-two");
+        assert!(reloaded.activate(99).unwrap().is_none());
+        assert_eq!(reloaded.current_userid(), Some(2));
+        let activated = reloaded.activate(1).unwrap().unwrap();
+        assert_eq!(activated.token, "secret-one-new");
+        reloaded.deactivate().unwrap();
+        assert_eq!(reloaded.current_userid(), None);
+        assert!(reloaded.current_auth().is_none());
+        assert_eq!(reloaded.infos().len(), 2);
+        let guest = AccountStore::load(&paths).unwrap();
+        assert_eq!(
+            guest.current_userid(),
+            None,
+            "guest session survives reload"
+        );
+        assert_eq!(guest.infos().len(), 2);
+    }
+
+    #[test]
+    fn store_remove_switches_or_goes_guest_and_cleans_backup() {
+        let (_dir, paths) = temp_paths();
+        let mut store = AccountStore::load(&paths).unwrap();
+        store
+            .save_account(&test_material(1, "tok-aaa-1"), false)
+            .unwrap();
+        store
+            .save_account(&test_material(2, "tok-bbb-2"), true)
+            .unwrap();
+        store
+            .save_account(&test_material(3, "tok-ccc-3"), false)
+            .unwrap();
+        // Account 2 is current; account 3 was saved most recently without switching,
+        // so 3 has the largest last_used_at. Make 1 the most recently used.
+        store.activate(1).unwrap();
+        store.activate(2).unwrap();
+        assert_eq!(store.current_userid(), Some(2));
+
+        let next = store.remove(2, true).unwrap().expect("switch to next");
+        assert_ne!(next.userid, 2);
+        assert_eq!(store.current_userid(), Some(next.userid));
+        assert_eq!(store.infos().len(), 2);
+        let raw = std::fs::read_to_string(paths.accounts_file()).unwrap();
+        assert!(!raw.contains("tok-bbb-2"));
+        // Removing account 2 never leaves a .bak that still contains its entry.
+        let bak_path = paths.root().join("accounts.json.bak");
+        assert!(
+            !bak_path.exists(),
+            "removal must not keep a .bak with deleted token"
+        );
+
+        let remaining = store.infos().into_iter().next().unwrap().userid;
+        let none = store.remove(remaining, false).unwrap();
+        assert!(none.is_none());
+        assert_eq!(store.current_userid(), None);
+        assert!(store.current_auth().is_none());
+        // Removing non-current id leaves current unchanged.
+        store
+            .save_account(&test_material(5, "tok-five"), true)
+            .unwrap();
+        assert!(store.remove(999, false).unwrap().is_none());
+        assert_eq!(store.current_userid(), Some(5));
+        // Remove non-current existing id leaves current unchanged too.
+        store
+            .save_account(&test_material(6, "tok-six"), false)
+            .unwrap();
+        assert!(store.remove(6, false).unwrap().is_none());
+        assert_eq!(store.current_userid(), Some(5));
+    }
+
+    #[test]
+    fn corrupt_accounts_json_is_backed_up_and_recovers_valid_entries() {
+        let (_dir, paths) = temp_paths();
+        let mut store = AccountStore::load(&paths).unwrap();
+        store
+            .save_account(&test_material(21, "tok-21"), true)
+            .unwrap();
+        store
+            .save_account(&test_material(22, "tok-22"), false)
+            .unwrap();
+
+        // Totally corrupt JSON: backed up to .bak and empty store returned.
+        std::fs::write(paths.accounts_file(), "{broken json").unwrap();
+        let recovered = AccountStore::load(&paths).unwrap();
+        assert!(recovered.infos().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(paths.root().join("accounts.json.bak")).unwrap(),
+            "{broken json"
+        );
+
+        // One bad entry and valid entries: valid entries survive.
+        let mut fresh = AccountStore::load(&paths).unwrap();
+        fresh
+            .save_account(&test_material(21, "tok-21"), true)
+            .unwrap();
+        fresh
+            .save_account(&test_material(22, "tok-22"), false)
+            .unwrap();
+        let raw = std::fs::read_to_string(paths.accounts_file()).unwrap();
+        let mut doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        doc["accounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "userid": 999,
+                "enc": "unknown-scheme",
+                "data": "zzzz"
+            }));
+        std::fs::write(paths.accounts_file(), serde_json::to_string(&doc).unwrap()).unwrap();
+        let recovered = AccountStore::load(&paths).unwrap();
+        assert_eq!(recovered.infos().len(), 2);
+        assert!(recovered.infos().iter().all(|i| i.userid != 999));
     }
 }

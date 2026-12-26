@@ -7,7 +7,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::state::{AppState, LibraryTab, Screen, clamp_index, scroll_window};
+use crate::state::{
+    AppState, HistoryPage, LibraryTab, Screen, clamp_index, heatmap_level, scroll_window,
+};
 use crate::widgets::{self, text, track_list};
 
 use super::{hsplit_pct, pane};
@@ -25,10 +27,24 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             .position(|tab| *tab == state.library.local_tab)
             .unwrap_or(0);
         widgets::tabs::render(frame, area, &titles, active, &theme)
+    } else if state.screen == Screen::History {
+        let titles = ["最近播放", "听歌统计"];
+        let active = match state.history_page {
+            HistoryPage::Recent => 0,
+            HistoryPage::Stats => 1,
+        };
+        widgets::tabs::render(frame, area, &titles, active, &theme)
     } else {
         area
     };
     if body.width == 0 || body.height == 0 {
+        return;
+    }
+    if state.screen == Screen::History {
+        match state.history_page {
+            HistoryPage::Recent => render_collection(frame, body, state, LibraryTab::History),
+            HistoryPage::Stats => render_stats_dashboard(frame, body, state),
+        }
         return;
     }
     let tab = state.library.tab;
@@ -409,6 +425,211 @@ fn render_grouped(frame: &mut Frame, area: Rect, state: &AppState) {
     }
     frame.render_widget(Paragraph::new(lines), body);
 }
+const CLOCK_BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+fn heatmap_style(level: u8, theme: &crate::theme::Theme) -> Style {
+    match level {
+        0 => Style::default().fg(theme.border),
+        1 => Style::default().fg(theme.spectrum_low),
+        2 => Style::default().fg(theme.accent_alt),
+        3 => Style::default().fg(theme.accent),
+        _ => Style::default().fg(theme.success),
+    }
+}
+
+fn render_stats_dashboard(frame: &mut Frame, area: Rect, state: &AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let theme = state.theme;
+    let stats = &state.listening_stats;
+    let w = usize::from(area.width);
+    let total_min = stats.total_ms / 60_000;
+    let summary = format!(
+        " 总实听 {}h{}m · 有效播放 {} 次",
+        total_min / 60,
+        total_min % 60,
+        stats.total_plays
+    );
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let mut summary_spans = vec![Span::styled(
+        text::truncate(&summary, w),
+        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+    )];
+    if stats.loading {
+        summary_spans.push(Span::styled("  (加载中…)", theme.dim_style()));
+    }
+    if let Some(message) = stats.message.as_deref() {
+        summary_spans.push(Span::styled(
+            format!("  · {}", text::truncate(message, w / 2)),
+            Style::default().fg(theme.accent_alt),
+        ));
+    }
+    lines.push(Line::from(summary_spans));
+
+    let board = state.stats_board.min(2);
+    let board_name = match board {
+        0 => "常听曲目",
+        1 => "常听歌手",
+        _ => "常听专辑",
+    };
+    let range_label = if state.stats_all_time {
+        "全部时间"
+    } else {
+        "近 7 天"
+    };
+    let board_title = format!(" {board_name} · {range_label}");
+    let board_hint = "b 换榜  ←/→ 范围";
+    let hint_room = w.saturating_sub(text::width(&board_title) + 2);
+    let mut board_spans = vec![Span::styled(
+        board_title.clone(),
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if hint_room >= text::width(board_hint) {
+        let gap = w.saturating_sub(text::width(&board_title) + text::width(board_hint));
+        board_spans.push(Span::raw(" ".repeat(gap)));
+        board_spans.push(Span::styled(board_hint, theme.dim_style()));
+    }
+    lines.push(Line::from(board_spans));
+
+    let rows = stats.board_rows(board, state.stats_all_time);
+    if rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "   暂无该范围的听歌数据",
+            theme.dim_style(),
+        )));
+    } else {
+        for (index, row) in rows.iter().take(5).enumerate() {
+            let tail = format!(" {} · {}次", text::duration(row.played_ms), row.plays);
+            let tail_w = text::width(&tail);
+            let name = match board {
+                0 if !row.artist.is_empty() => {
+                    format!("{}. {} — {}", index + 1, row.title, row.artist)
+                }
+                2 if !row.artist.is_empty() => {
+                    format!("{}. {} — {}", index + 1, row.title, row.artist)
+                }
+                _ => format!("{}. {}", index + 1, row.title),
+            };
+            let room = w.saturating_sub(tail_w + 3).max(1);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {}", text::truncate(&name, room)),
+                    Style::default().fg(theme.fg),
+                ),
+                Span::styled(tail, Style::default().fg(theme.success)),
+            ]));
+        }
+        for _ in rows.len().min(5)..5 {
+            lines.push(Line::default());
+        }
+    }
+
+    let max_day_ms = stats
+        .heatmap_35d
+        .iter()
+        .map(|d| d.played_ms)
+        .max()
+        .unwrap_or(0);
+    let first_day = stats
+        .heatmap_35d
+        .first()
+        .map(|d| d.day.as_str())
+        .unwrap_or("—");
+    let last_day = stats
+        .heatmap_35d
+        .last()
+        .map(|d| d.day.as_str())
+        .unwrap_or("—");
+    lines.push(Line::from(vec![
+        Span::styled(" 近 35 天活跃 ", Style::default().fg(theme.accent)),
+        Span::styled(format!("{first_day} ~ {last_day}"), theme.dim_style()),
+        Span::styled("  少→多", theme.dim_style()),
+    ]));
+    let weekdays = ["一", "二", "三", "四", "五", "六", "日"];
+    let mut weekday_spans = vec![Span::raw(" ")];
+    for label in weekdays {
+        weekday_spans.push(Span::styled(text::pad_right(label, 3), theme.dim_style()));
+    }
+    lines.push(Line::from(weekday_spans));
+
+    for row_idx in 0..5 {
+        let mut spans = vec![Span::raw(" ")];
+        for col_idx in 0..7 {
+            let idx = row_idx * 7 + col_idx;
+            let ms = stats.heatmap_35d.get(idx).map_or(0, |d| d.played_ms);
+            let level = heatmap_level(ms, max_day_ms);
+            spans.push(Span::styled("██", heatmap_style(level, &theme)));
+            spans.push(Span::raw(" "));
+        }
+        if row_idx == 0 {
+            spans.push(Span::styled(
+                format!("  {}", text::truncate(last_day, w.saturating_sub(30))),
+                theme.dim_style(),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    let max_hour = stats.clock_24h.iter().copied().max().unwrap_or(0);
+    let peak_hour = stats
+        .clock_24h
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, ms)| **ms)
+        .map_or(0, |(h, _)| h);
+    lines.push(Line::from(vec![
+        Span::styled(" 24 小时音乐时钟 ", Style::default().fg(theme.accent)),
+        Span::styled(
+            format!("高峰 {peak_hour:02}:00 · 单位 小时"),
+            theme.dim_style(),
+        ),
+    ]));
+    let mut bar_spans = vec![Span::raw(" ")];
+    for hour in 0..24 {
+        let ms = stats.clock_24h.get(hour).copied().unwrap_or(0);
+        let glyph = if ms == 0 || max_hour == 0 {
+            ' '
+        } else {
+            let level = ms.saturating_mul(8).div_ceil(max_hour).clamp(1, 8) as usize;
+            CLOCK_BARS[level - 1]
+        };
+        bar_spans.push(Span::styled(
+            glyph.to_string(),
+            Style::default().fg(theme.accent),
+        ));
+        bar_spans.push(Span::raw(" "));
+    }
+    lines.push(Line::from(bar_spans));
+    let mut label_chars = vec![' '; 50];
+    for hour in (0..24).step_by(3) {
+        let label = hour.to_string();
+        for (offset, ch) in label.chars().enumerate() {
+            let pos = 1 + hour * 2 + offset;
+            if let Some(slot) = label_chars.get_mut(pos) {
+                *slot = ch;
+            }
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        label_chars.into_iter().collect::<String>(),
+        theme.dim_style(),
+    )));
+
+    lines.push(Line::from(Span::styled(
+        text::truncate(
+            " Tab 最近播放 · ←/→ 范围 · b 榜单 · r 刷新 · x 导出文本 · X 导出JSON",
+            w,
+        ),
+        theme.dim_style(),
+    )));
+
+    frame.render_widget(Paragraph::new(lines).style(theme.base()), area);
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::field_reassign_with_default)]

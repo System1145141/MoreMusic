@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <specVersion>
+    <major>1</major>
+    <minor>0</minor>
+  </specVersion>
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+    <friendlyName>Living &amp; Room TV</friendlyName>
+    <manufacturer>Example Corp</manufacturer>
+    <modelName>ExampleTV 3000</modelName>
+    <UDN>uuid:4d696e69-444c-164e-9d41-001ec94a0001</UDN>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+        <serviceId>urn:upnp-org:serviceId:RenderingControl</serviceId>
+        <controlURL>/upnp/control/rendercontrol1</controlURL>
+        <eventSubURL>/upnp/event/rendercontrol1</eventSubURL>
+        <SCPDURL>/xml/rendercontrol1.xml</SCPDURL>
+      </service>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+        <serviceId>urn:upnp-org:serviceId:AVTransport</serviceId>
+        <controlURL>control/avt1</controlURL>
+        <eventSubURL>/upnp/event/avt1</eventSubURL>
+        <SCPDURL>/xml/avt1.xml</SCPDURL>
+      </service>
+      <!-- A second AVTransport service must be ignored: we pick the first. -->
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:2</serviceType>
+        <controlURL>/second/avt</controlURL>
+      </service>
+    </serviceList>
+    <deviceList>
+      <device>
+        <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+        <friendlyName>Embedded Subdevice Should Not Win</friendlyName>
+        <modelName>SubModel</modelName>
+        <UDN>uuid:embedded-0001</UDN>
+      </device>
+    </deviceList>
+  </device>
+</root>

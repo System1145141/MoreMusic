@@ -18,6 +18,7 @@ mm-dsp-host = { workspace = true }
 mm-library = { workspace = true }
 mm-lyrics = { workspace = true }
 mm-provider = { workspace = true }
+mm-platform = { workspace = true }
 mm-ui = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
@@ -25,6 +26,8 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 crossterm = { workspace = true }
 ureq = { workspace = true }
+url = { workspace = true }
+semver = "1"
 md-5 = { workspace = true }
 ratatui = { workspace = true }
 crossbeam-channel = { workspace = true }

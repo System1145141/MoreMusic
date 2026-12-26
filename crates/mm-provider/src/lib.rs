@@ -9,7 +9,10 @@ pub mod lyric_match;
 pub mod models;
 pub mod signing;
 
-pub use auth::{LoginClient, QrStatus, QrTicket, is_mobile, mask_mobile};
+pub use auth::{
+    LoginClient, OpenplatQrStatus, QqQrSession, QrStatus, QrTicket, ThirdPartyQrKind,
+    ThirdPartyQrTicket, WxQrSession, is_mobile, mask_mobile, parse_token_import,
+};
 pub use client::{KugouClient, REFERER, SignMode, USER_AGENT};
 pub use kugou::KugouProvider;
 pub use models::{QualityCandidate, TrackId, UrlItem, parse_expiry, pick_candidate};

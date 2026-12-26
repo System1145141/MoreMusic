@@ -11,7 +11,7 @@ use mm_core::{MError, Result};
 use rusqlite::Connection;
 
 /// Schema version this crate produces.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// Number of columns in [`TRACK_COLUMNS`]; queries that append extra columns
 /// (e.g. `h.played_at`) read them starting at this index.
@@ -217,8 +217,35 @@ ALTER TABLE tracks ADD COLUMN segment_start_ms INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tracks ADD COLUMN segment_end_ms INTEGER;
 ";
 
+/// Version 7: account-shared listening ledger (v0.6.0 M6-03).
+///
+/// Snapshots title/artist/album text and intentionally has no foreign keys to
+/// `tracks` or `history`, so capping history or pruning local tracks never
+/// erases listening statistics.
+const V7: &str = "
+CREATE TABLE IF NOT EXISTS listening_daily (
+    day       TEXT    NOT NULL,
+    track_key TEXT    NOT NULL,
+    title     TEXT    NOT NULL,
+    artist    TEXT    NOT NULL,
+    album     TEXT    NOT NULL,
+    played_ms INTEGER NOT NULL DEFAULT 0,
+    plays     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, track_key)
+);
+CREATE INDEX IF NOT EXISTS idx_listening_daily_day ON listening_daily (day);
+
+CREATE TABLE IF NOT EXISTS listening_hours (
+    day       TEXT    NOT NULL,
+    hour      INTEGER NOT NULL,
+    played_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, hour)
+);
+CREATE INDEX IF NOT EXISTS idx_listening_hours_day ON listening_hours (day);
+";
+
 /// All migrations, in order. Index `i` upgrades version `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
 
 /// Open (creating if needed) the database at `path` and bring it up to date.
 pub fn open(path: &Path) -> Result<Connection> {
@@ -315,6 +342,8 @@ mod tests {
             "favorites",
             "history",
             "kv",
+            "listening_daily",
+            "listening_hours",
             "playlist_items",
             "playlists",
             "scans",
@@ -454,5 +483,29 @@ mod tests {
         );
         // Re-running the migration is a no-op and keeps the marker.
         assert_eq!(migrate(&conn).expect("migrate again"), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn upgrades_v6_to_listening_ledger_without_track_foreign_keys() {
+        let conn = Connection::open_in_memory().expect("open");
+        for sql in [V1, V2, V3, V4, V5, V6] {
+            conn.execute_batch(sql).expect("apply legacy migration");
+        }
+        conn.execute_batch("PRAGMA user_version = 6;")
+            .expect("stamp v6");
+        assert_eq!(migrate(&conn).expect("migrate"), SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 7);
+        // Ledger rows survive track deletion and foreign key checks pass.
+        conn.execute_batch(
+            "INSERT INTO tracks (id, path, title) VALUES (42, '/a.mp3', 'A');
+             INSERT INTO listening_daily (day, track_key, title, artist, album, played_ms) \
+             VALUES ('2026-12-26', 'k', 'T', '', '', 1000);
+             DELETE FROM tracks WHERE id = 42;",
+        )
+        .expect("ledger independent of tracks");
+        let kept: i64 = conn
+            .query_row("SELECT count(*) FROM listening_daily", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(kept, 1);
     }
 }

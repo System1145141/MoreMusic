@@ -1,0 +1,21 @@
+{
+  "success": true,
+  "code": 200,
+  "data": {
+    "name": "测试酷我歌单",
+    "musicList": [
+      {
+        "name": "平凡之路",
+        "artist": "朴树",
+        "musicrid": "12345",
+        "duration": 302
+      },
+      {
+        "name": "演员",
+        "artist": "薛之谦",
+        "musicrid": "67890",
+        "duration": 261
+      }
+    ]
+  }
+}

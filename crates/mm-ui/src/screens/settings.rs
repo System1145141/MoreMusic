@@ -313,12 +313,15 @@ mod tests {
                 compact.contains("WASAPI独占") && compact.contains("回退共享"),
                 "exclusive hint must describe the real exclusive mode: {text}"
             );
+        } else if cfg!(target_os = "linux") {
+            assert!(
+                compact.contains("ALSAhw独占") && compact.contains("回退共享"),
+                "Linux exclusive hint must describe ALSA hw with shared fallback: {text}"
+            );
         } else {
             assert!(
-                compact.contains("仅共享输出")
-                    && compact.contains("ALSA")
-                    && compact.contains("v0.6.0"),
-                "exclusive hint must state the shared-only reality: {text}"
+                compact.contains("仅共享输出"),
+                "other platforms stay shared-only: {text}"
             );
         }
     }

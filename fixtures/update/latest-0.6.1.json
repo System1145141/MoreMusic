@@ -1,0 +1,8 @@
+{
+  "tag_name": "v0.6.1",
+  "html_url": "https://github.com/System1145141/MoreMusic/releases/tag/v0.6.1",
+  "name": "MoreMusic v0.6.1",
+  "body": "## 新增\n\n- DLNA / UPnP 投放（M6-07）\n- GitHub 更新检查与 `--check-update`（M6-08）\n\n## 修复\n\n- 修复若干稳定性问题 & 提升性能",
+  "draft": false,
+  "prerelease": false
+}

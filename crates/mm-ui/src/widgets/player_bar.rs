@@ -284,6 +284,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 Style::default().fg(theme.warning),
             ));
         }
+        if let Some(cast_label) = crate::widgets::status_bar::cast_status_label(state) {
+            spans.push(Span::styled(
+                format!(" │ {cast_label} "),
+                Style::default().fg(theme.accent),
+            ));
+        }
         if let Some(scan) = &state.scan
             && scan.is_busy()
         {

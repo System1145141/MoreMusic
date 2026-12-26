@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 mod app;
+pub(crate) mod cast;
 mod cli;
+mod external;
 mod fm;
 mod ipc;
 mod logging;
@@ -12,6 +14,10 @@ mod session;
 mod stream_cache;
 mod stream_recovery;
 mod term;
+mod tz;
+pub(crate) mod update;
+mod v060_pure;
+mod view_map;
 
 use std::process::ExitCode;
 
@@ -58,6 +64,19 @@ fn run() -> anyhow::Result<ExitCode> {
         eprintln!("warning: {e}; using defaults");
     }
     session::apply_overrides(&mut config, &cli);
+
+    if cli.check_update {
+        let result = update::check_latest(
+            env!("CARGO_PKG_VERSION"),
+            config.provider.proxy.as_deref(),
+            config.provider.timeout_secs,
+        );
+        match &result {
+            Ok(status) => println!("{}", update::format_update_message(status)),
+            Err(err) => eprintln!("检查更新失败：{err}"),
+        }
+        return Ok(ExitCode::from(update::exit_code_u8(&result)));
+    }
 
     if cli.selftest {
         return selftest(&paths, &config, &cli);
@@ -169,8 +188,14 @@ fn import_playlists_only(
 }
 
 fn logout_only(paths: &AppPaths) -> anyhow::Result<ExitCode> {
+    let mut store = mm_core::AccountStore::load(paths)?;
+    if let Some(uid) = store.current_userid() {
+        store.remove(uid, false)?;
+    }
+    // Also remove the legacy v0.5 credential file so rolling back to v0.5.x
+    // cannot silently sign the user back in after an explicit `--logout`.
     mm_core::AccountFile::clear(paths)?;
-    println!("已退出登录");
+    println!("已退出当前账号并清除其已保存凭据");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -183,7 +208,7 @@ fn logout_only(paths: &AppPaths) -> anyhow::Result<ExitCode> {
 fn user_playlists_only(paths: &AppPaths, config: &Config) -> anyhow::Result<ExitCode> {
     use mm_core::MusicProvider as _;
 
-    let Some(auth) = mm_core::AccountFile::load(paths)? else {
+    let Some(auth) = mm_core::AccountStore::load(paths)?.current_auth() else {
         println!("未登录");
         return Ok(ExitCode::SUCCESS);
     };
@@ -227,7 +252,7 @@ fn playlist_songs_only(
 ) -> anyhow::Result<ExitCode> {
     use mm_core::MusicProvider as _;
 
-    let Some(auth) = mm_core::AccountFile::load(paths)? else {
+    let Some(auth) = mm_core::AccountStore::load(paths)?.current_auth() else {
         println!("未登录");
         return Ok(ExitCode::SUCCESS);
     };
@@ -283,7 +308,7 @@ fn playlist_songs_only(
 fn login_status(paths: &AppPaths, config: &Config) -> anyhow::Result<ExitCode> {
     use mm_provider::auth::LoginClient;
 
-    let Some(auth) = mm_core::AccountFile::load(paths)? else {
+    let Some(auth) = mm_core::AccountStore::load(paths)?.current_auth() else {
         println!("未登录");
         return Ok(ExitCode::SUCCESS);
     };
@@ -359,7 +384,8 @@ fn login_qr(paths: &AppPaths, config: &Config) -> anyhow::Result<ExitCode> {
                 }
             }
             Ok(QrStatus::Confirmed(auth)) => {
-                mm_core::AccountFile::save(paths, auth.as_ref())?;
+                let mut store = mm_core::AccountStore::load(paths)?;
+                store.save_account(auth.as_ref(), true)?;
                 let name = client
                     .profile(auth.as_ref())
                     .ok()
@@ -396,7 +422,7 @@ fn play_online(
     let provider = mm_provider::kugou(&config.provider);
     // Use the stored account like the TUI does; otherwise a signed-in member
     // probing the command line was served the anonymous 128 kbps / trial tier.
-    if let Some(auth) = mm_core::AccountFile::load(paths)? {
+    if let Some(auth) = mm_core::AccountStore::load(paths)?.current_auth() {
         provider.set_auth(Some(auth));
     }
     let request = SearchRequest {
@@ -584,7 +610,7 @@ fn fetch_lyric_only(paths: &AppPaths, config: &Config, query: &str) -> anyhow::R
     use mm_core::provider::LyricRequest;
 
     let provider = mm_provider::kugou(&config.provider);
-    if let Some(auth) = mm_core::AccountFile::load(paths)? {
+    if let Some(auth) = mm_core::AccountStore::load(paths)?.current_auth() {
         provider.set_auth(Some(auth));
     }
     let decoded = mm_provider::TrackId::decode(query)

@@ -7,6 +7,165 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
+### Added
+
+- **QQ / WeChat login & token-import fallback（M6-01）** — account screen adds 「QQ登录」
+  and 「微信登录」 tabs. QQ runs the mobile OAuth `ptqrshow`/`ptqrlogin` flow with an
+  isolated cookie jar, `hash33` `ptqrtoken`, PNG QR module-matrix decoding with a
+  4-module quiet zone and manual redirect-hop capture of `openid`/`access_token`;
+  WeChat runs `sdk/qrconnect` SHA-1 ticket signing (pure-Rust SHA-1 tested against
+  standard vectors) and long-poll status mapping (408 wait / 404 scanned / 402 expired /
+  403 cancelled / 405 confirmed, long-poll timeouts continue polling). Both exchange
+  `access_token`/`openid` at `/v6/login_by_openplat` (`partnerid` 1 / 36) and decrypt
+  `secu_params` through the existing `finish_login` helper; explicit `Cancelled`
+  state and `c` cancel key. When signing/risk control blocks openplat, the experimental
+  **token / Cookie / JSON 文件路径导入** (`i`/`I` on account tabs) accepts JSON or
+  `token=...; userid=...` text, verifies online via `profile` (then `refresh` fallback),
+  and only persists on success. Live phone QR/openplat responses are **not** claimed
+  verified without real accounts (recorded in `docs/login.md` and research notes).
+- **Multi-account storage & isolation（M6-02）** — new versioned `accounts.json`
+  (`AccountStore`) seals each `AuthMaterial` independently with DPAPI (per-entry
+  `dpapi-current-user`/`plain` fallback, Unix `0600`, atomic writes). First load migrates
+  v1 `account.json` preserving `account.json.v1.bak` and leaving `account.json` for
+  v0.5 rollback; v2 saves never touch legacy files. 「账号列表」 tab manages saved
+  accounts (switch `Enter`, remove `d` with confirm, import `i`), and logout offers
+  **退出并保留账号** (`l` / `LogoutKeep`, `deactivate`) vs **删除凭据退出** (`L`/`D` /
+  `LoginAction::Logout`, also clearing legacy credential files). Removing credentials
+  never leaves the deleted token in `accounts.json.bak`. Switching/logging in/out:
+  bumps a login `session_epoch` tag on every `LoginEvent`, **replaces** the provider and
+  fetch mpsc channels so old background senders are dropped, rebuilds `Arc<KugouProvider>`
+  and `StreamCache` (fresh URL cache, fresh FM `cur_mark` and refresh lock), cancels QR
+  polls, clears cloud playlists / liked playlist / online details & results / recommendations
+  / FM session / remote stream-recovery & resume context, and reloads the new account's
+  profile, playlists and likes. Persisted multi-bucket resume stays isolated by existing
+  `uid:<userid>` `account_scope`; local library, custom playlists, local `f` favourites,
+  ratings and local history remain shared. Token refresh install guards against
+  overwriting a different account installed during an in-flight exchange.
+- **Listening statistics & rankings（M6-03）** — SQLite schema **v6 → v7** migration adds
+  account-shared `listening_daily` and `listening_hours` rollup tables (no foreign keys
+  to `tracks`/`history`, so pruning missing tracks or the 1 000-row history never loses
+  totals). `ListeningTracker` accumulates only real audible wall-clock intervals
+  (consecutive playing & non-stalled samples, seek/suspend jumps and frozen positions
+  excluded, hour/midnight boundaries split cleanly) and counts an effective play once
+  per session when audible time reaches **30 s**; deltas persist on pause/stall/track
+  switch and every 15 s while playing, plus on shutdown. `Screen::History` gains a
+  `Tab`-switched 「听歌统计」 view: total time/play count, 7-day/all-time top tracks,
+  artists and albums (`b` switches board, `←`/`→` switches range), 35-day activity
+  heatmap and 24-hour music clock, plus text (`.txt`) and JSON (`.json`) export to
+  `<config>/stats-export/` (`x` / `X`).
+- **External playlist import first wave（M6-04）** — `Shift+I` on library/playlist
+  screens opens the external import modal. Supports public share URLs (short links /
+  meta-refresh redirect resolution where applicable) for **网易云** (`playlist/detail`
+  JSON), **QQ 音乐** (`getcdinfo_byids` `songlist`), **酷狗** (extracted id via signed
+  `provider.playlist`), **酷我** (`kw_token` cookie + `csrf` `playListInfo`) and **汽水**
+  (`RENDER_DATA` URL-encoded JSON extraction), plus **纯文本** (`歌名 - 歌手` lines with
+  numbering/tab/dash variants) and **文件路径** text import. Kugou matching scores
+  normalized title/base-title/artist/duration and applies a conservative acceptance
+  threshold so wrong covers/versions become 未匹配 rather than bad matches; worker runs
+  with polite 120 ms pacing, one retry per failed search, abort after 5 consecutive
+  search failures, cooperative `cancel` flag checked between requests, and sequence/task-id
+  isolation on account switch or close. Preview shows matched/unmatched counts, `f`
+  filters unmatched only, and supports new playlist (auto-fill from source name) or
+  existing playlist target with explicit conflict policy **追加到同名歌单** vs
+  **自动重命名新建**. Commit runs one SQLite transaction upserting matched `RemoteTrack`
+  rows as `source='remote'` rows (synthetic `kugou:<id>` path, never pruned as local
+  missing files) and linking them; remote rows in a playlist play through the online
+  queue and can be removed from the playlist with `d`. **Degraded by documented spike
+  boundary**: Spotify / Apple Music URLs return an explicit `不支持/需要凭据` message;
+  anti-bot / App-only Qishui landing pages return an explicit degraded message pointing
+  to plain-text import. Offline fixtures and parsers are tested; external public web
+  pages are not claimed verified live in this environment.
+- **Windows SMTC & Linux MPRIS media controls（M6-05 / M6-06）** — safe cross-platform
+  facade in `mm-platform` (`MediaSession` types, `SmtcSession`, `MprisSession` stubs on
+  other OSes) publishing title/artist/album/cover/duration/position/status/volume and
+  routing buttons to App commands through `App::on_player_command` (so online queues,
+  FM and buffering seek guards stay authoritative). Windows SMTC runs WinRT objects on a
+  dedicated MTA thread and shuts down cleanly (console `GetForCurrentView` fallback and
+  real hardware still require Windows hand-test). Linux MPRIS uses `zbus 5.19` blocking
+  session bus on a background thread with non-blocking interface handlers, full Player
+  properties/methods and `Seeked`/property updates; missing D-Bus session returns
+  `Ok(None)` with graceful degradation (verified against a real local D-Bus session in
+  tests). Settings `Audio` rows `integration.smtc` / `integration.mpris` enable/disable live.
+- **DLNA / UPnP casting（M6-07）** — new `mm-app::cast` module: bounded SSDP M-SEARCH
+  discovery of MediaRenderers, namespace-tolerant device XML parser resolving `URLBase`
+  and relative AVTransport / RenderingControl control URLs, SOAP envelope/action/fault
+  handling with XML escaping and DIDL-Lite metadata, and a pure-Rust `std` LAN HTTP media
+  relay with 128-bit random capability path tokens, single `Range` (`206`/`Content-Range`/
+  `416`) and `HEAD` support, strict token allowlist (only current + previous published
+  tokens retained, ≤2), header size cap and clean socket wakeup on `Drop`. `F6` opens the
+  cast picker modal (also from Settings action rows); cast transport, volume, seek and
+  track-change follow (waiting for online tracks to finish caching, with explicit toast
+  for unfinished `.part` or CUE virtual tracks rather than transcoding) run via SOAP on
+  background threads; local audio is muted while casting and previous mute state restored
+  on disconnect, picker close, or app shutdown. `cast.*` settings rows cover local mute,
+  remember device, default volume and discovery timeout; cast volume plays through
+  RenderingControl.
+- **Update check & `--check-update`（M6-08）** — queries GitHub Releases `latest` with a
+  proper `User-Agent`/`Accept`, honours `provider.proxy` and `provider.timeout_secs`,
+  parses tags with `semver` (prerelease-aware; older tags never downgrade-prompt),
+  rejects drafts/prereleases/non-http URLs and never implements binary self-replacement.
+  `--check-update` prints Chinese status and exits **0 = already latest**, **10 = update
+  available**, **1 = check failed** (CLI syntax errors remain exit 2). Settings `关于`
+  adds `检查更新` action row (result dialog with changelog; release URL copied via OSC52 +
+  fallback file, never auto-opens browser unasked) and `启动时自动检查更新` toggle
+  (default off; startup failures are silent in logs and never block startup).
+- **Linux ALSA `hw` exclusive output（M6-09）** — `mm-platform::alsa` opens `hw:` PCM
+  devices directly on a dedicated render thread (safe `alsa` 0.11 wrapper, no unsafe
+  needed outside `mm-platform` facade), negotiates stereo S32LE / packed S24_3LE / S16LE
+  and candidate rates/buffers, starts stopped with `resume`/`pause`, recovers EPIPE via
+  `prepare`, and classifies EBUSY as `Busy` with a clear PulseAudio/PipeWire occupancy
+  message. `mm-audio::device` now attempts exclusive on Linux when `audio.exclusive` is
+  on and falls back to shared CPAL with `fallback_warning` on failure; `hw` devices are
+  listed distinctly and status bar shows `独占`/`共享`. `PLATFORM_SHARED_NOTICE` and
+  settings hints updated.
+
+### Changed
+
+- **CI & release toolchain pinned to Rust 1.101.0**: `.github/workflows/ci.yml` (test
+  matrix + smoke job) and `release.yml` pass `toolchain: 1.101.0` to
+  `dtolnay/rust-toolchain@stable` so a newly released stable Clippy cannot break
+  unchanged master CI or tags unexpectedly. Updated `docs/login.md` (v2 multi-account
+  layout, corrected backup/clear semantics, QQ/WX/token-import flows) and `docs/settings.md`,
+  `docs/research/kugou-capabilities-2026.md` (v0.6 spike/degradation records), `README.md`,
+  `docs/parity.md` and `docs/feature-plan.md`.
+- `mm-library` schema version is now **7** (`listening_daily` / `listening_hours`);
+  `mm-app` calls `mm-platform` directly (`mm-platform` workspace dep added); new `mm-app`
+  dependencies `semver` and `url` (no new HTTP server or native heavy dependency).
+- Headless `--login-qr` saves into `accounts.json` (active account) and `--logout`
+  removes the current saved account's credentials and legacy `account.json`; other
+  headless account commands read `AccountStore`'s active account.
+
+### Fixed
+
+- **流式播放重试失败：流式重取缺少曲目标识（user-reported streaming retry bug）** — after
+  a progressive download finished (`on_fetch_done` promotion) or failed, both
+  `stream_key` and `pending_remote` were cleared while `remote_now` remained `Some`.
+  Stall/progress recovery still treated `remote_now.is_some()` as an active stream, then
+  `start_stream_refetch` derived its key solely from `pending_remote`/`stream_key`,
+  failed preflight with `流式重取缺少曲目标识` and burned all 3 retry attempts into
+  `EnterError` (`流式播放重试失败：…`). Fixed by:
+  (1) gating both `on_stream_stalled` and `tick_stream_recovery` progress synthesis on an
+  actual growing stream (`active_growing_stream`: `stream_key` present and progress
+  slot not done/failed, playback `Playing`, plus the 1.5 s near-end guard in both paths);
+  (2) deriving refetch key and track from `current_remote_id`/`remote_now`/`now_track`
+  via pure helpers (`refetch_key_for_remote`, `refetch_track_for_remote`) that ignore
+  stale keys belonging to other tracks and never require pending/stream keys;
+  (3) when the track is already a complete local cache file, resuming directly from that
+  file (`load_with_seek` + `play`) on refetch and manual retry instead of re-downloading
+  a redundant fresh `.part` file or failing when offline;
+  (4) clearing `current_remote_id`, stream keys and recovery state on non-remote
+  `PlayerEvent::Track` transitions and `leave_remote_playback`, resetting recovery on
+  `on_fetch_failed`, and accepting `recovery_target_matches` for the cleared-key state
+  only when `pending_remote` and `stream_key` are both `None` and `current_remote_id`
+  still matches. Regression unit tests cover key derivation, stale-key filtering,
+  fallback track lookup, `.part` vs complete file detection and post-clear target matching.
+- **Rust 1.101 Clippy `manual_range_patterns` on master**: `mm-ui/src/keymap.rs` Search
+  `screen_owns` pattern `'j' | 'k' | 'i'` is now `'i'..='k'` (fixes the exact lint that
+  failed both ubuntu and windows Clippy steps on v0.5.1 tag `v0.5.1` / master CI).
+
+
 ## [0.5.1] - 2026-12-26
 
 ### Fixed
@@ -973,7 +1132,8 @@ First public release: milestones M0–M5 are complete.
   tag-triggered release workflow with prebuilt Windows/Linux binaries, changelog-driven
   release notes, and architecture, contract, parity, mouse and login documentation.
 
-[Unreleased]: https://github.com/System1145141/MoreMusic/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/System1145141/MoreMusic/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.6.0
 [0.5.1]: https://github.com/System1145141/MoreMusic/releases/tag/v0.5.1
 [0.5.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.5.0
 [0.4.0]: https://github.com/System1145141/MoreMusic/releases/tag/v0.4.0

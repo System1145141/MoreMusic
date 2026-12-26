@@ -513,6 +513,127 @@ impl KugouClient {
 
 const RETRY_DELAY: Duration = Duration::from_millis(200);
 
+/// Maximum body size buffered by [`raw_http_request`] (16 MiB).
+const MAX_RAW_BODY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Response of an external (non-Kugou) HTTP call.
+#[derive(Debug, Clone)]
+pub struct RawHttpResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// All response headers as `(lowercase_name, value)` pairs, in wire order.
+    pub headers: Vec<(String, String)>,
+    /// Raw response body bytes.
+    pub body: Vec<u8>,
+}
+
+impl RawHttpResponse {
+    /// First value of a header (case-insensitive name).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// All values of a header (for repeated `Set-Cookie` headers).
+    pub fn header_values<'a>(&'a self, name: &str) -> Vec<&'a str> {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    /// All `Set-Cookie` header values.
+    pub fn set_cookies(&self) -> Vec<String> {
+        self.header_values("set-cookie")
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Body decoded as UTF-8 (lossy for non-text payloads).
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// Build a dedicated ureq agent for external OAuth endpoints.
+///
+/// Unlike [`KugouClient`]'s agent, this sets no Kugou `User-Agent` and honours
+/// `max_redirects` (0 for manual redirect chains) and the configured proxy.
+pub fn external_agent(
+    cfg: &ProviderSettings,
+    timeout: Duration,
+    max_redirects: u32,
+) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(max_redirects)
+        .timeout_global(Some(timeout));
+    if let Some(proxy) = cfg
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        match ureq::Proxy::new(proxy) {
+            Ok(parsed) => builder = builder.proxy(Some(parsed)),
+            Err(err) => tracing::warn!(%err, "ignoring invalid proxy"),
+        }
+    }
+    builder.build().new_agent()
+}
+
+/// Run one raw GET (when `body` is `None`) or POST (when `Some`) with only the
+/// caller-supplied headers. Kugou cookies and Referer are never injected.
+pub fn raw_http_request(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Result<RawHttpResponse, ProviderError> {
+    let mut response = match body {
+        Some(bytes) => {
+            let mut req = agent.post(url);
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            req.send(bytes).map_err(|e| map_transport(&e))?
+        }
+        None => {
+            let mut req = agent.get(url);
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            req.call().map_err(|e| map_transport(&e))?
+        }
+    };
+    let status = response.status().as_u16();
+    let mut pairs = Vec::with_capacity(response.headers().len());
+    for (name, value) in response.headers() {
+        if let Ok(text) = value.to_str() {
+            pairs.push((name.as_str().to_ascii_lowercase(), text.to_string()));
+        }
+    }
+    let mut bytes = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(MAX_RAW_BODY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ProviderError::Network(format!("读取响应失败: {e}")))?;
+    if bytes.len() as u64 > MAX_RAW_BODY_BYTES {
+        return Err(ProviderError::Network("响应内容过大".to_string()));
+    }
+    Ok(RawHttpResponse {
+        status,
+        headers: pairs,
+        body: bytes,
+    })
+}
+
 /// Seconds since the Unix epoch.
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -670,6 +791,54 @@ fn string_field(value: &Value, keys: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_http_request_preserves_custom_headers_and_manual_redirects() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let read = std::io::Read::read(&mut stream, &mut buf).expect("read req");
+            let req = String::from_utf8_lossy(&buf[..read]).into_owned();
+            let lower = req.to_ascii_lowercase();
+            assert!(lower.contains("user-agent: customua/1.0"), "{req}");
+            assert!(
+                lower.contains("referer: https://xui.ptlogin2.qq.com/"),
+                "{req}"
+            );
+            assert!(lower.contains("cookie: pt_login_sig=sig"), "{req}");
+            assert!(!lower.contains("kugou"), "kugou header leaked: {req}");
+            let head = "HTTP/1.1 302 Found\r\nLocation: auth://tauth.qq.com/?access_token=abc\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: qrsig=xyz; Path=/\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPNG!";
+            stream.write_all(head.as_bytes()).expect("write head");
+        });
+
+        let agent = external_agent(&ProviderSettings::default(), Duration::from_secs(5), 0);
+        let url = format!("http://{addr}/qr");
+        let resp = raw_http_request(
+            &agent,
+            &url,
+            &[
+                ("User-Agent", "CustomUA/1.0"),
+                ("Referer", "https://xui.ptlogin2.qq.com/"),
+                ("Cookie", "pt_login_sig=sig"),
+            ],
+            None,
+        )
+        .expect("request");
+        server.join().expect("server thread");
+
+        assert_eq!(resp.status, 302);
+        assert_eq!(
+            resp.header("location"),
+            Some("auth://tauth.qq.com/?access_token=abc")
+        );
+        assert_eq!(resp.header_values("Set-Cookie").len(), 2);
+        assert_eq!(resp.body, b"PNG!");
+    }
 
     #[test]
     fn api_error_reads_errcode_and_msg_verbatim() {

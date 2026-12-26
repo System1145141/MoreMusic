@@ -59,6 +59,8 @@ pub struct Cli {
     pub help: bool,
     /// Print version.
     pub version: bool,
+    /// Check GitHub Releases for a newer version, print the result, then exit.
+    pub check_update: bool,
 }
 
 /// CLI parse failure.
@@ -128,6 +130,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, CliError> {
             "-h" | "--help" => cli.help = true,
             "-V" | "--version" => cli.version = true,
             "--selftest" => cli.selftest = true,
+            "--check-update" => cli.check_update = true,
             "--no-restore" => cli.no_restore = true,
             "--scan" => cli.scan = true,
             "--capture" => {
@@ -213,6 +216,8 @@ OPTIONS:
     -h, --help              show this help
     -V, --version           show version
         --selftest          verify crates, config dir, presets, then exit
+        --check-update      check GitHub for the latest release and exit
+                            (exit codes: 0=已最新, 10=有新版本, 1=检查失败)
         --config-dir DIR    use DIR instead of %APPDATA%\\MoreMusic
         --device NAME       use this audio output device
         --list-devices      list audio output devices and exit
@@ -404,6 +409,19 @@ mod v050_cli_tests {
         assert_eq!(cli.inspect_dsp.as_deref(), Some("/tmp/libfoo.so"));
         let err = parse_args(&["--inspect-dsp"]).expect_err("missing value");
         assert!(matches!(err, CliError::MissingValue(_)), "{err:?}");
+    }
+
+    #[test]
+    fn check_update_flag_parses_and_is_documented() {
+        let cli = parse_args(&["--check-update"]).expect("check-update flag");
+        assert!(cli.check_update);
+        assert!(!cli.help && !cli.version && !cli.selftest);
+        assert_eq!(
+            parse_args(&["--check-update=yes"]).unwrap_err(),
+            CliError::UnknownOption("--check-update=yes".into())
+        );
+        assert!(HELP.contains("--check-update"));
+        assert!(HELP.contains("10=有新版本"));
     }
 
     #[test]

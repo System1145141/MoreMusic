@@ -294,6 +294,29 @@ impl LibraryHandle {
         self.request(move |lib| lib.record_play(track, time::now_ms()))
     }
 
+    /// Persist a batch of listening ledger deltas (M6-03).
+    pub fn record_listening(&self, deltas: Vec<crate::listening::ListeningDelta>) -> Result<()> {
+        self.request(move |lib| lib.record_listening(&deltas))
+    }
+
+    /// Aggregate listening statistics independent of play history (M6-03).
+    pub fn listening_stats(
+        &self,
+        now_ms: i64,
+        tz_offset_secs: i32,
+    ) -> Result<crate::listening::ListeningStats> {
+        self.request(move |lib| lib.listening_stats(now_ms, tz_offset_secs))
+    }
+
+    /// Atomically upsert matched provider tracks and link them into a playlist.
+    pub fn commit_external_playlist(
+        &self,
+        target: crate::external_commit::ExternalPlaylistTarget,
+        tracks: Vec<mm_core::RemoteTrack>,
+    ) -> Result<crate::external_commit::ExternalPlaylistCommit> {
+        self.request(move |lib| lib.commit_external_playlist(&target, &tracks))
+    }
+
     /// Most recent plays, newest first (0 means the history cap).
     pub fn history(&self, limit: usize) -> Result<Vec<Track>> {
         self.request(move |lib| lib.history(limit))

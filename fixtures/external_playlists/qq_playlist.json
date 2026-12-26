@@ -1,0 +1,28 @@
+{
+  "code": 0,
+  "cdlist": [
+    {
+      "dissname": "测试QQ歌单",
+      "songlist": [
+        {
+          "songname": "孤勇者",
+          "singer": [
+            {
+              "name": "陈奕迅"
+            }
+          ],
+          "interval": 253
+        },
+        {
+          "songname": "起风了",
+          "singer": [
+            {
+              "name": "买辣椒也用券"
+            }
+          ],
+          "interval": 325
+        }
+      ]
+    }
+  ]
+}

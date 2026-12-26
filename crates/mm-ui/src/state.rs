@@ -1458,6 +1458,32 @@ impl OnlineView {
     }
 }
 
+/// Which login method a QR code on `AccountView` belongs to (M6-02).
+///
+/// mm-app sets `AccountView::qr_kind` together with `AccountView::qr` so a
+/// Kugou QR is never rendered under the QQ or WeChat caption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccountQrKind {
+    /// Kugou / 酷狗概念版 QR code.
+    #[default]
+    Kugou,
+    /// QQ QR code.
+    Qq,
+    /// WeChat (微信) QR code.
+    WeChat,
+}
+
+impl AccountQrKind {
+    /// The account tab that renders this QR kind.
+    pub const fn tab(self) -> AccountTab {
+        match self {
+            Self::Kugou => AccountTab::Qr,
+            Self::Qq => AccountTab::Qq,
+            Self::WeChat => AccountTab::WeChat,
+        }
+    }
+}
+
 /// Tabs of the concept-version account screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AccountTab {
@@ -1468,11 +1494,24 @@ pub enum AccountTab {
     Phone,
     /// Signed-in profile and token details.
     Info,
+    /// QQ QR login.
+    Qq,
+    /// WeChat QR login.
+    WeChat,
+    /// Saved multi-account list and token import.
+    Accounts,
 }
 
 impl AccountTab {
     /// All tabs in display order.
-    pub const ALL: [AccountTab; 3] = [AccountTab::Qr, AccountTab::Phone, AccountTab::Info];
+    pub const ALL: [AccountTab; 6] = [
+        AccountTab::Qr,
+        AccountTab::Phone,
+        AccountTab::Qq,
+        AccountTab::WeChat,
+        AccountTab::Info,
+        AccountTab::Accounts,
+    ];
 
     /// Tab title.
     pub const fn title(self) -> &'static str {
@@ -1480,6 +1519,9 @@ impl AccountTab {
             AccountTab::Qr => "扫码登录",
             AccountTab::Phone => "手机号登录",
             AccountTab::Info => "账号信息",
+            AccountTab::Qq => "QQ登录",
+            AccountTab::WeChat => "微信登录",
+            AccountTab::Accounts => "账号列表",
         }
     }
 
@@ -1488,7 +1530,10 @@ impl AccountTab {
         match self {
             AccountTab::Qr => 0,
             AccountTab::Phone => 1,
-            AccountTab::Info => 2,
+            AccountTab::Qq => 2,
+            AccountTab::WeChat => 3,
+            AccountTab::Info => 4,
+            AccountTab::Accounts => 5,
         }
     }
 
@@ -1515,8 +1560,65 @@ pub enum QrStatus {
     Confirmed,
     /// The code expired; refresh it.
     Expired,
+    /// The user cancelled QR polling before confirming.
+    Cancelled,
     /// Fetching or polling failed.
     Error(String),
+}
+
+/// One saved account row on the 「账号列表」 tab (M6-01).
+///
+/// Never carries tokens or cookies: only non-secret metadata for display.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SavedAccountSummary {
+    /// Kugou account id.
+    pub userid: u64,
+    /// Profile nickname when known.
+    pub nickname: Option<String>,
+    /// Avatar URL when known (not fetched by `mm-ui`).
+    pub avatar: Option<String>,
+    /// VIP tier raw value (> 0 means VIP).
+    pub vip_type: i64,
+    /// Whether this account is the currently active session.
+    pub is_current: bool,
+    /// Unix seconds when credentials were first saved (0 if unknown).
+    pub saved_at: u64,
+    /// Unix seconds when credentials were last used (0 if unknown).
+    pub last_used_at: u64,
+}
+
+impl SavedAccountSummary {
+    /// Nickname if present and non-blank, otherwise `账号 {userid}`.
+    pub fn display_name(&self) -> String {
+        match self.nickname.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => name.to_string(),
+            _ => format!("账号 {}", self.userid),
+        }
+    }
+
+    /// Short membership label (`会员` or `非会员`).
+    pub const fn vip_label(&self) -> &'static str {
+        if self.vip_type > 0 {
+            "会员"
+        } else {
+            "非会员"
+        }
+    }
+
+    /// Last 4 digits of the userid for a masked display hint.
+    pub fn masked_userid(&self) -> String {
+        let digits = self.userid.to_string();
+        let tail = if digits.len() > 4 {
+            &digits[digits.len() - 4..]
+        } else {
+            &digits
+        };
+        if digits.len() > 4 {
+            format!("****{tail}")
+        } else {
+            digits
+        }
+    }
 }
 
 /// Which phone-login field owns the keyboard.
@@ -1565,6 +1667,10 @@ pub struct AccountView {
     pub message: Option<String>,
     /// Signed-in material, when logged in.
     pub account: Option<AuthMaterial>,
+    /// Which login method `qr` belongs to (defaults to Kugou).
+    pub qr_kind: AccountQrKind,
+    /// Saved accounts shown on the `Accounts` tab.
+    pub saved_accounts: Vec<SavedAccountSummary>,
 }
 
 impl AccountView {
@@ -1609,6 +1715,97 @@ impl AccountView {
     pub fn valid_code(code: &str) -> bool {
         (4..=6).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_digit())
     }
+}
+
+/// Sub-pages of the History screen (`Screen::History`) for listening stats (M6-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistoryPage {
+    /// Classic recently-played track table.
+    #[default]
+    Recent,
+    /// Listening statistics dashboard.
+    Stats,
+}
+
+/// One ranked row in a listening-statistics board (track, artist or album).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatsRowView {
+    /// Stable row key (track hash/id, artist name, album key).
+    pub key: String,
+    /// Primary display title (track title, artist name or album name).
+    pub title: String,
+    /// Artist subtitle (used by track rows).
+    pub artist: String,
+    /// Album subtitle (used by track rows).
+    pub album: String,
+    /// Total effective listening time in milliseconds.
+    pub played_ms: u64,
+    /// Effective play count.
+    pub plays: u64,
+}
+
+/// One day's listening activity in the 35-day heatmap.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DayActivityView {
+    /// Day label such as `2026-12-26` or `12-26`.
+    pub day: String,
+    /// Effective listening milliseconds that day.
+    pub played_ms: u64,
+}
+
+/// Listening statistics dashboard snapshot, populated by mm-app (M6-03).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListeningStatsView {
+    /// Total effective listening time in milliseconds.
+    pub total_ms: u64,
+    /// Total effective play count.
+    pub total_plays: u64,
+    /// Top tracks over the last 7 days.
+    pub top_tracks_7d: Vec<StatsRowView>,
+    /// Top tracks over all time.
+    pub top_tracks_all: Vec<StatsRowView>,
+    /// Top artists over the last 7 days.
+    pub top_artists_7d: Vec<StatsRowView>,
+    /// Top artists over all time.
+    pub top_artists_all: Vec<StatsRowView>,
+    /// Top albums over the last 7 days.
+    pub top_albums_7d: Vec<StatsRowView>,
+    /// Top albums over all time.
+    pub top_albums_all: Vec<StatsRowView>,
+    /// Last 35 days of activity, oldest first (rendered in a 7x5 grid).
+    pub heatmap_35d: Vec<DayActivityView>,
+    /// 24 hourly buckets of listening activity (`clock_24h.len() == 24`).
+    pub clock_24h: Vec<u64>,
+    /// True while stats are loading.
+    pub loading: bool,
+    /// Status, error or export result message.
+    pub message: Option<String>,
+}
+
+impl ListeningStatsView {
+    /// Active top-list rows for `board` (0=tracks, 1=artists, 2=albums) and range.
+    pub fn board_rows(&self, board: usize, all_time: bool) -> &[StatsRowView] {
+        match (board.min(2), all_time) {
+            (0, false) => &self.top_tracks_7d,
+            (0, true) => &self.top_tracks_all,
+            (1, false) => &self.top_artists_7d,
+            (1, true) => &self.top_artists_all,
+            (2, false) => &self.top_albums_7d,
+            (2, true) => &self.top_albums_all,
+            _ => &self.top_tracks_7d,
+        }
+    }
+}
+
+/// Heatmap intensity level `0..=4` for `played_ms` relative to the window max `max_ms`.
+///
+/// `0` means no listening (or unknown max); positive values are spread across
+/// `1..=4` by quarter so the busiest day is always level 4.
+pub fn heatmap_level(played_ms: u64, max_ms: u64) -> u8 {
+    if played_ms == 0 || max_ms == 0 {
+        return 0;
+    }
+    ((u128::from(played_ms) * 4).div_ceil(u128::from(max_ms))).clamp(1, 4) as u8
 }
 
 /// Equalizer tabs, mirroring the plugin (均衡器/音效增强/高级功能).
@@ -2948,8 +3145,10 @@ pub fn build_section(
                 on_off(config.audio.exclusive),
                 if cfg!(windows) {
                     "Windows WASAPI 独占输出；设备被占用或不支持格式时自动回退共享并提示"
+                } else if cfg!(target_os = "linux") {
+                    "Linux 支持 ALSA hw 独占输出；设备被 PulseAudio/PipeWire 占用时自动回退共享并提示"
                 } else {
-                    "当前平台仅共享输出（Windows 支持 WASAPI 独占；Linux ALSA 独占见 v0.6.0）"
+                    "当前平台仅共享输出（独占仅支持 Windows WASAPI 与 Linux ALSA hw）"
                 },
             );
             push(
@@ -3111,6 +3310,70 @@ pub fn build_section(
                     (config.audio.volume.clamp(0.0, 1.0) * 100.0).round()
                 ),
                 "由 +/- 键、静音键或播放条调节；配置文件 audio.volume 只读展示",
+            );
+            push(
+                SettingsKey::SmtcEnabled,
+                "Windows SMTC 媒体控制",
+                SettingKind::Toggle,
+                on_off(config.integration.smtc),
+                "启用 Windows 系统媒体传输控制（SMTC）；仅在 Windows 生效，其他平台忽略",
+            );
+            push(
+                SettingsKey::MprisEnabled,
+                "Linux MPRIS 媒体控制",
+                SettingKind::Toggle,
+                on_off(config.integration.mpris),
+                "Linux D-Bus MPRIS 媒体控制；仅在 Linux 桌面会话生效，无 D-Bus 会话时自动降级",
+            );
+            push(
+                SettingsKey::CastMuteLocal,
+                "投放时本机静音",
+                SettingKind::Toggle,
+                on_off(config.cast.mute_local),
+                "DLNA 投放期间静音本机扬声器输出，断开投放后恢复",
+            );
+            push(
+                SettingsKey::CastRememberDevice,
+                "记忆上次投放设备",
+                SettingKind::Toggle,
+                on_off(config.cast.remember_device),
+                "记住上次成功连接的投放设备，方便下次快速重连",
+            );
+            push(
+                SettingsKey::CastDefaultVolume,
+                "投放默认音量",
+                SettingKind::Number {
+                    min: 0.0,
+                    max: 100.0,
+                    step: 5.0,
+                },
+                config.cast.default_volume.to_string(),
+                "连接投放设备后下发的初始音量百分比（0-100）",
+            );
+            push(
+                SettingsKey::CastDiscoverTimeout,
+                "投放设备搜索超时(秒)",
+                SettingKind::Number {
+                    min: 1.0,
+                    max: 15.0,
+                    step: 1.0,
+                },
+                config.cast.discover_timeout_secs.to_string(),
+                "SSDP 局域网设备发现等待秒数（1-15）",
+            );
+            push(
+                SettingsKey::Key("action.castScan".to_string()),
+                "扫描并选择投放设备",
+                SettingKind::Action,
+                "▸".to_string(),
+                "Enter 打开 DLNA 投放设备选择器并开始搜索（也可按 F6）",
+            );
+            push(
+                SettingsKey::Key("action.castDisconnect".to_string()),
+                "断开当前投放",
+                SettingKind::Action,
+                "▸".to_string(),
+                "Enter 断开当前 DLNA 投放并恢复本机播放输出",
             );
         }
         SettingsSection::Playback => {
@@ -3616,9 +3879,462 @@ pub fn build_section(
                 "GPL-3.0-or-later".to_string(),
                 "",
             );
+            push(
+                SettingsKey::UpdateCheckOnStart,
+                "启动时自动检查更新",
+                SettingKind::Toggle,
+                on_off(config.integration.update_check_on_start),
+                "查询 GitHub Releases latest，失败不影响启动；不自动下载或替换二进制",
+            );
+            push(
+                SettingsKey::Key("action.checkUpdate".to_string()),
+                "检查更新",
+                SettingKind::Action,
+                "▸".to_string(),
+                "查询 GitHub Releases 最新正式版并显示发布说明",
+            );
         }
     }
     items
+}
+
+/// Source input mode of the external playlist import modal (M6-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImportSourceKind {
+    /// A playlist share URL (NetEase Cloud Music / QQ / Kugou).
+    #[default]
+    Url,
+    /// Pasted plain-text lines (e.g. `歌名 - 歌手`).
+    Text,
+    /// Path to a local text/playlist file (mm-app reads it).
+    FilePath,
+}
+
+impl ImportSourceKind {
+    /// Chinese label for the selector row.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Url => "分享链接",
+            Self::Text => "纯文本",
+            Self::FilePath => "文件路径",
+        }
+    }
+
+    const ALL: [Self; 3] = [Self::Url, Self::Text, Self::FilePath];
+}
+
+/// Conflict policy when creating or writing a playlist (M6-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImportConflictPolicy {
+    /// Append into an existing playlist with the same name.
+    AppendExisting,
+    /// Create a new playlist with an automatically de-duplicated name.
+    #[default]
+    RenameNew,
+}
+
+impl ImportConflictPolicy {
+    /// Chinese label for the policy row.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AppendExisting => "追加到同名歌单",
+            Self::RenameNew => "自动重命名新建",
+        }
+    }
+}
+
+/// Per-row match status in the import preview.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ImportItemStatus {
+    /// Not matched yet (or awaiting match).
+    #[default]
+    Pending,
+    /// Matched to a Kugou track.
+    Matched,
+    /// Could not be matched; payload is the reason/summary.
+    Unmatched(String),
+}
+
+/// One row of the external playlist import preview.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportPreviewItem {
+    /// Source track title.
+    pub title: String,
+    /// Source artist name.
+    pub artist: String,
+    /// Matched Kugou track title, when matched.
+    pub matched_title: Option<String>,
+    /// Matched Kugou artist name, when matched.
+    pub matched_artist: Option<String>,
+    /// Match status.
+    pub status: ImportItemStatus,
+}
+
+/// Focusable control inside `PlaylistImportModal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaylistImportFocus {
+    /// Source-kind selector row.
+    #[default]
+    SourceKind,
+    /// Source text input area.
+    Input,
+    /// Target playlist selector (new vs existing).
+    Target,
+    /// New playlist name field (only present when creating a new playlist).
+    PlaylistName,
+    /// Conflict policy selector (only present when creating a new playlist).
+    ConflictPolicy,
+    /// Primary action button (开始 / 确认写入).
+    Button,
+}
+
+/// Stage of the external playlist import workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaylistImportStage {
+    /// Editing source options before starting.
+    #[default]
+    Input,
+    /// Parsing / matching is running in mm-app.
+    Working,
+    /// Match preview is ready for review and commit.
+    Preview,
+    /// Committing matched tracks to the local library.
+    Committing,
+    /// Commit finished (summary in `message`); Enter/Esc closes.
+    Done,
+}
+
+/// External playlist import modal state (M6-04).
+///
+/// Text editing model: simple end-of-buffer editing (`push`, `backspace`,
+/// `insert_text`, `clear_input`) — the caret is always after the last character.
+///
+/// Selection model: `selected` is the position **within `visible_indices()`**
+/// (i.e. the filtered list when `show_unmatched_only` is on), never a raw index
+/// into `items`. `offset` is the scroll offset into the filtered list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistImportModal {
+    /// Active async task id (0 before the first task starts). mm-app assigns and
+    /// updates this when a `Start` action is accepted.
+    pub task_id: u64,
+    /// Current workflow stage.
+    pub stage: PlaylistImportStage,
+    /// Source input kind.
+    pub source_kind: ImportSourceKind,
+    /// Source text buffer (URL, multi-line plain text, or file path).
+    pub input: String,
+    /// `None` = create a new playlist using `playlist_name`; `Some(id)` = target
+    /// existing playlist with database id `id`.
+    pub target_existing_id: Option<i64>,
+    /// Display name of `target_existing_id` (cached for widget rendering).
+    pub target_existing_name: Option<String>,
+    /// New playlist name (used when `target_existing_id` is `None`).
+    pub playlist_name: String,
+    /// True while the playlist-name field has keyboard focus.
+    pub name_editing: bool,
+    /// Conflict policy when creating a playlist.
+    pub conflict_policy: ImportConflictPolicy,
+    /// Preview rows (all parsed/matched items).
+    pub items: Vec<ImportPreviewItem>,
+    /// Cursor position in the filtered `visible_indices()` list.
+    pub selected: usize,
+    /// Top row of the preview scroll window in filtered-list coordinates.
+    pub offset: usize,
+    /// When true, only unmatched items appear in the preview list.
+    pub show_unmatched_only: bool,
+    /// Focused control.
+    pub focus: PlaylistImportFocus,
+    /// Completed progress count during Working/Committing.
+    pub done: usize,
+    /// Total item count for progress (0 when indeterminate).
+    pub total: usize,
+    /// Number of matched items so far.
+    pub matched_count: usize,
+    /// Number of unmatched items so far.
+    pub unmatched_count: usize,
+    /// Set to true when a cancel was requested for the running task.
+    pub cancel_requested: bool,
+    /// Status / error / summary message shown in the modal.
+    pub message: Option<String>,
+}
+
+impl Default for PlaylistImportModal {
+    fn default() -> Self {
+        Self {
+            task_id: 0,
+            stage: PlaylistImportStage::Input,
+            source_kind: ImportSourceKind::Url,
+            input: String::new(),
+            target_existing_id: None,
+            target_existing_name: None,
+            playlist_name: "外部歌单导入".to_string(),
+            name_editing: false,
+            conflict_policy: ImportConflictPolicy::default(),
+            items: Vec::new(),
+            selected: 0,
+            offset: 0,
+            show_unmatched_only: false,
+            focus: PlaylistImportFocus::SourceKind,
+            done: 0,
+            total: 0,
+            matched_count: 0,
+            unmatched_count: 0,
+            cancel_requested: false,
+            message: None,
+        }
+    }
+}
+
+impl PlaylistImportModal {
+    /// Build a fresh modal on the `Input` stage targeting a new playlist.
+    ///
+    /// `playlists` is accepted for convenience at call sites; the default target
+    /// is always a new playlist (`target_existing_id = None`).
+    pub fn new(_playlists: &[(i64, String)]) -> Self {
+        Self::default()
+    }
+
+    fn focus_order(&self) -> Vec<PlaylistImportFocus> {
+        match self.stage {
+            PlaylistImportStage::Input => {
+                let mut order = vec![
+                    PlaylistImportFocus::SourceKind,
+                    PlaylistImportFocus::Input,
+                    PlaylistImportFocus::Target,
+                ];
+                if self.target_existing_id.is_none() {
+                    order.push(PlaylistImportFocus::PlaylistName);
+                    order.push(PlaylistImportFocus::ConflictPolicy);
+                }
+                order.push(PlaylistImportFocus::Button);
+                order
+            }
+            PlaylistImportStage::Preview => {
+                let mut order = vec![PlaylistImportFocus::Target];
+                if self.target_existing_id.is_none() {
+                    order.push(PlaylistImportFocus::PlaylistName);
+                    order.push(PlaylistImportFocus::ConflictPolicy);
+                }
+                order.push(PlaylistImportFocus::Button);
+                order
+            }
+            _ => vec![self.focus],
+        }
+    }
+
+    /// Cycle focus forward (`Tab`) or backward (`BackTab`) among visible fields.
+    pub fn move_focus(&mut self, forward: bool) {
+        let order = self.focus_order();
+        if order.is_empty() {
+            return;
+        }
+        let current = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        let len = order.len();
+        let next = if forward {
+            (current + 1) % len
+        } else {
+            (current + len - 1) % len
+        };
+        self.focus = order[next];
+        self.name_editing = self.focus == PlaylistImportFocus::PlaylistName;
+    }
+
+    /// Set focus to a specific control and sync `name_editing`.
+    pub fn set_focus(&mut self, focus: PlaylistImportFocus) {
+        self.focus = focus;
+        self.name_editing = focus == PlaylistImportFocus::PlaylistName;
+    }
+
+    /// Cycle source kind (`Url` -> `Text` -> `FilePath`).
+    pub fn cycle_source_kind(&mut self, delta: i32) {
+        let len = ImportSourceKind::ALL.len() as i32;
+        let idx = ImportSourceKind::ALL
+            .iter()
+            .position(|k| *k == self.source_kind)
+            .unwrap_or(0) as i32;
+        self.source_kind = ImportSourceKind::ALL[(idx + delta).rem_euclid(len) as usize];
+    }
+
+    /// Toggle the conflict policy.
+    pub fn cycle_conflict_policy(&mut self, _delta: i32) {
+        self.conflict_policy = match self.conflict_policy {
+            ImportConflictPolicy::AppendExisting => ImportConflictPolicy::RenameNew,
+            ImportConflictPolicy::RenameNew => ImportConflictPolicy::AppendExisting,
+        };
+    }
+
+    /// Cycle between `新建歌单` (`None`) and the playlists in `playlists` (`Some(id)`).
+    ///
+    /// Updates `target_existing_name` so the renderer never needs a lookup, and
+    /// keeps `focus` on a visible field when the name/policy rows appear or hide.
+    pub fn cycle_target(&mut self, playlists: &[(i64, String)], delta: i32) {
+        let total = playlists.len() + 1;
+        let current = match self.target_existing_id {
+            None => 0,
+            Some(id) => playlists
+                .iter()
+                .position(|(pid, _)| *pid == id)
+                .map_or(0, |pos| pos + 1),
+        };
+        let next = (current as i32 + delta).rem_euclid(total as i32) as usize;
+        if next == 0 {
+            self.target_existing_id = None;
+            self.target_existing_name = None;
+        } else if let Some((id, name)) = playlists.get(next - 1) {
+            self.target_existing_id = Some(*id);
+            self.target_existing_name = Some(name.clone());
+        }
+        self.clamp_focus_to_visible();
+    }
+
+    fn clamp_focus_to_visible(&mut self) {
+        let order = self.focus_order();
+        if !order.contains(&self.focus) {
+            self.set_focus(PlaylistImportFocus::Target);
+        }
+        self.name_editing = self.focus == PlaylistImportFocus::PlaylistName;
+    }
+
+    /// Append text to the source input buffer (supports multi-line paste).
+    pub fn insert_text(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.input.push_str(&normalized);
+    }
+
+    /// Append one character to the source input buffer.
+    pub fn push_input_char(&mut self, ch: char) {
+        self.input.push(ch);
+    }
+
+    /// Delete the last character from the source input buffer.
+    pub fn backspace_input(&mut self) {
+        self.input.pop();
+    }
+
+    /// Clear the entire source input buffer (`Ctrl+U`).
+    pub fn clear_input(&mut self) {
+        self.input.clear();
+    }
+
+    /// Filtered item indices into `items` (respects `show_unmatched_only`).
+    pub fn visible_indices(&self) -> Vec<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                !self.show_unmatched_only || matches!(item.status, ImportItemStatus::Unmatched(_))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Clamp `selected`/`offset` to the filtered list length.
+    pub fn clamp_preview_selection(&mut self) {
+        let len = self.visible_indices().len();
+        self.selected = clamp_index(self.selected, len);
+        self.offset = self.offset.min(self.selected).min(len.saturating_sub(1));
+        if len == 0 {
+            self.offset = 0;
+        }
+    }
+
+    /// Move preview selection by `delta` rows within the filtered list.
+    pub fn move_selected(&mut self, delta: i32) {
+        let len = self.visible_indices().len();
+        let next = (self.selected as i64 + i64::from(delta)).max(0) as usize;
+        self.selected = clamp_index(next, len);
+    }
+
+    /// Toggle the unmatched-only filter and clamp `selected` into the new list.
+    pub fn toggle_unmatched_filter(&mut self) {
+        self.show_unmatched_only = !self.show_unmatched_only;
+        self.offset = 0;
+        self.clamp_preview_selection();
+    }
+
+    /// Target row label for the renderer (`新建歌单 [...]` or `已有歌单 ...`).
+    pub fn target_display(&self) -> String {
+        match self.target_existing_id {
+            Some(id) => {
+                let name = self
+                    .target_existing_name
+                    .clone()
+                    .unwrap_or_else(|| format!("#{id}"));
+                format!("已有歌单 {name} (id {id})")
+            }
+            None => format!("新建歌单 [{}]", self.playlist_name),
+        }
+    }
+}
+
+/// One discovered DLNA renderer row (M6-07).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CastDeviceView {
+    /// Renderer identifier (UDN/USN) used by `CastAction::Connect`.
+    pub id: String,
+    /// Friendly device name (e.g. TV model name).
+    pub name: String,
+    /// Model / manufacturer label.
+    pub model: String,
+    /// Base HTTP URL / location on the LAN (display only).
+    pub location: String,
+}
+
+/// Connection phase of the DLNA cast session (M6-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CastUiPhase {
+    /// Not casting (local playback).
+    #[default]
+    Disconnected,
+    /// Searching for renderers.
+    Discovering,
+    /// Connecting to the selected renderer.
+    Connecting,
+    /// Actively casting audio.
+    Playing,
+    /// Cast session paused on the renderer.
+    Paused,
+    /// Cast session failed; details in `CastView::message`.
+    Error,
+}
+
+/// Cast picker and status view model (M6-07).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CastView {
+    /// Whether the cast picker modal is open.
+    pub picker_open: bool,
+    /// True while SSDP discovery is running.
+    pub scanning: bool,
+    /// Discovered renderers.
+    pub devices: Vec<CastDeviceView>,
+    /// Selected row index into `devices` (clamped on render/navigation).
+    pub selected: usize,
+    /// Current cast session phase.
+    pub phase: CastUiPhase,
+    /// Active renderer id when connected.
+    pub device_id: Option<String>,
+    /// Active renderer display name when connected (shown in the status bar).
+    pub device_name: Option<String>,
+    /// Renderer volume 0..=100 (defaults to 50).
+    pub volume: u8,
+    /// Status or error message for the picker.
+    pub message: Option<String>,
+}
+
+impl Default for CastView {
+    fn default() -> Self {
+        Self {
+            picker_open: false,
+            scanning: false,
+            devices: Vec::new(),
+            selected: 0,
+            phase: CastUiPhase::Disconnected,
+            device_id: None,
+            device_name: None,
+            volume: 50,
+            message: None,
+        }
+    }
 }
 
 /// What a modal dialog is asking about.
@@ -3638,8 +4354,14 @@ pub enum DialogKind {
     RemoveUnsupported,
     /// Start a library rescan.
     Rescan,
-    /// Sign out of the concept-version account.
+    /// Sign out and delete saved credentials.
     Logout,
+    /// Sign out but KEEP credentials in the saved account list.
+    LogoutKeep,
+    /// Import account token / Cookie text or a JSON file path.
+    ImportToken,
+    /// Delete one saved account's credentials from the saved list by userid.
+    RemoveSavedAccount(u64),
     /// Import a backup archive (mm-app performs the file read).
     ImportBackup,
     /// Import an .m3u / .m3u8 / .pls playlist file.
@@ -3799,16 +4521,55 @@ impl DialogState {
         )
     }
 
-    /// The logout confirmation.
+    /// The delete-credentials logout confirmation.
     ///
-    /// Signing out cannot be undone: the stored session is deleted, so getting
-    /// back in needs a fresh QR scan or SMS code.
+    /// Confirming removes the current account from the saved credentials store
+    /// and signs out (`LoginAction::Logout`).
     pub fn logout() -> Self {
         Self::new(
             DialogKind::Logout,
             "退出登录",
-            "退出后需要重新扫码或短信验证才能登录，本地资料库与设置不受影响。",
+            "退出并删除该账号已保存的登录凭据，之后需要重新扫码或短信验证才能登录（本地资料库与设置不受影响）。若只想临时切出请用保留账号退出。",
             vec!["取消".to_string(), "退出登录".to_string()],
+        )
+    }
+
+    /// The keep-credentials logout confirmation (`LoginAction::LogoutKeep`).
+    pub fn logout_keep() -> Self {
+        Self::new(
+            DialogKind::LogoutKeep,
+            "退出登录（保留账号）",
+            "退出当前登录会话回到未登录状态，但保留账号列表中的已保存凭据，可在「账号列表」一键切回。确定退出吗？",
+            vec!["取消".to_string(), "退出并保留账号".to_string()],
+        )
+    }
+
+    /// The token / Cookie / JSON file import prompt (`LoginAction::ImportToken`).
+    pub fn import_token() -> Self {
+        let mut dialog = Self::new(
+            DialogKind::ImportToken,
+            "导入登录 Token",
+            "粘贴 token/userid JSON 或完整 Cookie 文本，或输入 JSON 凭据文件路径；确认后立即导入并登录。",
+            vec!["取消".to_string(), "导入".to_string()],
+        );
+        dialog.input = Some(TextEdit::new(
+            None,
+            "token/userid JSON 或 Cookie，或 JSON 文件路径",
+            "",
+        ));
+        dialog.focus = 1;
+        dialog
+    }
+
+    /// Confirm deleting one saved account's credentials from the list.
+    pub fn remove_saved_account(userid: u64, name: &str) -> Self {
+        Self::new(
+            DialogKind::RemoveSavedAccount(userid),
+            "删除已保存账号",
+            format!(
+                "确定从账号列表删除「{name}」(ID {userid}) 的已保存凭据吗？若它是当前登录账号，将同时退出该账号会话。"
+            ),
+            vec!["取消".to_string(), "删除".to_string()],
         )
     }
 
@@ -4035,8 +4796,14 @@ pub enum DialogConfirm {
     RemoveUnsupported,
     /// Start a library rescan.
     Rescan,
-    /// Sign out of the concept-version account.
+    /// Sign out and delete saved credentials.
     Logout,
+    /// Sign out but keep saved credentials in the account list.
+    LogoutKeep,
+    /// Import token / Cookie / JSON path text.
+    ImportToken(String),
+    /// Remove one saved account's credentials by userid.
+    RemoveAccount(u64),
     /// Restore a backup from this path.
     ImportBackup(PathBuf),
     /// Import this playlist file.
@@ -4086,6 +4853,13 @@ impl DialogConfirm {
             }
             DialogConfirm::Rescan => vec![Action::Rescan],
             DialogConfirm::Logout => vec![Action::Login(LoginAction::Logout)],
+            DialogConfirm::LogoutKeep => vec![Action::Login(LoginAction::LogoutKeep)],
+            DialogConfirm::ImportToken(text) => {
+                vec![Action::Login(LoginAction::ImportToken(text))]
+            }
+            DialogConfirm::RemoveAccount(userid) => {
+                vec![Action::Login(LoginAction::RemoveAccount(userid))]
+            }
             DialogConfirm::ImportBackup(path) => {
                 vec![Action::Library(LibraryAction::ImportBackup(path))]
             }
@@ -4730,8 +5504,20 @@ pub struct AppState {
     pub online: OnlineView,
     /// Concept-version account screen.
     pub account: AccountView,
-    /// Cursor row on the account info tab.
+    /// Cursor row on the account info tab or account list tab.
     pub account_selected: usize,
+    /// Active sub-page on `Screen::History` (最近播放 vs 听歌统计).
+    pub history_page: HistoryPage,
+    /// Listening stats board: 0=曲目, 1=歌手, 2=专辑.
+    pub stats_board: usize,
+    /// Listening stats range: false = 近 7 天, true = 全部时间.
+    pub stats_all_time: bool,
+    /// Listening statistics snapshot (populated by mm-app).
+    pub listening_stats: ListeningStatsView,
+    /// External playlist import modal (M6-04), when open.
+    pub playlist_import: Option<PlaylistImportModal>,
+    /// DLNA cast picker and session status (M6-07).
+    pub cast: CastView,
     /// Search screen.
     pub search: SearchView,
     /// Settings screen.
@@ -4835,6 +5621,12 @@ impl Default for AppState {
             online: OnlineView::default(),
             account: AccountView::default(),
             account_selected: 0,
+            history_page: HistoryPage::default(),
+            stats_board: 0,
+            stats_all_time: false,
+            listening_stats: ListeningStatsView::default(),
+            playlist_import: None,
+            cast: CastView::default(),
             search: SearchView::default(),
             settings: SettingsView::default(),
             spectrum: SpectrumFrame::default(),
@@ -4979,6 +5771,12 @@ impl AppState {
                 config.spatial.wet_percent = defaults.spatial.wet_percent;
                 config.spatial.selected = defaults.spatial.selected;
                 config.dsp = defaults.dsp;
+                config.integration.smtc = defaults.integration.smtc;
+                config.integration.mpris = defaults.integration.mpris;
+                config.cast.mute_local = defaults.cast.mute_local;
+                config.cast.remember_device = defaults.cast.remember_device;
+                config.cast.default_volume = defaults.cast.default_volume;
+                config.cast.discover_timeout_secs = defaults.cast.discover_timeout_secs;
             }
             SettingsSection::Playback => {
                 config.playback.speed = defaults.playback.speed;
@@ -5027,7 +5825,10 @@ impl AppState {
                 config.provider.proxy = defaults.provider.proxy;
             }
             SettingsSection::Keys => config.keys = defaults.keys,
-            SettingsSection::About => {}
+            SettingsSection::About => {
+                config.integration.update_check_on_start =
+                    defaults.integration.update_check_on_start;
+            }
         }
     }
 
@@ -5528,6 +6329,15 @@ impl AppState {
             DialogKind::RemoveUnsupported => DialogConfirm::RemoveUnsupported,
             DialogKind::Rescan => DialogConfirm::Rescan,
             DialogKind::Logout => DialogConfirm::Logout,
+            DialogKind::LogoutKeep => DialogConfirm::LogoutKeep,
+            DialogKind::ImportToken => {
+                if value.is_empty() {
+                    self.set_toast("请输入 token、Cookie 文本或 JSON 文件路径");
+                    return None;
+                }
+                DialogConfirm::ImportToken(value)
+            }
+            DialogKind::RemoveSavedAccount(userid) => DialogConfirm::RemoveAccount(userid),
             DialogKind::ImportBackup => {
                 if value.is_empty() {
                     self.set_toast("请输入备份文件路径");
@@ -6950,12 +7760,18 @@ mod tests {
                 "Windows hint must describe real exclusive with shared fallback: {}",
                 exclusive.hint
             );
+        } else if cfg!(target_os = "linux") {
+            assert!(
+                exclusive.hint.contains("ALSA")
+                    && exclusive.hint.contains("独占")
+                    && exclusive.hint.contains("回退共享"),
+                "Linux hint must describe ALSA hw exclusive with shared fallback: {}",
+                exclusive.hint
+            );
         } else {
             assert!(
-                exclusive.hint.contains("仅共享输出")
-                    && exclusive.hint.contains("ALSA")
-                    && exclusive.hint.contains("v0.6.0"),
-                "non-Windows hint must state the platform limitation: {}",
+                exclusive.hint.contains("仅共享输出"),
+                "non-Windows/non-Linux hint must state the platform limitation: {}",
                 exclusive.hint
             );
         }

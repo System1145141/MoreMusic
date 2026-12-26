@@ -1,5 +1,6 @@
 //! Reusable widgets. Every widget draws inside a Rect and never touches I/O.
 
+pub mod cast;
 pub mod cover;
 pub mod dialog;
 pub mod eq_panel;
@@ -8,6 +9,7 @@ pub mod lyrics_search;
 pub mod now_playing;
 pub mod online_modal;
 pub mod player_bar;
+pub mod playlist_import;
 pub mod progress;
 pub mod qr;
 pub mod sidebar;

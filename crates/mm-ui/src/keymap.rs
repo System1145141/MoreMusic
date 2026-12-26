@@ -12,12 +12,14 @@ use mm_core::{PlayerCommand, SearchHit, SortKey};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::action::{
-    Action, LibraryAction, LoginAction, ProviderAction, SettingsEdit, SettingsKey,
+    Action, CastAction, LibraryAction, LoginAction, PlaylistImportAction, ProviderAction,
+    SettingsEdit, SettingsKey,
 };
 use crate::state::{
-    AccountField, AccountTab, AccountView, AdvancedKey, AppState, DialogKind, EqTab, LibraryTab,
-    LibraryView, LyricsSearchFocus, LyricsSearchModal, MvModal, OnlineTab, RecommendKind, Screen,
-    SearchTab, SettingsSection, clamp_index, now_ms, remote_track_of, scroll_window,
+    AccountField, AccountQrKind, AccountTab, AccountView, AdvancedKey, AppState, DialogKind, EqTab,
+    HistoryPage, LibraryTab, LibraryView, LyricsSearchFocus, LyricsSearchModal, MvModal, OnlineTab,
+    PlaylistImportFocus, PlaylistImportStage, RecommendKind, Screen, SearchTab, SettingsSection,
+    clamp_index, now_ms, remote_track_of, scroll_window,
 };
 
 /// Action ids that may be rebound, with their default keys.
@@ -338,8 +340,14 @@ fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
                 || arrows
                 || esc
                 || (screen == Screen::Library && tab)
+                || (screen == Screen::History
+                    && (tab || matches!(key.code, KeyCode::Char('x' | 'X' | 'b'))))
+                || (screen == Screen::History
+                    && state.history_page == HistoryPage::Stats
+                    && matches!(key.code, KeyCode::Char('h' | 'l')))
                 || key.code == KeyCode::F(2)
                 || key.code == KeyCode::Char('Z')
+                || matches!(key.code, KeyCode::Char('I'))
                 || (state.library.playlist_open.is_some()
                     && matches!(key.code, KeyCode::Char('J' | 'K' | 'C')))
                 || matches!(
@@ -409,14 +417,17 @@ fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
                 || esc
                 || enter
                 || arrows
-                || matches!(key.code, KeyCode::Backspace)
-                || matches!(ch, Some('j' | 'k' | 'i' | 'r' | 'l' | 'a'))
+                || matches!(
+                    key.code,
+                    KeyCode::Backspace | KeyCode::Char('L' | 'I' | 'D')
+                )
+                || matches!(ch, Some('j' | 'k' | 'i' | 'r' | 'l' | 'a' | 'c' | 'd'))
         }
         Screen::Search => {
             tab || esc
                 || enter
                 || arrows
-                || matches!(ch, Some('j' | 'k' | 'i'))
+                || matches!(ch, Some('i'..='k'))
                 || (state.search.tab == SearchTab::Online
                     && matches!(ch, Some('c' | 'v' | 'h' | 'e')))
         }
@@ -462,6 +473,15 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
     if state.dialog.is_some() {
         return dialog_key(state, key);
     }
+    // External playlist import modal owns every key (typing `q` must insert a
+    // letter, never open the quit dialog); a DialogState on top still wins above.
+    if state.playlist_import.is_some() {
+        return playlist_import_key(state, key);
+    }
+    // Cast picker modal is likewise modal to all global shortcuts.
+    if state.cast.picker_open {
+        return cast_picker_key(state, key);
+    }
     if state.tag_editor.is_some() {
         return tag_editor_key(state, key);
     }
@@ -493,6 +513,9 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
     let editing = state.search.editing
         || state.settings.is_editing()
         || (active == Screen::Account && state.account.editing != AccountField::None);
+    if !editing && key.code == KeyCode::F(6) {
+        return toggle_cast_picker(state);
+    }
     if !editing && matches!(key.code, KeyCode::Char('[' | ']')) {
         return vec![Action::Player(match key.code {
             KeyCode::Char('[') => PlayerCommand::Prev,
@@ -977,8 +1000,376 @@ fn settings_action_row(state: &mut AppState, key: &SettingsKey) -> Vec<Action> {
             state.open_dialog(crate::state::DialogState::import_backup());
             vec![Action::None]
         }
+        SettingsKey::Key(id) if id == "action.castScan" => open_cast_picker(state),
+        SettingsKey::Key(id) if id == "action.castDisconnect" => {
+            vec![Action::Cast(CastAction::Disconnect)]
+        }
+        SettingsKey::Key(id) if id == "action.checkUpdate" => vec![Action::CheckUpdate],
         _ => vec![Action::None],
     }
+}
+
+/// Open the cast picker (from `F6` or the Audio settings action row) and start discovery.
+pub fn open_cast_picker(state: &mut AppState) -> Vec<Action> {
+    state.cast.picker_open = true;
+    state.cast.scanning = true;
+    state.cast.message = None;
+    state.cast.selected = clamp_index(state.cast.selected, state.cast.devices.len());
+    vec![Action::Cast(CastAction::OpenPicker)]
+}
+
+/// Toggle the cast picker from the global `F6` shortcut.
+pub fn toggle_cast_picker(state: &mut AppState) -> Vec<Action> {
+    if state.cast.picker_open {
+        state.cast.picker_open = false;
+        vec![Action::Cast(CastAction::ClosePicker)]
+    } else {
+        open_cast_picker(state)
+    }
+}
+
+/// Keys while the DLNA cast picker modal is open (M6-07). Always consumes the key.
+fn cast_picker_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    match key.code {
+        KeyCode::Esc | KeyCode::F(6) => {
+            state.cast.picker_open = false;
+            vec![Action::Cast(CastAction::ClosePicker)]
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            let last = state.cast.devices.len().saturating_sub(1);
+            state.cast.selected = (state.cast.selected.saturating_add(1)).min(last);
+            vec![Action::None]
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            state.cast.selected = state.cast.selected.saturating_sub(1);
+            vec![Action::None]
+        }
+        KeyCode::Enter => {
+            let selected = clamp_index(state.cast.selected, state.cast.devices.len());
+            if let Some(device) = state.cast.devices.get(selected) {
+                let id = device.id.clone();
+                state.cast.selected = selected;
+                state.cast.message = Some("正在连接…".to_string());
+                // Close immediately so the user sees the normal TUI and the
+                // status-bar cast indicator; mm-app updates CastView on events.
+                state.cast.picker_open = false;
+                vec![Action::Cast(CastAction::Connect(id))]
+            } else {
+                vec![Action::None]
+            }
+        }
+        KeyCode::Char('r') => {
+            state.cast.scanning = true;
+            vec![Action::Cast(CastAction::RefreshDevices)]
+        }
+        KeyCode::Char('+' | '=') => {
+            let volume = state.cast.volume.saturating_add(5).min(100);
+            state.cast.volume = volume;
+            vec![Action::Cast(CastAction::SetVolume(volume))]
+        }
+        KeyCode::Char('-') => {
+            let volume = state.cast.volume.saturating_sub(5);
+            state.cast.volume = volume;
+            vec![Action::Cast(CastAction::SetVolume(volume))]
+        }
+        KeyCode::Char('d') => vec![Action::Cast(CastAction::Disconnect)],
+        _ => vec![Action::None],
+    }
+}
+
+fn playlist_pairs(state: &AppState) -> Vec<(i64, String)> {
+    state
+        .library
+        .playlists
+        .iter()
+        .map(|playlist| (playlist.id, playlist.name.clone()))
+        .collect()
+}
+
+pub(crate) fn start_playlist_import(state: &mut AppState) -> Vec<Action> {
+    let Some(modal) = state.playlist_import.as_mut() else {
+        return vec![Action::None];
+    };
+    if modal.input.trim().is_empty() {
+        modal.message = Some("请先输入分享链接、歌单文本或文件路径".to_string());
+        return vec![Action::None];
+    }
+    let source_kind = modal.source_kind;
+    let text = modal.input.trim().to_string();
+    modal.stage = PlaylistImportStage::Working;
+    modal.message = Some("正在解析来源…".to_string());
+    modal.done = 0;
+    modal.total = 0;
+    modal.cancel_requested = false;
+    vec![Action::PlaylistImport(PlaylistImportAction::Start {
+        source_kind,
+        text,
+    })]
+}
+
+pub(crate) fn confirm_playlist_import(state: &mut AppState) -> Vec<Action> {
+    let Some(modal) = state.playlist_import.as_mut() else {
+        return vec![Action::None];
+    };
+    if modal.matched_count == 0 || modal.cancel_requested {
+        modal.message = Some("没有可写入的已匹配曲目".to_string());
+        return vec![Action::None];
+    }
+    let task_id = modal.task_id;
+    let target_existing_id = modal.target_existing_id;
+    let trimmed = modal.playlist_name.trim().to_string();
+    let playlist_name = if trimmed.is_empty() {
+        "外部歌单导入".to_string()
+    } else {
+        trimmed
+    };
+    let conflict_policy = modal.conflict_policy;
+    modal.stage = PlaylistImportStage::Committing;
+    modal.message = Some("正在写入本地歌单…".to_string());
+    vec![Action::PlaylistImport(PlaylistImportAction::Confirm {
+        task_id,
+        target_existing_id,
+        playlist_name,
+        conflict_policy,
+    })]
+}
+
+/// Keys while the external playlist import modal is open (M6-04).
+///
+/// Always returns without falling through to global key handling, so typing
+/// letters like `q`, `j`, `s` or digits never triggers playback or quit.
+fn playlist_import_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    let Some(modal) = state.playlist_import.as_ref() else {
+        return vec![Action::None];
+    };
+    let stage = modal.stage;
+    match stage {
+        PlaylistImportStage::Working => match key.code {
+            KeyCode::Esc | KeyCode::Char('c') => {
+                let task_id = modal.task_id;
+                state.playlist_import = None;
+                vec![Action::PlaylistImport(PlaylistImportAction::Cancel {
+                    task_id,
+                })]
+            }
+            _ => vec![Action::None],
+        },
+        PlaylistImportStage::Committing => match key.code {
+            KeyCode::Esc | KeyCode::Char('c') => {
+                let task_id = modal.task_id;
+                state.playlist_import = None;
+                vec![Action::PlaylistImport(PlaylistImportAction::Cancel {
+                    task_id,
+                })]
+            }
+            _ => vec![Action::None],
+        },
+        PlaylistImportStage::Done => match key.code {
+            KeyCode::Enter | KeyCode::Esc => {
+                state.playlist_import = None;
+                vec![Action::PlaylistImport(PlaylistImportAction::Close)]
+            }
+            _ => vec![Action::None],
+        },
+        PlaylistImportStage::Input => playlist_import_input_key(state, key),
+        PlaylistImportStage::Preview => playlist_import_preview_key(state, key),
+    }
+}
+
+fn playlist_import_input_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && matches!(key.code, KeyCode::Char('s' | 'S')) {
+        return start_playlist_import(state);
+    }
+    if matches!(key.code, KeyCode::Esc) {
+        state.playlist_import = None;
+        return vec![Action::PlaylistImport(PlaylistImportAction::Close)];
+    }
+    let pairs = playlist_pairs(state);
+    let Some(modal) = state.playlist_import.as_mut() else {
+        return vec![Action::None];
+    };
+    match key.code {
+        KeyCode::Tab => {
+            modal.move_focus(true);
+            vec![Action::None]
+        }
+        KeyCode::BackTab => {
+            modal.move_focus(false);
+            vec![Action::None]
+        }
+        _ => match modal.focus {
+            PlaylistImportFocus::SourceKind => {
+                match key.code {
+                    KeyCode::Left | KeyCode::Char('h') => modal.cycle_source_kind(-1),
+                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => {
+                        modal.cycle_source_kind(1);
+                    }
+                    _ => {}
+                }
+                vec![Action::None]
+            }
+            PlaylistImportFocus::Input => {
+                if ctrl && matches!(key.code, KeyCode::Char('u')) {
+                    modal.clear_input();
+                    return vec![Action::None];
+                }
+                match key.code {
+                    KeyCode::Char(c) if !ctrl => {
+                        modal.push_input_char(c);
+                        vec![Action::None]
+                    }
+                    KeyCode::Backspace => {
+                        modal.backspace_input();
+                        vec![Action::None]
+                    }
+                    KeyCode::Enter if modal.source_kind == crate::state::ImportSourceKind::Text => {
+                        modal.push_input_char('\n');
+                        vec![Action::None]
+                    }
+                    KeyCode::Enter => start_playlist_import(state),
+                    _ => vec![Action::None],
+                }
+            }
+            PlaylistImportFocus::Target => {
+                match key.code {
+                    KeyCode::Left | KeyCode::Char('h') => modal.cycle_target(&pairs, -1),
+                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') | KeyCode::Enter => {
+                        modal.cycle_target(&pairs, 1);
+                    }
+                    _ => {}
+                }
+                vec![Action::None]
+            }
+            PlaylistImportFocus::PlaylistName => match key.code {
+                KeyCode::Char(c) if !ctrl => {
+                    modal.playlist_name.push(c);
+                    vec![Action::None]
+                }
+                KeyCode::Backspace => {
+                    modal.playlist_name.pop();
+                    vec![Action::None]
+                }
+                KeyCode::Enter => {
+                    modal.move_focus(true);
+                    vec![Action::None]
+                }
+                _ => vec![Action::None],
+            },
+            PlaylistImportFocus::ConflictPolicy => {
+                if matches!(
+                    key.code,
+                    KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Char('h' | 'l')
+                        | KeyCode::Char(' ')
+                        | KeyCode::Enter
+                ) {
+                    modal.cycle_conflict_policy(1);
+                }
+                vec![Action::None]
+            }
+            PlaylistImportFocus::Button => match key.code {
+                KeyCode::Enter => start_playlist_import(state),
+                _ => vec![Action::None],
+            },
+        },
+    }
+}
+
+fn playlist_import_preview_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    if matches!(key.code, KeyCode::Esc | KeyCode::Char('c')) {
+        state.playlist_import = None;
+        return vec![Action::PlaylistImport(PlaylistImportAction::Close)];
+    }
+    let pairs = playlist_pairs(state);
+    let Some(modal) = state.playlist_import.as_mut() else {
+        return vec![Action::None];
+    };
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            modal.move_selected(1);
+            return vec![Action::None];
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            modal.move_selected(-1);
+            return vec![Action::None];
+        }
+        KeyCode::Char('f') if modal.focus != PlaylistImportFocus::PlaylistName => {
+            modal.toggle_unmatched_filter();
+            return vec![Action::None];
+        }
+        KeyCode::Tab => {
+            modal.move_focus(true);
+            return vec![Action::None];
+        }
+        KeyCode::BackTab => {
+            modal.move_focus(false);
+            return vec![Action::None];
+        }
+        _ => {}
+    }
+    match modal.focus {
+        PlaylistImportFocus::Target => match key.code {
+            KeyCode::Left => modal.cycle_target(&pairs, -1),
+            KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter => modal.cycle_target(&pairs, 1),
+            _ => {}
+        },
+        PlaylistImportFocus::PlaylistName => match key.code {
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL) && !matches!(c, 'j' | 'k') =>
+            {
+                modal.playlist_name.push(c);
+            }
+            KeyCode::Backspace => {
+                modal.playlist_name.pop();
+            }
+            KeyCode::Enter => modal.move_focus(true),
+            _ => {}
+        },
+        PlaylistImportFocus::ConflictPolicy => {
+            if matches!(
+                key.code,
+                KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Char('h' | 'l')
+                    | KeyCode::Char(' ')
+                    | KeyCode::Enter
+            ) {
+                modal.cycle_conflict_policy(1);
+            }
+        }
+        PlaylistImportFocus::Button if key.code == KeyCode::Enter => {
+            return confirm_playlist_import(state);
+        }
+        _ => {}
+    }
+    vec![Action::None]
+}
+
+/// Handle bracketed-paste text from the terminal when mm-app forwards
+/// `crossterm::event::Event::Paste` here. Inserts into the active text field
+/// without interpreting its characters as shortcuts.
+pub fn handle_paste(state: &mut AppState, text: &str) -> Vec<Action> {
+    if let Some(modal) = state.playlist_import.as_mut() {
+        if modal.stage == PlaylistImportStage::Input {
+            match modal.focus {
+                PlaylistImportFocus::PlaylistName => {
+                    modal
+                        .playlist_name
+                        .push_str(&text.replace(['\n', '\r'], " "));
+                }
+                _ => modal.insert_text(text),
+            }
+        }
+        return vec![Action::None];
+    }
+    if let Some(dialog) = state.dialog.as_mut()
+        && let Some(input) = dialog.input.as_mut()
+    {
+        input.insert_str(&text.replace(['\n', '\r'], " "));
+    }
+    vec![Action::None]
 }
 
 /// Activate the focused settings row (Enter, or a double click in the mouse
@@ -1180,13 +1571,68 @@ fn tag_editor_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
 }
 
 fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    if state.active_screen() == Screen::History && state.screen == Screen::History {
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                state.history_page = match state.history_page {
+                    HistoryPage::Recent => HistoryPage::Stats,
+                    HistoryPage::Stats => HistoryPage::Recent,
+                };
+                return match state.history_page {
+                    HistoryPage::Stats => {
+                        vec![Action::Library(LibraryAction::LoadListeningStats)]
+                    }
+                    HistoryPage::Recent => vec![Action::None],
+                };
+            }
+            _ if state.history_page == HistoryPage::Stats => {
+                return match key.code {
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
+                        state.stats_all_time = !state.stats_all_time;
+                        vec![Action::None]
+                    }
+                    KeyCode::Char('b') => {
+                        state.stats_board = (state.stats_board + 1) % 3;
+                        vec![Action::None]
+                    }
+                    KeyCode::Char('r') => {
+                        vec![Action::Library(LibraryAction::LoadListeningStats)]
+                    }
+                    KeyCode::Char('x') => {
+                        vec![Action::Library(LibraryAction::ExportListeningStats {
+                            json: false,
+                        })]
+                    }
+                    KeyCode::Char('X') => {
+                        vec![Action::Library(LibraryAction::ExportListeningStats {
+                            json: true,
+                        })]
+                    }
+                    KeyCode::Esc => {
+                        state.history_page = HistoryPage::Recent;
+                        vec![Action::None]
+                    }
+                    _ => vec![Action::None],
+                };
+            }
+            _ => {}
+        }
+    }
     let len = state.library.visible_len();
     let page = 10u32;
     let remote_selected = state
         .library
         .selected_track()
         .is_some_and(|track| track.source == mm_core::SourceKind::Remote);
-    if remote_selected && matches!(key.code, KeyCode::Char('d' | 'p' | 'a' | 'A' | 'z' | 'Z')) {
+    let in_open_playlist = state.library.playlist_open.is_some();
+    let remote_blocked = if in_open_playlist {
+        // Remote rows persisted by external playlist import (M6-04) can be
+        // removed from the playlist (`d`); other actions stay guarded.
+        matches!(key.code, KeyCode::Char('p' | 'a' | 'A' | 'z' | 'Z'))
+    } else {
+        matches!(key.code, KeyCode::Char('d' | 'p' | 'a' | 'A' | 'z' | 'Z'))
+    };
+    if remote_selected && remote_blocked {
         state.set_toast("在线曲目请在酷狗客户端操作");
         return vec![Action::None];
     }
@@ -1392,6 +1838,11 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         KeyCode::Char('i') => {
             state.open_dialog(crate::state::DialogState::import_playlist());
             vec![Action::None]
+        }
+        KeyCode::Char('I') => {
+            // Open the v0.6 external URL / plain-text playlist import modal.
+            state.playlist_import = Some(crate::state::PlaylistImportModal::default());
+            vec![Action::Library(LibraryAction::LoadPlaylists)]
         }
         KeyCode::Char('E') => {
             let selected = state.library.selected_track().cloned();
@@ -2453,8 +2904,94 @@ fn account_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
 
     match state.account.tab {
         AccountTab::Qr => account_qr_key(state, key),
+        AccountTab::Qq => account_method_qr_key(state, key, AccountQrKind::Qq),
+        AccountTab::WeChat => account_method_qr_key(state, key, AccountQrKind::WeChat),
         AccountTab::Phone => account_phone_key(state, key),
         AccountTab::Info => account_info_key(state, key),
+        AccountTab::Accounts => account_accounts_key(state, key),
+    }
+}
+
+fn open_token_import_dialog(state: &mut AppState) -> Vec<Action> {
+    state.open_dialog(crate::state::DialogState::import_token());
+    vec![Action::None]
+}
+
+fn cancel_qr_login(state: &mut AppState) -> Vec<Action> {
+    state.account.busy = false;
+    state.account.qr_status = crate::state::QrStatus::Cancelled;
+    vec![Action::Login(LoginAction::CancelQr)]
+}
+
+fn account_method_qr_key(state: &mut AppState, key: KeyEvent, kind: AccountQrKind) -> Vec<Action> {
+    let start_action = match kind {
+        AccountQrKind::Qq => LoginAction::StartQqQr,
+        AccountQrKind::WeChat => LoginAction::StartWxQr,
+        AccountQrKind::Kugou => LoginAction::StartQr,
+    };
+    match key.code {
+        KeyCode::Char('r') | KeyCode::Enter => {
+            state.account.qr_kind = kind;
+            state.account.qr_status = crate::state::QrStatus::Waiting;
+            state.account.busy = true;
+            state.account.message = None;
+            vec![Action::Login(start_action)]
+        }
+        KeyCode::Char('c') => cancel_qr_login(state),
+        KeyCode::Char('i' | 'I') => open_token_import_dialog(state),
+        KeyCode::Char('l') => {
+            state.open_dialog(crate::state::DialogState::logout_keep());
+            vec![Action::None]
+        }
+        KeyCode::Char('L' | 'D') => {
+            state.open_dialog(crate::state::DialogState::logout());
+            vec![Action::None]
+        }
+        _ => vec![Action::None],
+    }
+}
+
+fn account_accounts_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    let len = state.account.saved_accounts.len();
+    let selected = clamp_index(state.account_selected, len);
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            state.account_selected = (selected.saturating_add(1)).min(len.saturating_sub(1));
+            vec![Action::None]
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            state.account_selected = selected.saturating_sub(1).min(len.saturating_sub(1));
+            vec![Action::None]
+        }
+        KeyCode::Enter => {
+            if len == 0 {
+                return vec![Action::None];
+            }
+            let row = &state.account.saved_accounts[selected];
+            vec![Action::Login(LoginAction::SwitchAccount(row.userid))]
+        }
+        KeyCode::Char('i' | 'I') => open_token_import_dialog(state),
+        KeyCode::Char('d') => {
+            if len == 0 {
+                return vec![Action::None];
+            }
+            let row = &state.account.saved_accounts[selected];
+            let name = row.display_name();
+            let userid = row.userid;
+            state.open_dialog(crate::state::DialogState::remove_saved_account(
+                userid, &name,
+            ));
+            vec![Action::None]
+        }
+        KeyCode::Char('l') => {
+            state.open_dialog(crate::state::DialogState::logout_keep());
+            vec![Action::None]
+        }
+        KeyCode::Char('L' | 'D') => {
+            state.open_dialog(crate::state::DialogState::logout());
+            vec![Action::None]
+        }
+        _ => vec![Action::None],
     }
 }
 
@@ -2478,7 +3015,7 @@ fn account_qr_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             state.account.message = None;
             vec![Action::Login(action)]
         }
-        KeyCode::Char('i') | KeyCode::Enter => {
+        KeyCode::Enter => {
             let expired = matches!(state.account.qr_status, crate::state::QrStatus::Expired);
             let action = if state.account.qr.is_none() || expired {
                 state.account.qr_status = crate::state::QrStatus::Waiting;
@@ -2490,10 +3027,14 @@ fn account_qr_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             state.account.message = None;
             vec![Action::Login(action)]
         }
+        KeyCode::Char('i') | KeyCode::Char('I') => open_token_import_dialog(state),
+        KeyCode::Char('c') => cancel_qr_login(state),
         KeyCode::Char('l') => {
-            if state.account.is_logged_in() {
-                state.open_dialog(crate::state::DialogState::logout());
-            }
+            state.open_dialog(crate::state::DialogState::logout_keep());
+            vec![Action::None]
+        }
+        KeyCode::Char('L' | 'D') => {
+            state.open_dialog(crate::state::DialogState::logout());
             vec![Action::None]
         }
         _ => vec![Action::None],
@@ -2522,11 +3063,14 @@ fn account_phone_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         KeyCode::Enter if state.account.editing == AccountField::None => account_submit_code(state),
         KeyCode::Char('r') => account_send_code(state),
         KeyCode::Char('l') => {
-            if state.account.is_logged_in() {
-                state.open_dialog(crate::state::DialogState::logout());
-            }
+            state.open_dialog(crate::state::DialogState::logout_keep());
             vec![Action::None]
         }
+        KeyCode::Char('L' | 'D') => {
+            state.open_dialog(crate::state::DialogState::logout());
+            vec![Action::None]
+        }
+        KeyCode::Char('I') => open_token_import_dialog(state),
         KeyCode::Char(digit) if digit.is_ascii_digit() => {
             state.account.begin_edit(focus);
             account_push_digit(state, digit);
@@ -2555,10 +3099,13 @@ fn account_info_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 vec![Action::None]
             }
         }
+        KeyCode::Char('i' | 'I') => open_token_import_dialog(state),
         KeyCode::Char('l') => {
-            if state.account.is_logged_in() {
-                state.open_dialog(crate::state::DialogState::logout());
-            }
+            state.open_dialog(crate::state::DialogState::logout_keep());
+            vec![Action::None]
+        }
+        KeyCode::Char('L' | 'd') => {
+            state.open_dialog(crate::state::DialogState::logout());
             vec![Action::None]
         }
         _ => vec![Action::None],
@@ -5157,22 +5704,43 @@ mod tests {
             "token",
             mm_core::DeviceIdentity::default(),
         );
-        for tab in [AccountTab::Qr, AccountTab::Phone, AccountTab::Info] {
+        for tab in [
+            AccountTab::Qr,
+            AccountTab::Phone,
+            AccountTab::Qq,
+            AccountTab::WeChat,
+            AccountTab::Info,
+            AccountTab::Accounts,
+        ] {
             let mut state = AppState::default();
             state.navigate(Screen::Account);
             state.account.tab = tab;
             state.account.account = Some(auth.clone());
 
+            // `l` is keep-credentials logout (`LogoutKeep`).
             let actions = handle_key(&mut state, key(KeyCode::Char('l')), &keymap);
             assert!(matches!(actions.as_slice(), [Action::None]), "{tab:?}");
-            let dialog = state.dialog().expect("logout confirmation");
-            assert_eq!(dialog.kind, DialogKind::Logout, "{tab:?}");
+            let dialog = state.dialog().expect("keep-logout confirmation");
+            assert_eq!(dialog.kind, DialogKind::LogoutKeep, "{tab:?}");
 
             let actions = handle_key(&mut state, key(KeyCode::Esc), &keymap);
             assert!(matches!(actions.as_slice(), [Action::Back]), "{tab:?}");
             assert!(!state.has_dialog());
 
             handle_key(&mut state, key(KeyCode::Char('l')), &keymap);
+            handle_key(&mut state, key(KeyCode::Tab), &keymap);
+            let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+            assert!(
+                matches!(actions.as_slice(), [Action::Login(LoginAction::LogoutKeep)]),
+                "{tab:?}: {actions:?}"
+            );
+            assert!(!state.has_dialog());
+            assert!(!state.should_quit, "logout must not quit the app");
+
+            // `L` (or `d` outside Accounts) is delete-credentials logout.
+            handle_key(&mut state, key(KeyCode::Char('L')), &keymap);
+            let dialog = state.dialog().expect("delete-logout confirmation");
+            assert_eq!(dialog.kind, DialogKind::Logout, "{tab:?}");
             handle_key(&mut state, key(KeyCode::Tab), &keymap);
             let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
             assert!(

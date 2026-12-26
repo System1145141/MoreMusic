@@ -103,3 +103,50 @@
 - 最新评论使用上游的 http 评论服务域名；若网络环境限制明文 HTTP，该排序会失败，热门评论仍走 gateway HTTPS。
 - 评论/歌词/有声搜索分类、发送评论、MV 终端内播放、云歌单任意写操作不在 v0.4.0 范围。
 - 红心写路径与 FM 反馈路径的登录态成功响应未在真实账号验证；失败时界面回滚/保留 FM 会话并提示。
+
+## 11. v0.6.0 新增能力 spike 记录（2026-12-26）
+
+### M6-01 QQ / 微信扫码登录与 token 导入兜底
+
+参考基准：本机 EchoMusic 渲染层调用（`src/renderer/api/user.ts`、`views/Login.vue`）与上游
+`MakcRe/KuGouMusicApi` 的 `login_qq_qr_*` / `login_wx_*` / `login_openplat` 模块。
+
+- **QQ**：概念版第三方 `client_id = 101706348`。流程为 `m_authorize(style=qr)` 提取 `src`
+  `xloginUrl` → `xloginUrl` 收集 `pt_login_sig` → `ptqrshow` 返回 PNG 与 `qrsig` cookie（`hash33`
+  得 `ptqrtoken`）→ `ptqrlogin` 轮询（`66` 等待 / `67` 已扫码 / `65` 过期 / `0` 确认）→ 从回调 URL
+  或手动跟随最多 10 跳的非 HTTP 跳转（`Location`）提取 `openid` + `access_token`。
+  外部请求使用浏览器 UA 与独立 Cookie 罐，不复用酷狗 cookie/Referer。
+- **微信**：概念版 `appid = wx72b795aca60ad321`；微信公共接口 `cgi-bin/token` 与
+  `cgi-bin/ticket/getticket(type=2)` 取 `sdk_ticket`，SHA-1 签名（毫秒时间戳）调 `sdk/qrconnect`
+  得 `uuid`，二维码内容为 `connect/confirm?uuid=...`；长轮询状态 `408` 等待（超时续等）/ `404`
+  已扫码 / `402` 过期 / `403` 取消 / `405` 确认（`wx_code` 经 `sns/oauth2/access_token` 换取
+  `access_token` + `openid`）。
+- **统一换取概念版 token**：`POST https://gateway.kugou.com/v6/login_by_openplat`（`x-router:
+  login.user.kugou.com`，Android 签名盐，QQ `partnerid=1, third_appid=101706348`，微信
+  `partnerid=36`）；请求体含 lite AES 的 `t1/t2`、随机 AES key 加密的 `params` 与 RSA `pk`；
+  响应 `data.secu_params` 用同一 AES key 派生规则解密后复用既有 `finish_login` 逻辑。
+- **token 导入兜底**：解析 `{"token","userid"}` JSON（兼容 `uid`/`user_id` 等别名与可选 `t1`）
+  或 `token=...; userid=...` Cookie 串；先经 `profile`（失败再 `refresh`）在线校验后才写
+  `accounts.json`（按账号 DPAPI）。
+- **风控与验证边界**：当前测试环境没有可扫码的真实 QQ/微信/酷狗账号，因此 QQ/微信 live 扫码、
+  openplat 在线解密和导入真实 token 均标记为**未实测**（代码与 fixture/模拟 HTTP 测试覆盖，
+  不把模拟测试声称为线上验证）。若服务端返回风控/SSA 校验，错误文案明确引导使用 token 导入兜底，
+  对应任务按里程碑规则在登录方式层面降级为“导入兜底可用 + 扫码标未验证/受限”。
+
+### M6-04 外部歌单公开解析（第一波）
+
+| 平台 | 链接形态 / 公开入口 | 解析路径 | 降级行为 |
+| --- | --- | --- | --- |
+| 网易云 | `music.163.com/playlist?id=`、`#/playlist?id=`、`163cn.tv` 短链 | `GET music.163.com/api/playlist/detail?id=` 取 `playlist`/`result.tracks`（`trackIds` 多于 `tracks` 时提示截断） | 非 200 code / 空列表给中文错误；可改纯文本 |
+| QQ 音乐 | `y.qq.com/n/ryqq/playlist/{id}`、`c.y.qq.com/u?__=` | `c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg`（Referer `y.qq.com`）解析 `cdlist[0].songlist` | `code != 0`（私密/风控）明确报错 |
+| 酷狗 | `kugou.com/yy/special/single/{id}.html` 等 | 复用已登录 provider 的歌单曲目读取（`playlist_tracks`） | 空歌单报错；走既有签名与鉴权 |
+| 酷我 | `kuwo.cn/playlist_detail/{id}` 等 | 先访问首页收集 `kw_token` cookie，再请求 `api/www/playlist/playListInfo` 带 `csrf` 头 | 业务失败或缺 `musicList` 报错 |
+| 汽水音乐 | `qishui.douyin.com` / `music.douyin.com` 分享页 | 解析 HTML 内 URL 编码的 `RENDER_DATA` JSON 中的歌单数组（`track_list`/`trackList`/`tracks` 等） | 命中反爬/App-only 落地页（`qishui_blocked` fixture）时明确返回已降级提示并建议“歌名 - 歌手”文本 |
+| Spotify / Apple Music | 公开分享链接 | 不做免凭据公开抓取承诺 | **spike 结论：不支持/需要凭据（blocked 降级）**，UI 与错误信息明确显示并建议纯文本导入 |
+| 纯文本 | `歌名 - 歌手` 行（支持序号、制表符、全角破折号） | 本地解析后走同一酷狗匹配管线 | 跳过空行与 `#` 注释；无分隔符按纯标题搜索 |
+
+匹配规则：标题规范化精确/括号后缀剥离/子串打分 + 歌手分词重合与时长容差加权，设保守接受阈值
+（`score >= 62` 且标题基本匹配），宁可标为“未匹配”也不硬配错版本；后台逐首搜索带 120ms 礼貌间隔、
+失败重试一次、连续 5 次搜索失败中止，全程检查取消标志并在最终确认后用一个 SQLite 事务写入。
+所有解析器由 `fixtures/external_playlists/` 离线测试覆盖；外站真实在线分享页受网络/风控限制，
+不在自动测试里伪造“已在线验证”。

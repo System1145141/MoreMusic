@@ -80,6 +80,11 @@ impl AppPaths {
         self.root.join("account.json")
     }
 
+    /// Multi-account credential store (version 2, per-account sealed blobs).
+    pub fn accounts_file(&self) -> PathBuf {
+        self.root.join("accounts.json")
+    }
+
     /// Stable device identity (GUID/MID/MAC/dev) used by the login endpoints.
     pub fn device_file(&self) -> PathBuf {
         self.root.join("device.json")

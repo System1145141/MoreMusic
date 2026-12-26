@@ -32,6 +32,8 @@ pub fn export_settings(config: &Config) -> Value {
     safe.provider.cookie = None;
     safe.provider.proxy = None;
     safe.audio.device = None;
+    safe.cast.last_device_id = None;
+    safe.cast.last_device_name = None;
     serde_json::to_value(&safe).unwrap_or(Value::Null)
 }
 
@@ -67,6 +69,8 @@ pub fn import_settings(config: &mut Config, value: &Value) -> Result<()> {
     // Roots are carried by `Backup.library_roots`; preserve the current ones so
     // an old or empty-roots backup cannot silently wipe them.
     parsed.library.roots = config.library.roots.clone();
+    parsed.cast.last_device_id = config.cast.last_device_id.clone();
+    parsed.cast.last_device_name = config.cast.last_device_name.clone();
 
     sanitize(&mut parsed);
     *config = parsed;
@@ -89,6 +93,8 @@ fn sanitize(config: &mut Config) {
     if config.ui.theme.trim().is_empty() {
         config.ui.theme = "default".to_string();
     }
+    config.cast.default_volume = config.cast.default_volume.min(100);
+    config.cast.discover_timeout_secs = config.cast.discover_timeout_secs.clamp(1, 15);
 }
 
 /// Merge `patch` over `base`: objects merge recursively, a `null` object section
@@ -344,5 +350,27 @@ mod tests {
         );
         assert_eq!(config.ui.theme, "before");
         assert!((config.audio.volume - Config::default().audio.volume).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cast_device_identity_stays_local_and_volume_is_clamped() {
+        let mut current = Config::default();
+        current.cast.last_device_id = Some("local-renderer".into());
+        current.cast.last_device_name = Some("客厅音箱".into());
+        let mut backup = sample();
+        backup.cast.default_volume = 240;
+        backup.cast.discover_timeout_secs = 99;
+        backup.cast.last_device_id = Some("other-machine-device".into());
+        backup.cast.last_device_name = Some("其他机器音箱".into());
+        let exported = export_settings(&backup);
+        assert!(exported["cast"]["lastDeviceId"].is_null());
+        import_settings(&mut current, &exported).expect("import");
+        assert_eq!(current.cast.default_volume, 100);
+        assert_eq!(current.cast.discover_timeout_secs, 15);
+        assert_eq!(
+            current.cast.last_device_id.as_deref(),
+            Some("local-renderer")
+        );
+        assert_eq!(current.cast.last_device_name.as_deref(), Some("客厅音箱"));
     }
 }

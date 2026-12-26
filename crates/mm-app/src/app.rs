@@ -20,11 +20,11 @@ use mm_audio::dsp::{AudioChain, Meters, ReferenceSpectrum};
 use mm_core::MusicProvider as _;
 use mm_core::provider::LyricRequest;
 use mm_core::{
-    AccountFile, AlbumDetail, AlbumSummary, AppPaths, ArtistDetail, ArtistSummary, AudioQuality,
-    AuthMaterial, CategorySearchPage, CategorySearchRequest, Config, DeviceIdentity, EqSettings,
-    FmFeedback, LyricSearchCandidate, Lyrics, LyricsSettings, MvDetail, MvSummary, PlayerCommand,
-    PlayerEvent, PlaylistDetail, ProviderAccount, RankList, RemoteTrack, RepeatMode,
-    SearchCategory, SessionState, StreamInfo, Track,
+    AlbumDetail, AlbumSummary, AppPaths, ArtistDetail, ArtistSummary, AudioQuality, AuthMaterial,
+    CategorySearchPage, CategorySearchRequest, Config, DeviceIdentity, EqSettings, FmFeedback,
+    LyricSearchCandidate, Lyrics, LyricsSettings, MvDetail, MvSummary, PlayerCommand, PlayerEvent,
+    PlaylistDetail, ProviderAccount, RankList, RemoteTrack, RepeatMode, SearchCategory,
+    SessionState, StreamInfo, Track,
 };
 use mm_library::TrackQuery;
 use mm_library::actor::{LibEvent, LibraryHandle, LibraryWorker};
@@ -48,6 +48,9 @@ use crate::stream_cache::{FetchEvent, StreamCache, spawn_fetch, stream_label, st
 use crate::stream_recovery::{RecoveryAction, RecoveryConfig, StreamRecovery};
 
 use crate::term::TermGuard;
+
+#[path = "app_v060.rs"]
+mod v060_ext;
 /// Adapter that plugs the DSP chain into the audio feeder thread.
 ///
 /// Shared with the headless `--play-online` probe (`main.rs`) so the diagnostic
@@ -960,6 +963,8 @@ pub struct App {
     /// Whether the one-time unsupported-format hint has been shown this session.
     unsupported_hint_shown: bool,
     quit: bool,
+    /// v0.6 integrations state (media sessions, listening ledger, cast, imports, updates).
+    v060: v060_ext::V060State,
 }
 
 impl App {
@@ -1014,14 +1019,20 @@ impl App {
         // Load the stored account first so the provider is built with it:
         // re-enabling online music later rebuilds the provider from
         // `state.account.account` and must keep the session.
-        let stored_auth = match AccountFile::load(&paths) {
-            Ok(Some(auth)) => {
-                state.set_auth_material(auth.clone());
-                Some(auth)
+        let stored_auth = match mm_core::AccountStore::load(&paths) {
+            Ok(store) => {
+                state.account.saved_accounts = crate::view_map::saved_account_summaries(
+                    &store.infos(),
+                    store.current_userid(),
+                );
+                let auth = store.current_auth();
+                if let Some(material) = &auth {
+                    state.set_auth_material(material.clone());
+                }
+                auth
             }
-            Ok(None) => None,
             Err(err) => {
-                tracing::warn!("cannot read account.json: {err}");
+                tracing::warn!("cannot read accounts.json: {err}");
                 None
             }
         };
@@ -1114,6 +1125,7 @@ impl App {
             opener_stop: Arc::new(AtomicBool::new(false)),
             unsupported_hint_shown: false,
             initial_paths: cli.paths.clone(),
+            v060: v060_ext::V060State::default(),
             scan_started: None,
             presets,
         })
@@ -1125,6 +1137,7 @@ impl App {
         terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
     ) -> anyhow::Result<()> {
         self.restore_session();
+        self.start_v060_services();
         while !self.quit && !self.state.should_quit {
             // Re-read the tick interval every frame so 刷新间隔 in Settings
             // takes effect immediately instead of on the next launch.
@@ -1141,6 +1154,12 @@ impl App {
                     }
                     Event::Mouse(mouse) => {
                         let actions = mm_ui::handle_mouse(&mut self.state, mouse);
+                        for action in actions {
+                            self.dispatch(action);
+                        }
+                    }
+                    Event::Paste(text) => {
+                        let actions = mm_ui::handle_paste(&mut self.state, &text);
                         for action in actions {
                             self.dispatch(action);
                         }
@@ -1344,6 +1363,7 @@ impl App {
         self.ensure_liked_playlist();
         self.sync_online_lists();
         self.enforce_sleep_timer();
+        self.tick_v060();
     }
 
     /// Arm or clear the sleep timer, mirroring it into the config file.
@@ -1538,7 +1558,18 @@ impl App {
                 self.begin_resume_tracking(&remote);
                 return;
             }
+            // Non-remote (or superseded) track became active: clear stale online
+            // stream/recovery identifiers so they cannot trigger refetching the
+            // previous online track later.
             self.remote_now = None;
+            self.current_remote_id = None;
+            self.stream_key = None;
+            self.stream_attempt = None;
+            self.stream_progress = None;
+            self.recovery_inflight = false;
+            self.recovery_target = None;
+            self.recovery_deadline_ms = None;
+            self.stream_recovery = StreamRecovery::new(self.recovery_config());
             let track = track.clone();
             // `apply_event` starts a new track from scratch — it clears the
             // lyric pane and the cover — so it has to run *before* the lyrics
@@ -2258,9 +2289,25 @@ impl App {
         self.toast("已恢复自动匹配歌词");
     }
 
+    /// True only while playback is fed by an unfinished, non-failed growing
+    /// `.part` stream (never merely because `remote_now` is still set after the
+    /// download finished and promoted to the local cache file).
+    fn active_growing_stream(&self) -> bool {
+        self.stream_key.is_some()
+            && self
+                .stream_progress
+                .as_ref()
+                .is_none_or(|progress| !progress.is_done() && !progress.is_failed())
+    }
+
     /// Handle a PlayerEvent::StreamStalled episode (M5-07).
     fn on_stream_stalled(&mut self, position_ms: u64) {
-        if self.stream_key.is_none() && self.remote_now.is_none() {
+        if !self.active_growing_stream() || self.state.now.state != mm_core::PlaybackState::Playing
+        {
+            return;
+        }
+        let duration = self.state.now.duration_ms;
+        if duration > 0 && position_ms.saturating_add(1_500) >= duration {
             return;
         }
         let now = now_ms() as i64;
@@ -2313,21 +2360,33 @@ impl App {
     fn manual_retry_stream(&mut self) {
         let position = self.state.now.position_ms;
         let now = now_ms() as i64;
+        // A completed download already lives on disk: resume from that local
+        // cache file instead of launching a redundant fresh `.part` download.
+        if let Some(track) = self.remote_now.clone().or_else(|| {
+            self.state
+                .now
+                .track
+                .clone()
+                .filter(|track| track.source == mm_core::SourceKind::Remote)
+        }) && completed_local_file(&track)
+            && !self.active_growing_stream()
+        {
+            self.player.load_with_seek(track.clone(), position);
+            self.player.play();
+            self.remote_now = Some(track.clone());
+            self.state.now.track = Some(track);
+            self.recovery_inflight = false;
+            self.recovery_target = None;
+            self.recovery_deadline_ms = None;
+            self.last_recovery_playing = false;
+            self.stream_recovery = StreamRecovery::new(self.recovery_config());
+            self.state.status = "已从本地缓存恢复播放".to_string();
+            self.toast("已从本地缓存恢复播放");
+            return;
+        }
         let action = self.stream_recovery.manual_retry(now, position);
         if matches!(action, RecoveryAction::Refetch { .. }) {
             self.toast("重新尝试缓冲恢复");
-            // If the failed download already released `pending_remote`, rebuild
-            // it from the current online track so the refetch has a target.
-            if self.pending_remote.is_none()
-                && let (Some(track), Some(remote_id)) =
-                    (self.remote_now.clone(), self.current_remote_id.clone())
-            {
-                let quality = parse_quality(&self.config.provider.quality);
-                let key = format!("{}-{}", remote_id, quality_key(quality));
-                self.next_fetch = self.next_fetch.wrapping_add(1);
-                let attempt = self.next_fetch;
-                self.pending_remote = Some((key, track, attempt));
-            }
             self.handle_recovery_action(action, position);
         }
     }
@@ -2337,32 +2396,64 @@ impl App {
     /// FIX-01: the target `(key, remote_id, track, request_id)` is captured here
     /// and every result is validated against it before touching playback state.
     fn start_stream_refetch(&mut self, attempt: u32, position_ms: u64) {
-        let Some(provider) = self.provider.clone() else {
-            self.fail_stream_refetch_start("流式重取缺少在线音乐提供者", position_ms);
-            return;
-        };
-        let Some(remote_id) = self.current_remote_id.clone() else {
+        let quality = parse_quality(&self.config.provider.quality);
+        // Resolve identity from every authoritative source available: after a
+        // completed download or a failed fetch `pending_remote`/`stream_key` are
+        // cleared while `remote_now` and `current_remote_id` remain authoritative.
+        let remote_id = self
+            .current_remote_id
+            .clone()
+            .or_else(|| {
+                self.remote_now
+                    .as_ref()
+                    .and_then(|track| track.remote_id.clone())
+            })
+            .or_else(|| {
+                self.state
+                    .now
+                    .track
+                    .as_ref()
+                    .filter(|track| track.source == mm_core::SourceKind::Remote)
+                    .and_then(|track| track.remote_id.clone())
+            });
+        let Some(remote_id) = remote_id.filter(|id| !id.is_empty()) else {
             self.fail_stream_refetch_start("流式重取缺少在线曲目 id", position_ms);
             return;
         };
-        let key = self
-            .pending_remote
-            .as_ref()
-            .map(|(key, _, _)| key.clone())
-            .or_else(|| self.stream_key.clone())
-            .unwrap_or_default();
-        if key.is_empty() {
-            self.fail_stream_refetch_start("流式重取缺少曲目标识", position_ms);
-            return;
-        }
-        let track = self
-            .pending_remote
-            .as_ref()
-            .filter(|(pending_key, _, _)| pending_key == &key)
-            .map(|(_, track, _)| track.clone())
-            .or_else(|| self.remote_now.clone());
+        let key = refetch_key_for_remote(
+            &self.pending_remote,
+            self.stream_key.as_deref(),
+            &remote_id,
+            quality,
+        );
+        let track = refetch_track_for_remote(
+            &self.pending_remote,
+            &key,
+            &self.remote_now,
+            &self.state.now.track,
+            &remote_id,
+        );
         let Some(track) = track else {
             self.fail_stream_refetch_start("流式重取时曲目已切换", position_ms);
+            return;
+        };
+        // If the track already finished downloading to a real cache file, play
+        // that local file directly instead of refetching or requiring a stream key.
+        if completed_local_file(&track) && !self.active_growing_stream() {
+            self.player.load_with_seek(track.clone(), position_ms);
+            self.player.play();
+            self.remote_now = Some(track.clone());
+            self.state.now.track = Some(track);
+            self.recovery_inflight = false;
+            self.recovery_target = None;
+            self.recovery_deadline_ms = None;
+            self.last_recovery_playing = false;
+            self.stream_recovery = StreamRecovery::new(self.recovery_config());
+            self.state.status = "已从本地缓存恢复播放".to_string();
+            return;
+        }
+        let Some(provider) = self.provider.clone() else {
+            self.fail_stream_refetch_start("流式重取缺少在线音乐提供者", position_ms);
             return;
         };
         self.recovery_request_seq = self.recovery_request_seq.wrapping_add(1);
@@ -2557,8 +2648,7 @@ impl App {
         if duration > 0 && position.saturating_add(1_500) >= duration {
             return;
         }
-        let active = self.stream_key.is_some() || self.remote_now.is_some();
-        if active {
+        if self.active_growing_stream() {
             let action = self.stream_recovery.observe_progress(now, position, bytes);
             if !matches!(action, RecoveryAction::None) {
                 self.handle_recovery_action(action, position);
@@ -3553,8 +3643,8 @@ impl App {
                 // persist it and bring the UI snapshot in step. A duplicate
                 // event from a concurrent caller must not toast twice.
                 let already = current.token == auth.token;
-                if !already && let Err(err) = AccountFile::save(&self.paths, &auth) {
-                    tracing::warn!("cannot save the refreshed token: {err}");
+                if !already {
+                    self.persist_auth_v060(&auth, false);
                 }
                 self.state.set_auth_material(*auth);
                 self.state.account.busy = false;
@@ -3804,6 +3894,12 @@ impl App {
             self.pending_remote = None;
         }
         self.state.online.message = None;
+        // The download task ended for good: do not let stale progress baselines
+        // synthesize a secondary stall/refetch loop while the player unwinds.
+        self.recovery_inflight = false;
+        self.recovery_target = None;
+        self.recovery_deadline_ms = None;
+        self.stream_recovery = StreamRecovery::new(self.recovery_config());
         if self.fm.is_active() {
             self.fm.fail(message.clone());
             self.state.online.fm.loading = false;
@@ -3899,6 +3995,9 @@ impl App {
             Action::LyricsTrackOffset { delta_ms } => self.adjust_lyrics_track_offset(delta_ms),
             Action::ExportLyrics => self.export_current_lyrics(),
             Action::Login(action) => self.on_login_action(action),
+            Action::PlaylistImport(action) => self.on_playlist_import_action(action),
+            Action::Cast(action) => self.on_cast_action(action),
+            Action::CheckUpdate => self.start_update_check(false),
             Action::Navigate(screen) => self.on_navigate(screen),
             // Mouse "取消" (and Esc the mouse never saw closed): the dialog is
             // still open here, so closing it is the whole side effect.
@@ -4036,7 +4135,10 @@ impl App {
             | mm_ui::Screen::Home
             | mm_ui::Screen::Favorites
             | mm_ui::Screen::History
-            | mm_ui::Screen::Playlists => self.reload_library(),
+            | mm_ui::Screen::Playlists => {
+                self.reload_library();
+                self.on_navigate_v060(screen);
+            }
             mm_ui::Screen::Online => self.sync_online_lists(),
             mm_ui::Screen::Search => {
                 if self.state.search.tab == SearchTab::Local {
@@ -4045,19 +4147,15 @@ impl App {
                 }
             }
             mm_ui::Screen::Settings => {}
-            mm_ui::Screen::Account => {
-                if self.state.account.is_logged_in() {
-                    self.state.account.tab = mm_ui::AccountTab::Info;
-                } else if self.state.account.qr.is_none() && !self.state.account.busy {
-                    self.state.account.busy = true;
-                    self.login.start_qr();
-                }
-            }
+            mm_ui::Screen::Account => self.on_navigate_v060(mm_ui::Screen::Account),
             _ => {}
         }
     }
 
     fn on_player_command(&mut self, command: PlayerCommand) {
+        if self.route_cast_player_command(&command) {
+            return;
+        }
         match command {
             PlayerCommand::ApplyEq(settings) => {
                 self.eq = *settings.clone();
@@ -4160,11 +4258,31 @@ impl App {
             // A `.part` file belongs to a download thread; queueing it would let
             // the gapless/crossfade preload open a second reader on it.
             PlayerCommand::PlayQueue { tracks, start } => {
-                // A new local queue is a deliberate move away from whatever
-                // online/FM track was still resolving or streaming.
+                // A new queue is a deliberate move away from FM / old online state.
                 self.stop_fm_silent();
                 self.leave_remote_playback();
-                self.player.play_queue(without_partial(tracks), start);
+                let start = start.min(tracks.len().saturating_sub(1));
+                if tracks
+                    .get(start)
+                    .and_then(mm_ui::state::remote_track_of)
+                    .is_some()
+                {
+                    // Remote rows persisted by external playlist import (M6-04)
+                    // have local DB ids but `source == Remote`: stream them via
+                    // the provider queue instead of opening synthetic paths.
+                    let remote_tracks: Vec<RemoteTrack> = tracks
+                        .iter()
+                        .filter_map(mm_ui::state::remote_track_of)
+                        .collect();
+                    let remote_index = tracks[..start]
+                        .iter()
+                        .filter(|t| t.source == mm_core::SourceKind::Remote)
+                        .count()
+                        .min(remote_tracks.len().saturating_sub(1));
+                    self.play_remote_queue(remote_tracks, remote_index);
+                } else {
+                    self.player.play_queue(without_partial(tracks), start);
+                }
             }
             PlayerCommand::Enqueue(tracks) => {
                 self.player.enqueue(without_partial(tracks));
@@ -4238,6 +4356,7 @@ impl App {
     fn leave_remote_playback(&mut self) {
         self.pending_remote = None;
         self.remote_now = None;
+        self.current_remote_id = None;
         self.stream_key = None;
         self.stream_attempt = None;
         self.stream_progress = None;
@@ -4270,6 +4389,8 @@ impl App {
     fn on_library_action(&mut self, action: LibraryAction) {
         match action {
             LibraryAction::LoadPlaylists => self.reload_playlists(),
+            LibraryAction::LoadListeningStats => self.load_listening_stats(),
+            LibraryAction::ExportListeningStats { json } => self.export_listening_stats(json),
             LibraryAction::LoadPlaylistTracks(id) => self.open_playlist(id),
             LibraryAction::CreatePlaylist(name) => match self.library.create_playlist(&name) {
                 Ok(_) => {
@@ -4694,6 +4815,7 @@ impl App {
         self.player.set_device(self.config.audio.device.clone());
         self.apply_spatial_to_player();
         let _ = self.apply_external_dsp();
+        self.sync_media_sessions();
         // library.* (filters, symlinks, prune, ...) is reset with its section.
         self.sync_library();
         self.restart_watch()
@@ -4771,6 +4893,13 @@ impl App {
                 self.config.playback.shuffle = truthy(value);
                 self.player.set_shuffle(self.config.playback.shuffle);
             }
+            SettingsKey::SmtcEnabled
+            | SettingsKey::MprisEnabled
+            | SettingsKey::UpdateCheckOnStart
+            | SettingsKey::CastMuteLocal
+            | SettingsKey::CastRememberDevice
+            | SettingsKey::CastDefaultVolume
+            | SettingsKey::CastDiscoverTimeout => self.handle_v060_setting(key, value),
             SettingsKey::ResumeOnStart => self.config.playback.resume_on_start = truthy(value),
             SettingsKey::RememberPosition => self.config.playback.remember_position = truthy(value),
             SettingsKey::StopAfterQueue => {
@@ -6794,185 +6923,15 @@ impl App {
     }
 
     fn on_login_action(&mut self, action: LoginAction) {
-        match action {
-            LoginAction::StartQr | LoginAction::RefreshQr => {
-                self.state.account.busy = true;
-                self.state.account.qr = None;
-                self.state.account.qr_status = mm_ui::QrStatus::Waiting;
-                self.state.account.message = None;
-                self.login.start_qr();
-            }
-            LoginAction::SendCode => {
-                let mobile = self.state.account.mobile.trim().to_string();
-                if !mm_provider::auth::is_mobile(&mobile) {
-                    self.state.account.message = Some("请输入正确的手机号".into());
-                    return;
-                }
-                self.state.account.busy = true;
-                self.state.account.message = None;
-                self.login.send_code(mobile);
-            }
-            LoginAction::SubmitCode => {
-                let mobile = self.state.account.mobile.trim().to_string();
-                let code = self.state.account.code.trim().to_string();
-                if !mm_provider::auth::is_mobile(&mobile) {
-                    self.state.account.message = Some("请输入正确的手机号".into());
-                    return;
-                }
-                if code.is_empty() {
-                    self.state.account.message = Some("请输入验证码".into());
-                    return;
-                }
-                self.state.account.busy = true;
-                self.state.account.message = None;
-                self.login.submit_code(mobile, code, None);
-            }
-            LoginAction::Logout => {
-                // Stop any QR poll still running so its late answer cannot log
-                // the user back in after signing out.
-                self.login.cancel_qr();
-                if let Err(err) = AccountFile::clear(&self.paths) {
-                    self.toast(format!("退出登录失败：{err}"));
-                }
-                if let Some(provider) = self.provider.as_ref() {
-                    provider.set_auth(None);
-                }
-                self.state.clear_auth_material();
-                self.state.set_account(ProviderAccount::anonymous());
-                self.likes_requested = false;
-                self.toast("已退出登录");
-            }
-            LoginAction::RefreshToken => match self.state.account.account.clone() {
-                Some(auth) => {
-                    self.state.account.busy = true;
-                    self.login.refresh(auth);
-                }
-                None => self.toast("未登录"),
-            },
-            LoginAction::LoadProfile => match self.state.account.account.clone() {
-                Some(auth) => {
-                    self.state.account.busy = true;
-                    self.login.profile(auth);
-                }
-                None => self.toast("未登录"),
-            },
-        }
+        self.on_login_action_v060(action);
     }
 
     fn on_login_event(&mut self, event: LoginEvent) {
-        match event {
-            LoginEvent::Qr { flow, ticket } => {
-                if flow != self.login.qr_generation() {
-                    return;
-                }
-                self.state.account.qr = mm_ui::widgets::qr::build_qr(&ticket.url);
-                self.state.account.qr_status = mm_ui::QrStatus::Waiting;
-                self.state.account.busy = false;
-                self.state.account.message = Some(format!(
-                    "请用酷狗概念版 App 扫码 · {} 秒内有效",
-                    ticket.expires_in_secs
-                ));
-            }
-            LoginEvent::QrState { flow, status } => {
-                if flow != self.login.qr_generation() {
-                    return;
-                }
-                self.state.account.qr_status = match status {
-                    mm_provider::auth::QrStatus::Waiting => mm_ui::QrStatus::Waiting,
-                    mm_provider::auth::QrStatus::Scanned => mm_ui::QrStatus::Scanned,
-                    mm_provider::auth::QrStatus::Confirmed(_) => mm_ui::QrStatus::Confirmed,
-                    mm_provider::auth::QrStatus::Expired => mm_ui::QrStatus::Expired,
-                };
-                if matches!(self.state.account.qr_status, mm_ui::QrStatus::Expired) {
-                    self.state.account.message = Some("二维码已过期，按 r 刷新".into());
-                }
-            }
-            LoginEvent::QrFailed { flow, message } => {
-                if flow != self.login.qr_generation() {
-                    return;
-                }
-                self.state.account.busy = false;
-                self.state.account.message = Some(message.clone());
-                self.toast(message);
-            }
-            LoginEvent::CodeSent => {
-                self.state.account.busy = false;
-                self.state.account.message = None;
-                self.toast("验证码已发送");
-            }
-            LoginEvent::LoggedIn(auth) => self.adopt_auth(*auth),
-            LoginEvent::Refreshed(auth) => {
-                // A logout or another account signing in while the refresh was
-                // in flight wins over the late answer.
-                let Some(current) = self.state.account.account.as_ref() else {
-                    return;
-                };
-                if current.userid != auth.userid {
-                    return;
-                }
-                if let Err(err) = AccountFile::save(&self.paths, &auth) {
-                    self.toast(format!("保存登录凭证失败：{err}"));
-                }
-                if let Some(provider) = self.provider.as_ref() {
-                    provider.set_auth(Some((*auth).clone()));
-                }
-                self.state.set_auth_material(*auth);
-                self.state.account.busy = false;
-                self.toast("登录状态已刷新");
-            }
-            LoginEvent::Profile(profile) => {
-                // Without a signed-in account this profile is late news from a
-                // session that was already logged out.
-                let Some(mut auth) = self.state.account.account.clone() else {
-                    return;
-                };
-                if profile.userid.is_some_and(|id| id != auth.userid) {
-                    return;
-                }
-                auth.nickname = profile.nickname.clone();
-                auth.avatar = profile.avatar.clone();
-                auth.vip_type = profile.vip_type;
-                if let Err(err) = AccountFile::save(&self.paths, &auth) {
-                    self.toast(format!("保存登录凭证失败：{err}"));
-                }
-                self.state.set_auth_material(auth);
-                self.state.set_account(*profile);
-                self.state.account.busy = false;
-            }
-            LoginEvent::Failed(message) => {
-                self.state.account.busy = false;
-                self.state.account.message = Some(message.clone());
-                self.toast(message);
-            }
-        }
-    }
-
-    /// Keep a freshly obtained session: persist it, hand it to the provider and
-    /// switch the account screen to the profile tab.
-    fn adopt_auth(&mut self, auth: AuthMaterial) {
-        if let Err(err) = AccountFile::save(&self.paths, &auth) {
-            self.toast(format!("保存登录凭证失败：{err}"));
-        }
-        if let Some(provider) = self.provider.as_ref() {
-            provider.set_auth(Some(auth.clone()));
-        }
-        self.state.set_auth_material(auth.clone());
-        self.state.account.busy = false;
-        self.state.account.qr_status = mm_ui::QrStatus::Confirmed;
-        self.state.account.message = None;
-        self.state.account.tab = mm_ui::AccountTab::Info;
-        let name = auth
-            .nickname
-            .clone()
-            .unwrap_or_else(|| format!("酷狗用户 {}", auth.userid));
-        self.toast(format!("已登录：{name}"));
-        // Logging in is exactly the moment the account tab can be filled.
-        self.likes_requested = false;
-        self.load_user_playlists();
-        self.login.profile(auth);
+        self.on_login_event_v060(event);
     }
 
     fn shutdown(&mut self) {
+        self.shutdown_v060();
         self.opener_stop.store(true, Ordering::Relaxed);
         self.persist_session();
         self.save_config();
@@ -7055,11 +7014,12 @@ fn without_partial(tracks: Vec<Track>) -> Vec<Track> {
     tracks
         .into_iter()
         .filter(|track| {
-            track
-                .path
-                .as_deref()
-                .map(|path| !is_partial_path(path))
-                .unwrap_or(true)
+            track.source == mm_core::SourceKind::Local
+                && track
+                    .path
+                    .as_deref()
+                    .map(|path| !is_partial_path(path))
+                    .unwrap_or(true)
         })
         .collect()
 }
@@ -7266,9 +7226,198 @@ fn recovery_target_matches(
         .as_ref()
         .map(|(pending_key, _, _)| pending_key.as_str())
         == Some(target.key.as_str())
-        || stream_key == Some(target.key.as_str());
+        || stream_key == Some(target.key.as_str())
+        // `current_remote_id` is cleared whenever remote playback is left or a
+        // non-remote track takes over, so matching it is a valid identity guard
+        // after BOTH `stream_key` and `pending_remote` were released on completion.
+        || (pending_remote.is_none()
+            && stream_key.is_none()
+            && current_remote_id == Some(target.remote_id.as_str()));
     let remote_id_matches = current_remote_id == Some(target.remote_id.as_str());
     target.request_id == request_id && target.key == key && current_key_matches && remote_id_matches
+}
+
+/// Pick a non-empty cache/refetch key for `remote_id` even after
+/// `pending_remote` and `stream_key` were cleared. Stale keys belonging to a
+/// different track are ignored rather than triggering refetch of another track.
+fn refetch_key_for_remote(
+    pending_remote: &Option<(String, Track, u64)>,
+    stream_key: Option<&str>,
+    remote_id: &str,
+    quality: AudioQuality,
+) -> String {
+    let prefix = format!("{remote_id}-");
+    if let Some((key, _, _)) = pending_remote.as_ref()
+        && !key.is_empty()
+        && (key.starts_with(&prefix) || key.as_str() == remote_id)
+    {
+        return key.clone();
+    }
+    if let Some(key) = stream_key
+        && !key.is_empty()
+        && (key.starts_with(&prefix) || key == remote_id)
+    {
+        return key.to_string();
+    }
+    format!("{remote_id}-{}", quality_key(quality))
+}
+
+/// Resolve the online track to refetch from the candidate sources, preferring
+/// the pending entry that matches the chosen cache key.
+fn refetch_track_for_remote(
+    pending_remote: &Option<(String, Track, u64)>,
+    key: &str,
+    remote_now: &Option<Track>,
+    now_track: &Option<Track>,
+    remote_id: &str,
+) -> Option<Track> {
+    if let Some((pending_key, track, _)) = pending_remote.as_ref()
+        && pending_key == key
+    {
+        return Some(track.clone());
+    }
+    if let Some(track) = remote_now
+        && track.remote_id.as_deref() == Some(remote_id)
+    {
+        return Some(track.clone());
+    }
+    now_track
+        .as_ref()
+        .filter(|track| {
+            track.source == mm_core::SourceKind::Remote
+                && (track.remote_id.as_deref() == Some(remote_id) || track.remote_id.is_none())
+        })
+        .cloned()
+}
+
+/// True when `track.path` is an existing local cache file, not an unfinished
+/// `.part` download.
+fn completed_local_file(track: &Track) -> bool {
+    track.path.as_ref().is_some_and(|path| {
+        path.extension()
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("part"))
+            && path.is_file()
+    })
+}
+
+#[cfg(test)]
+mod v060_refetch_identity_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn online_track(remote_id: &str, path: Option<std::path::PathBuf>) -> Track {
+        let mut track = Track::local("");
+        track.id = mm_core::TrackId::NONE;
+        track.path = path;
+        track.source = mm_core::SourceKind::Remote;
+        track.provider = Some("kugou".to_string());
+        track.remote_id = Some(remote_id.to_string());
+        track.title = "在线曲目".to_string();
+        track
+    }
+
+    #[test]
+    fn refetch_key_is_derived_after_download_done_cleared_keys() {
+        // Regression for: 流式播放重试失败：流式重取缺少曲目标识.
+        let quality = parse_quality("flac");
+        let key = refetch_key_for_remote(&None, None, "123|abcdef|||||456", quality);
+        assert!(!key.is_empty());
+        assert!(key.starts_with("123|abcdef|||||456-"), "key = {key}");
+        assert_eq!(key, format!("123|abcdef|||||456-{}", quality_key(quality)));
+    }
+
+    #[test]
+    fn refetch_key_ignores_other_tracks_stale_keys_and_keeps_matching_trial_key() {
+        let quality = parse_quality("320");
+        let stale_track = online_track("other-id", None);
+        let pending = Some(("other-id-128".to_string(), stale_track, 9));
+        assert_eq!(
+            refetch_key_for_remote(&pending, Some("other-id-320"), "wanted-id", quality),
+            format!("wanted-id-{}", quality_key(quality))
+        );
+        let matching = Some((
+            "wanted-id-trial".to_string(),
+            online_track("wanted-id", None),
+            3,
+        ));
+        assert_eq!(
+            refetch_key_for_remote(&matching, None, "wanted-id", quality),
+            "wanted-id-trial"
+        );
+    }
+
+    #[test]
+    fn refetch_track_falls_back_to_remote_now_or_now_track() {
+        let track = online_track("rid-1", None);
+        let found =
+            refetch_track_for_remote(&None, "rid-1-320", &Some(track.clone()), &None, "rid-1")
+                .expect("track from remote_now");
+        assert_eq!(found.remote_id.as_deref(), Some("rid-1"));
+        let found_now =
+            refetch_track_for_remote(&None, "rid-1-320", &None, &Some(track.clone()), "rid-1")
+                .expect("track from now track");
+        assert_eq!(found_now.remote_id.as_deref(), Some("rid-1"));
+        assert!(
+            refetch_track_for_remote(
+                &None,
+                "rid-1-320",
+                &Some(online_track("other", None)),
+                &Some(Track::local("/music/local.flac")),
+                "rid-1",
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn completed_local_file_ignores_part_files_and_accepts_existing_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let final_path = dir.path().join("cache.flac");
+        let part_path = dir.path().join("cache.flac.part");
+        std::fs::write(&final_path, b"complete-audio").unwrap();
+        std::fs::File::create(&part_path)
+            .and_then(|mut f| f.write_all(b"partial"))
+            .unwrap();
+        assert!(completed_local_file(&online_track("rid", Some(final_path))));
+        assert!(!completed_local_file(&online_track("rid", Some(part_path))));
+        assert!(!completed_local_file(&online_track(
+            "rid",
+            Some(dir.path().join("missing.mp3"))
+        )));
+        assert!(!completed_local_file(&online_track("rid", None)));
+    }
+
+    #[test]
+    fn recovery_target_matches_after_keys_cleared_only_for_same_current_remote() {
+        let track = online_track("rid-9", None);
+        let key = refetch_key_for_remote(&None, None, "rid-9", parse_quality("flac"));
+        let target = RecoveryTarget {
+            key: key.clone(),
+            remote_id: "rid-9".to_string(),
+            track,
+            request_id: 7,
+        };
+        assert!(recovery_target_matches(
+            &target,
+            7,
+            &key,
+            &None,
+            None,
+            Some("rid-9")
+        ));
+        assert!(!recovery_target_matches(
+            &target, 7, &key, &None, None, None,
+            // remote playback left or switched to local
+        ));
+        assert!(!recovery_target_matches(
+            &target,
+            7,
+            &key,
+            &None,
+            None,
+            Some("rid-other")
+        ));
+    }
 }
 
 /// Apply the provider answer for an optimistic online-heart toggle.

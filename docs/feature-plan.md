@@ -2,7 +2,7 @@
 
 > 制定日期：2026-12-24
 > 基准：MoreMusic 0.2.0（commit 741d380）/ EchoMusic 2.3.4-beta.3（commit e31b8bff）
-> 状态：三轮决策已确认；**v0.2.1（Phase 0）、v0.3.0（M3-01…M3-09）与 v0.4.0（M4-01…M4-08）已于 2026-12-24 完成，v0.5.0（M5-01…M5-10）已于 2026-12-25 完成**（v0.4.0 的游客态在线接口已实测，登录态红心写接口未在真实账号验证；v0.5.0 的歌词/音效/播放回归均以离线 fixture 与单元/界面测试覆盖，KRC 在线搜索与真实音频设备听感未在本环境手测；smoke 的 reference-capture 步骤需在具备音频输出的环境复验；Windows WASAPI 独占与 Windows/macOS 动态库加载需真机手测；见 §6、§7、§8 完成记录）；本文件是后续排期、验收与范围裁剪的基线
+> 状态：三轮决策已确认；**v0.2.1、v0.3.0、v0.4.0 已于 2026-12-24 完成，v0.5.0 于 2026-12-25 完成，v0.5.1 整改与 v0.6.0（M6-01…M6-09，含文档化 spike 降级）于 2026-12-26 完成**（v0.4.0 的游客态在线接口已实测，登录态红心写接口未在真实账号验证；v0.5.0 的歌词/音效/播放回归均以离线 fixture 与单元/界面测试覆盖，KRC 在线搜索与真实音频设备听感未在本环境手测；smoke 的 reference-capture 步骤需在具备音频输出的环境复验；Windows WASAPI 独占与 Windows/macOS 动态库加载需真机手测；见 §6、§7、§8 完成记录）；本文件是后续排期、验收与范围裁剪的基线
 
 ## 0. 阅读说明
 
@@ -424,59 +424,130 @@
 
 ## 9. v0.6.0 —— 在线 P1 与系统集成
 
-### M6-01 QQ / 微信登录与 token 导入兜底（Must · M/L）
+### M6-01 QQ / 微信登录与 token 导入兜底（Must · M/L） —— 已完成（含 token 导入兜底与扫码降级记录，2026-12-26）
 - **目标/行为**：账号弹窗新增 QQ / 微信扫码登录 tab（依据 M4-01 spike 结论）；登录后换取并持久化酷狗概念版 token；若签名/风控不可用，提供“导入 token/userid JSON”实验性兜底并明确文案；二维码过期/取消/风控错误态清晰。
 - **涉及/前置**：crates/mm-provider/src（auth.rs、signing.rs、kugou.rs）、crates/mm-core/src/account.rs、crates/mm-app/src/login.rs、crates/mm-ui/src/screens/account.rs。前置：M4-01 spike；与 M6-02 并行但复用其多账号存储接口。
 - **验收测试**：登录流程 fixture/状态机测试；token 导入校验与存储测试；过期二维码/取消提示；DPAPI 落盘回归。
 - **风险 · 规模 · 级别**：第三方登录风控/接口下线（失败则只交付 token 导入并标 blocked）· M · Must。
 
-### M6-02 多账号与数据隔离（Must · L）
+### M6-02 多账号与数据隔离（Must · L） —— 已完成（2026-12-26）
 - **目标/行为**：凭据存储支持多账号列表/当前账号/按账号 DPAPI 加密，旧单账号文件迁移并保留 .bak；切换账号刷新在线身份、云歌单、「我喜欢」、在线历史统计与续播 scope，清空在线 URL 缓存与在途请求；本地曲库/自建歌单/本地评分/本地历史保持共享；退出登录可选保留账号数据；账号弹窗管理账号列表。
 - **涉及/前置**：crates/mm-secret 或 account 存储、crates/mm-provider/src（client/auth 缓存）、crates/mm-app/src（account/session）、crates/mm-library（kv scope）、crates/mm-ui/src/screens/account.rs、docs/login.md。前置：现有单账号实现。
 - **验收测试**：迁移测试；切换账号缓存/请求隔离测试；本地数据不变测试；退出保留/删除分支；非 Windows 明文回退告警。
 - **风险 · 规模 · 级别**：凭据迁移/账号串数据；在途请求污染 · L · Must。
 
-### M6-03 听歌统计与排行（Must · L）
+### M6-03 听歌统计与排行（Must · L） —— 已完成（本地统计交付；在线排行未做降级说明见下，2026-12-26）
 - **目标/行为**：本地实听时长累计（暂停、seek、卡顿不计时；播放中周期结算）与历史统计视图：总时长/播放次数、最近 7 天与全部时间常听歌曲/歌手/专辑、35 天活动热力图（终端日历）、24 小时音乐时钟（终端柱/表）；本地统计账本与本地历史保持**账号间共享**（未登录也记录，符合“本地数据共享”决策）；仅在线听歌历史/排行等云端数据按账号 scope 隔离；支持文本/JSON 导出（不做图片分享）；在线听歌排行仅当 spike 通过时提供只读页签。
 - **涉及/前置**：crates/mm-library（共享 listening ledger/统计聚合、schema 迁移）、crates/mm-app/src（播放事件结算）、crates/mm-ui/src/screens（History 统计子页）、crates/mm-provider（可选在线排行，账号 scope）。前置：无强依赖；在线排行需 M4-01 spike 与 M6-02 账号 scope。
 - **验收测试**：计时规则单测（暂停/seek/卡顿不计）；聚合与历史裁剪不丢累计；热力图/时钟渲染测试；导出格式测试。
 - **风险 · 规模 · 级别**：播放事件边界/双计；schema 迁移 · L · Must。
 
-### M6-04 外部歌单导入第一波（Must · L）
+### M6-04 外部歌单导入第一波（Must · L） —— 已完成（Spotify/Apple 凭据降级与汽水反爬降级已记录，2026-12-26）
 - **目标/行为**：导入弹窗/命令支持网易云、QQ 音乐、酷狗、酷我、汽水的公开分享链接及纯文本（“歌名 - 歌手”行）→ 解析曲目 → 酷狗搜索匹配 → 预览匹配/未匹配列表 → 新建歌单或添加到已有歌单（同名确认）；后台任务进度与取消；Spotify / Apple Music 仅在无需账号凭据可取公开元数据时实现，否则明确显示“不支持/需要凭据”；不做截图 OCR。
 - **涉及/前置**：crates/mm-app/src（新 external 模块）、crates/mm-provider（搜索）、crates/mm-library/src/playlists.rs、crates/mm-ui/src（导入弹层与歌单页）、fixtures。前置：M4-01、M4-03（provider 搜索稳定）。
 - **验收测试**：5 平台链接/文本 fixture 解析；匹配与未匹配报告；歌单写入与重名确认；取消/失败隔离；网络错误提示。
 - **风险 · 规模 · 级别**：平台分享页结构变化/反爬 · L · Must（逐平台 spike 先行）。
 
-### M6-05 Windows SMTC 与媒体键（Must · L）
+### M6-05 Windows SMTC 与媒体键（Must · L） —— 已完成（真机浮层/媒体键手测列入发布手测，2026-12-26）
 - **目标/行为**：Windows 注册 SystemMediaTransportControls，同步标题/歌手/专辑/封面/播放状态/时间轴；响应媒体键与按钮的播放/暂停/上一首/下一首/seek 事件，保持与 TUI 状态一致；可配置启用/禁用；非 Windows 不编译该模块。
 - **涉及/前置**：平台适配 crate（如 mm-platform）的 Windows 模块（windows crate，unsafe 例外，对外暴露安全事件接口）、crates/mm-app/src（事件循环与 player 命令）、Cargo target cfg、crates/mm-ui/src/state.rs、docs。前置：播放事件模型稳定。
 - **验收测试**：Windows 手测媒体浮层/键盘媒体键；事件映射单测；非 Windows 构建不回归。
 - **风险 · 规模 · 级别**：WinRT COM 线程模型；封面/时间轴更新频率 · L · Must。
 
-### M6-06 Linux MPRIS 与媒体键（Must · M/L）
+### M6-06 Linux MPRIS 与媒体键（Must · M/L） —— 已完成（2026-12-26）
 - **目标/行为**：Linux 通过 D-Bus 实现 org.mpris.MediaPlayer2 与 Player 接口（元数据、播放态、位置、Seek/Next/Prev/PlayPause、封面），经桌面环境响应媒体键；服务随播放器启动并正确释放；可禁用；无 D-Bus 会话时降级不报错。
 - **涉及/前置**：纯 Rust D-Bus 依赖（如 zbus）、独立平台模块、crates/mm-app/src、crates/mm-ui/src/state.rs。前置：无（可与 M6-05 并行）。
 - **验收测试**：MPRIS 属性/方法映射单测；本地会话集成测试（可 ignore）；媒体键事件转发测试；非 Linux 构建不回归。
 - **风险 · 规模 · 级别**：桌面环境差异；D-Bus 会话缺失降级 · M · Must。
 
-### M6-07 DLNA / UPnP 投放（Must · L）
+### M6-07 DLNA / UPnP 投放（Must · L） —— 已完成（真机设备手测列入发布手测，2026-12-26）
 - **目标/行为**：SSDP M-SEARCH 发现 MediaRenderer（设备数/超时限制），解析设备描述与 AVTransport/RenderingControl；投放当前队列到设备：本机 LAN HTTP 中转（路径 token 防越权、支持 Range、仅暴露当前与必要下一首、不转码），本地文件与已完成缓存的在线曲可投放（未完成缓存提示或等待）；推送/暂停/恢复/停止/seek/音量、队列切歌、断开恢复本机输出；设备记忆与音量；UI 目标选择/状态；不做 DLNA 服务器。
 - **涉及/前置**：新 mm-app cast 模块（SSDP/SOAP/HTTP 服务）、crates/mm-audio/src（输出路由与本机静音/恢复）、stream cache、crates/mm-ui/src（投放弹层/状态）、Cargo 依赖、fixtures XML。前置：M5-07 缓存策略、M3 播放状态。
 - **验收测试**：SSDP/SOAP 报文 fixture 解析；本地 HTTP Range/token 单测；投放状态机单测；live 设备测试 ignored；无设备/发现失败提示。
 - **风险 · 规模 · 级别**：局域网设备兼容、防火墙/绑定地址、签名 URL 过期 · L · Must。
 
-### M6-08 更新检查与 --check-update（Must · S）
+### M6-08 更新检查与 --check-update（Must · S） —— 已完成（2026-12-26）
 - **目标/行为**：查询 GitHub Releases latest（走既有代理/超时配置，失败不影响启动），语义比较版本，提示新版本、Release 链接与更新日志；--check-update 无头输出（退出码区分有更新/无更新/失败）；设置页提供“检查更新”；不做下载与自替换。
 - **涉及/前置**：crates/mm-app/src（cli.rs、main.rs、新 update 模块）、ureq、crates/mm-ui/src/state.rs、docs。前置：无。
 - **验收测试**：Release JSON fixture 与 semver 比较（含预发布）；网络失败提示；CLI 退出码测试。
 - **风险 · 规模 · 级别**：GitHub 访问受限（走代理配置）· S · Must。
 
-### M6-09 Linux ALSA 独占输出（Must · M）
+### M6-09 Linux ALSA 独占输出（Must · M） —— 已完成（真机 hw 独占手测列入发布手测，2026-12-26）
 - **目标/行为**：Linux 通过 ALSA hw 设备实现独占输出与采样率/格式协商，设备占用返回明确错误；与共享输出设备在列表/标注上区分；无 ALSA hw 设备的环境保留共享并说明；macOS 不承诺。
 - **涉及/前置**：平台适配 crate（如 mm-platform）的 Linux ALSA 模块（unsafe/OS 调用例外，暴露安全封装）、crates/mm-audio/src（安全抽象与回退）、crates/mm-core/src/config.rs、crates/mm-ui/src/state.rs。前置：M3-02 的平台输出抽象。
 - **验收测试**：构建与静态测试；有 ALSA 设备时手测；共享回退单测；设备忙错误路径。
 - **风险 · 规模 · 级别**：Pulse/PipeWire 环境无 hw 设备（环境不具备可顺延并标注）· M · Must。
+
+---
+
+### v0.6.0 完成记录（2026-12-26）
+
+- **M6-01 QQ/微信登录 + token 导入**：`auth` 模块实现 `/v6/login_by_openplat`（lite `t1/t2`、
+  `params`/`pk` 加密、`secu_params` 解密复用 `finish_login`）、QQ 扫码四步流（独立 Cookie/UA、
+  `hash33`、`ptqrshow` PNG 模块矩阵解码 + 4 模块静区、手动最多 10 跳重定向抓 `openid`/`access_token`）、
+  微信扫码（纯 Rust SHA-1 签名、毫秒时间戳、`qrconnect` 长轮询与 408 续等、402/403 区分过期/取消），
+  均支持显式取消与「已取消」状态。token/Cookie/JSON 文件导入先经 `profile`（失败再 `refresh`）在线
+  校验才落盘。**spike/降级结论**：本环境无真实 QQ/微信手机账号，openplat 线上返回与风控行为未实测，
+  已在 `docs/login.md` 与 `docs/research/kugou-capabilities-2026.md` 记录；遇到风控明确引导 token 导入兜底。
+- **M6-02 多账号与数据隔离**：`accounts.json` v2 每个账号独立 DPAPI/plain 封装，首次从 `account.json`
+  自动迁移并保留 `account.json.v1.bak` 与原文件（v2 保存不写旧文件）；「账号列表」支持切换、删除、导入；
+  退出区分「保留账号退出」（`deactivate` 置 guest）与「删除凭据退出」（同时清遗留 `account.json`），
+  删除时不写含被删 token 的 `.bak`。切换/登录/退出采用**双代际**（QR `qr_seq` + 账号 `session_seq`）
+  并**整体更换** provider/fetch channel（旧后台发送端全部失效），重建 `Arc<KugouProvider>` 与缓存 agent，
+  清空云歌单/我喜欢/详情/搜索结果/推荐/FM/流恢复与续播上下文，本地曲库、自建歌单、本地 `f` 收藏、评分、
+  本地历史与按 `uid` scope 的续播桶保持原有共享/隔离语义；provider 刷新安装增加并发换号守卫。
+- **M6-03 听歌统计与排行**：schema v6→v7 新增无外键级联的 `listening_daily` / `listening_hours`
+  汇总表（曲库清理与 1000 条历史上限不影响累计），本地统计**账号间共享**。`ListeningTracker` 仅累计
+  前后采样均 `Playing` 且非 stall、position 正常前进（排除暂停、卡顿冻结、seek 与休眠跳变）的真实墙钟
+  时长，跨小时/午夜正确切分；单次会话实听满 **30 s** 计 1 次有效播放（只计一次）。History 页 `Tab`
+  进入统计子页，展示总时长/播放次数、7 天与全部 Top 曲目/歌手/专辑、35 天热力图与 24 小时音乐时钟，
+  支持文本与 JSON 导出至 `stats-export/`。**降级说明**：云端在线听歌排行仅做只读 spike 预留，未纳入
+  本次交付（计划原文即“仅当 spike 通过时提供”）；本地统计账本按规格完整交付。
+- **M6-04 外部歌单导入第一波**：`mm-app::external` + `Shift+I` 弹窗实现网易云、QQ 音乐、酷狗（复用
+  已签名 provider 歌单接口）、酷我（`kw_token`+`csrf`）、汽水（`RENDER_DATA`）公开链接与纯文本/文本
+  文件解析；标题/歌手/时长打分阈值匹配、后台进度、120 ms 限速、单次失败重试、连续 5 次失败中止、
+  协作取消、同名冲突策略（追加到同名 / 自动重命名新建），确认后单事务写入远程 `Track` 行并可在线
+  队列播放与 `d` 移出歌单。**spike 降级**：Spotify / Apple Music 明确返回“不支持/需要凭据”（按
+  计划降级规则标 blocked），汽水命中反爬/App-only 落地页时返回明确降级提示并建议纯文本导入；
+  外站真实在线分享页未在本环境声明线上实测，全部由离线 fixtures 覆盖。
+- **M6-05 / M6-06 SMTC 与 MPRIS**：`mm-platform` 统一安全 facade `MediaCommand`/`MediaSnapshot` +
+  `SmtcSession` / `MprisSession`（非目标平台 stub）。SMTC 在专用 MTA 线程更新元数据/封面/时间轴并回传
+  媒体按钮与进度跳转；MPRIS 用 `zbus` 5.19 blocking session bus，接口方法只发 channel 与读快照（无
+  blocking-sandwich 死锁），无 D-Bus 会话返回 `Ok(None)` 静默降级。外部媒体命令统一走
+  `App::on_player_command`（保留在线队列/FM/缓冲 seek 拦截规则），Settings 开关实时启停。
+  MPRIS 已在真实本地 D-Bus 会话集成测试通过；Windows SMTC 通过 `x86_64-pc-windows-gnu` 交叉
+  check/clippy，Windows 真机浮层与媒体键列入手测清单。
+- **M6-07 DLNA 投放**：`mm-app::cast` 纯 Rust 实现 SSDP 发现、XML 服务 URL 解析、SOAP/UPnP fault、
+  DIDL-Lite 与本地 HTTP Range + 128-bit token 媒体中转（仅保留当前与前一曲 ≤2 个 token，杜绝越权路径），
+  `MediaRelay` 回环 socket 实测 200/206/416/405/404 与干净退出。`F6` 弹窗与 Settings 行支持连接、
+  断开、重搜、音量；投放时本机静音并在断开/退出恢复原静音状态，未缓存完整在线曲与 CUE 分轨给出明确
+  提示不强行转码。真实 DLNA 音箱/电视手测列入手测清单。
+- **M6-08 更新检查**：`--check-update` 与设置「关于 → 检查更新」实现（退出码 0 已最新 / 10 有新版 /
+  1 失败），semver 比较、代理与超时继承、结果弹窗并复制发布页 URL；启动自动检查默认关闭、失败静默
+  不影响启动；不做下载或自替换。
+- **M6-09 Linux ALSA 独占**：`mm-platform::alsa` 用安全 `alsa` crate 打开 `hw:` PCM（专用渲染线程），
+  S32LE/S24_3LE/S16LE 与多采样率候选协商、EBUSY 归类与中文占用提示、EPIPE `prepare` 恢复；`mm-audio`
+  在 Linux `audio.exclusive=true` 时优先尝试并失败回退 CPAL 共享，`hw` 设备在列表中区分标注，状态栏
+  显示独占/共享。真实 PulseAudio/PipeWire `hw` 抓取与环境限制（无独占声卡环境可顺延手测）按计划在
+  发布手测中记录。
+- **发布期额外修复与门禁**：
+  - 修复用户反馈 **「流式播放重试失败：流式重取缺少曲目标识」**：整曲缓存完成或下载失败后
+    `stream_key`/`pending_remote` 已清空而恢复逻辑仍用 `remote_now` 判定活跃流并仅靠这两个字段取键，
+    导致空键空转 3 次重试进入错误。现改为仅对真实进行中的增长流（`active_growing_stream`）启动卡顿
+    恢复，refetch 键与目标曲目按 `remote_id` 纯函数推导并忽略陈旧异曲键，已完整落盘缓存曲目直接本地
+    恢复不重复下载，离开在线/切本地曲目彻底清理 `current_remote_id` 与恢复状态，附回归单测。
+  - 修复 v0.5.1 master CI 在 Rust 1.101 上双平台失败的 `manual_range_patterns` lint
+    （`mm-ui/src/keymap.rs` `'j' | 'k' | 'i'` → `'i'..='k'`）；CI 与 Release workflow 固定
+    `toolchain: 1.101.0` 避免 stable 漂移再次无预警打断发布。
+  - **实测门禁（2026-12-26）**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets
+    -- -D warnings` 在 Rust 1.100.1 与 1.101.0 均通过；`cargo test --workspace` 在两种工具链上均为
+    **1311 passed / 0 failed / 5 ignored**（ignored 数与 v0.5.1 持平，未新增默认跳过测试）；
+    `scripts/smoke.sh` headless 通过；`mm-platform`/`mm-core`/`mm-ui` 的 `x86_64-pc-windows-gnu`
+    交叉检查通过（完整 mm-app 交叉链接因沙箱缺 `x86_64-w64-mingw32-gcc` 不能在本机跑 `cc-rs` 依赖，
+    由 GitHub `windows-latest` MSVC CI 原生验证）。
+- **仍未关闭的手测/后续事项**：见 `docs/parity.md` §9 与 `docs/login.md`「已验证与未验证边界」；
+  PART-03 CUE `PREGAP`/`INDEX 00` 精确边界（涉及独立 schema 语义）本次未强行并入，继续保留在
+  v0.6.x/v0.7 独立迁移决策中。
 
 ---
 

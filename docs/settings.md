@@ -24,7 +24,7 @@ tag editor (old config files with `writeTags` only get the unknown-key warning).
 | `audio.device` | 输出设备 (Text) | `apply_setting` → `PlayerCommand::SetDevice`; startup `--device` /`restore_session`; "自动" maps to `None` | wired |
 | `audio.sampleRate` | 采样率 (Choice) | `apply_setting` ("自动" → `None`) → `SetAudioSettings` → player stream reopen | wired |
 | `audio.bufferMs` | 缓冲 (ms) | `apply_setting` (clamp 10–500) → `SetAudioSettings` | wired |
-| `audio.exclusive` | 独占模式 (Toggle) | `apply_setting` → `SetAudioSettings` → `OutputStream` reopen; on Windows `mm-audio/src/device.rs` tries `mm-platform::open_exclusive` (WASAPI exclusive, PCM 16/24/32-bit negotiation) and falls back to shared with an explicit warning (`ExclusiveError::fallback_warning`); status bar shows `设备 · 独占/共享` (player `Device` label). Non-Windows hint states current platform is shared-only (Windows WASAPI exclusive, Linux ALSA planned v0.6.0) | wired on Windows (cross-checked `x86_64-pc-windows-gnu`, not verified on real hardware); shared-only else |
+| `audio.exclusive` | 独占模式 (Toggle) | `apply_setting` → `SetAudioSettings` → `OutputStream` reopen; `mm-audio/src/device.rs` on Windows tries `mm-platform::open_exclusive` (WASAPI exclusive, PCM 16/24/32-bit) and on Linux tries ALSA `hw:` exclusive (`mm-platform/src/alsa.rs`, packed 16/24.3/32 LE negotiation, busy EBUSY → `ExclusiveErrorKind::Busy`), falling back to shared CPAL with explicit warning (`ExclusiveError::fallback_warning`); status bar shows `设备 · 独占/共享`. macOS/other platforms stay shared-only | wired on Windows & Linux (Windows cross-checked `x86_64-pc-windows-gnu`; real hardware / Pulse-PipeWire hw grab pending hand-test); shared-only elsewhere |
 | `audio.crossfadeMs` | 淡入淡出 (ms) | `apply_setting` clamps to the **upper bound 12 000 ms** (`.min(12_000)`; it is a maximum, not a minimum) → `SetAudioSettings` → queue-level crossfade | wired |
 | `audio.gapless` | 无缝播放 (Toggle) | `apply_setting` → `SetAudioSettings` → gapless preload | wired |
 | `audio.ditherOutput` | 输出抖动 (Toggle) | `apply_setting` → `SetAudioSettings` → DSP chain dither | wired |
@@ -202,3 +202,20 @@ See `docs/parity.md` ("Known deviations") for the full docs-vs-code list.
   `mouse::tests::tag_editor_mouse_selects_rows_and_clicks_save_or_cancel`,
   `state::tests::settings_rows_cover_previously_unwired_controls` (new copy, embedded
   lyrics row, extensions rejection).
+
+## v0.6.0 新增设置行与配置键（M6-05…M6-09）
+
+| Config key | 位置 / 控件 | 消费者 | 状态 |
+| --- | --- | --- | --- |
+| `integration.smtc` | 音频 · Windows SMTC 媒体控制 (Toggle) | `App::apply_setting` → `sync_media_sessions` 启停 `mm_platform::SmtcSession`（非 Windows 为无操作） | wired（Windows 行为需真机验证） |
+| `integration.mpris` | 音频 · Linux MPRIS 媒体控制 (Toggle) | `App::apply_setting` → `sync_media_sessions` 启停 `mm_platform::MprisSession`（非 Linux 或无 D-Bus 会话返回 `Ok(None)` 静默降级） | wired（无 D-Bus 环境降级已测） |
+| `cast.muteLocal` | 音频 · 投放时本机静音 (Toggle) | `App` 投放连接时 `player.set_muted(true)`（先保存 `cast_prev_muted`），断开/退出时恢复原静音状态 | wired（局域网设备手测待补） |
+| `cast.rememberDevice` | 音频 · 记忆上次投放设备 (Toggle) | `App` 连接成功后写入 `cast.lastDeviceId` / `cast.lastDeviceName` | wired |
+| `cast.defaultVolume` | 音频 · 投放默认音量 (Number 0–100, step 5) | `App` 连接投放器时经 RenderingControl `SetVolume` 推送；`CastAction::SetVolume` 同步更新 | wired |
+| `cast.discoverTimeoutSecs` | 音频 · 投放设备搜索超时秒 (Number 1–15, step 1) | `App` 后台调用 `cast::discover(Duration::from_secs(...), 32)` 的 SSDP 超时 | wired |
+| —（动作行） | 音频 · 扫描并选择投放设备 / 断开当前投放 (`Key("action.castScan")` / `Key("action.castDisconnect")`) | `settings_action_row` → `Action::Cast(OpenPicker)` / `CastAction::Disconnect` | action row |
+| `integration.updateCheckOnStart` | 关于 · 启动时自动检查更新 (Toggle) | `App::new` 记录标记，首帧后后台调用 `update::check_latest`（失败只提示不阻断启动；不下载/替换二进制） | wired |
+| —（动作行） | 关于 · 检查更新 (`Key("action.checkUpdate")`) | `settings_action_row` → `Action::CheckUpdate` → 后台查询 GitHub `releases/latest`，结果弹窗展示版本与更新日志，支持打开 Release 页（OSC52 复制回退沿用既有 opener） | action row |
+
+配置备份恢复（`config_export.rs`）：`cast.defaultVolume` 限幅 0–100，`cast.discoverTimeoutSecs` 限幅
+1–15；`cast.lastDeviceId` / `cast.lastDeviceName` 属本机局域网设备状态，导出时清除、导入时保留本机原值。

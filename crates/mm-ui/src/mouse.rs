@@ -13,18 +13,23 @@ use std::time::Duration;
 use mm_core::PlayerCommand;
 use mm_core::presets::EFFECT_DEFS;
 
-use crate::action::{Action, LibraryAction, ProviderAction};
+use crate::action::{
+    Action, CastAction, LibraryAction, LoginAction, PlaylistImportAction, ProviderAction,
+};
 use crate::screens::lyrics as lyrics_screen;
 use crate::screens::now_playing as now_playing_screen;
 use crate::screens::online as online_screen;
 use crate::screens::search as search_screen;
 use crate::state::{
-    AccountTab, AdvancedKey, AppState, CommentFloor, EqTab, LibraryTab, MvModal, OnlineTab,
-    QUICK_ACTIONS, RecommendKind, Screen, SearchTab, clamp_index, now_ms, online_split_left,
-    scroll_window,
+    AccountTab, AdvancedKey, AppState, CommentFloor, EqTab, HistoryPage, LibraryTab, MvModal,
+    OnlineTab, PlaylistImportFocus, PlaylistImportStage, QUICK_ACTIONS, RecommendKind, Screen,
+    SearchTab, clamp_index, now_ms, online_split_left, scroll_window,
 };
 use crate::widgets;
-use crate::widgets::{dialog, eq_panel, help, online_modal, player_bar, sidebar, tabs, track_list};
+use crate::widgets::{
+    cast, dialog, eq_panel, help, online_modal, player_bar, playlist_import, sidebar, tabs,
+    track_list,
+};
 
 /// The tab strips that accept mouse input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +46,10 @@ pub enum TabKind {
     SearchCategory,
     /// Recommend sub-tabs (推荐歌单/推荐歌曲).
     Recommend,
-    /// Account tabs (QR, phone, info).
+    /// Account tabs (QR, phone, QQ, WeChat, info, saved accounts).
     Account,
+    /// History screen sub-tabs (`最近播放` / `听歌统计`).
+    HistoryPage,
 }
 
 /// A scrollable list pane.
@@ -74,6 +81,8 @@ pub enum Pane {
     Settings,
     /// Settings section list.
     SettingsSection,
+    /// Saved accounts on the account screen's `Accounts` tab.
+    AccountSaved,
 }
 
 /// One clickable region of the interface.
@@ -152,6 +161,19 @@ pub enum Target {
     /// A body-wide blocker under a modal: swallows everything the modal does
     /// not itself claim, so the screen below never sees the click.
     Blocked,
+    /// Close (`✕`) button of the external playlist import modal.
+    PlaylistImportClose,
+    /// Button of the external playlist import modal (`0` = cancel/close, `1` = start/confirm).
+    PlaylistImportButton(usize),
+    /// Clickable control row of the external playlist import modal.
+    PlaylistImportField(PlaylistImportFocus),
+    /// Preview row in the external playlist import modal, indexed by position
+    /// in `PlaylistImportModal::visible_indices()` (same as `modal.selected`).
+    PlaylistImportRow(usize),
+    /// Close (`✕`) button of the DLNA cast picker modal.
+    CastClose,
+    /// Device row in the DLNA cast picker modal.
+    CastDeviceRow(usize),
 }
 
 /// Transient mouse state kept on AppState.
@@ -331,6 +353,8 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
         || state.tag_editor.is_some()
         || state.online.comments.is_some()
         || state.online.mv.is_some()
+        || state.playlist_import.is_some()
+        || state.cast.picker_open
     {
         map.push((area, Target::Blocked));
     }
@@ -356,6 +380,48 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
         map.push((online_modal::comments_rect(area), Target::Dialog));
         for (index, rect) in online_modal::comment_row_rects(area, modal) {
             map.push((rect, Target::CommentRow(index)));
+        }
+    }
+    if let Some(modal) = &state.playlist_import {
+        let laid = playlist_import::layout(area, modal);
+        map.push((laid.rect, Target::Dialog));
+        map.push((laid.close, Target::PlaylistImportClose));
+        for (index, rect) in playlist_import::button_rects(area, modal) {
+            map.push((rect, Target::PlaylistImportButton(index)));
+        }
+        map.push((
+            laid.target_row,
+            Target::PlaylistImportField(PlaylistImportFocus::Target),
+        ));
+        if modal.stage == PlaylistImportStage::Input {
+            map.push((
+                laid.source_row,
+                Target::PlaylistImportField(PlaylistImportFocus::SourceKind),
+            ));
+            map.push((
+                laid.input_rect,
+                Target::PlaylistImportField(PlaylistImportFocus::Input),
+            ));
+            if modal.target_existing_id.is_none() {
+                map.push((
+                    laid.name_row,
+                    Target::PlaylistImportField(PlaylistImportFocus::PlaylistName),
+                ));
+                map.push((
+                    laid.policy_row,
+                    Target::PlaylistImportField(PlaylistImportFocus::ConflictPolicy),
+                ));
+            }
+        }
+        for (position, rect) in playlist_import::preview_row_rects(area, modal) {
+            map.push((rect, Target::PlaylistImportRow(position)));
+        }
+    }
+    if state.cast.picker_open {
+        map.push((cast::layout(area).rect, Target::Dialog));
+        map.push((cast::close_rect(area), Target::CastClose));
+        for (index, rect) in cast::device_row_rects(area, &state.cast) {
+            map.push((rect, Target::CastDeviceRow(index)));
         }
     }
     if let Some(dialog) = &state.dialog {
@@ -580,6 +646,69 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             vec![Action::None]
         }
         Target::TagEditorButton(_) => vec![Action::None],
+        Target::PlaylistImportClose => {
+            state.playlist_import = None;
+            vec![Action::PlaylistImport(PlaylistImportAction::Close)]
+        }
+        Target::PlaylistImportButton(index) => playlist_import_button_click(state, index),
+        Target::PlaylistImportField(field) => {
+            if let Some(modal) = state.playlist_import.as_mut() {
+                let ok = match modal.stage {
+                    PlaylistImportStage::Input => true,
+                    PlaylistImportStage::Preview => matches!(
+                        field,
+                        PlaylistImportFocus::Target | PlaylistImportFocus::Button
+                    ),
+                    _ => false,
+                };
+                if ok {
+                    modal.set_focus(field);
+                }
+            }
+            vec![Action::None]
+        }
+        Target::PlaylistImportRow(position) => {
+            if let Some(modal) = state.playlist_import.as_mut()
+                && modal.stage == PlaylistImportStage::Preview
+            {
+                let len = modal.visible_indices().len();
+                if position < len {
+                    modal.selected = position;
+                }
+            }
+            vec![Action::None]
+        }
+        Target::CastClose => {
+            state.cast.picker_open = false;
+            vec![Action::Cast(CastAction::ClosePicker)]
+        }
+        Target::CastDeviceRow(index) => {
+            if index >= state.cast.devices.len() {
+                return vec![Action::None];
+            }
+            state.cast.selected = index;
+            let now = now_ms();
+            let double = state.mouse.last_click.is_some_and(|last| {
+                last.target == target
+                    && now.saturating_sub(last.at_ms) <= 400
+                    && last.column.abs_diff(event.column) <= 1
+                    && last.row.abs_diff(event.row) <= 1
+            });
+            state.mouse.last_click = Some(Click {
+                target,
+                column: event.column,
+                row: event.row,
+                at_ms: now,
+            });
+            if double {
+                state.mouse.last_click = None;
+                let id = state.cast.devices[index].id.clone();
+                state.cast.message = Some("正在连接…".to_string());
+                state.cast.picker_open = false;
+                return vec![Action::Cast(CastAction::Connect(id))];
+            }
+            vec![Action::None]
+        }
         Target::CommentRow(index) => comment_row_click(state, index, event),
         Target::MvRow(index) => mv_row_click(state, index, event),
         Target::DialogButton(index) => dialog_button(state, index),
@@ -607,6 +736,18 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
         Target::Status | Target::DialogInput | Target::Dialog => vec![Action::None],
         Target::HelpPanel => help_click(state),
         Target::Blocked => {
+            // Outside-click closes the top import/cast modal (when no DialogState
+            // is stacked above it).
+            if state.dialog.is_none() {
+                if state.playlist_import.is_some() {
+                    state.playlist_import = None;
+                    return vec![Action::PlaylistImport(PlaylistImportAction::Close)];
+                }
+                if state.cast.picker_open {
+                    state.cast.picker_open = false;
+                    return vec![Action::Cast(CastAction::ClosePicker)];
+                }
+            }
             // Under a modal every stray click is swallowed; outside the help
             // or EQ share overlay a click dismisses the overlay.
             if state.tag_editor.is_some() {
@@ -753,8 +894,36 @@ fn scroll(
             };
             vec![Action::None]
         }
+        Target::PlaylistImportRow(position) => {
+            if let Some(modal) = state.playlist_import.as_mut() {
+                modal.selected = position.min(modal.visible_indices().len().saturating_sub(1));
+            }
+            vec![Action::None]
+        }
         Target::Blocked => vec![Action::None],
         _ => vec![Action::None],
+    }
+}
+
+/// Click on a playlist-import modal button (`0` = cancel/close, `1` = start/confirm).
+fn playlist_import_button_click(state: &mut AppState, index: usize) -> Vec<Action> {
+    let Some(modal) = state.playlist_import.as_ref() else {
+        return vec![Action::None];
+    };
+    match modal.stage {
+        PlaylistImportStage::Input if index == 1 => crate::keymap::start_playlist_import(state),
+        PlaylistImportStage::Preview if index == 1 => crate::keymap::confirm_playlist_import(state),
+        PlaylistImportStage::Working | PlaylistImportStage::Committing => {
+            let task_id = modal.task_id;
+            state.playlist_import = None;
+            vec![Action::PlaylistImport(PlaylistImportAction::Cancel {
+                task_id,
+            })]
+        }
+        _ => {
+            state.playlist_import = None;
+            vec![Action::PlaylistImport(PlaylistImportAction::Close)]
+        }
     }
 }
 
@@ -823,6 +992,24 @@ fn switch_tab(state: &mut AppState, kind: TabKind, index: usize) -> Vec<Action> 
             if let Some(tab) = AccountTab::ALL.get(index) {
                 state.account.tab = *tab;
                 state.account.stop_edit();
+                state.account_selected = 0;
+            }
+        }
+        TabKind::HistoryPage => {
+            if state.screen != Screen::History {
+                return vec![Action::None];
+            }
+            let page = if index == 1 {
+                HistoryPage::Stats
+            } else {
+                HistoryPage::Recent
+            };
+            if page != state.history_page {
+                state.history_page = page;
+                state.library.offset = 0;
+                if page == HistoryPage::Stats {
+                    return vec![Action::Library(LibraryAction::LoadListeningStats)];
+                }
             }
         }
     }
@@ -906,6 +1093,12 @@ fn mv_row_click(state: &mut AppState, index: usize, event: MouseEvent) -> Vec<Ac
 }
 
 fn select_row(state: &mut AppState, pane: Pane, index: usize) {
+    if pane == Pane::History
+        && state.screen == Screen::History
+        && state.history_page == HistoryPage::Stats
+    {
+        return;
+    }
     match pane {
         Pane::Library | Pane::Favorites | Pane::History | Pane::LibraryGrouped => {
             state.library.selection = index;
@@ -933,6 +1126,12 @@ fn select_row(state: &mut AppState, pane: Pane, index: usize) {
                 state.settings.rebuild(&config, &config.keys);
             }
         }
+        Pane::AccountSaved => {
+            let len = state.account.saved_accounts.len();
+            if len > 0 && index < len {
+                state.account_selected = index;
+            }
+        }
     }
 }
 
@@ -942,8 +1141,19 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
     };
     match pane {
         Pane::Library | Pane::Favorites | Pane::History => {
+            if pane == Pane::History
+                && state.screen == Screen::History
+                && state.history_page == HistoryPage::Stats
+            {
+                return vec![Action::None];
+            }
             if let Some(track) = state.selected_track() {
                 return play_track(track);
+            }
+        }
+        Pane::AccountSaved => {
+            if let Some(row) = state.account.saved_accounts.get(index) {
+                return vec![Action::Login(LoginAction::SwitchAccount(row.userid))];
             }
         }
         Pane::LibraryGrouped => {
@@ -1230,6 +1440,12 @@ fn seek(state: &mut AppState, rect: Rect, column: u16, throttle: bool) -> Vec<Ac
 }
 
 fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
+    if pane == Pane::History
+        && state.screen == Screen::History
+        && state.history_page == HistoryPage::Stats
+    {
+        return;
+    }
     // Rows moved per wheel notch: the 滚动行数 setting, not a hard-wired 3.
     let lines = state.config.ui.scroll_lines.max(1);
     match pane {
@@ -1336,6 +1552,12 @@ fn scroll_pane(state: &mut AppState, pane: Pane, down: bool, visible: usize) {
             };
             select_row(state, Pane::SettingsSection, next);
         }
+        Pane::AccountSaved => {
+            let len = state.account.saved_accounts.len();
+            if len > 0 {
+                state.account_selected = step(state.account_selected, len, down, lines);
+            }
+        }
     }
 }
 
@@ -1361,6 +1583,26 @@ fn push_library(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
                     index,
                 },
             ));
+        }
+        Rect {
+            y: main.y + 1,
+            height: main.height.saturating_sub(1),
+            ..main
+        }
+    } else if state.screen == Screen::History {
+        let titles = ["最近播放", "听歌统计"];
+        let strip = Rect { height: 1, ..main };
+        for (index, rect) in tabs::tab_rects(strip, &titles).into_iter().enumerate() {
+            map.push((
+                rect,
+                Target::TabStrip {
+                    kind: TabKind::HistoryPage,
+                    index,
+                },
+            ));
+        }
+        if state.history_page == HistoryPage::Stats {
+            return;
         }
         Rect {
             y: main.y + 1,
@@ -1743,7 +1985,7 @@ fn push_search(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
     }
 }
 
-fn push_account(map: &mut Vec<(Rect, Target)>, _state: &AppState, main: Rect) {
+fn push_account(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
     let titles: Vec<&str> = AccountTab::ALL.iter().map(|tab| tab.title()).collect();
     let strip = Rect {
         y: main.y + 1,
@@ -1758,6 +2000,17 @@ fn push_account(map: &mut Vec<(Rect, Target)>, _state: &AppState, main: Rect) {
                 index,
             },
         ));
+    }
+    if state.account.tab == AccountTab::Accounts {
+        let rows_area = crate::screens::account::accounts_list_area(main);
+        push_plain_rows(
+            map,
+            rows_area,
+            0,
+            state.account_selected,
+            state.account.saved_accounts.len(),
+            Pane::AccountSaved,
+        );
     }
 }
 

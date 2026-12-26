@@ -11,8 +11,10 @@ pub mod actor;
 pub mod backup;
 pub mod cjk;
 pub mod cue;
+pub mod external_commit;
 pub mod hash;
 pub mod library;
+pub mod listening;
 pub mod lyric_prefs;
 pub mod lyrics_index;
 pub mod playlist_import;
@@ -30,8 +32,13 @@ pub use backup::{Backup, ImportOutcome, RestoreReport, backup, restore, snapshot
 pub use cue::{
     CueError, CueSheet, CueTrack, parse_cue, parse_cue_bytes, parse_cue_file, timestamp_ms,
 };
+pub use external_commit::{ExternalPlaylistCommit, ExternalPlaylistTarget};
 pub use hash::{sha1, sha1_hex};
 pub use library::{HISTORY_CAP, IncrementalReport, Library, PruneReport};
+pub use listening::{
+    DayActivity, ListeningDelta, ListeningStats, ListeningTracker, StatRow, listening_stats_json,
+    listening_stats_text, local_day_string, local_hour, split_listening_delta,
+};
 pub use lyric_prefs::{LyricChoiceRecord, MAX_TRACK_LYRIC_OFFSET_MS, lyric_identity_key};
 pub use playlist_import::{
     ImportReport, InvalidEntry, MissingEntry, ParsedEntries, ParsedEntry, PlaylistFormat,

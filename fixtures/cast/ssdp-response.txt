@@ -1,0 +1,9 @@
+HTTP/1.1 200 OK
+CACHE-CONTROL: max-age=1800
+DATE: Sat, 26 Dec 2026 10:00:00 GMT
+EXT:
+LOCATION: http://192.168.1.50:1400/description.xml
+SERVER: Linux/5.10 UPnP/1.0 ExampleTV/1.0
+ST: urn:schemas-upnp-org:device:MediaRenderer:1
+USN: uuid:4d696e69-444c-164e-9d41-001ec94a0001::urn:schemas-upnp-org:device:MediaRenderer:1
+

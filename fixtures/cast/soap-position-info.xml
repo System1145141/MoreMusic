@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+  <s:Body>
+    <u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+      <InstanceID>0</InstanceID>
+      <Track>1</Track>
+      <TrackDuration>0:03:45</TrackDuration>
+      <TrackMetaData>NOT_IMPLEMENTED</TrackMetaData>
+      <TrackURI>http://192.168.1.10/media/abc</TrackURI>
+      <RelTime>0:01:23</RelTime>
+      <AbsoluteCounterPosition>83</AbsoluteCounterPosition>
+      <AbsoluteTimePosition>0:01:23</AbsoluteTimePosition>
+      <RelativeCounterPosition>83</RelativeCounterPosition>
+    </u:GetPositionInfoResponse>
+  </s:Body>
+</s:Envelope>

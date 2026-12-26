@@ -120,6 +120,24 @@ pub fn transport_line(
     Line::from(spans)
 }
 
+/// Compact DLNA cast indicator for the status line, when a cast session is active.
+pub fn cast_status_label(state: &AppState) -> Option<String> {
+    use crate::state::CastUiPhase;
+    let name = state.cast.device_name.as_deref()?;
+    match state.cast.phase {
+        CastUiPhase::Playing | CastUiPhase::Paused | CastUiPhase::Connecting => {
+            let short = text::truncate(name, 14);
+            let glyph = match state.cast.phase {
+                CastUiPhase::Paused => "⏸",
+                CastUiPhase::Connecting => "…",
+                _ => "▶",
+            };
+            Some(format!("投放{glyph}{short}"))
+        }
+        _ => None,
+    }
+}
+
 /// Draw the two row status bar: info row then transport row.
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     if area.width == 0 || area.height == 0 {
@@ -147,6 +165,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         info.push(Span::styled(
             format!("│ {quality} "),
             Style::default().fg(theme.success),
+        ));
+    }
+    if let Some(cast_label) = cast_status_label(state) {
+        info.push(Span::styled(
+            format!("│ {cast_label} "),
+            Style::default().fg(theme.accent),
         ));
     }
     if let Some(sleep) = state.sleep_label() {

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use mm_core::{PlayerCommand, RemoteTrack, TrackId};
 
-use crate::state::{Screen, SettingsSection};
+use crate::state::{ImportConflictPolicy, ImportSourceKind, Screen, SettingsSection};
 
 /// Everything the UI asks the application to do.
 ///
@@ -79,8 +79,69 @@ pub enum Action {
     },
     /// Export the visible lyrics as .lrc and .txt files (M5-05).
     ExportLyrics,
+    /// External playlist import modal requests (M6-04).
+    PlaylistImport(PlaylistImportAction),
+    /// DLNA cast picker / transport requests (M6-07).
+    Cast(CastAction),
+    /// Check GitHub Releases for a newer MoreMusic release (M6-09).
+    ///
+    /// mm-app runs the check and presents the result in a `DialogState`.
+    CheckUpdate,
     /// Nothing to do (a view-only key was handled).
     None,
+}
+
+/// External playlist import modal requests (M6-04).
+///
+/// Lifecycle: the UI emits `Start` and switches its local modal to `Working`.
+/// mm-app creates a task id, writes `modal.task_id` and drives `stage` /
+/// `items` / progress counts as work proceeds. `Cancel` and `Close` are
+/// cooperative: mm-app stops the task and ignores late results for that id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaylistImportAction {
+    /// Parse and match the source text/URL/path into a preview list.
+    Start {
+        /// Selected source input mode.
+        source_kind: ImportSourceKind,
+        /// Trimmed URL, multi-line text or file path.
+        text: String,
+    },
+    /// Commit the matched preview items into a new or existing playlist.
+    Confirm {
+        /// Active import task id (`PlaylistImportModal::task_id`).
+        task_id: u64,
+        /// `None` creates a playlist named `playlist_name`; `Some(id)` targets
+        /// an existing playlist with that database id.
+        target_existing_id: Option<i64>,
+        /// Name to use when creating a new playlist (or renaming on conflict).
+        playlist_name: String,
+        /// What to do when the target playlist name already exists.
+        conflict_policy: ImportConflictPolicy,
+    },
+    /// Cancel the running parse/match or commit task (`task_id` = `modal.task_id`).
+    Cancel {
+        /// Active import task id to cancel.
+        task_id: u64,
+    },
+    /// Close the modal (mm-app also cancels any running task for this modal).
+    Close,
+}
+
+/// DLNA cast requests (M6-07).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CastAction {
+    /// Open the cast picker and start device discovery.
+    OpenPicker,
+    /// Close the cast picker UI (does not necessarily disconnect playback).
+    ClosePicker,
+    /// Re-run SSDP discovery for the open picker.
+    RefreshDevices,
+    /// Connect to and cast the current track to this renderer device id.
+    Connect(String),
+    /// Disconnect the current renderer and restore local audio if muted.
+    Disconnect,
+    /// Set renderer volume, 0..=100.
+    SetVolume(u8),
 }
 
 impl Action {
@@ -164,6 +225,20 @@ pub enum LoginAction {
     RefreshToken,
     /// Reload the profile (nickname, avatar, VIP).
     LoadProfile,
+    /// Fetch a QQ login QR code (`AccountView.qr_kind` becomes `Qq`).
+    StartQqQr,
+    /// Fetch a WeChat login QR code (`AccountView.qr_kind` becomes `WeChat`).
+    StartWxQr,
+    /// Cancel the in-flight QR login poll (status becomes `QrStatus::Cancelled`).
+    CancelQr,
+    /// Import pasted token/cookie JSON text or a JSON file path (mm-app reads it).
+    ImportToken(String),
+    /// Switch the active session to the saved account with this userid.
+    SwitchAccount(u64),
+    /// Delete one saved account's credentials from the saved store.
+    RemoveAccount(u64),
+    /// Deactivate the current session (back to guest) but KEEP saved credentials.
+    LogoutKeep,
 }
 
 /// Database mutations requested by the UI.
@@ -202,6 +277,13 @@ pub enum LibraryAction {
     /// Remove legacy rows whose format this build cannot decode from the
     /// library index only (never touches files on disk).
     RemoveUnsupportedFromIndex,
+    /// Load or refresh `AppState::listening_stats` (M6-03).
+    LoadListeningStats,
+    /// Export listening statistics to a text or JSON file (mm-app picks the path).
+    ExportListeningStats {
+        /// `true` exports JSON, `false` exports a human-readable text report.
+        json: bool,
+    },
 }
 
 /// Online-provider requests.
@@ -445,6 +527,20 @@ pub enum SettingsKey {
     StreamCacheSecs,
     ProviderCookie,
     ProviderProxy,
+    /// Windows SMTC media integration toggle (`integration.smtc`).
+    SmtcEnabled,
+    /// Linux MPRIS media integration toggle (`integration.mpris`).
+    MprisEnabled,
+    /// Startup update check toggle (`integration.updateCheckOnStart`).
+    UpdateCheckOnStart,
+    /// Mute local audio while casting (`cast.muteLocal`).
+    CastMuteLocal,
+    /// Remember last cast device (`cast.rememberDevice`).
+    CastRememberDevice,
+    /// Default cast volume (`cast.defaultVolume`).
+    CastDefaultVolume,
+    /// Cast discovery timeout in seconds (`cast.discoverTimeoutSecs`).
+    CastDiscoverTimeout,
     /// A key-binding override; the string is the action id (`playPause`, ...).
     Key(String),
 }
@@ -522,6 +618,13 @@ impl SettingsKey {
             SettingsKey::StreamCacheSecs => "provider.streamCacheSecs",
             SettingsKey::ProviderCookie => "provider.cookie",
             SettingsKey::ProviderProxy => "provider.proxy",
+            SettingsKey::SmtcEnabled => "integration.smtc",
+            SettingsKey::MprisEnabled => "integration.mpris",
+            SettingsKey::UpdateCheckOnStart => "integration.updateCheckOnStart",
+            SettingsKey::CastMuteLocal => "cast.muteLocal",
+            SettingsKey::CastRememberDevice => "cast.rememberDevice",
+            SettingsKey::CastDefaultVolume => "cast.defaultVolume",
+            SettingsKey::CastDiscoverTimeout => "cast.discoverTimeoutSecs",
             SettingsKey::Key(action) => return format!("keys.{action}"),
         };
         path.to_string()

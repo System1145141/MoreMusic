@@ -2098,6 +2098,10 @@ impl KugouProvider {
     pub fn set_auth(&self, auth: Option<AuthMaterial>) {
         self.client.set_auth(auth);
         self.clear_stream_cache();
+        // Never carry account A's personal-FM cursor into account B's session.
+        if let Ok(mut state) = self.fm.lock() {
+            state.cur_mark.clear();
+        }
     }
 
     /// Drop every cached stream URL resolution.
@@ -2188,16 +2192,23 @@ impl KugouProvider {
             .refresh_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Another caller may have refreshed while we waited for the lock.
-        if let Some(current) = self.client.auth()
-            && !current.is_expired_at(now_ms)
-        {
+        // Another caller may have refreshed or switched accounts while we
+        // waited for the lock; always exchange the session installed *now*.
+        let Some(auth) = self.client.auth() else {
+            return Err(ProviderError::Auth("尚未登录酷狗账号".to_string()));
+        };
+        if !auth.is_expired_at(now_ms) {
             return Ok(None);
         }
         let fresh = refresh(&auth)?;
-        self.client.set_auth(Some(fresh.clone()));
-        self.clear_stream_cache();
-        Ok(Some(fresh))
+        let current = self.client.auth();
+        if should_install_refreshed_auth(current.as_ref(), auth.userid, &auth.token) {
+            self.client.set_auth(Some(fresh.clone()));
+            self.clear_stream_cache();
+            return Ok(Some(fresh));
+        }
+        // A concurrent set_auth (switch/logout) superseded this exchange.
+        Ok(None)
     }
 
     /// Run `op`, and if it fails with [`ProviderError::Auth`] refresh once and
@@ -2279,9 +2290,14 @@ impl KugouProvider {
             return Err(ProviderError::Auth("尚未登录酷狗账号".to_string()));
         };
         let fresh = refresh(&auth)?.with_renewed_expiry();
-        self.client.set_auth(Some(fresh.clone()));
-        self.clear_stream_cache();
-        Ok(fresh)
+        let current = self.client.auth();
+        if should_install_refreshed_auth(current.as_ref(), auth.userid, &auth.token) {
+            self.client.set_auth(Some(fresh.clone()));
+            self.clear_stream_cache();
+            return Ok(fresh);
+        }
+        // Account B (or logout) replaced account A mid-exchange: keep B intact.
+        current.ok_or_else(|| ProviderError::Auth("登录状态已变更，请重试".to_string()))
     }
 
     /// Store one resolved URL when caching is enabled.
@@ -2459,6 +2475,22 @@ fn json_id(id: &str) -> Value {
 /// One cache key per (song, quality) pair.
 fn cache_key(id: &str, quality: AudioQuality) -> String {
     format!("{id}#{}", quality.as_str())
+}
+
+/// Guard against an in-flight token exchange overwriting a newer session.
+///
+/// Only install when a session is still installed and both `userid` and the
+/// old `token` match the exchange's starting credentials. A `None` session
+/// means logout happened mid-exchange and must not be resurrected.
+fn should_install_refreshed_auth(
+    current: Option<&AuthMaterial>,
+    expected_userid: u64,
+    expected_token: &str,
+) -> bool {
+    match current {
+        Some(current) => current.userid == expected_userid && current.token == expected_token,
+        None => false,
+    }
 }
 
 /// Whether a cached stream is still inside its cache window.
@@ -3592,6 +3624,112 @@ mod login_tests {
         assert_eq!(
             provider.auth().map(|item| item.token),
             Some("token-abc".to_string())
+        );
+    }
+
+    #[test]
+    fn refreshed_auth_install_guard_checks_userid_and_old_token() {
+        let current = fresh_auth("tok-current");
+        assert!(should_install_refreshed_auth(
+            Some(&current),
+            current.userid,
+            "tok-current"
+        ));
+        assert!(!should_install_refreshed_auth(
+            Some(&current),
+            current.userid,
+            "tok-old"
+        ));
+        assert!(!should_install_refreshed_auth(
+            Some(&current),
+            current.userid + 1,
+            "tok-current"
+        ));
+        assert!(!should_install_refreshed_auth(None, 7, "tok-current"));
+    }
+
+    #[test]
+    fn concurrent_account_switch_during_exchange_is_not_overwritten() {
+        let account_b = AuthMaterial::new(
+            Platform::Lite,
+            99,
+            "token-of-account-b".to_string(),
+            device(),
+        )
+        .with_expiry_ms(now_millis() + 3_600_000);
+
+        // 1) exchange_token path (via with_auth_retry_using).
+        let provider = KugouProvider::new(&settings());
+        provider.set_auth(Some(expired_auth()));
+        let result: Result<(), ProviderError> = provider.with_auth_retry_using(
+            || Err(ProviderError::Auth("HTTP 401".to_string())),
+            |_| {
+                // Simulate the user switching to account B while HTTP refresh runs.
+                provider.set_auth(Some(account_b.clone()));
+                Ok(fresh_auth("refreshed-token-of-a"))
+            },
+        );
+        assert!(
+            result.is_err(),
+            "retry ran with B's auth and returned 401 again"
+        );
+        let active = provider.auth().expect("B still installed");
+        assert_eq!(active.userid, 99);
+        assert_eq!(active.token, "token-of-account-b");
+
+        // 2) ensure_fresh_with path.
+        let provider2 = KugouProvider::new(&settings());
+        provider2.set_auth(Some(expired_auth()));
+        let outcome = provider2
+            .ensure_fresh_with(now_millis(), |_| {
+                provider2.set_auth(Some(account_b.clone()));
+                Ok(fresh_auth("refreshed-token-of-a"))
+            })
+            .expect("ensure_fresh_with");
+        assert!(outcome.is_none());
+        let active2 = provider2.auth().expect("B still installed");
+        assert_eq!(active2.userid, 99);
+        assert_eq!(active2.token, "token-of-account-b");
+
+        // 3) Logout during refresh must not resurrect account A.
+        let provider3 = KugouProvider::new(&settings());
+        provider3.set_auth(Some(expired_auth()));
+        let outcome3 = provider3
+            .ensure_fresh_with(now_millis(), |_| {
+                provider3.set_auth(None);
+                Ok(fresh_auth("refreshed-token-of-a"))
+            })
+            .expect("ensure_fresh_with logout");
+        assert!(outcome3.is_none());
+        assert!(provider3.auth().is_none(), "logout stays logged out");
+    }
+
+    #[test]
+    fn set_auth_resets_personal_fm_cursor() {
+        let provider = KugouProvider::new(&settings());
+        provider.set_auth(Some(auth()));
+        if let Ok(mut cursor) = provider.fm.lock() {
+            cursor.cur_mark = "account-a-cursor".to_string();
+        }
+        assert_eq!(
+            provider
+                .fm
+                .lock()
+                .map(|c| c.cur_mark.clone())
+                .unwrap_or_default(),
+            "account-a-cursor"
+        );
+        let mut next = auth();
+        next.userid = 99;
+        next.token = "other-token".to_string();
+        provider.set_auth(Some(next));
+        assert!(
+            provider
+                .fm
+                .lock()
+                .map(|c| c.cur_mark.is_empty())
+                .unwrap_or(false),
+            "FM cursor cleared on account switch"
         );
     }
 

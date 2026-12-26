@@ -1,4 +1,4 @@
-# 格式支持矩阵（v0.3.0）
+# 格式支持矩阵（v0.6.0 复核；矩阵自 v0.3.0 未变）
 
 唯一事实源：`crates/mm-core/src/formats.rs` 的 `DECODABLE_EXTENSIONS` /
 `UNSUPPORTED_FORMATS`。扫描默认扩展名（`mm-library` `DEFAULT_EXTENSIONS`）、

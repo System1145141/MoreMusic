@@ -434,6 +434,63 @@ pub struct Config {
     pub spatial: SpatialSettings,
     /// External DSP dynamic-library provider settings.
     pub dsp: DspProviderSettings,
+    /// OS media session integration and update-check settings (v0.6).
+    pub integration: IntegrationSettings,
+    /// DLNA / UPnP casting settings (v0.6).
+    pub cast: CastSettings,
+}
+
+/// OS media-session integration and update-check settings (M6-05/06/08).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct IntegrationSettings {
+    /// Windows SystemMediaTransportControls (no-op elsewhere).
+    pub smtc: bool,
+    /// Linux MPRIS D-Bus media controls (no-op elsewhere / without session bus).
+    pub mpris: bool,
+    /// Query GitHub Releases `latest` at startup (failure is non-fatal).
+    pub update_check_on_start: bool,
+}
+
+impl Default for IntegrationSettings {
+    fn default() -> Self {
+        Self {
+            smtc: true,
+            mpris: true,
+            update_check_on_start: false,
+        }
+    }
+}
+
+/// DLNA / UPnP casting settings (M6-07).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CastSettings {
+    /// Silence local audio output while casting and restore it on disconnect/exit.
+    pub mute_local: bool,
+    /// Remember the last connected renderer for quick reconnect convenience.
+    pub remember_device: bool,
+    /// Last successfully connected renderer id (USN), when remembered.
+    pub last_device_id: Option<String>,
+    /// Last renderer display name (non-secret, shown in settings/status).
+    pub last_device_name: Option<String>,
+    /// Default volume pushed to the renderer on connect (0..=100).
+    pub default_volume: u8,
+    /// SSDP discovery timeout in seconds (1..=15).
+    pub discover_timeout_secs: u64,
+}
+
+impl Default for CastSettings {
+    fn default() -> Self {
+        Self {
+            mute_local: true,
+            remember_device: true,
+            last_device_id: None,
+            last_device_name: None,
+            default_volume: 50,
+            discover_timeout_secs: 3,
+        }
+    }
 }
 
 /// One saved spatial impulse-response preset.

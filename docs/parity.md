@@ -70,7 +70,7 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Stream buffering recovery & stall refetch | **done (v0.5.0 M5-07; FIX-01…05)** — `GrowableFile` 10 s configurable stall timeout → `TimedOut` without moving the read cursor; decoder maps it to `MError::Io` and maps unseekable/forward-only errors to a retryable `WouldBlock`; player keeps the source/position, emits `PlayerEvent::StreamStalled` once and resumes exact playback when bytes arrive; `GrowableFile::seek` waits for a growing stream to publish the target offset (bounded by stall timeout) for refetched resume. `StallDetector` + `mm-app::stream_recovery` state machine (3 retries, 500 ms→5 s backoff, `bypass_cache: true`, reset only on real progress, terminal error or auto-next per `autoNextOnStreamError`); provider `stream_fresh` invalidates only its `(id,quality)` URL cache key; app refetches with a new attempt and deferred seek. FIX-01: recovery requests carry a monotonic `request_id` + captured target (key/remote_id/track) and stale answers are dropped without clearing a newer in-flight flag; FIX-02: streaming seek is incremental/non-blocking (`StreamSeeking` + `pump_stream_seek`, `WouldBlock` classified retryable) with exact landing; FIX-03: recovery timeout is checked even while paused/stopped and manual retry exits the error state; FIX-04: crossfade prefetch is non-blocking and distinguishes incoming waiting vs EOF (outgoing/incoming silence contribution) without consuming the outgoing track; FIX-05: deferred seeks are keyed by `(key, attempt)`, passed as the initial seek on `Ready`, consumed on whole-file `Done`, and never leak into the next track. Tests: stall clock logic, GrowableFile nonblocking read/seek + decoder starvation→resume, recovery backoff/retry/auto-next, provider cache isolation, player streaming seek/crossfade/stop-after-queue regressions, app `recovery_result_must_match_request_id_key_and_current_remote`/`pending_seek_is_consumed_only_by_its_key_and_attempt`. |
 | ReplayGain-style normalisation | done — `SetNormalization` + `normalization_gain`, plus `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` tags |
 | Output device selection | done — cpal enumeration, `--list-devices`, settings row |
-| Exclusive/WASAPI mode | **done on Windows (v0.3.0 M3-02), platform-limited elsewhere** — new `mm-platform` crate (unsafe isolated to `src/windows.rs`) opens WASAPI exclusive streams with PCM 16/24/32-bit stereo negotiation; busy/unsupported devices fall back to shared with an explicit warning, and the status bar shows `设备 · 独占/共享`. Non-Windows stays shared with a platform notice (Linux ALSA exclusive is v0.6.0 M6-09). Evidence: `mm-platform` pure-logic tests (format candidates, HRESULT classification, PCM encoding), `device::tests` fallback decisions, `cargo check/clippy --target x86_64-pc-windows-gnu`; **not verified on a real Windows audio device**. |
+| Exclusive output mode | **done on Windows (WASAPI M3-02) and Linux (ALSA hw M6-09); shared elsewhere** — Windows `mm-platform` WASAPI exclusive with PCM 16/24/32 negotiation; Linux `mm-platform::alsa` opens physical `hw:` devices directly (S32LE/S24_3LE/S16LE candidates, EBUSY → `Busy` with PulseAudio/PipeWire message, EPIPE `prepare` recovery), listed distinctly; both fall back to shared CPAL with an explicit `fallback_warning` and show `设备 · 独占/共享`. macOS/other stay shared. Evidence: pure logic + fallback tests, `x86_64-pc-windows-gnu` cross-check of mm-platform; **neither Windows WASAPI nor Linux PulseAudio/PipeWire hw grab has been verified on real audio hardware yet**. |
 | Sleep timer, stop after queue | **done (v0.5.0 PART-01)** — sleep timer works (`SetSleepTimer`, `enforce_sleep_timer` pauses at deadline, status/player-bar label). `playback.stopAfterQueue` is an **engine-level stop** (`SetStopAfterQueue` → `Queue::stop_after_queue`): playback stops at the end of the current pass in every repeat mode without rewriting the repeat setting (Repeat-One stops after the current track, shuffle stops at the end of the shuffled pass, linear stops at the last entry); manual next/prev still wraps; status-bar marker. Tests: `queue::stop_after_queue_tests`, player `stop_after_queue_*`. |
 | Stop after current track | done (v0.2.1) — Settings row 本首结束后停止 (`playback.sleepStopAfterCurrent`) → `PlayerCommand::SetStopAfterCurrent`: the player drops any preloaded next track/crossfade, ends the current track in every repeat mode, emits `Eof` once; the app clears the one-shot, toasts 已在曲末停止, saves config and shows 本首结束后停止 in the status bar. |
 | Resume last session/queue | done — `SessionState` + `--no-restore` |
@@ -102,13 +102,15 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Progressive (start-before-complete) playback | done for mp3/flac/ogg/wav — the decoder reads the growing `.part` file (see [Progressive online playback](#progressive-online-playback)); m4a/mp4/aac stay whole-file (backlog; moov-at-end), aiff stays whole-file (progressive AIFF is a spike only, PART-07) |
 | Album / playlist / rank / artist browsing | **done (v0.4.0 M4-02/M4-04)** — 探索发现 now has seven sections (排行榜 / 我的歌单 / 推荐 / 每日 / FM / 歌手 / 专辑) with an adaptive 80×24 tab strip plus a Recommend sub-strip; Songs & Playlists keep their existing flows. Artist list `/ocean/v6/singer/list` + detail `/kmr/v3/author` (profile, hot songs `/kmr/v1/audio_group/author`, albums `/kmr/v1/author/albums`, Tab toggles song/album focus) and new-album list `/musicadservice/v1/mobile_newalbum_sp` (POST JSON body — query params fail with 20010) re-enable the 专辑 tab; album detail walks `/v1/album_audio/lite` to `total`. Detail history returns from an album to its artist, loading/empty/error states are shown, and every track can play (whole-list remote context queue), enqueue (`e`), or join 我喜欢 via `h` (decision: heart sync is the only new write op; arbitrary cloud playlist writes and remote tracks in local playlists are not added). Fixtures `artist-*.json`, `albums-new.json`, tests in `models::discovery_model_tests`, `screens::online::tests`, keymap/mouse |
 | Lyrics LRC + KRC word timing, translation, 简繁 | **done (v0.3.0 base + v0.5.0 M5-01…M5-05; FIX-06/07/10/11)** — LRC/KRC word timing, translation, karaoke highlight, lyric offset, online loading (`lyric_for`: rendition hash for online tracks, artist+title+duration for local, KRC preferred over LRC), `<stem>.krc`/`<stem>.lrc` write-behind when `lyrics.saveOnline` on (never overwriting), `r` re-fetches. **v0.5.0**: KRC `type 0` romanization sub-lines (with `lyrics.showRomanization`, shown on lyrics + merged now-playing + legacy player karaoke), enhanced-LRC word timings/translations, OpenCC six profiles 原文/简体/繁体/异体繁体/台湾正体/香港正体 via `opencc-fmmseg` + upstream reverse-variant dictionaries (derived views keep original), manual lyric search modal (`s`; editable title/artist, candidates with duration delta/format/source, live preview, apply & remember by track identity, Ctrl+R restore auto, Esc close), per-track offset (`lyrics:offset:` kv + `,`/`.`/`0` keys + footer display), filter regex (`lyrics.filterRegex`, validated length≤256, linear-time `regex`), copy current/full (`y`/`Y`, OSC52 with atomic `<root>/clipboard-fallback.txt` fallback) and export `.lrc`/`.txt` (`e`, `lyrics-export/`) plus four lyric colour themes (`lyrics.theme`: theme/high-contrast/warm/mono). FIX-06: lyric line seek/jump uses global + per-track offset; FIX-07: LRC export keeps offset/translation/romanization round-trip; FIX-10: lyric requests carry a generation/seq and the search modal is bound to its track. Tests: `mm-lyrics` KRC/LRC/OpenCC/filter/export tests, `mm-app` lyric_view/pref key/export/OSC52/script parse tests, UI lyrics/theme/modal/keymap tests, library kv preference tests. Limits: live KRC manual search not verified with real network/account (fixtures + ignored live test); LRC export omits word-level timings (standard portable LRC). |
-| Login (phone/QR/QQ/WeChat) | partial — concept-version QR + SMS with lite signing and DPAPI storage are done; QQ/WeChat login and multi-account are not done (v0.6.0, M6-01/M6-02) |
+| Login (phone/QR/QQ/WeChat) & multi-account | **implemented (v0.6.0 M6-01/M6-02)** — concept QR + SMS, QQ/WeChat QR openplat exchange, experimental token/Cookie/JSON import (online profile verification before save), `accounts.json` v2 per-account DPAPI with v1 migration backup, saved-account switch/remove and logout 保留账号 vs 删除凭据; account switch replaces provider/fetch channels and resets online caches/FM/resume context while local data and account-scoped resume buckets stay isolated. **Live QQ/WeChat phone scan, openplat exchange and real-account token refresh remain unverified without real accounts**; `docs/login.md` and spike notes record boundaries |
 | Recommended / daily | **done (v0.4.0 M4-05)** — 推荐 tab sub-strip 推荐歌单 `/v2/special_recommend` / 推荐歌曲 `/musicadservice/container/v1/newsong_publish`; 每日 tab `/everyday_song_recommend`. All three work in guest mode (verified live), show loading/empty/error states, play via remote context queue, and refresh with `r`; fixtures `recommend-*.json`, `daily-songs.json`. If an endpoint needs login or fails, the error is surfaced instead of silently degrading |
 | Personal FM | **done (v0.4.0 M4-06)** — `/v2/personal_recommend` play/click_red/cancel_red/garbage with platform-salted signParamsKey; pure `mm-app::fm::FmState` saves the ordinary queue, buffers tracks, rejects empty responses, keeps the session on error, restores the saved queue paused on exit, and never writes FM tracks into that queue. Keys: Enter/r start, n next, h like (heart + FM feedback), x trash (feedback + next), Esc exit in FM tab; Eof auto-advances; failures stay in FM with a message. Fixtures `personal-fm.json`; tests in `fm::tests` and keymap |
 | Comments (read-only) and MV metadata/external link | **done (v0.4.0 M4-07, Nice delivered; v0.5.0 FIX-11/12/PART-06 hardening)** — comments modal (`c`) hot `/mcomment/v1/cmtlist` and newest `/r/v1/rank/newest` (HTTPS host tried first; plaintext HTTP only as a fallback and the modal header then shows `未加密`), floor replies via `childrenid = special_child_id`, paging, sort toggle, copy text via OSC52 (`y`/`c`) with an atomic `<root>/clipboard-fallback.txt` fallback when the terminal rejects OSC52, mouse/keyboard rows, no write actions; HTTP/API failures surface as the modal's error state instead of an empty list. MV modal (`v`) lists `/kmr/v1/audio/mv` MVs, loads `/v1/video` metadata, copies or opens `https://www.kugou.com/mv/{id}.html` via configurable `provider.mvOpener` (templates tokenized without a shell, quotes/backslash supported, http/https only; default `xdg-open`/`open`/`rundll32.exe url.dll,FileProtocolHandler`; opener process monitored for a grace window and failure falls back to copying the link). Fixtures `comments-*.json`, `mvs-for-song.json`, `mv-detail.json`; tests in `models::discovery_model_tests`, `widgets::online_modal`, keymap/mouse, `external_opener_command_*`/`tokenize_opener_template`, `spawn_external_opener_*`, `osc52_copy_always_writes_atomic_fallback_file` |
 | Online heart sync (我喜欢 write) | **done (v0.4.0 M4-08; v0.5.0 PART-06 write-ack hardening)** — `h` on online tracks optimistically toggles the heart and calls `/cloudlist.service/v6/add_song` or `/v4/delete_songs` against the account's 我喜欢 list (located via `is_def=2` or exact name 我喜欢/我喜歡; `CloudPlaylistRef.listid`). Pending guard (repeated clicks while in flight are ignored), login prompt, failure rollback and success refresh of 我最喜爱 are unit-tested (`apply_like_result`, keymap tests); local favourite `f` remains local-only and unchanged. Write acknowledgements are validated (`write_ack_error`: non-zero `error_code`/`errcode`, `status` failure, non-empty `error` even with `status:1`, or a missing success marker all become `Err` → rollback), covered by failure fixtures `like-failure.json`/`fm-feedback-failure.json`, a mock HTTP integration test and the env-gated live test `live_like_write_roundtrip_when_account_env_is_set` (`MOREMUSIC_KUGOU_TOKEN` + `MOREMUSIC_KUGOU_USERID`; early-returns when unset, not `#[ignore]`). Request bodies are covered by `like_request_bodies_match_the_cloudlist_contract`; `like-success.json` models the client-contract success envelope. Note: a real logged-in account still needs the release hand-check with the env vars above |
-| 一起听, 云盘, 已购, 识曲, 外部歌单导入, 听歌统计 | not done — 云盘/已购 are v0.7 stretch; 一起听/识曲 are backlog; 外部歌单导入 and 听歌统计 are v0.6.0 (M6-04/M6-03) |
-| DLNA/AirPlay casting | not done — DLNA cast planned v0.6.0 (M6-07); AirPlay out of scope |
+| 听歌统计 | **done (v0.6.0 M6-03)** — schema v7 `listening_daily`/`listening_hours` ledger (account-shared, independent of `tracks`/`history` pruning); `ListeningTracker` counts only playing, non-stalled, advancing intervals and records an effective play once at 30 s audible time; History `Tab` stats dashboard with 7d/all top tracks/artists/albums, 35-day heatmap, 24h clock and `.txt`/`.json` export (`stats-export/`). |
+| 外部歌单导入 | **implemented with documented degradations (v0.6.0 M6-04)** — `Shift+I` modal parses NetEase/QQ/Kugou/Kuwo/Qishui public links and `歌名 - 歌手` plain text, scores Kugou candidates conservatively, previews matched/unmatched with progress/cooperative cancel and conflict policy (追加同名 / 自动重命名), commits one SQLite transaction of remote rows (`source=remote`) that stream via provider queue. Spotify/Apple explicitly report 不支持/需要凭据; anti-bot Qishui pages degrade with plain-text guidance. External live share pages are not verified live here (offline fixture tests cover parsers). |
+| 一起听, 云盘, 已购, 识曲 | not done — 云盘/已购 are v0.7 stretch; 一起听/识曲 are backlog |
+| DLNA/AirPlay casting | **DLNA implemented (v0.6.0 M6-07); AirPlay out of scope** — `F6` picker, SSDP discovery, device XML/AVTransport/RenderingControl SOAP control, local token-secured HTTP Range relay (≤2 active tokens), local mute save/restore, volume/seek/queue-next follow and Settings rows. Real LAN renderer hardware hand-test still pending. |
 
 ### 2.4 Presentation
 
@@ -117,8 +119,8 @@ Every row is traceable to a constant table or a test. Full constant provenance l
 | Themes (default/light/…, theme centre) | done — 4 themes + `SwitchTheme` (no marketplace) |
 | Desktop/taskbar/mini lyrics | out of scope — TUI has an inline lyrics screen |
 | AMLL word-by-word mode | done — karaoke highlight on the lyrics screen (toggle: `lyrics.karaoke`) |
-| Global shortcuts | partial / out of scope — only an **in-app** rebindable keymap (`config.toml` `[keys]` + Settings 快捷键 section) exists; no OS-wide global hotkeys are registered (media keys via SMTC/MPRIS are planned v0.6.0) |
-| SMTC / media keys | not done — Windows SMTC + Linux MPRIS planned v0.6.0 (M6-05/M6-06) |
+| Global shortcuts | out of scope for arbitrary OS-wide chords — only an **in-app** rebindable keymap exists; OS **media keys** are now handled via Windows SMTC and Linux MPRIS (v0.6.0 M6-05/M6-06), not arbitrary global hotkey registration |
+| SMTC / media keys | **implemented (v0.6.0 M6-05/M6-06)** — `mm_platform::SmtcSession` (Windows MTA thread, WinRT buttons/timeline/metadata) and `mm_platform::MprisSession` (`zbus` blocking, non-blocking handlers, cached snapshot + property updates; no D-Bus session → `Ok(None)` graceful degrade; **tested against a real local D-Bus session bus**), with `integration.smtc`/`integration.mpris` Settings toggles. Windows SMTC on a real Windows console still needs hand-test (`GetForCurrentView` fallback). |
 | Mouse | done — click sidebar sections/playlists/tools, content tabs and rows (double-click plays), floating windows (focus/drag/close), click the player-bar cover/title for the now-playing page, drag EQ sliders/progress/volume, wheel scrolls; `--no-mouse` and Settings `ui.mouse` toggle capture; see [docs/mouse.md](mouse.md) |
 | Plugin market / plugin runtime | out of scope — no Electron plugin host |
 | Spectrum visualiser | done — 64 bars from the DSP post-EQ tap |
@@ -139,9 +141,10 @@ Resolved in v0.3.0 (kept for traceability):
    "变速会改变音高" copy was replaced by "不变调变速".
 2. **No pause/resume/stop fade → resolved (M3-04).** Built-in 12 ms fades in the callback
    gate (`FADE_MS`, `FadeEnvelope`).
-3. **Exclusive mode shared-only → resolved on Windows (M3-02).** `mm-platform` opens WASAPI
-   exclusive with format negotiation and explicit shared fallback; non-Windows stays shared
-   with a platform notice (Linux ALSA v0.6.0 M6-09). Not verified on Windows hardware yet.
+3. **Exclusive mode shared-only → resolved on Windows (M3-02) and Linux (M6-09).** `mm-platform`
+   opens WASAPI exclusive (Windows) and ALSA `hw` exclusive (Linux) with format negotiation
+   and explicit shared fallback; macOS/other stay shared with a platform notice. Neither
+   path has been run on a real physical audio device in this environment yet.
 4. **Backup scope → resolved (M3-09).** Backup schema v2 contains scrubbed settings +
    `libraryRoots` + user data; v1 imports still work. Still excluded: library index, cover
    cache, EQ state, session/window layout, login/cookie/proxy/audio device.
@@ -154,10 +157,11 @@ Resolved in v0.3.0 (kept for traceability):
 Still open / limitations:
 
 7. **Global shortcuts** in earlier parity meant the in-app keymap, not OS-wide hotkeys.
-   Only media keys through SMTC/MPRIS are planned (v0.6.0); arbitrary global chords are out
-   of scope.
-8. **Stop after queue** (`playback.stopAfterQueue`) is implemented by switching repeat to
-   Off plus a status-bar marker, not by a separate engine stop. "Stop after current track"
+   Media keys are now integrated via SMTC/MPRIS (v0.6.0); arbitrary global chords remain
+   out of scope.
+8. **Stop after queue** (`playback.stopAfterQueue`) is an engine-level stop (PART-01,
+   `Queue::stop_after_queue`) that stops at the end of the current pass in every repeat
+   mode without rewriting the repeat setting. "Stop after current track"
    (`playback.sleepStopAfterCurrent`) is a real one-shot engine action since v0.2.1.
 9. **Settings/controls caveats:** `audio.volume` remains intentionally keys/player-bar
    controlled; `provider.platform` is a documented config-only option; `Config::session` is
@@ -176,10 +180,11 @@ Still open / limitations:
     sine/multi-tone spectra, duration and discontinuity tests only (no subjective listening
     on real hardware in this environment); WASAPI exclusive is cross-type-checked for
     `x86_64-pc-windows-gnu` + Linux stub/pure-logic tests, not run on Windows hardware.
-13. **Remaining hidden / future surfaces (v0.4.0).** `Screen::Scan` is unused. The 专辑 tab is
-    now enabled with a real new-album source. QQ/WeChat login, multi-account, external
-    playlist import, listening statistics, SMTC/MPRIS, DLNA, update check and Linux ALSA
-    exclusive remain scheduled for v0.6.0.
+13. **v0.6.0 feature wave delivered.** The v0.6.0 items formerly listed as remaining here
+    (QQ/WeChat login + token import, multi-account, external playlist import, listening
+    statistics, SMTC/MPRIS, DLNA cast, `--check-update` and Linux ALSA hw exclusive) are now
+    implemented (see §1/§2 rows and CHANGELOG 0.6.0 for per-item spike degradations and
+    hand-test boundaries). `Screen::Scan` was removed earlier (PART-11).
 14. **Live-network claims.** Guest online endpoints added in v0.4.0 were verified live on
     2026-12-24 via ignored tests (`live_discovery_and_comments_smoke`,
     `live_personal_fm_smoke`); `live_search_and_stream_smoke` is also ignored. Logged-in
@@ -188,11 +193,12 @@ Still open / limitations:
     and live tests are not part of the default run.
 15. **v0.4.0 online limitations.** 综合搜索 degrades to merging five category endpoints
     because `/v6/search/complex` returns `error_code 152` for guests; newest comments use
-    the upstream http comment-service host; online tracks join playlists only through
-    heart sync into 我喜欢 (no arbitrary cloud playlist writes, no remote tracks in local
-    playlists); FM feedback and red-heart failures keep/rollback UI state but their
+    the upstream http comment-service host; ordinary online search/detail rows join
+    我喜欢 only through heart sync (no arbitrary cloud playlist writes); the explicit
+    M6-04 external playlist import can persist matched remote tracks into local playlists
+    as `source=remote` rows (handled by online queue playback); FM feedback and red-heart failures keep/rollback UI state but their
     logged-in success shape is contract-modelled rather than recorded from a live account.
-16. **Test counts unified.** README/parity report the measured v0.4.0 run below.
+16. **Test counts unified.** README and §4 report the measured v0.6.0 run below.
 
 ### v0.5.0 notes
 
@@ -218,18 +224,20 @@ Still open / limitations:
   playlist. Account-scoped online buckets do not leak across users; local buckets are
   shared across accounts by design.
 
-## 4. Verification gates (v0.5.1, measured 2026-12-26)
+## 4. Verification gates (v0.6.0, measured 2026-12-26)
 
 `scripts/check.sh` runs `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`:
 
-- `cargo test --workspace`: **1202 passed, 0 failed, 5 ignored** (4 live-network tests in
-  mm-provider and the 5 000-track perf gate; counted 2026-12-26 for v0.5.1). **mm-ui alone has 345 unit tests**, mm-app has 124 (including
-  `v050_app_tests`, `resume_buckets`, `stream_recovery`, `v050_cli_tests`). The remediation
-  added regression tests for FIX-01…15 and PART-01/02/04/05/06/07/11 without adding any
-  `#[ignore]`; the env-gated Kugou live test early-returns when its env vars are unset.
+- `cargo test --workspace`: **1311 passed, 0 failed, 5 ignored** (4 live-network tests in
+  mm-provider and the 5 000-track perf gate; measured 2026-12-26 for v0.6.0 on Rust
+  **1.100.1** and **1.101.0** with `--test-threads=2`). **mm-ui lib has 362 tests**, mm-app
+  bin has **172**, mm-provider lib **172** (+4 ignored), mm-platform lib **22**. New v0.6
+  and streaming-refetch regression tests added without adding any `#[ignore]` (ignored
+  count unchanged from v0.5.1); the env-gated Kugou live test early-returns when env vars
+  are unset.
 - `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
-  exit 0.
+  exit 0 on both Rust 1.100.1 and **1.101.0** (CI and release workflows now pin 1.101.0).
 - `scripts/smoke.sh` **passes headless without ffmpeg** (Python-generated WAV fixtures):
   selftest, scan (indexes 2), EQ JSON round-trip, `--list-devices`; reference capture is
   explicitly skipped unless `MOREMUSIC_SMOKE_AUDIO=1` with a real audio output device.
@@ -371,3 +379,34 @@ concept-app QR code
 forgets it. Tokens are protected with DPAPI; the TUI exposes the same flow under the account screen
 (`U` or the sidebar tool row 账号), including QR refresh, a 60 s SMS countdown and the profile/VIP panel. The
 screen is also reachable by mouse.
+
+
+## 9. v0.6.0 verification limits & remaining hand-test checklist (2026-12-26)
+
+- **All automated gates pass locally**: fmt check, clippy `-D warnings` (Rust 1.100.1 and
+  1.101.0), 1311 tests (0 failed, 5 ignored on both toolchains), headless `scripts/smoke.sh`,
+  `python3 scripts/changelog.py check` / `notes v0.6.0`, and pure-Rust Windows target
+  cross-checks for `mm-platform` / `mm-core` / `mm-ui` (`x86_64-pc-windows-gnu`, offline).
+- **Cross-link limitation of this Linux sandbox**: full `x86_64-pc-windows-gnu` cross
+  check of `mm-app`/`mm-library`/`mm-provider` stops in build scripts because
+  `x86_64-w64-mingw32-gcc` is not installed (`ring` and `zstd-sys` C code). CI's native
+  `windows-latest` MSVC matrix (pinned Rust 1.101.0, fmt/clippy/test + Windows integration
+  steps + release build) is the full Windows build gate.
+- **User-reported bug fixed**: `流式播放重试失败：流式重取缺少曲目标识` — root-caused to
+  recovery treating promoted `remote_now` as an active growing stream after
+  `stream_key`/`pending_remote` were cleared, then requiring those exact fields for the
+  refetch key. Active-stream gating, remote-id key/track derivation, local-cache resume
+  and stale identity cleanup all carry regression tests (see CHANGELOG `[0.6.0]`).
+- **Still not claimed verified (require real accounts, phone apps or hardware)**:
+  QQ/WeChat live QR scan + `/v6/login_by_openplat` live response, imported real token
+  member tiers, real-account heart-write success and token-refresh server acceptance,
+  Windows real-hardware WASAPI exclusive and SMTC system flyout/media buttons, Linux
+  PulseAudio/PipeWire real `hw` exclusive grab and audible ALSA DSP/cast playback, real
+  LAN DLNA renderer discovery/control/seek/queue-next, and smoke reference capture with
+  an audio output device.
+- **Roadmap items intentionally not folded into v0.6.0 Must**: CUE exact
+  `PREGAP`/`INDEX 00` boundary (PART-03, schema semantics left for a dedicated
+  follow-up; CUE encoding fallback was already delivered in v0.5.1), AIFF and
+  m4a/mp4/aac progressive playback, M3U playlist export, batch tag editing, backup v3,
+  legacy `Config::session` field removal. v0.7 stretch and backlog remain as listed in
+  `docs/feature-plan.md` §10.
