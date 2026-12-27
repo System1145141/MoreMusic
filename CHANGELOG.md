@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 修复云盘列表请求被酷狗返回 `20010` 参数错误的问题：按上游 `user_cloud.js`/`rsaEncrypt2`
+  协议对齐——概念版（lite）平台改用 `publicLiteRasKey` 做 PKCS#1 v1.5 RSA 加密，`p` 明文中的
+  `uid` 改为字符串，云盘 POST 补齐 `dfid`/`mid`/`clienttime`/`kg-*` 请求头与表单 Content-Type；
+  同时让云盘列表解析支持 `list_count` 与 `audio_info`/`album_info` 嵌套字段，避免修复后
+  列表数量/元数据缺失。
 - 修复均衡器「频段」页的预设行无法点击：为内置预设与自定义预设 chip 补齐鼠标命中区
   （`Target::EqPreset` / `Target::EqCustomPreset`），点击即应用对应预设（内置预设推送
   `ApplyEq`，自定义预设走既有 `ApplyCustomPreset` 链路），并补充命中区仅在频段页生效的回归测试。

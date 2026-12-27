@@ -1802,18 +1802,21 @@ impl MusicProvider for KugouProvider {
         let page = page.max(1);
         let page_size = page_size.clamp(1, 100);
         let (raw_body, key6) = crate::v070::cloud_list_encrypt_body(page, page_size)?;
-        let p = crate::v070::cloud_rsa_p(&key6, auth.userid, &auth.token)?;
         let platform = self.client.platform();
+        let p = crate::v070::cloud_rsa_p(&key6, auth.userid, &auth.token, platform)?;
         let appid = platform.appid();
         let clientver = platform.clientver();
         let clienttime = now_secs().to_string();
-        let mid = {
-            let d = self.client.device();
-            if d.mid.is_empty() {
-                DEFAULT_MID.to_string()
-            } else {
-                d.mid
-            }
+        let device = self.client.device();
+        let mid = if device.mid.is_empty() {
+            DEFAULT_MID.to_string()
+        } else {
+            device.mid
+        };
+        let dfid = if device.dfid.is_empty() {
+            "-".to_string()
+        } else {
+            device.dfid
         };
         let key = signing::sign_params_key_with_salt(
             &clienttime,
@@ -1826,9 +1829,21 @@ impl MusicProvider for KugouProvider {
             crate::v070::CLOUD_LIST_BASE,
             crate::v070::CLOUD_LIST_PATH,
         );
-        let resp = self
-            .client
-            .post_raw_bytes(&url, &raw_body, "application/octet-stream")?;
+        let headers = [
+            ("dfid", dfid.as_str()),
+            ("clienttime", clienttime.as_str()),
+            ("mid", mid.as_str()),
+            ("kg-rc", "1"),
+            ("kg-thash", "5d816a0"),
+            ("kg-rec", "1"),
+            ("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F"),
+        ];
+        let resp = self.client.post_raw_bytes_with(
+            &url,
+            &raw_body,
+            "application/x-www-form-urlencoded",
+            &headers,
+        )?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&resp);
         let plain = signing::playlist_aes_decrypt(&key6, &b64)
             .ok()

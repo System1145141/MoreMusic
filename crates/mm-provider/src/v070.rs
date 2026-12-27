@@ -5,6 +5,7 @@
 //! against recorded fixtures without network access. Verified status is
 //! documented in `docs/research/kugou-capabilities-2026.md` and `parity.md`.
 
+use mm_core::config::Platform;
 use mm_core::provider::{AlbumSummary, AudioQuality, ProviderError, RemoteTrack, StreamInfo};
 use serde_json::{Value, json};
 
@@ -212,16 +213,35 @@ pub fn cloud_list_encrypt_body(
     Ok((raw, cipher.key))
 }
 
-/// RSA `p` parameter: `rsaEncrypt2({ aes: key, uid: userid, token }).toUpperCase()`.
-pub fn cloud_rsa_p(key6: &str, userid: u64, token: &str) -> Result<String, ProviderError> {
-    let plain = serde_json::to_string(&json!({
+/// Plaintext encrypted into the cloud-list `p` parameter.
+///
+/// `uid` must be a JSON string (upstream validates its type and rejects a
+/// number with `error_code=20010`); `aes` is the six-character playlist key.
+pub fn cloud_rsa_plain(key6: &str, userid: u64, token: &str) -> String {
+    serde_json::to_string(&json!({
         "aes": key6,
-        "uid": userid,
+        "uid": userid.to_string(),
         "token": token,
     }))
-    .map_err(|e| ProviderError::Network(format!("云盘 RSA 参数序列化失败: {e}")))?;
-    signing::rsa_encrypt2_upper(&plain)
-        .map_err(|e| ProviderError::Network(format!("云盘 RSA 加密失败: {e}")))
+    .expect("json serialisation")
+}
+
+/// RSA `p` parameter: `rsaEncrypt2({ aes: key, uid: userid, token }).toUpperCase()`.
+///
+/// The lite platform encrypts with the lite public key, the standard platform
+/// with the standard key — matching upstream's `rsaEncrypt2` key selection.
+pub fn cloud_rsa_p(
+    key6: &str,
+    userid: u64,
+    token: &str,
+    platform: Platform,
+) -> Result<String, ProviderError> {
+    let plain = cloud_rsa_plain(key6, userid, token);
+    let result = match platform {
+        Platform::Lite => signing::rsa_encrypt2_lite_upper(&plain),
+        Platform::Standard => signing::rsa_encrypt2_upper(&plain),
+    };
+    result.map_err(|e| ProviderError::Network(format!("云盘 RSA 加密失败: {e}")))
 }
 
 /// Parse a cloud list plaintext/decrypted JSON into tracks + total.
@@ -251,8 +271,8 @@ pub fn parse_cloud_list(value: &Value) -> Result<(Vec<RemoteTrack>, u64), Provid
             items.push(track);
         }
     }
-    let total = u64_field(data, &["count", "total", "sum"])
-        .or_else(|| u64_field(value, &["count", "total", "sum"]))
+    let total = u64_field(data, &["list_count", "count", "total", "sum"])
+        .or_else(|| u64_field(value, &["list_count", "count", "total", "sum"]))
         .unwrap_or(items.len() as u64);
     let count = items.len() as u64;
     Ok((items, total.max(count)))
@@ -286,27 +306,47 @@ fn cloud_entry_to_remote(entry: &Value) -> Option<RemoteTrack> {
     if !entry.is_object() {
         return None;
     }
-    // Some cloud entries nest the KMR song info in `audio_info`/`base`.
-    let base = entry.get("base").filter(|b| b.is_object()).unwrap_or(entry);
-    let hash = string_field(base, &["hash", "hash_128", "songhash", "filehash"])
-        .or_else(|| string_field(entry, &["hash", "hash_128"]))
-        .unwrap_or_default();
-    let file_id = string_field(base, &["kv_id", "fileid", "file_id", "id", "cloud_id"])
-        .or_else(|| string_field(entry, &["kv_id", "fileid", "file_id", "id"]))
-        .unwrap_or_default();
-    let audio_id = string_field(base, &["audio_id", "songid"])
-        .or_else(|| string_field(entry, &["audio_id"]))
-        .unwrap_or_default();
+    // Cloud rows mirror the KMR song shape: metadata may sit directly on the
+    // row or inside `audio_info` / `album_info` / `base` (EchoMusic's
+    // `mapCloudSong` reads the same nesting).
+    let base = entry.get("base").filter(|v| v.is_object()).unwrap_or(entry);
+    let audio = entry.get("audio_info").filter(|v| v.is_object());
+    let album_info = entry.get("album_info").filter(|v| v.is_object());
+
+    let first_string = |keys: &[&str]| -> Option<String> {
+        let mut scopes: Vec<&Value> = vec![entry, base];
+        scopes.extend(audio);
+        scopes.extend(album_info);
+        scopes
+            .into_iter()
+            .find_map(|scope| string_field(scope, keys))
+    };
+    let first_u64 = |keys: &[&str]| -> Option<u64> {
+        let mut scopes: Vec<&Value> = vec![entry, base];
+        scopes.extend(audio);
+        scopes.extend(album_info);
+        scopes.into_iter().find_map(|scope| u64_field(scope, keys))
+    };
+
+    let hash = first_string(&["hash", "hash_128", "songhash", "filehash"]).unwrap_or_default();
+    let file_id = first_string(&[
+        "kv_id",
+        "kvid",
+        "cloud_file_id",
+        "fileid",
+        "file_id",
+        "id",
+        "cloud_id",
+    ])
+    .unwrap_or_default();
+    let audio_id = first_string(&["audio_id", "audioid", "songid"]).unwrap_or_default();
     if hash.is_empty() && file_id.is_empty() {
         return None;
     }
-    let filename = string_field(
-        entry,
-        &["filename", "name", "songname", "song_name", "title"],
-    )
-    .unwrap_or_default();
+    let filename =
+        first_string(&["filename", "name", "songname", "song_name", "title"]).unwrap_or_default();
     let (split_title, split_artist) = split_filename_artist(&filename);
-    let title = string_field(base, &["songname", "song_name", "title", "name"])
+    let title = first_string(&["songname", "song_name", "title", "name"])
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
             if split_title.is_empty() {
@@ -315,39 +355,43 @@ fn cloud_entry_to_remote(entry: &Value) -> Option<RemoteTrack> {
                 split_title.clone()
             }
         });
-    let artist = string_field(entry, &["singername", "author_name", "artist", "singer"])
-        .or_else(|| string_field(base, &["author_name", "artist"]))
+    let artist = first_string(&["singername", "author_name", "artist", "singer"])
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(split_artist);
-    let album = string_field(entry, &["album_name", "albumname"])
-        .or_else(|| string_field(entry.get("album_info")?, &["album_name"]))
-        .unwrap_or_default();
-    let album_audio_id = string_field(
-        entry,
-        &["mixsongid", "album_audio_id", "album_audio_id_str"],
-    )
-    .unwrap_or_default();
-    let duration_ms = u64_field(
-        entry,
-        &["timelength", "timelen", "duration", "timelength_128"],
-    )
-    .or_else(|| u64_field(base, &["duration", "timelength"]))
+    let album = first_string(&["albumname", "album_name"]).unwrap_or_default();
+    let album_audio_id =
+        first_string(&["album_audio_id", "album_audio_id_str", "mixsongid"]).unwrap_or_default();
+    let duration_ms = first_u64(&[
+        "timelength",
+        "timelen",
+        "duration",
+        "duration_128",
+        "timelength_128",
+    ])
     .unwrap_or(0);
-    // Heuristic: durations < 36000 from Kugou cloud list are usually seconds.
+    // Heuristic: durations < 10000 from Kugou cloud list are usually seconds.
     let duration_ms = if duration_ms > 0 && duration_ms < 10_000 {
         duration_ms * 1000
     } else {
         duration_ms
     };
-    let cover = string_field(entry, &["cover_url", "imgurl", "album_img", "cover"])
-        .map(|u| resolve_cover_url(&u));
+    let cover = first_string(&[
+        "cover_url",
+        "cover",
+        "img",
+        "pic",
+        "imgurl",
+        "album_img",
+        "album_sizable_cover",
+        "sizable_cover",
+    ])
+    .map(|u| resolve_cover_url(&u));
     let mut qualities = Vec::new();
     if !hash.is_empty() {
         qualities.push(AudioQuality::Standard);
     }
-    if let Some(h320) = string_field(base, &["hash_320"]).filter(|s| !s.is_empty())
-        && !h320.eq_ignore_ascii_case(&hash)
-    {
+    let h320 = first_string(&["hash_320"]).unwrap_or_default();
+    if !h320.is_empty() && !h320.eq_ignore_ascii_case(&hash) {
         qualities.push(AudioQuality::High);
     }
     let id = cloud_track_id(&file_id, &audio_id, &album_audio_id, &hash, &filename);
@@ -356,8 +400,14 @@ fn cloud_entry_to_remote(entry: &Value) -> Option<RemoteTrack> {
         title: if title.is_empty() { filename } else { title },
         artist,
         album,
-        album_id: string_field(entry, &["album_id"])
-            .or_else(|| u64_field(entry, &["album_id"]).map(|v| v.to_string())),
+        album_id: entry
+            .get("album_id")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .or_else(|| album_info.and_then(|info| string_field(info, &["album_id", "albumid"]))),
         duration_ms,
         cover_url: cover,
         qualities,
@@ -846,6 +896,70 @@ mod tests {
             .join(name);
         serde_json::from_str(&std::fs::read_to_string(path).expect("read fixture"))
             .expect("parse fixture")
+    }
+
+    #[test]
+    fn cloud_rsa_payload_uses_string_uid_and_platform_key() {
+        let plain = cloud_rsa_plain("abc123", 42, "tok");
+        let v: Value = serde_json::from_str(&plain).expect("json");
+        assert_eq!(v["uid"], json!("42"), "uid must be a JSON string");
+        assert_eq!(v["aes"], json!("abc123"));
+        assert_eq!(v["token"], json!("tok"));
+        for platform in [Platform::Lite, Platform::Standard] {
+            let p = cloud_rsa_p("abc123", 42, "tok", platform).expect("rsa p");
+            assert_eq!(p.len(), 256, "{platform:?}");
+            assert!(
+                p.chars()
+                    .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase()),
+                "p must be upper-case hex: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn cloud_parser_reads_audio_info_and_list_count_shape() {
+        let cloud = json!({
+            "status": 1,
+            "error_code": 0,
+            "data": {
+                "list_count": 7,
+                "list": [{
+                    "kv_id": 123,
+                    "audio_id": 456,
+                    "album_audio_id": 789,
+                    "filename": "歌手 - 歌名.mp3",
+                    "audio_info": {
+                        "hash": "abc123",
+                        "duration_128": 210000,
+                        "hash_320": "def456"
+                    },
+                    "album_info": {
+                        "album_name": "专辑",
+                        "album_id": 55,
+                        "sizable_cover": "http://example.com/{size}/a.jpg"
+                    }
+                }]
+            }
+        });
+        let (items, total) = parse_cloud_list(&cloud).expect("parse cloud");
+        assert_eq!(total, 7);
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.artist, "歌手");
+        assert_eq!(item.album, "专辑");
+        assert_eq!(item.album_id.as_deref(), Some("55"));
+        assert_eq!(item.duration_ms, 210_000);
+        assert_eq!(item.qualities.len(), 2);
+        assert!(
+            item.cover_url
+                .as_deref()
+                .is_some_and(|u| u.contains("/400/"))
+        );
+        let parsed = parse_cloud_track_id(&item.id).expect("cloud id");
+        assert_eq!(parsed.file_id, "123");
+        assert_eq!(parsed.audio_id, "456");
+        assert_eq!(parsed.album_audio_id, "789");
+        assert_eq!(parsed.hash, "abc123");
     }
 
     #[test]

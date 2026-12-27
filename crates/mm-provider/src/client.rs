@@ -341,8 +341,23 @@ impl KugouClient {
         body: &[u8],
         content_type: &str,
     ) -> Result<Vec<u8>, ProviderError> {
+        self.post_raw_bytes_with(url, body, content_type, &[])
+    }
+
+    /// [`post_raw_bytes`] with extra request headers (cloud list needs the
+    /// device and `kg-*` headers the upstream mcloudservice client sends).
+    pub fn post_raw_bytes_with(
+        &self,
+        url: &str,
+        body: &[u8],
+        content_type: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, ProviderError> {
         let mut req = self.agent.post(url).header("Referer", REFERER);
         req = req.header("Content-Type", content_type);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
         if let Some(cookie) = self.cookie() {
             req = req.header("Cookie", cookie.as_str());
         }
@@ -869,6 +884,75 @@ mod tests {
         );
         assert_eq!(resp.header_values("Set-Cookie").len(), 2);
         assert_eq!(resp.body, b"PNG!");
+    }
+
+    #[test]
+    fn post_raw_bytes_with_sends_extra_headers_and_preserves_binary_body() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            loop {
+                let n = stream.read(&mut tmp).expect("read req");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + 4
+                {
+                    break;
+                }
+            }
+            let end = header_end.expect("request headers");
+            let req = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            assert!(
+                req.contains("content-type: application/x-www-form-urlencoded"),
+                "{req}"
+            );
+            assert!(req.contains("dfid: -"), "{req}");
+            assert!(req.contains("kg-rc: 1"), "{req}");
+            assert!(
+                req.contains("kg-rf: b9eda08a64250deffbcaddee00f8f25f"),
+                "{req}"
+            );
+            assert!(req.contains("mid: m123"), "{req}");
+            assert!(req.contains("content-length: 4"), "{req}");
+            assert_eq!(&buf[end..], &[0xde, 0xad, 0xbe, 0xef]);
+            let body = [0x00u8, 0xff, 0x10, 0x20];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).expect("head");
+            stream.write_all(&body).expect("body");
+        });
+
+        let client = KugouClient::new(&ProviderSettings::default());
+        let resp = client
+            .post_raw_bytes_with(
+                &format!("http://{addr}/v1/get_list"),
+                &[0xde, 0xad, 0xbe, 0xef],
+                "application/x-www-form-urlencoded",
+                &[
+                    ("dfid", "-"),
+                    ("mid", "m123"),
+                    ("kg-rc", "1"),
+                    ("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F"),
+                ],
+            )
+            .expect("raw response");
+        server.join().expect("server thread");
+        assert_eq!(resp, vec![0x00, 0xff, 0x10, 0x20]);
     }
 
     #[test]

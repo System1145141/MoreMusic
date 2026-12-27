@@ -270,17 +270,20 @@ fn public_key() -> Result<&'static PublicKey, SignError> {
     }
 }
 
-/// `rsaEncrypt2`: PKCS#1 v1.5 encryption of `msg`, returned as **hex**.
-///
-/// The shipped client returns hex (`forge.util.bytesToHex`), not base64; with
-/// the 1024-bit key that is always 128 bytes / 256 hex characters.
-pub fn rsa_encrypt2(msg: &str) -> Result<String, SignError> {
-    let key = public_key()?;
+fn rsa_encrypt2_hex(key: &PublicKey, msg: &str) -> Result<String, SignError> {
     let mut rng = SysRng;
     let cipher = key
         .encrypt(&mut rng, Pkcs1v15Encrypt, msg.as_bytes())
         .map_err(|e| SignError::Crypto(e.to_string()))?;
     Ok(hex(&cipher))
+}
+
+/// `rsaEncrypt2`: PKCS#1 v1.5 encryption of `msg`, returned as **hex**.
+///
+/// The shipped client returns hex (`forge.util.bytesToHex`), not base64; with
+/// the 1024-bit key that is always 128 bytes / 256 hex characters.
+pub fn rsa_encrypt2(msg: &str) -> Result<String, SignError> {
+    rsa_encrypt2_hex(public_key()?, msg)
 }
 
 /// Same ciphertext as [`rsa_encrypt2`], base64 encoded (some endpoints use it).
@@ -296,6 +299,15 @@ pub fn rsa_encrypt2_base64(msg: &str) -> Result<String, SignError> {
 /// Same ciphertext as [`rsa_encrypt2`], upper-case hex (cloud list requests).
 pub fn rsa_encrypt2_upper(msg: &str) -> Result<String, SignError> {
     Ok(rsa_encrypt2(msg)?.to_uppercase())
+}
+
+/// `rsaEncrypt2` with the lite (概念版) public key, upper-case hex.
+///
+/// Upstream's `rsaEncrypt2` selects `publicLiteRasKey` when the platform is
+/// lite; cloud list / upload the `p` parameter must use the same key as the
+/// lite identity that signs the rest of the request.
+pub fn rsa_encrypt2_lite_upper(msg: &str) -> Result<String, SignError> {
+    Ok(rsa_encrypt2_hex(lite_public_key()?, msg)?.to_uppercase())
 }
 
 /// A playlist payload encrypted the way `playlistAesEncrypt` does it.
