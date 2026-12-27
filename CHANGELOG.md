@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 修复均衡器「频段」页的预设行无法点击：为内置预设与自定义预设 chip 补齐鼠标命中区
   （`Target::EqPreset` / `Target::EqCustomPreset`），点击即应用对应预设（内置预设推送
   `ApplyEq`，自定义预设走既有 `ApplyCustomPreset` 链路），并补充命中区仅在频段页生效的回归测试。
+- 修复均衡器预设行在窄终端下不随选中预设滚动的问题：内置预设行与自定义预设行改为围绕当前
+  光标项的自适应窗口（渲染与鼠标命中区共用同一布局），按 `p`/`P` 或 `,`/`.` 移动时整行滚动
+  保持选中 chip 可见；载入配置或收到 `Eq` 事件时同步预设光标到已应用的内置预设。
 - 修复 Windows CI 的 Clippy 失败：`mm-audio` 中仅适用于 Linux ALSA 的硬件设备名测试补加
   `#[cfg(target_os = "linux")]`（避免调用仅 Linux 导出的 `mm_platform::extract_hw_token`），
   `mm-app` 中仅在 Unix 分支使用的 `tz::unix_now_secs` 补加 `#[cfg(unix)]`，恢复 Windows

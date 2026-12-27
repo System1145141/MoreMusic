@@ -113,53 +113,91 @@ fn bands_body_fits(area: Rect, panel: &EqPanel) -> bool {
     body_h >= 3 && area.width >= 12
 }
 
-/// Hit rectangles for chips laid out as `prefix` followed by `" name "` chips
-/// separated by one space, matching the preset row renderers.
-fn chip_rects<'a>(
-    area: Rect,
-    prefix: &str,
-    initial_used: usize,
-    chips: impl Iterator<Item = (usize, &'a str)>,
-) -> Vec<(usize, Rect)> {
+/// One visible chip in a preset row: index into the row's presets, its start
+/// column, and its rendered width in cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChipPlacement {
+    index: usize,
+    x: u16,
+    width: u16,
+}
+
+/// Lay out a chip row (`prefix` followed by `" name "` chips separated by one
+/// space) so the window always contains `focus`. The window grows in a
+/// balanced fashion around the focus until the row width is exhausted, giving
+/// the same smooth sliding as the online tab strip. Rendering and hit-testing
+/// both use these placements.
+fn chip_placements(area: Rect, prefix: &str, names: &[&str], focus: usize) -> Vec<ChipPlacement> {
+    if names.is_empty() || area.width == 0 {
+        return Vec::new();
+    }
     let max = usize::from(area.width);
-    let right = area.right();
-    let mut x = area
-        .x
-        .saturating_add(text::width(prefix).min(usize::from(area.width)) as u16);
-    let mut used = initial_used;
-    let mut rects = Vec::new();
-    for (index, name) in chips {
-        let chip = format!(" {name} ");
-        let w = text::width(&chip);
-        if used + w + 1 > max {
+    let prefix_w = text::width(prefix);
+    let widths: Vec<usize> = names
+        .iter()
+        .map(|name| text::width(&format!(" {name} ")))
+        .collect();
+    let focus = focus.min(names.len() - 1);
+    let mut start = focus;
+    let mut end = focus + 1;
+    let mut used = prefix_w.saturating_add(widths[focus]).saturating_add(1);
+    loop {
+        let mut grew = false;
+        if start > 0 {
+            let need = widths[start - 1] + 1;
+            if used + need <= max {
+                start -= 1;
+                used += need;
+                grew = true;
+            }
+        }
+        if end < names.len() {
+            let need = widths[end] + 1;
+            if used + need <= max {
+                end += 1;
+                used += need;
+                grew = true;
+            }
+        }
+        if !grew {
             break;
         }
-        used += w + 1;
-        let end = x.saturating_add(w as u16).min(right);
-        if end > x && x < right {
-            rects.push((index, Rect::new(x, area.y, end - x, 1)));
-        }
-        x = x.saturating_add((w + 1) as u16);
     }
-    rects
+    let mut x = area.x.saturating_add(prefix_w.min(max) as u16);
+    let mut placements = Vec::with_capacity(end - start);
+    for (index, width) in widths.iter().enumerate().take(end).skip(start) {
+        let width = (*width).min(usize::from(u16::MAX)) as u16;
+        placements.push(ChipPlacement { index, x, width });
+        x = x.saturating_add(width.saturating_add(1));
+    }
+    placements
+}
+
+fn chip_placement_rects(area: Rect, placements: &[ChipPlacement]) -> Vec<(usize, Rect)> {
+    let right = area.right();
+    placements
+        .iter()
+        .filter_map(|chip| {
+            let end = chip.x.saturating_add(chip.width).min(right);
+            (chip.x < right && end > chip.x)
+                .then(|| (chip.index, Rect::new(chip.x, area.y, end - chip.x, 1)))
+        })
+        .collect()
 }
 
 /// Clickable rectangles of the built-in preset chips on the Bands tab's
-/// first row (same layout as `render_presets`).
+/// first row (same scrolled window as `render_presets`).
 pub fn builtin_preset_rects(area: Rect, panel: &EqPanel) -> Vec<(usize, Rect)> {
     if !bands_body_fits(area, panel) {
         return Vec::new();
     }
-    chip_rects(
-        area,
-        "预设 ",
-        3,
-        BUILTIN_PRESETS.iter().enumerate().map(|(i, p)| (i, p.name)),
-    )
+    let names: Vec<&str> = BUILTIN_PRESETS.iter().map(|p| p.name).collect();
+    let placements = chip_placements(area, "预设 ", &names, panel.preset_index);
+    chip_placement_rects(area, &placements)
 }
 
 /// Clickable rectangles of the custom preset chips on the Bands tab's
-/// second row (same layout as `render_custom_presets`).
+/// second row (same scrolled window as `render_custom_presets`).
 pub fn custom_preset_rects(area: Rect, panel: &EqPanel) -> Vec<(usize, Rect)> {
     if !bands_body_fits(area, panel) {
         return Vec::new();
@@ -168,16 +206,13 @@ pub fn custom_preset_rects(area: Rect, panel: &EqPanel) -> Vec<(usize, Rect)> {
         y: area.y.saturating_add(1),
         ..area
     };
-    chip_rects(
-        row,
-        "自定义 ",
-        7,
-        panel
-            .custom_presets
-            .iter()
-            .enumerate()
-            .map(|(i, (_, name))| (i, name.as_str())),
-    )
+    let names: Vec<&str> = panel
+        .custom_presets
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .collect();
+    let placements = chip_placements(row, "自定义 ", &names, panel.custom_index);
+    chip_placement_rects(row, &placements)
 }
 
 /// Map a terminal row inside a slider column to a gain in dB.
@@ -575,19 +610,15 @@ pub fn render_bands(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Them
 }
 
 fn render_presets(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Theme) {
+    let names: Vec<&str> = BUILTIN_PRESETS.iter().map(|preset| preset.name).collect();
+    let placements = chip_placements(area, "预设 ", &names, panel.preset_index);
     let mut spans: Vec<Span<'static>> = Vec::new();
     spans.push(Span::styled("预设 ", theme.dim_style()));
-    let mut used = 3usize;
-    let max = usize::from(area.width);
-    for (i, preset) in BUILTIN_PRESETS.iter().enumerate() {
-        let chip = format!(" {} ", preset.name);
-        let w = text::width(&chip);
-        if used + w + 1 > max {
-            break;
-        }
-        used += w + 1;
+    for chip in placements {
+        let preset = &BUILTIN_PRESETS[chip.index];
+        let label = format!(" {} ", preset.name);
         let current = panel.settings.preset == preset.key;
-        let cursor = panel.preset_index == i;
+        let cursor = panel.preset_index == chip.index;
         let style = if current {
             Style::default()
                 .fg(theme.highlight_fg)
@@ -600,7 +631,7 @@ fn render_presets(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: &Theme)
         } else {
             theme.dim_style()
         };
-        spans.push(Span::styled(chip, style));
+        spans.push(Span::styled(label, style));
         spans.push(Span::raw(" "));
     }
     frame.render_widget(
@@ -614,22 +645,24 @@ fn render_custom_presets(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: 
     let max = usize::from(area.width);
     let mut spans: Vec<Span<'static>> = Vec::new();
     spans.push(Span::styled("自定义 ", theme.dim_style()));
-    let mut used = 7usize;
     if panel.custom_presets.is_empty() {
         spans.push(Span::styled(
             "还没有自定义预设 · F2 保存当前设置",
             theme.dim_style(),
         ));
     } else {
-        for (i, (id, name)) in panel.custom_presets.iter().enumerate() {
-            let chip = format!(" {name} ");
-            let w = text::width(&chip);
-            if used + w + 1 > max {
-                break;
-            }
-            used += w + 1;
+        let names: Vec<&str> = panel
+            .custom_presets
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect();
+        let placements = chip_placements(area, "自定义 ", &names, panel.custom_index);
+        let mut used = text::width("自定义 ");
+        for chip in &placements {
+            let (id, name) = &panel.custom_presets[chip.index];
+            let label = format!(" {name} ");
             let current = panel.settings.preset == *id;
-            let cursor = panel.custom_index == i;
+            let cursor = panel.custom_index == chip.index;
             let style = if current {
                 Style::default()
                     .fg(theme.highlight_fg)
@@ -642,14 +675,15 @@ fn render_custom_presets(frame: &mut Frame, area: Rect, panel: &EqPanel, theme: 
             } else {
                 theme.dim_style()
             };
-            spans.push(Span::styled(chip, style));
+            spans.push(Span::styled(label, style));
             spans.push(Span::raw(" "));
+            used = usize::from(chip.x.saturating_sub(area.x))
+                .saturating_add(usize::from(chip.width))
+                .saturating_add(1);
         }
-        if used + 34 <= max {
-            spans.push(Span::styled(
-                " F2 保存  F3 应用  F4 删除  F5 重命名",
-                theme.dim_style(),
-            ));
+        let hint = " F2 保存  F3 应用  F4 删除  F5 重命名";
+        if used + text::width(hint) <= max {
+            spans.push(Span::styled(hint, theme.dim_style()));
         }
     }
     frame.render_widget(
@@ -1027,6 +1061,64 @@ mod tests {
         assert!(
             text.contains("预设我的预设"),
             "info line should show the custom name: {text}"
+        );
+    }
+
+    fn row_text(panel: &EqPanel, width: u16, height: u16, row: u16) -> String {
+        let theme = Theme::dark();
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), panel, &theme))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..width)
+            .map(|x| buffer[(x, row)].symbol().to_string())
+            .collect::<String>()
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect()
+    }
+
+    #[test]
+    fn preset_row_scrolls_with_the_cursor() {
+        let mut panel = EqPanel::default();
+        panel.preset_index = 20;
+        let row = row_text(&panel, 80, 24, 1);
+        assert!(
+            row.contains(BUILTIN_PRESETS[20].name),
+            "focused chip must stay visible: {row:?}"
+        );
+        assert!(
+            !row.contains(BUILTIN_PRESETS[0].name),
+            "preset row should scroll past the first chip: {row:?}"
+        );
+        assert!(row.starts_with("预设"), "prefix must remain: {row:?}");
+
+        panel.preset_index = 34;
+        let row = row_text(&panel, 80, 24, 1);
+        assert!(
+            row.contains(BUILTIN_PRESETS[34].name),
+            "last chip must stay visible: {row:?}"
+        );
+        assert!(
+            !row.contains(BUILTIN_PRESETS[20].name),
+            "preset row should follow the cursor to the end: {row:?}"
+        );
+    }
+
+    #[test]
+    fn custom_preset_row_scrolls_with_the_cursor() {
+        let mut panel = EqPanel::default();
+        panel.custom_presets = (0..12)
+            .map(|i| (format!("custom:{i}"), format!("预设{i:02}")))
+            .collect();
+        panel.custom_index = 10;
+        let row = row_text(&panel, 80, 24, 2);
+        assert!(row.contains("预设10"), "focused custom chip: {row:?}");
+        assert!(
+            !row.contains("预设00"),
+            "custom row should scroll past the first chip: {row:?}"
         );
     }
 

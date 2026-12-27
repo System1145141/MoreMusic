@@ -2640,6 +2640,53 @@ mod tests {
     }
 
     #[test]
+    fn eq_preset_hit_targets_follow_the_scrolled_window() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Eq;
+        state.eq.tab = EqTab::Bands;
+        state.eq.preset_index = 20;
+        draw(&mut state, 80, 24);
+
+        let map = build_hit_map(state.viewport, &state);
+        assert!(
+            map.iter()
+                .any(|(_, target)| *target == Target::EqPreset { index: 20 })
+        );
+        assert!(
+            !map.iter()
+                .any(|(_, target)| *target == Target::EqPreset { index: 0 }),
+            "offscreen chips must not stay clickable"
+        );
+        let rect = rect_of(&state, Target::EqPreset { index: 20 });
+        let actions = handle_mouse(&mut state, down(rect.x + rect.width / 2, rect.y));
+        assert_eq!(state.eq.settings.preset, BUILTIN_PRESETS[20].key);
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::Player(PlayerCommand::ApplyEq(_)))),
+            "{actions:?}"
+        );
+
+        state.eq.custom_presets = (0..12)
+            .map(|i| (format!("custom:{i}"), format!("预设{i:02}")))
+            .collect();
+        state.eq.custom_index = 10;
+        draw(&mut state, 80, 24);
+        let custom_map = build_hit_map(state.viewport, &state);
+        assert!(
+            custom_map
+                .iter()
+                .any(|(_, target)| *target == Target::EqCustomPreset { index: 10 })
+        );
+        assert!(
+            !custom_map
+                .iter()
+                .any(|(_, target)| *target == Target::EqCustomPreset { index: 0 }),
+            "offscreen custom chips must not stay clickable"
+        );
+    }
+
+    #[test]
     fn progress_click_seeks_to_half() {
         let mut state = AppState::demo();
         state.screen = Screen::Player;

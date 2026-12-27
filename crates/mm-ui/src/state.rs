@@ -2401,6 +2401,18 @@ impl EqPanel {
         true
     }
 
+    /// Point the built-in preset cursor at the applied preset when it names a
+    /// built-in one, so the scrolled chip row keeps the selected chip visible
+    /// after config load or an `Eq` event.
+    pub fn sync_preset_cursor(&mut self) {
+        if let Some(index) = BUILTIN_PRESETS
+            .iter()
+            .position(|preset| preset.key == self.settings.preset)
+        {
+            self.preset_index = index;
+        }
+    }
+
     /// Apply the preset under the chip cursor.
     pub fn apply_current_preset(&mut self) -> bool {
         let Some(preset) = self.current_preset() else {
@@ -5881,6 +5893,7 @@ impl AppState {
             .saturating_add(self.lyrics_track_offset_ms);
         self.lyrics.script = config.lyrics.script;
         self.eq.settings.preset = config.eq_preset.clone().unwrap_or_default();
+        self.eq.sync_preset_cursor();
         self.settings.rebuild(&self.config, &self.config.keys);
         self.key_bindings = self
             .config
@@ -6942,6 +6955,7 @@ impl AppState {
             }
             PlayerEvent::Eq(settings) => {
                 self.eq.settings = *settings;
+                self.eq.sync_preset_cursor();
                 self.eq.message = Some("均衡器设置已更新".to_string());
             }
             PlayerEvent::ReferenceCaptured => {
@@ -7512,12 +7526,37 @@ mod tests {
         state.apply_event(PlayerEvent::Eq(Box::new(settings)));
         assert!((state.eq.settings.gains[0] - 3.0).abs() < 1e-6);
         assert_eq!(state.eq.settings.preset, "rock");
+        assert_eq!(
+            state.eq.preset_index, 1,
+            "the chip cursor should follow the applied preset"
+        );
         match state.eq_action() {
             Action::Player(PlayerCommand::ApplyEq(settings)) => {
                 assert!((settings.gains[0] - 3.0).abs() < 1e-6);
             }
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn apply_config_syncs_the_preset_chip_cursor() {
+        let mut config = Config::default();
+        config.eq_preset = Some("classical".to_string());
+        let mut state = AppState::default();
+        state.apply_config(&config);
+        assert_eq!(state.eq.settings.preset, "classical");
+        let expected = BUILTIN_PRESETS
+            .iter()
+            .position(|preset| preset.key == "classical")
+            .expect("classical preset");
+        assert_eq!(state.eq.preset_index, expected);
+
+        config.eq_preset = Some("custom:mine".to_string());
+        state.apply_config(&config);
+        assert_eq!(
+            state.eq.preset_index, expected,
+            "custom presets leave the built-in cursor where it was"
+        );
     }
 
     #[test]
