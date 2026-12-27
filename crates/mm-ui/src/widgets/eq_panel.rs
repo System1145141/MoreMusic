@@ -105,6 +105,81 @@ pub fn slider_rects(area: Rect, tab: EqTab, panel: &EqPanel) -> Vec<(usize, Rect
         .collect()
 }
 
+/// Whether the Bands tab has room for the preset rows and sliders.
+fn bands_body_fits(area: Rect, panel: &EqPanel) -> bool {
+    let hint_h = u16::from(panel.editing_preset.is_some());
+    let header_h = 1 + 1 + hint_h;
+    let body_h = area.height.saturating_sub(header_h + 1 + AXIS_H);
+    body_h >= 3 && area.width >= 12
+}
+
+/// Hit rectangles for chips laid out as `prefix` followed by `" name "` chips
+/// separated by one space, matching the preset row renderers.
+fn chip_rects<'a>(
+    area: Rect,
+    prefix: &str,
+    initial_used: usize,
+    chips: impl Iterator<Item = (usize, &'a str)>,
+) -> Vec<(usize, Rect)> {
+    let max = usize::from(area.width);
+    let right = area.right();
+    let mut x = area
+        .x
+        .saturating_add(text::width(prefix).min(usize::from(area.width)) as u16);
+    let mut used = initial_used;
+    let mut rects = Vec::new();
+    for (index, name) in chips {
+        let chip = format!(" {name} ");
+        let w = text::width(&chip);
+        if used + w + 1 > max {
+            break;
+        }
+        used += w + 1;
+        let end = x.saturating_add(w as u16).min(right);
+        if end > x && x < right {
+            rects.push((index, Rect::new(x, area.y, end - x, 1)));
+        }
+        x = x.saturating_add((w + 1) as u16);
+    }
+    rects
+}
+
+/// Clickable rectangles of the built-in preset chips on the Bands tab's
+/// first row (same layout as `render_presets`).
+pub fn builtin_preset_rects(area: Rect, panel: &EqPanel) -> Vec<(usize, Rect)> {
+    if !bands_body_fits(area, panel) {
+        return Vec::new();
+    }
+    chip_rects(
+        area,
+        "预设 ",
+        3,
+        BUILTIN_PRESETS.iter().enumerate().map(|(i, p)| (i, p.name)),
+    )
+}
+
+/// Clickable rectangles of the custom preset chips on the Bands tab's
+/// second row (same layout as `render_custom_presets`).
+pub fn custom_preset_rects(area: Rect, panel: &EqPanel) -> Vec<(usize, Rect)> {
+    if !bands_body_fits(area, panel) {
+        return Vec::new();
+    }
+    let row = Rect {
+        y: area.y.saturating_add(1),
+        ..area
+    };
+    chip_rects(
+        row,
+        "自定义 ",
+        7,
+        panel
+            .custom_presets
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name))| (i, name.as_str())),
+    )
+}
+
 /// Map a terminal row inside a slider column to a gain in dB.
 pub fn y_to_gain(rect: Rect, y: u16) -> f32 {
     if rect.height <= 1 {

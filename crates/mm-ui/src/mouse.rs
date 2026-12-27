@@ -11,7 +11,7 @@ use ratatui::layout::Rect;
 use std::time::Duration;
 
 use mm_core::PlayerCommand;
-use mm_core::presets::EFFECT_DEFS;
+use mm_core::presets::{BUILTIN_PRESETS, EFFECT_DEFS};
 
 use crate::action::{
     Action, CastAction, LibraryAction, LoginAction, PlaylistImportAction, ProviderAction,
@@ -120,6 +120,16 @@ pub enum Target {
     /// One equalizer effect slider row.
     EqEffect {
         /// Index into `EFFECT_DEFS`.
+        index: usize,
+    },
+    /// One built-in equalizer preset chip in the preset row.
+    EqPreset {
+        /// Index into `BUILTIN_PRESETS`.
+        index: usize,
+    },
+    /// One custom equalizer preset chip in the custom preset row.
+    EqCustomPreset {
+        /// Index into `EqPanel::custom_presets`.
         index: usize,
     },
     /// One equalizer advanced row.
@@ -563,6 +573,22 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
                 }
                 vec![Action::None]
             }
+        }
+        Target::EqPreset { index } => {
+            if index >= BUILTIN_PRESETS.len() {
+                return vec![Action::None];
+            }
+            state.eq.preset_index = index;
+            state.eq.apply_current_preset();
+            vec![state.eq_action()]
+        }
+        Target::EqCustomPreset { index } => {
+            let Some((id, name)) = state.eq.custom_presets.get(index).cloned() else {
+                return vec![Action::None];
+            };
+            state.eq.custom_index = index;
+            state.eq.message = Some(format!("已应用自定义预设：{name}"));
+            vec![Action::ApplyCustomPreset(id)]
         }
         Target::AdvancedRow(key) => {
             let items = state.eq.advanced_items();
@@ -1786,6 +1812,12 @@ fn push_eq(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
     let body = Rect::new(main.x, main.y + 1, main.width, main.height - 1);
     match state.eq.tab {
         EqTab::Bands => {
+            for (index, rect) in eq_panel::builtin_preset_rects(body, &state.eq) {
+                map.push((rect, Target::EqPreset { index }));
+            }
+            for (index, rect) in eq_panel::custom_preset_rects(body, &state.eq) {
+                map.push((rect, Target::EqCustomPreset { index }));
+            }
             for (band, rect) in eq_panel::slider_rects(main, state.eq.tab, &state.eq) {
                 map.push((rect, Target::EqSlider { band }));
             }
@@ -2519,6 +2551,92 @@ mod tests {
             second < first,
             "drag down should lower gain: {first} -> {second}"
         );
+    }
+
+    #[test]
+    fn eq_builtin_preset_chips_apply_on_click() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Eq;
+        state.eq.tab = EqTab::Bands;
+        draw(&mut state, 120, 30);
+
+        let target = Target::EqPreset { index: 1 };
+        let rect = rect_of(&state, target);
+        let actions = handle_mouse(&mut state, down(rect.x + rect.width / 2, rect.y));
+        assert_eq!(state.eq.preset_index, 1);
+        assert_eq!(state.eq.settings.preset, BUILTIN_PRESETS[1].key);
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::Player(PlayerCommand::ApplyEq(_)))),
+            "clicking a preset should push the EQ: {actions:?}"
+        );
+        assert!(
+            state
+                .eq
+                .message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("已应用预设")),
+            "feedback line should confirm the preset: {:?}",
+            state.eq.message
+        );
+    }
+
+    #[test]
+    fn eq_custom_preset_chips_apply_on_click() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Eq;
+        state.eq.tab = EqTab::Bands;
+        state.eq.custom_presets = vec![
+            ("custom:one".to_string(), "我的预设".to_string()),
+            ("custom:two".to_string(), "夜间".to_string()),
+        ];
+        draw(&mut state, 120, 30);
+
+        let target = Target::EqCustomPreset { index: 1 };
+        let rect = rect_of(&state, target);
+        let actions = handle_mouse(&mut state, down(rect.x + rect.width / 2, rect.y));
+        assert_eq!(state.eq.custom_index, 1);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::ApplyCustomPreset(id)] if id == "custom:two"
+            ),
+            "{actions:?}"
+        );
+        assert!(
+            state
+                .eq
+                .message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("夜间")),
+            "feedback line should name the custom preset: {:?}",
+            state.eq.message
+        );
+    }
+
+    #[test]
+    fn eq_preset_chips_are_only_hit_targets_on_the_bands_tab() {
+        let mut state = AppState::demo();
+        state.screen = Screen::Eq;
+        state.eq.tab = EqTab::Effects;
+        state.eq.custom_presets = vec![("custom:one".to_string(), "我的预设".to_string())];
+        draw(&mut state, 120, 30);
+        let has_preset_targets = |state: &AppState| {
+            build_hit_map(state.viewport, state)
+                .iter()
+                .any(|(_, target)| {
+                    matches!(
+                        target,
+                        Target::EqPreset { .. } | Target::EqCustomPreset { .. }
+                    )
+                })
+        };
+        assert!(!has_preset_targets(&state));
+
+        state.eq.tab = EqTab::Bands;
+        draw(&mut state, 120, 30);
+        assert!(has_preset_targets(&state));
     }
 
     #[test]

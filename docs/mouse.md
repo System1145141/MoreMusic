@@ -19,7 +19,9 @@ the terminal keeps its native text selection. Keys keep working in both modes.
    OnlineDetail | Search | SearchOnline | Home | Lyrics | Settings | SettingsSection`),
    `CommentRow(index)` / `MvRow(index)` (online comments and MV modals),
    `OnlineDivider` (the draggable divider between the online list and detail panes),
-   `EqSlider { band }`, `EqEffect { index }`, `AdvancedRow(AdvancedKey)`, `Progress`,
+   `EqSlider { band }`, `EqEffect { index }`, `EqPreset { index }` /
+   `EqCustomPreset { index }` (click a built-in or custom preset chip on the Bands tab to apply it),
+   `AdvancedRow(AdvancedKey)`, `Progress`,
    `NowPlaying`, `SidebarPlaylist(index)`, `QuickAction(index)`, `DialogButton(index)`,
    `DialogOption(index)`, `DialogInput`, `Dialog`, `TagEditorRow(index)`,
    `TagEditorButton(index)` (0 = 保存, 1 = 取消), `HelpPanel`, `Status`, `Transport`,
