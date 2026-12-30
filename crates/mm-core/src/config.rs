@@ -393,15 +393,35 @@ pub struct WindowLayout {
     pub height: u16,
 }
 
-/// Legacy config placeholder kept for config.toml schema compatibility.
-///
-/// Runtime sessions live in session.json (see mm-app's session module);
-/// nothing reads Config::session to restore playback or the screen.
+/// Identity stored alongside a SQLite row id, which may be reused after deletion.
+/// The library path is the full virtual key (including the CUE track number).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTrack {
+    pub source: crate::types::SourceKind,
+    pub path: PathBuf,
+    pub cue_path: Option<PathBuf>,
+}
+
+impl SessionTrack {
+    pub fn of(track: &crate::types::Track) -> Option<Self> {
+        Some(Self {
+            source: track.source,
+            path: track.path.clone()?,
+            cue_path: track.cue_path.clone(),
+        })
+    }
+}
+
+/// Playback and UI state persisted in session.json.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SessionState {
     /// Persisted ids of the queue.
     pub queue: Vec<i64>,
+    /// Parallel to the numeric ids. Older files lack these checks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub queue_keys: Vec<Option<SessionTrack>>,
     /// Current index into `queue`.
     pub index: usize,
     /// Position within the track in milliseconds.
@@ -560,7 +580,9 @@ impl Config {
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(&file).map_err(MError::Io)?;
-        let cfg: Self = toml::from_str(&text)?;
+        let mut cfg: Self = toml::from_str(&text)?;
+        // An older version persisted the mode without its implied flag.
+        cfg.playback.shuffle |= cfg.playback.repeat == RepeatMode::Shuffle;
         for key in Self::unknown_keys(&text) {
             tracing::warn!(key = %key, "ignoring unknown config key");
         }

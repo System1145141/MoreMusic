@@ -19,7 +19,7 @@ use crate::state::{
     AccountField, AccountQrKind, AccountTab, AccountView, AdvancedKey, AppState, DialogKind, EqTab,
     HistoryPage, LibraryTab, LibraryView, LyricsSearchFocus, LyricsSearchModal, MvModal, OnlineTab,
     PlaylistImportFocus, PlaylistImportStage, RecommendKind, Screen, SearchTab, SettingsSection,
-    clamp_index, now_ms, remote_track_of, scroll_window,
+    clamp_index, now_ms, scroll_window,
 };
 
 /// Action ids that may be rebound, with their default keys.
@@ -1435,7 +1435,7 @@ fn home_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         KeyCode::Enter => {
             let track = state.home.recent.get(state.home.selection).cloned();
             match track {
-                Some(track) => vec![Action::Player(PlayerCommand::Load(track))],
+                Some(track) => crate::action::play_selection(state, track),
                 None => vec![Action::None],
             }
         }
@@ -1674,27 +1674,7 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 };
             }
             match state.library.selected_track_or_first().cloned() {
-                Some(track) => {
-                    // The 我最喜爱 screen lists the account's online 「我喜欢」
-                    // playlist: those rows resolve through the provider instead
-                    // of entering the local file queue.
-                    if let Some(remote) = remote_track_of(&track) {
-                        return vec![Action::Provider(ProviderAction::PlayTrack(remote))];
-                    }
-                    // Keep the queue: jump to the entry if it is already there,
-                    // otherwise append it and jump to the appended slot. Enqueue
-                    // must come first so the index is valid when JumpTo runs.
-                    match state.queue_index_of(track.id) {
-                        Some(index) => vec![Action::Player(PlayerCommand::JumpTo(index))],
-                        None => {
-                            let index = state.queue.len();
-                            vec![
-                                Action::Player(PlayerCommand::Enqueue(vec![track])),
-                                Action::Player(PlayerCommand::JumpTo(index)),
-                            ]
-                        }
-                    }
-                }
+                Some(track) => crate::action::play_selection(state, track),
                 None => vec![Action::None],
             }
         }
@@ -2000,16 +1980,7 @@ fn search_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             SearchTab::Local => {
                 let track = state.search.results.get(state.search.selection).cloned();
                 match track {
-                    Some(track) => match state.queue_index_of(track.id) {
-                        Some(index) => vec![Action::Player(PlayerCommand::JumpTo(index))],
-                        None => {
-                            let index = state.queue.len();
-                            vec![
-                                Action::Player(PlayerCommand::Enqueue(vec![track])),
-                                Action::Player(PlayerCommand::JumpTo(index)),
-                            ]
-                        }
-                    },
+                    Some(track) => crate::action::play_selection(state, track),
                     None => vec![Action::None],
                 }
             }
@@ -5804,19 +5775,7 @@ mod tests {
             .id;
         let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
         match actions.as_slice() {
-            [Action::Player(PlayerCommand::JumpTo(index))] => {
-                assert_eq!(
-                    state.queue.get(*index).map(|track| track.id),
-                    Some(expected)
-                );
-            }
-            [
-                Action::Player(PlayerCommand::Enqueue(tracks)),
-                Action::Player(PlayerCommand::JumpTo(_)),
-            ] => {
-                assert_eq!(tracks.len(), 1);
-                assert_eq!(tracks[0].id, expected);
-            }
+            [Action::PlayLocal(track)] => assert_eq!(track.id, expected),
             other => panic!("Enter on an album must play its first track: {other:?}"),
         }
     }
@@ -6033,61 +5992,45 @@ mod tests {
     }
 
     #[test]
-    fn enter_in_library_keeps_the_queue() {
+    fn enter_in_library_and_local_search_plays_by_identity_regardless_of_queue() {
         let keymap = Keymap::default();
-        let mut state = state();
-        state.navigate(Screen::Library);
-        state.library.tab = LibraryTab::Tracks;
-        state.library.selection = 0;
-        let track = state.selected_track().expect("track");
-        let queued = state
-            .queue_index_of(track.id)
-            .expect("demo queue holds the track");
-        let len = state.queue.len();
-        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Player(PlayerCommand::JumpTo(index))] if *index == queued
-        ));
-        assert_eq!(state.queue.len(), len, "Enter must not replace the queue");
-
-        // A track that is not queued yet is appended, then jumped to.
-        let track = state.selected_track().expect("track");
-        state.queue.retain(|entry| entry.id != track.id);
-        let appended = state.queue.len();
-        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Player(PlayerCommand::Enqueue(tracks)), Action::Player(PlayerCommand::JumpTo(index))]
-                if tracks.len() == 1 && tracks[0].id == track.id && *index == appended
-        ));
+        for screen in [Screen::Library, Screen::Search] {
+            let mut state = state();
+            state.navigate(screen);
+            state.library.tab = LibraryTab::Tracks;
+            state.library.selection = 0;
+            state.search.editing = false;
+            state.search.tab = SearchTab::Local;
+            let selected = state.library.selected_track_or_first().unwrap().clone();
+            state.search.results = vec![selected.clone()];
+            state.search.selection = 0;
+            for queue in [vec![selected.clone()], vec![]] {
+                state.set_queue(queue.clone());
+                let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
+                assert!(
+                    matches!(actions.as_slice(), [Action::PlayLocal(track)] if track.id == selected.id)
+                );
+                assert_eq!(state.queue, queue);
+            }
+        }
     }
 
     #[test]
-    fn enter_in_search_keeps_the_queue() {
-        let keymap = Keymap::default();
+    fn local_search_routes_imported_tracks_to_the_provider_or_reports_a_missing_id() {
         let mut state = state();
         state.navigate(Screen::Search);
         state.search.editing = false;
         state.search.tab = SearchTab::Local;
-        let track = state.queue[0].clone();
-        state.search.results = vec![track.clone()];
+        let mut track = mm_core::Track::local("kugou:789|abc123||||55");
+        track.source = mm_core::SourceKind::Remote;
+        state.search.results = vec![track];
         state.search.selection = 0;
-
-        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Player(PlayerCommand::JumpTo(0))]
-        ));
-
-        state.queue.retain(|entry| entry.id != track.id);
-        let appended = state.queue.len();
-        let actions = handle_key(&mut state, key(KeyCode::Enter), &keymap);
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Player(PlayerCommand::Enqueue(tracks)), Action::Player(PlayerCommand::JumpTo(index))]
-                if tracks.len() == 1 && tracks[0].id == track.id && *index == appended
-        ));
+        let enter =
+            |state: &mut AppState| handle_key(state, key(KeyCode::Enter), &Keymap::default());
+        assert!(matches!(enter(&mut state).as_slice(), [Action::None]));
+        state.search.results[0].remote_id = Some("789|abc123||||55".into());
+        assert!(matches!(enter(&mut state).as_slice(),
+            [Action::Provider(ProviderAction::PlayTrack(row))] if row.id == "789|abc123||||55"));
     }
 
     #[test]

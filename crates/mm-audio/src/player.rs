@@ -499,6 +499,13 @@ impl SharedOutput {
 enum Control {
     /// A command from the public [`PlayerCommand`] set.
     Command(PlayerCommand),
+    /// One app-owned load, either a growing file or an already complete cache hit.
+    LoadRemote {
+        attempt: u64,
+        track: Track,
+        progress: Option<Arc<StreamProgress>>,
+        initial_seek_ms: Option<u64>,
+    },
     /// Replace the queue with one track backed by a growing file and start playing it.
     LoadStream {
         /// The queue entry to play.
@@ -566,6 +573,25 @@ impl PlayerHandle {
     /// (no intermediate position-0 audio; FIX-05).
     pub fn load_with_seek(&self, track: Track, position_ms: u64) -> bool {
         self.send(PlayerCommand::LoadWithSeek { track, position_ms })
+    }
+
+    /// Load a remote cache entry and correlate its transport events with this
+    /// attempt, including after the file is promoted or the song is retried.
+    pub fn load_remote(
+        &self,
+        attempt: u64,
+        track: Track,
+        progress: Option<Arc<StreamProgress>>,
+        initial_seek_ms: Option<u64>,
+    ) -> bool {
+        self.tx
+            .send(Control::LoadRemote {
+                attempt,
+                track,
+                progress,
+                initial_seek_ms,
+            })
+            .is_ok()
     }
 
     /// Point a streaming queue entry at the cache file's final name after the
@@ -1358,6 +1384,7 @@ struct Player {
     settings: AudioSettings,
     eq: EqSettings,
     queue: Queue,
+    remote_attempt: Option<u64>,
     chain: Box<dyn AudioChain + Send>,
     out: Option<OutputStream>,
     producer: Option<rtrb::Producer<f32>>,
@@ -1418,6 +1445,7 @@ impl Player {
             settings,
             eq,
             queue: Queue::new(),
+            remote_attempt: None,
             chain,
             out: None,
             producer: None,
@@ -1511,6 +1539,22 @@ impl Player {
 
     /// Send one event, ignoring a gone receiver.
     fn emit(&self, event: PlayerEvent) {
+        let event = match (self.remote_attempt, &event) {
+            (
+                Some(attempt),
+                PlayerEvent::Track(_)
+                | PlayerEvent::Queue(_)
+                | PlayerEvent::State(_)
+                | PlayerEvent::Position { .. }
+                | PlayerEvent::Eof
+                | PlayerEvent::StreamStalled { .. }
+                | PlayerEvent::StreamSeeking { .. },
+            ) => PlayerEvent::Remote {
+                attempt,
+                event: Box::new(event),
+            },
+            _ => event,
+        };
         let _ = self.events.send(event);
     }
 
@@ -2062,6 +2106,11 @@ impl Player {
 
     /// Open the next queue entry into `next` (used by gapless and crossfade).
     fn prepare_next(&mut self) -> MResult<()> {
+        // The app owns the full online list. Looping the decoder's single
+        // entry in repeat-all would suppress EOF and keep replaying one song.
+        if self.remote_attempt.is_some() && self.queue.repeat() != mm_core::RepeatMode::One {
+            return Ok(());
+        }
         if self.next.is_some() || self.stop_after_current {
             return Ok(());
         }
@@ -2889,12 +2938,44 @@ impl Player {
     /// Handle one command. Returns `true` when the thread must shut down.
     fn handle(&mut self, control: Control) -> bool {
         let result = match control {
-            Control::Command(command) => self.dispatch(command),
+            Control::Command(command) => {
+                if matches!(
+                    command,
+                    PlayerCommand::Load(_)
+                        | PlayerCommand::LoadWithSeek { .. }
+                        | PlayerCommand::PlayQueue { .. }
+                        | PlayerCommand::PlayQueueWithSeek { .. }
+                        | PlayerCommand::Stop
+                        | PlayerCommand::ClearQueue
+                ) {
+                    self.remote_attempt = None;
+                }
+                self.dispatch(command)
+            }
+            Control::LoadRemote {
+                attempt,
+                track,
+                progress,
+                initial_seek_ms,
+            } => {
+                self.remote_attempt = Some(attempt);
+                if let Some(progress) = progress {
+                    self.load_stream(track, progress, initial_seek_ms)
+                } else {
+                    self.dispatch(PlayerCommand::LoadWithSeek {
+                        track,
+                        position_ms: initial_seek_ms.unwrap_or(0),
+                    })
+                }
+            }
             Control::LoadStream {
                 track,
                 progress,
                 initial_seek_ms,
-            } => self.load_stream(track, progress, initial_seek_ms),
+            } => {
+                self.remote_attempt = None;
+                self.load_stream(track, progress, initial_seek_ms)
+            }
             Control::UpdateTrackPath { from, to } => {
                 self.update_track_path(from, to);
                 Ok(())

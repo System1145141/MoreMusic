@@ -254,7 +254,7 @@ pub fn remote_track_of(track: &Track) -> Option<RemoteTrack> {
         return None;
     }
     Some(RemoteTrack {
-        id: track.remote_id.clone()?,
+        id: track.remote_id.clone().filter(|id| !id.trim().is_empty())?,
         title: track.title.clone(),
         artist: track.artist.clone(),
         album: track.album.clone(),
@@ -6924,6 +6924,7 @@ impl AppState {
     /// Fold one player event into the UI state.
     pub fn apply_event(&mut self, event: PlayerEvent) {
         match event {
+            PlayerEvent::Remote { event, .. } => self.apply_event(*event),
             PlayerEvent::State(state) => self.now.state = state,
             PlayerEvent::Track(track) => {
                 let duration = track.as_ref().map(|t| t.duration_ms).unwrap_or(0);

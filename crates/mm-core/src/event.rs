@@ -17,6 +17,14 @@ pub struct SpectrumFrame {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum PlayerEvent {
+    /// A transport event from one application-owned online load. The same
+    /// attempt covers the growing file and its final name.
+    Remote {
+        /// Unique load sequence assigned by the application.
+        attempt: u64,
+        /// Underlying track, queue, state, progress or end event.
+        event: Box<PlayerEvent>,
+    },
     /// Transport state changed.
     State(PlaybackState),
     /// A different track became current.

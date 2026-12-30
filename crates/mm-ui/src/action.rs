@@ -21,6 +21,8 @@ use crate::state::{ImportConflictPolicy, ImportSourceKind, Screen, SettingsSecti
 pub enum Action {
     /// Send a command to the player thread.
     Player(PlayerCommand),
+    /// Play this library row in the local queue, appending it only if absent.
+    PlayLocal(mm_core::Track),
     /// Touch the library database.
     Library(LibraryAction),
     /// Ask the online provider for data.
@@ -649,6 +651,23 @@ impl SettingsKey {
             SettingsKey::Key(action) => return format!("keys.{action}"),
         };
         path.to_string()
+    }
+}
+
+/// Library, playlist and local-search rows may all refer to imported songs.
+pub(crate) fn play_selection(
+    state: &mut crate::state::AppState,
+    track: mm_core::Track,
+) -> Vec<Action> {
+    if track.source == mm_core::SourceKind::Local {
+        return vec![Action::PlayLocal(track)];
+    }
+    match crate::state::remote_track_of(&track) {
+        Some(remote) => vec![Action::Provider(ProviderAction::PlayTrack(remote))],
+        None => {
+            state.set_toast("该在线曲目缺少有效的服务标识");
+            vec![Action::None]
+        }
     }
 }
 

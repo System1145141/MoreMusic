@@ -1184,7 +1184,7 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
                 return vec![Action::None];
             }
             if let Some(track) = state.selected_track() {
-                return play_track(track);
+                return crate::action::play_selection(state, track);
             }
         }
         Pane::AccountSaved => {
@@ -1198,7 +1198,7 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
                     return vec![Action::Library(LibraryAction::LoadPlaylistTracks(id))];
                 }
             } else if let Some(track) = state.library.selected_track_or_first().cloned() {
-                return play_track(track);
+                return crate::action::play_selection(state, track);
             }
         }
         Pane::Queue => {
@@ -1206,10 +1206,7 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
         }
         Pane::Search => {
             if let Some(track) = state.search.results.get(state.search.selection).cloned() {
-                return vec![Action::Player(PlayerCommand::PlayQueue {
-                    tracks: vec![track],
-                    start: 0,
-                })];
+                return crate::action::play_selection(state, track);
             }
         }
         Pane::SearchOnline => {
@@ -1369,7 +1366,7 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
         }
         Pane::Home => {
             if let Some(track) = state.home.recent.get(state.home.selection).cloned() {
-                return play_track(track);
+                return crate::action::play_selection(state, track);
             }
         }
         Pane::Lyrics => {
@@ -1432,19 +1429,6 @@ fn quick_action(state: &mut AppState, index: usize) -> Vec<Action> {
         }
         _ => vec![Action::None],
     }
-}
-
-fn play_track(track: mm_core::Track) -> Vec<Action> {
-    if let Some(remote) = crate::state::remote_track_of(&track) {
-        return vec![Action::Provider(ProviderAction::PlayTrack(remote))];
-    }
-    vec![
-        Action::Player(PlayerCommand::PlayQueue {
-            tracks: vec![track],
-            start: 0,
-        }),
-        Action::Player(PlayerCommand::Play),
-    ]
 }
 
 fn dialog_button(state: &mut AppState, index: usize) -> Vec<Action> {
@@ -2462,18 +2446,8 @@ mod tests {
         assert_eq!(state.library.selection, 2);
 
         let actions = handle_mouse(&mut state, event);
-        assert!(
-            actions
-                .iter()
-                .any(|action| matches!(action, Action::Player(PlayerCommand::PlayQueue { .. }))),
-            "double click should enqueue the track: {actions:?}"
-        );
-        assert!(
-            actions
-                .iter()
-                .any(|action| matches!(action, Action::Player(PlayerCommand::Play))),
-            "double click should start playback: {actions:?}"
-        );
+        assert!(matches!(actions.as_slice(), [Action::PlayLocal(track)]
+            if track.id == state.selected_track().unwrap().id));
     }
 
     #[test]
@@ -2827,6 +2801,40 @@ mod tests {
     }
 
     #[test]
+    fn mouse_queue_jump_and_imported_search_selection_preserve_the_target() {
+        let mut state = AppState::demo();
+        state.online.brush.active = true;
+        select_row(&mut state, Pane::Queue, 1);
+        let actions = activate(
+            &mut state,
+            Target::ListRow {
+                pane: Pane::Queue,
+                index: 1,
+            },
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Player(PlayerCommand::JumpTo(1))]
+        ));
+        state.search.results = vec![Track {
+            source: mm_core::SourceKind::Remote,
+            remote_id: Some("789|abc123||||55".into()),
+            ..Track::local("kugou:789|abc123||||55")
+        }];
+        select_row(&mut state, Pane::Search, 0);
+        let actions = activate(
+            &mut state,
+            Target::ListRow {
+                pane: Pane::Search,
+                index: 0,
+            },
+        );
+        assert!(
+            matches!(actions.as_slice(), [Action::Provider(ProviderAction::PlayTrack(track))] if track.id == "789|abc123||||55")
+        );
+    }
+
+    #[test]
     fn loop_button_cycles_the_repeat_mode() {
         let mut state = AppState::demo();
         draw(&mut state, 120, 30);
@@ -2868,6 +2876,13 @@ mod tests {
             "the click must name the mode: {:?}",
             state.toast
         );
+        let actions = click(&mut state, Target::Repeat);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Player(PlayerCommand::SetRepeat(
+                RepeatMode::Shuffle
+            ))]
+        ));
     }
 
     #[test]
@@ -2887,12 +2902,7 @@ mod tests {
         assert_eq!(state.home.selection, 1);
 
         let actions = handle_mouse(&mut state, event);
-        assert!(
-            actions
-                .iter()
-                .any(|action| matches!(action, Action::Player(PlayerCommand::Play))),
-            "double click should start playback: {actions:?}"
-        );
+        assert!(matches!(actions.as_slice(), [Action::PlayLocal(_)]));
     }
 
     #[test]

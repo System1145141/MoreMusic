@@ -741,6 +741,7 @@ enum ProviderEvent {
     DailySongs(Vec<RemoteTrack>),
     /// Personal-FM next batch (Ok tracks or an error message).
     FmTracks {
+        seq: u64,
         result: Result<Vec<RemoteTrack>, String>,
     },
     /// Cloud-drive song list page (S7-01).
@@ -763,6 +764,7 @@ enum ProviderEvent {
     },
     /// Brush recommendation batch (S7-04).
     BrushTracks {
+        seq: u64,
         result: Result<Vec<RemoteTrack>, String>,
     },
     /// A like/unlike request finished for one track.
@@ -865,6 +867,8 @@ pub struct App {
     /// attempt of the resolve that started it, so a late answer from a download
     /// the user abandoned cannot be mistaken for the new one.
     next_fetch: u64,
+    /// Esc restores the ordinary online queue paused after its async resolve.
+    pause_on_load: Option<u64>,
     /// Sequence of the latest album/playlist/rank detail request; a slower
     /// answer for an earlier row cannot replace the detail the user picked last.
     detail_seq: u64,
@@ -900,6 +904,8 @@ pub struct App {
     fm: FmState,
     brush: FmState,
     brush_played_today: u32,
+    /// Reject batches from before a recommendation restart or source change.
+    recommendation_seq: u64,
     /// Ordinary online playback queue (never touched by FM).
     remote_queue: Vec<RemoteTrack>,
     /// Cursor inside `remote_queue`.
@@ -1096,6 +1102,7 @@ impl App {
             ipc_events,
             pending_remote: None,
             next_fetch: 0,
+            pause_on_load: None,
             detail_seq: 0,
             likes_requested: false,
             stream_key: None,
@@ -1114,6 +1121,7 @@ impl App {
             fm: FmState::default(),
             brush: FmState::default(),
             brush_played_today: 0,
+            recommendation_seq: 0,
             remote_queue: Vec::new(),
             remote_queue_index: 0,
             audition_secs: None,
@@ -1232,8 +1240,7 @@ impl App {
         }
         self.player.set_volume(self.config.audio.volume);
         self.player.set_speed(self.config.playback.speed);
-        self.player.set_repeat(self.config.playback.repeat);
-        self.player.set_shuffle(self.config.playback.shuffle);
+        self.sync_playback_mode();
         self.player
             .set_stop_after_current(self.config.playback.sleep_stop_after_current);
         self.player
@@ -1263,8 +1270,6 @@ impl App {
         }
         self.state.now.volume = self.config.audio.volume;
         self.state.now.speed = self.config.playback.speed;
-        self.state.repeat = self.config.playback.repeat;
-        self.state.shuffle = self.config.playback.shuffle;
         // Explicit CLI paths win over the saved queue.
         self.resume_session(!cli_paths);
         // Start the long scan only after the synchronous startup reads have
@@ -1321,24 +1326,19 @@ impl App {
             .into_iter()
             .map(|track| (track.id.0, track))
             .collect();
-        let tracks: Vec<Track> = plan
-            .queue
-            .iter()
-            .filter_map(|id| by_id.get(id).cloned())
-            .collect();
+        let (tracks, index, position_ms) = verified_queue(&self.session, &by_id, plan.position_ms);
         let missing = plan.queue.len().saturating_sub(tracks.len());
         if tracks.is_empty() {
+            self.toast("上次队列的曲目身份无法确认，已跳过恢复");
             return;
         }
-        let index = restored_queue_index(&plan.queue, plan.index, &tracks);
         self.state.set_queue(tracks.clone());
         self.state.queue_selection = index;
-        self.player.play_queue(tracks.clone(), index);
+        self.player
+            .play_queue_with_seek(tracks.clone(), index, position_ms);
         self.player.pause();
-        if plan.position_ms > 0 {
-            self.player.seek(Duration::from_millis(plan.position_ms));
-        }
         self.state.set_now_track(tracks.get(index).cloned());
+        self.state.now.position_ms = position_ms;
         let note = if missing > 0 {
             format!(
                 "已恢复上次队列（{} 首，{} 首已不在库中）",
@@ -1495,6 +1495,18 @@ impl App {
     }
 
     fn on_player_event(&mut self, event: PlayerEvent) {
+        // The player and downloader use independent channels. A transport
+        // event belongs to the load that emitted it, even after .part is renamed.
+        let event = match event {
+            PlayerEvent::Remote { attempt, event } => {
+                if attempt != self.next_fetch || self.remote_now.is_none() {
+                    return;
+                }
+                *event
+            }
+            PlayerEvent::Track(_) | PlayerEvent::Eof if self.remote_control_active() => return,
+            other => other,
+        };
         // FIX-08/FIX-09: DSP chain notifications are correlated with the latest
         // request id; stale events from an earlier toggle/provider switch must
         // never write `enabled` back to true or overwrite the current status.
@@ -1575,11 +1587,11 @@ impl App {
             self.persist_eq();
         }
         if let PlayerEvent::Track(Some(track)) = &event {
-            if let Some(remote) = self.remote_now.clone()
-                && remote.path == track.path
-            {
-                self.state
-                    .apply_event(PlayerEvent::Track(Some(remote.clone())));
+            if let Some(remote) = self.remote_now.clone() {
+                // The load already set the display and any deferred seek. Keep
+                // its authoritative path and progress when startup arrives late.
+                self.state.now.track = Some(remote.clone());
+                self.state.cover = None;
                 self.after_track_change(&remote);
                 self.begin_resume_tracking(&remote);
                 return;
@@ -2401,7 +2413,9 @@ impl App {
         }) && completed_local_file(&track)
             && !self.active_growing_stream()
         {
-            self.player.load_with_seek(track.clone(), position);
+            self.next_fetch = self.next_fetch.wrapping_add(1);
+            self.player
+                .load_remote(self.next_fetch, track.clone(), None, Some(position));
             self.player.play();
             self.remote_now = Some(track.clone());
             self.state.now.track = Some(track);
@@ -2470,7 +2484,9 @@ impl App {
         // If the track already finished downloading to a real cache file, play
         // that local file directly instead of refetching or requiring a stream key.
         if completed_local_file(&track) && !self.active_growing_stream() {
-            self.player.load_with_seek(track.clone(), position_ms);
+            self.next_fetch = self.next_fetch.wrapping_add(1);
+            self.player
+                .load_remote(self.next_fetch, track.clone(), None, Some(position_ms));
             self.player.play();
             self.remote_now = Some(track.clone());
             self.state.now.track = Some(track);
@@ -2756,17 +2772,7 @@ impl App {
         } else {
             hint.track_index.min(open.tracks.len() - 1)
         };
-        self.stop_fm_silent();
-        self.stop_brush_silent();
-        self.leave_remote_playback();
-        self.state.set_queue(open.tracks.clone());
-        self.state.queue_selection = index;
-        if hint.position_ms > 0 {
-            self.player
-                .play_queue_with_seek(open.tracks.clone(), index, hint.position_ms);
-        } else {
-            self.player.play_queue(open.tracks.clone(), index);
-        }
+        self.play_selection_queue(open.tracks, index, hint.position_ms);
         self.toast(format!(
             "{} · 从 {} ms 继续",
             hint.label(),
@@ -3263,8 +3269,8 @@ impl App {
                 self.state.online.message = None;
                 self.state.online.clamp();
             }
-            ProviderEvent::FmTracks { result } => {
-                if !self.fm.is_active() {
+            ProviderEvent::FmTracks { seq, result } => {
+                if seq != self.recommendation_seq || !self.fm.is_active() {
                     return;
                 }
                 self.state.online.loading = false;
@@ -3356,8 +3362,8 @@ impl App {
                     }
                 }
             }
-            ProviderEvent::BrushTracks { result } => {
-                if !self.brush.is_active() {
+            ProviderEvent::BrushTracks { seq, result } => {
+                if seq != self.recommendation_seq || !self.brush.is_active() {
                     return;
                 }
                 self.state.online.loading = false;
@@ -3838,6 +3844,15 @@ impl App {
         }
     }
 
+    fn finish_remote_load(&mut self, attempt: u64, track: Track) {
+        self.state.set_now_track(Some(track));
+        if self.pause_on_load.take() == Some(attempt) {
+            self.player.pause();
+        } else {
+            self.player.play();
+        }
+    }
+
     /// Enough bytes to start: hand the growing `.part` file to the decoder.
     ///
     /// `pending_remote` is **kept** — the download still has to report `Done`
@@ -3871,9 +3886,8 @@ impl App {
         let pending = self.take_pending_seek_for(&key, attempt);
         let initial_seek = initial_stream_seek(pending.as_ref());
         self.player
-            .load_stream(track.clone(), progress, initial_seek);
-        self.player.play();
-        self.state.set_now_track(Some(track));
+            .load_remote(attempt, track.clone(), Some(progress), initial_seek);
+        self.finish_remote_load(attempt, track);
         match pending {
             Some(pending) if pending.position_ms > 0 => {
                 let message = match pending.source {
@@ -3899,13 +3913,6 @@ impl App {
     /// all) or gapless preload reopens the same entry, and after the download's
     /// rename its old `.part` path no longer exists.
     fn on_fetch_done(&mut self, key: String, attempt: u64, path: PathBuf, part: Option<PathBuf>) {
-        if let Some(part) = part {
-            self.player.update_track_path(part, path.clone());
-        }
-        // A download that no longer belongs to the pending or playing remote
-        // track (or is an older attempt for the same track) may still promote
-        // its own queue path, but must not touch the state of the track the
-        // user switched to since.
         if !online_key_current(
             &self.pending_remote,
             self.stream_key.as_deref(),
@@ -3914,6 +3921,9 @@ impl App {
             attempt,
         ) {
             return;
+        }
+        if let Some(part) = part {
+            self.player.update_track_path(part, path.clone());
         }
         if !done_needs_reload(self.stream_key.as_deref(), &key)
             && self.stream_attempt == Some(attempt)
@@ -3966,9 +3976,8 @@ impl App {
             // FIX-05: atomic load+seek so a full file never emits a frame at 0
             // before the deferred resume position is applied.
             self.player
-                .load_with_seek(track.clone(), pending.position_ms);
-            self.player.play();
-            self.state.set_now_track(Some(track));
+                .load_remote(attempt, track.clone(), None, Some(pending.position_ms));
+            self.finish_remote_load(attempt, track);
             let message = match pending.source {
                 SeekSource::Recovery => {
                     format!("缓冲恢复，从 {} ms 继续播放", pending.position_ms)
@@ -3977,9 +3986,8 @@ impl App {
             };
             self.toast(message);
         } else {
-            self.player.load(track.clone());
-            self.player.play();
-            self.state.set_now_track(Some(track));
+            self.player.load_remote(attempt, track.clone(), None, None);
+            self.finish_remote_load(attempt, track);
             self.toast("正在播放在线曲目");
         }
     }
@@ -4062,6 +4070,7 @@ impl App {
     fn dispatch(&mut self, action: Action) {
         match action {
             Action::Player(command) => self.on_player_command(command),
+            Action::PlayLocal(track) => self.play_local_selection(track),
             Action::Library(action) => self.on_library_action(action),
             Action::Provider(action) => self.on_provider_action(action),
             Action::Settings(edit) => self.on_settings_edit(edit),
@@ -4278,6 +4287,116 @@ impl App {
         }
     }
 
+    fn play_selection_queue(&mut self, tracks: Vec<Track>, start: usize, position_ms: u64) {
+        let start = start.min(tracks.len().saturating_sub(1));
+        if let Some(selected) = tracks.get(start)
+            && selected.source == mm_core::SourceKind::Remote
+        {
+            if mm_ui::state::remote_track_of(selected).is_none() {
+                self.toast("该在线曲目缺少有效的服务标识");
+                return;
+            }
+            let index = tracks[..start]
+                .iter()
+                .filter_map(mm_ui::state::remote_track_of)
+                .count();
+            self.play_remote_queue(
+                tracks
+                    .iter()
+                    .filter_map(mm_ui::state::remote_track_of)
+                    .collect(),
+                index,
+            );
+            if position_ms > 0 {
+                self.defer_stream_seek(position_ms, SeekSource::Bucket);
+            }
+            return;
+        }
+        self.stop_fm_silent();
+        self.stop_brush_silent();
+        self.leave_remote_playback();
+        let index = tracks[..start]
+            .iter()
+            .filter(|track| playable_local(track))
+            .count();
+        let queue = without_partial(tracks);
+        let index = index.min(queue.len().saturating_sub(1));
+        self.state.set_queue(queue.clone());
+        self.state.queue_selection = index;
+        if position_ms > 0 {
+            self.player.play_queue_with_seek(queue, index, position_ms);
+        } else {
+            self.player.play_queue(queue, index);
+        }
+    }
+
+    fn play_local_selection(&mut self, track: Track) {
+        if !playable_local(&track) {
+            return;
+        }
+        if !self.fm.is_active()
+            && !self.brush.is_active()
+            && !self.remote_control_active()
+            && self.state.queue.iter().all(playable_local)
+        {
+            // Keep the player's shuffle order and back history for a local jump.
+            let index = self
+                .state
+                .queue
+                .iter()
+                .position(|entry| entry.id == track.id && entry.path == track.path)
+                .unwrap_or_else(|| {
+                    self.player.enqueue(vec![track.clone()]);
+                    self.state.queue.push(track);
+                    self.state.queue.len() - 1
+                });
+            self.state.queue_selection = index;
+            self.player.jump_to(index);
+            return;
+        }
+        let mut queue = without_partial(self.state.queue.clone());
+        let index = queue
+            .iter()
+            .position(|entry| entry.id == track.id && entry.path == track.path)
+            .unwrap_or_else(|| {
+                queue.push(track);
+                queue.len() - 1
+            });
+        self.on_player_command(PlayerCommand::PlayQueue {
+            tracks: queue,
+            start: index,
+        });
+    }
+
+    /// Apply the same repeat/shuffle transitions as the audio queue, including
+    /// independent shuffling in the other repeat modes.
+    fn set_repeat_mode(&mut self, repeat: RepeatMode) {
+        if self.config.playback.repeat == RepeatMode::Shuffle {
+            self.config.playback.shuffle = false;
+        }
+        self.config.playback.repeat = repeat;
+        self.sync_playback_mode();
+    }
+
+    fn set_shuffle(&mut self, enabled: bool) {
+        if !enabled && self.config.playback.repeat == RepeatMode::Shuffle {
+            self.config.playback.repeat = RepeatMode::All;
+        }
+        self.config.playback.shuffle = enabled;
+        self.sync_playback_mode();
+    }
+
+    fn sync_playback_mode(&mut self) {
+        let playback = &mut self.config.playback;
+        playback.shuffle |= playback.repeat == RepeatMode::Shuffle;
+        self.state.config.playback.repeat = playback.repeat;
+        self.state.config.playback.shuffle = playback.shuffle;
+        self.state.repeat = playback.repeat;
+        self.state.shuffle = playback.shuffle;
+        self.player.set_repeat(playback.repeat);
+        self.player.set_shuffle(playback.shuffle);
+    }
+
     fn on_player_command(&mut self, command: PlayerCommand) {
         if self.route_cast_player_command(&command) {
             return;
@@ -4293,6 +4412,9 @@ impl App {
                 self.library.scan(vec![path]);
                 self.toast("正在切换曲库目录");
             }
+            PlayerCommand::Load(track) if track.source == mm_core::SourceKind::Remote => {
+                self.play_selection_queue(vec![track], 0, 0);
+            }
             PlayerCommand::Load(track) => {
                 self.stop_fm_silent();
                 self.stop_brush_silent();
@@ -4300,27 +4422,16 @@ impl App {
                 self.player.load(track);
             }
             PlayerCommand::JumpTo(index) => {
-                if self.brush.is_active() {
-                    self.exit_brush();
-                    return;
-                }
-                if self.fm.is_active() {
-                    let saved = self.fm.exit();
-                    self.state.online.fm = mm_ui::FmView::default();
+                if self.brush.is_active() || self.fm.is_active() {
+                    let saved = if self.brush.is_active() {
+                        self.state.online.brush = mm_ui::FmView::default();
+                        self.brush.exit()
+                    } else {
+                        self.state.online.fm = mm_ui::FmView::default();
+                        self.fm.exit()
+                    };
                     self.state.online.loading = false;
-                    self.leave_remote_playback();
-                    match saved.and_then(|(queue, _)| fm_jump_target(queue, index)) {
-                        Some((queue, index)) => {
-                            self.state.set_queue(queue.clone());
-                            self.state.queue_selection = index;
-                            self.player.play_queue(queue, index);
-                        }
-                        None => {
-                            self.player.stop();
-                            self.player.send(PlayerCommand::ClearQueue);
-                            self.state.set_queue(Vec::new());
-                        }
-                    }
+                    self.restore_ordinary_queue(saved, Some(index));
                     return;
                 }
                 if self.remote_control_active() && !self.remote_queue.is_empty() {
@@ -4370,6 +4481,12 @@ impl App {
                 self.leave_remote_playback();
                 self.player.prev();
             }
+            PlayerCommand::RemoveAt(index) if self.ordinary_remote_queue_active() => {
+                self.remove_remote_at(index);
+            }
+            PlayerCommand::Move { from, to } if self.ordinary_remote_queue_active() => {
+                self.move_remote(from, to);
+            }
             PlayerCommand::ClearQueue => {
                 self.stop_fm_silent();
                 self.stop_brush_silent();
@@ -4401,33 +4518,13 @@ impl App {
             // A `.part` file belongs to a download thread; queueing it would let
             // the gapless/crossfade preload open a second reader on it.
             PlayerCommand::PlayQueue { tracks, start } => {
-                // A new queue is a deliberate move away from FM / old online state.
-                self.stop_fm_silent();
-                self.stop_brush_silent();
-                self.leave_remote_playback();
-                let start = start.min(tracks.len().saturating_sub(1));
-                if tracks
-                    .get(start)
-                    .and_then(mm_ui::state::remote_track_of)
-                    .is_some()
-                {
-                    // Remote rows persisted by external playlist import (M6-04)
-                    // have local DB ids but `source == Remote`: stream them via
-                    // the provider queue instead of opening synthetic paths.
-                    let remote_tracks: Vec<RemoteTrack> = tracks
-                        .iter()
-                        .filter_map(mm_ui::state::remote_track_of)
-                        .collect();
-                    let remote_index = tracks[..start]
-                        .iter()
-                        .filter(|t| t.source == mm_core::SourceKind::Remote)
-                        .count()
-                        .min(remote_tracks.len().saturating_sub(1));
-                    self.play_remote_queue(remote_tracks, remote_index);
-                } else {
-                    self.player.play_queue(without_partial(tracks), start);
-                }
+                self.play_selection_queue(tracks, start, 0)
             }
+            PlayerCommand::PlayQueueWithSeek {
+                tracks,
+                start,
+                position_ms,
+            } => self.play_selection_queue(tracks, start, position_ms),
             PlayerCommand::Enqueue(tracks) => {
                 self.player.enqueue(without_partial(tracks));
             }
@@ -4450,22 +4547,13 @@ impl App {
             // chosen mode has to reach config.toml or it would silently reset on
             // the next start.
             PlayerCommand::SetRepeat(mode) => {
-                self.config.playback.repeat = mode;
-                // The settings screen and the status bar read this snapshot.
-                self.state.config.playback.repeat = mode;
-                self.state.repeat = mode;
-                // PART-01: `stopAfterQueue` takes precedence over the loop mode
-                // at the end of the queue pass; the two settings are independent.
-                self.player.send(PlayerCommand::SetRepeat(mode));
+                self.set_repeat_mode(mode);
                 self.state.refresh_settings_rows();
                 self.toast(format!("循环模式：{}", mm_ui::state::repeat_label(mode)));
                 self.save_config();
             }
             PlayerCommand::SetShuffle(shuffle) => {
-                self.config.playback.shuffle = shuffle;
-                self.state.config.playback.shuffle = shuffle;
-                self.state.shuffle = shuffle;
-                self.player.send(PlayerCommand::SetShuffle(shuffle));
+                self.set_shuffle(shuffle);
                 self.state.refresh_settings_rows();
                 self.save_config();
             }
@@ -4498,6 +4586,7 @@ impl App {
     /// Forget online-playback state when the user chooses local playback, so a
     /// slow resolve/download that finishes later cannot hijack what is playing.
     fn leave_remote_playback(&mut self) {
+        self.pause_on_load = None;
         self.pending_remote = None;
         self.remote_now = None;
         self.current_remote_id = None;
@@ -4741,12 +4830,7 @@ impl App {
     fn on_provider_action(&mut self, action: ProviderAction) {
         match action {
             ProviderAction::Search(query) => self.provider_search(query, 1, false),
-            ProviderAction::PlayTrack(track) => {
-                self.remote_queue = vec![track.clone()];
-                self.remote_queue_index = 0;
-                self.mirror_remote_queue();
-                self.play_remote(track);
-            }
+            ProviderAction::PlayTrack(track) => self.play_remote_queue(vec![track], 0),
             ProviderAction::PlayRemoteQueue { tracks, start } => {
                 self.play_remote_queue(tracks, start);
             }
@@ -4980,8 +5064,7 @@ impl App {
         self.sync_provider();
         self.player.set_volume(self.config.audio.volume);
         self.player.set_speed(self.config.playback.speed);
-        self.player.set_repeat(self.config.playback.repeat);
-        self.player.set_shuffle(self.config.playback.shuffle);
+        self.sync_playback_mode();
         self.player
             .set_stop_after_current(self.config.playback.sleep_stop_after_current);
         self.player
@@ -5061,17 +5144,8 @@ impl App {
                 self.config.playback.speed = speed;
                 self.player.set_speed(speed);
             }
-            SettingsKey::Repeat => {
-                let mode = parse_repeat(value);
-                self.config.playback.repeat = mode;
-                self.state.repeat = mode;
-                // PART-01: independent from `stopAfterQueue` (stop wins at queue end).
-                self.player.set_repeat(mode);
-            }
-            SettingsKey::Shuffle => {
-                self.config.playback.shuffle = truthy(value);
-                self.player.set_shuffle(self.config.playback.shuffle);
-            }
+            SettingsKey::Repeat => self.set_repeat_mode(parse_repeat(value)),
+            SettingsKey::Shuffle => self.set_shuffle(truthy(value)),
             SettingsKey::SmtcEnabled
             | SettingsKey::MprisEnabled
             | SettingsKey::UpdateCheckOnStart
@@ -5638,21 +5712,23 @@ impl App {
     }
 
     fn persist_session(&mut self) {
+        let current = self.state.now.track.as_ref().and_then(|current| {
+            self.state.queue.iter().position(|track| {
+                track.id == current.id
+                    && track.source == current.source
+                    && track.path == current.path
+            })
+        });
         let session = SessionState {
             queue: self.state.queue.iter().map(|track| track.id.0).collect(),
-            index: self
+            queue_keys: self
                 .state
-                .now
-                .track
-                .as_ref()
-                .and_then(|current| {
-                    self.state
-                        .queue
-                        .iter()
-                        .position(|track| track.id == current.id)
-                })
-                .unwrap_or(0),
-            position_ms: self.state.now.position_ms,
+                .queue
+                .iter()
+                .map(mm_core::config::SessionTrack::of)
+                .collect(),
+            index: current.unwrap_or(0),
+            position_ms: current.map_or(0, |_| self.state.now.position_ms),
             screen: Some(self.state.screen.key().to_string()),
             volume: Some(self.state.now.volume),
             windows: self.window_layouts(),
@@ -6468,6 +6544,60 @@ impl App {
         });
     }
 
+    /// Recommendations replace only the engine's current item. Preserve the
+    /// complete visible queue, including a remote list without local paths.
+    fn ordinary_queue_snapshot(&self) -> (Vec<Track>, usize) {
+        let index = if self.ordinary_remote_queue_active() {
+            self.remote_queue_index
+        } else {
+            self.state
+                .now
+                .track
+                .as_ref()
+                .and_then(|now| {
+                    self.state
+                        .queue
+                        .iter()
+                        .position(|item| item.id == now.id && item.path == now.path)
+                })
+                .unwrap_or(self.state.queue_selection)
+        };
+        (self.state.queue.clone(), index)
+    }
+
+    fn restore_ordinary_queue(
+        &mut self,
+        saved: Option<(Vec<Track>, usize)>,
+        requested: Option<usize>,
+    ) {
+        let (queue, previous) = saved.unwrap_or_default();
+        let index = requested.unwrap_or(previous);
+        let remotes = std::mem::take(&mut self.remote_queue);
+        self.leave_remote_playback();
+        if !remotes.is_empty()
+            && queue
+                .first()
+                .is_some_and(|t| t.source == mm_core::SourceKind::Remote)
+        {
+            self.player.stop();
+            self.play_remote_queue(remotes, index);
+            if requested.is_none() {
+                self.pause_on_load = Some(self.next_fetch);
+            }
+        } else if let Some((queue, index)) = fm_jump_target(queue, index) {
+            self.state.set_queue(queue.clone());
+            self.state.queue_selection = index;
+            self.player.play_queue(queue, index);
+            if requested.is_none() {
+                self.player.pause();
+            }
+        } else {
+            self.player.clear_queue();
+            self.state.set_queue(Vec::new());
+            self.state.set_now_track(None);
+        }
+    }
+
     /// Start the home-discover ("刷歌") recommendation session as an independent
     /// playback source, remembering the ordinary queue (S7-04).
     fn start_brush(&mut self) {
@@ -6482,33 +6612,7 @@ impl App {
         if self.brush.is_active() {
             self.brush.restart(Vec::new(), 0);
         } else {
-            let local_playback = !self.remote_control_active() && self.remote_now.is_none();
-            let (queue, saved_index) =
-                if local_playback && self.state.queue.iter().all(|track| track.path.is_some()) {
-                    let index = self
-                        .state
-                        .now
-                        .track
-                        .as_ref()
-                        .filter(|track| track.source == mm_core::SourceKind::Local)
-                        .and_then(|track| self.state.queue_index_of(track.id))
-                        .unwrap_or_else(|| {
-                            self.state
-                                .queue_selection
-                                .min(self.state.queue.len().saturating_sub(1))
-                        });
-                    (self.state.queue.clone(), index)
-                } else if let Some(now) = self
-                    .state
-                    .now
-                    .track
-                    .clone()
-                    .filter(|track| track.path.is_some())
-                {
-                    (vec![now], 0)
-                } else {
-                    (Vec::new(), 0)
-                };
+            let (queue, saved_index) = self.ordinary_queue_snapshot();
             self.brush.start(queue, saved_index);
         }
         self.state.online.loading = false;
@@ -6533,10 +6637,12 @@ impl App {
         self.state.online.brush.message = None;
         let played = self.brush_played_today;
         let tx = self.provider_tx.clone();
+        self.recommendation_seq = self.recommendation_seq.wrapping_add(1);
+        let seq = self.recommendation_seq;
         std::thread::spawn(move || {
             let result = authed_call(&provider, &tx, || provider.brush_discover(played, 4))
                 .map_err(|err| err.to_string());
-            let _ = tx.send(ProviderEvent::BrushTracks { result });
+            let _ = tx.send(ProviderEvent::BrushTracks { seq, result });
         });
     }
 
@@ -6587,20 +6693,7 @@ impl App {
             return;
         }
         let saved = self.brush.exit();
-        self.leave_remote_playback();
-        if let Some((queue, index)) = saved {
-            if queue.is_empty() {
-                self.player.stop();
-                self.player.send(PlayerCommand::ClearQueue);
-                self.state.set_queue(Vec::new());
-            } else {
-                let index = index.min(queue.len().saturating_sub(1));
-                self.state.set_queue(queue.clone());
-                self.state.queue_selection = index;
-                self.player.play_queue(queue, index);
-                self.player.pause();
-            }
-        }
+        self.restore_ordinary_queue(saved, None);
         self.toast("已退出刷歌，恢复原队列");
     }
 
@@ -6698,7 +6791,7 @@ impl App {
         }
     }
 
-    /// True while an ordinary (non-FM) online track is resolving or playing.
+    /// True while an online track is resolving or playing, including recommendations.
     fn remote_control_active(&self) -> bool {
         self.remote_now.is_some() || self.pending_remote.is_some()
     }
@@ -6724,10 +6817,8 @@ impl App {
         if tracks.is_empty() {
             return;
         }
-        if self.fm.is_active() {
-            self.stop_fm_silent();
-            self.stop_brush_silent();
-        }
+        self.stop_fm_silent();
+        self.stop_brush_silent();
         // M5-08: playing a detail's list adopts that detail's resume bucket.
         let matches_detail = match (&self.detail_resume_context, &self.state.online.detail) {
             (Some((_, _)), Some(detail)) => {
@@ -6757,6 +6848,61 @@ impl App {
         self.mirror_remote_queue();
         let track = self.remote_queue[start].clone();
         self.play_remote(track);
+    }
+
+    fn ordinary_remote_queue_active(&self) -> bool {
+        !self.remote_queue.is_empty()
+            && !self.fm.is_active()
+            && !self.brush.is_active()
+            && self
+                .state
+                .queue
+                .iter()
+                .any(|track| track.source == mm_core::SourceKind::Remote)
+    }
+
+    fn remove_remote_at(&mut self, index: usize) {
+        if index >= self.remote_queue.len() {
+            return;
+        }
+        let current = self.remote_queue_index;
+        self.remote_queue.remove(index);
+        if index == current {
+            self.player.clear_queue();
+            self.state.set_now_track(None);
+            self.state.now.state = mm_core::PlaybackState::Stopped;
+            let tracks = std::mem::take(&mut self.remote_queue);
+            self.leave_remote_playback();
+            if tracks.is_empty() {
+                self.state.set_queue(Vec::new());
+            } else {
+                self.play_remote_queue(tracks, index);
+            }
+        } else {
+            if index < current {
+                self.remote_queue_index -= 1;
+            }
+            self.mirror_remote_queue();
+        }
+    }
+
+    fn move_remote(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.remote_queue.len() || to >= self.remote_queue.len() {
+            return;
+        }
+        let track = self.remote_queue.remove(from);
+        self.remote_queue.insert(to, track);
+        let current = self.remote_queue_index;
+        self.remote_queue_index = if current == from {
+            to
+        } else if from < current && current <= to {
+            current - 1
+        } else if to <= current && current < from {
+            current + 1
+        } else {
+            current
+        };
+        self.mirror_remote_queue();
     }
 
     fn enqueue_remote(&mut self, track: RemoteTrack) {
@@ -6803,11 +6949,11 @@ impl App {
     }
 
     fn remote_advance_on_eof(&mut self) {
-        if !self.remote_queue.is_empty() && self.remote_queue_index + 1 < self.remote_queue.len() {
-            self.remote_queue_index += 1;
-            self.mirror_remote_queue();
-            let track = self.remote_queue[self.remote_queue_index].clone();
-            self.play_remote(track);
+        if self.remote_queue_index + 1 < self.remote_queue.len()
+            || (!self.config.playback.stop_after_queue
+                && matches!(self.state.repeat, RepeatMode::All | RepeatMode::Shuffle))
+        {
+            self.remote_step(true);
         }
     }
 
@@ -6826,36 +6972,7 @@ impl App {
             // Restarting an existing session keeps the saved ordinary queue.
             self.fm.restart(Vec::new(), 0);
         } else {
-            let local_playback = !self.remote_control_active() && self.remote_now.is_none();
-            let (queue, saved_index) =
-                if local_playback && self.state.queue.iter().all(|track| track.path.is_some()) {
-                    let index = self
-                        .state
-                        .now
-                        .track
-                        .as_ref()
-                        .filter(|track| track.source == mm_core::SourceKind::Local)
-                        .and_then(|track| self.state.queue_index_of(track.id))
-                        .unwrap_or_else(|| {
-                            self.state
-                                .queue_selection
-                                .min(self.state.queue.len().saturating_sub(1))
-                        });
-                    (self.state.queue.clone(), index)
-                } else if let Some(now) = self
-                    .state
-                    .now
-                    .track
-                    .clone()
-                    .filter(|track| track.path.is_some())
-                {
-                    // Online playback replaces the player queue with cached files;
-                    // the mirrored remote queue has no local paths, so keep only
-                    // the playable current track as the FM restore point.
-                    (vec![now], 0)
-                } else {
-                    (Vec::new(), 0)
-                };
+            let (queue, saved_index) = self.ordinary_queue_snapshot();
             self.fm.start(queue, saved_index);
         }
         self.state.online.loading = false;
@@ -6879,10 +6996,12 @@ impl App {
         self.state.online.fm.loading = true;
         self.state.online.fm.message = None;
         let tx = self.provider_tx.clone();
+        self.recommendation_seq = self.recommendation_seq.wrapping_add(1);
+        let seq = self.recommendation_seq;
         std::thread::spawn(move || {
             let result = authed_call(&provider, &tx, || provider.fm_next(current.as_ref()))
                 .map_err(|err| err.to_string());
-            let _ = tx.send(ProviderEvent::FmTracks { result });
+            let _ = tx.send(ProviderEvent::FmTracks { seq, result });
         });
     }
 
@@ -6921,6 +7040,8 @@ impl App {
         self.state.online.fm.loading = true;
         self.state.online.fm.message = None;
         let tx = self.provider_tx.clone();
+        self.recommendation_seq = self.recommendation_seq.wrapping_add(1);
+        let seq = self.recommendation_seq;
         std::thread::spawn(move || {
             let feedback = authed_call(&provider, &tx, || {
                 provider.fm_feedback(&track, FmFeedback::Trash)
@@ -6930,7 +7051,7 @@ impl App {
                     .map_err(|err| err.to_string()),
                 Err(err) => Err(format!("不喜欢提交失败：{err}")),
             };
-            let _ = tx.send(ProviderEvent::FmTracks { result });
+            let _ = tx.send(ProviderEvent::FmTracks { seq, result });
         });
     }
 
@@ -6943,20 +7064,7 @@ impl App {
             return;
         }
         let saved = self.fm.exit();
-        self.leave_remote_playback();
-        if let Some((queue, index)) = saved {
-            if queue.is_empty() {
-                self.player.stop();
-                self.player.send(PlayerCommand::ClearQueue);
-                self.state.set_queue(Vec::new());
-            } else {
-                let index = index.min(queue.len().saturating_sub(1));
-                self.state.set_queue(queue.clone());
-                self.state.queue_selection = index;
-                self.player.play_queue(queue, index);
-                self.player.pause();
-            }
-        }
+        self.restore_ordinary_queue(saved, None);
         self.toast("已退出私人 FM，恢复原队列");
     }
 
@@ -7291,16 +7399,12 @@ impl App {
         if tracks.is_empty() {
             return;
         }
-        let queued = tracks.clone();
         if play {
-            self.player.play_queue(tracks, 0);
+            self.play_selection_queue(tracks, 0, 0);
         } else {
-            self.player.enqueue(tracks);
+            self.player.enqueue(tracks.clone());
+            self.state.queue.extend(tracks);
         }
-        for track in &queued {
-            self.state.queue.push(track.clone());
-        }
-        self.state.set_queue(self.state.queue.clone());
         self.reload_library();
     }
 
@@ -7403,9 +7507,7 @@ fn is_partial_path(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()) == Some("part")
 }
 
-/// Drop tracks that still live in a `.part` file before they reach the player
-/// queue, where gapless/crossfade would pre-open them.
-/// Resolve a queue jump while FM was active: restore the saved ordinary
+/// Resolve a queue jump while FM or brush was active: restore the saved ordinary
 /// queue (dropping stale .part entries) and clamp the requested row.
 fn fm_jump_target(queue: Vec<Track>, requested: usize) -> Option<(Vec<Track>, usize)> {
     let queue = without_partial(queue);
@@ -7416,18 +7518,16 @@ fn fm_jump_target(queue: Vec<Track>, requested: usize) -> Option<(Vec<Track>, us
     Some((queue, index))
 }
 
+fn playable_local(track: &Track) -> bool {
+    track.source == mm_core::SourceKind::Local
+        && track
+            .path
+            .as_deref()
+            .is_none_or(|path| !is_partial_path(path))
+}
+
 fn without_partial(tracks: Vec<Track>) -> Vec<Track> {
-    tracks
-        .into_iter()
-        .filter(|track| {
-            track.source == mm_core::SourceKind::Local
-                && track
-                    .path
-                    .as_deref()
-                    .map(|path| !is_partial_path(path))
-                    .unwrap_or(true)
-        })
-        .collect()
+    tracks.into_iter().filter(playable_local).collect()
 }
 
 /// Tell the decoder side that the download died, so it reports an error instead
@@ -7536,24 +7636,37 @@ struct RestorePlan {
     screen: Option<mm_ui::Screen>,
 }
 
-/// Index in the restored (filtered) queue for the track that was current when
-/// the session was saved.
-///
-/// Missing tracks shift every later position, so follow the old current track's
-/// id instead of reusing `requested`. When that track is gone too, stay as
-/// close as possible: the nearest earlier entry that survived, then a clamped
-/// index.
-fn restored_queue_index(queue: &[i64], requested: usize, tracks: &[Track]) -> usize {
-    let current_id = queue.get(requested).copied();
-    current_id
-        .and_then(|id| tracks.iter().position(|track| track.id.0 == id))
-        .or_else(|| {
-            queue[..requested.min(queue.len())]
-                .iter()
-                .rev()
-                .find_map(|id| tracks.iter().position(|track| track.id.0 == *id))
-        })
-        .unwrap_or_else(|| requested.min(tracks.len().saturating_sub(1)))
+/// Follow the original slot through filtering, even if a song appeared twice.
+/// Legacy files still restore volume, windows and screen, but their ids alone
+/// cannot safely identify a song or the position that belongs to it.
+fn verified_queue(
+    session: &SessionState,
+    by_id: &HashMap<i64, Track>,
+    position_ms: u64,
+) -> (Vec<Track>, usize, u64) {
+    use mm_core::config::SessionTrack;
+    let mut tracks = Vec::new();
+    let mut index = 0;
+    let mut seek = 0;
+    for (slot, (id, key)) in session.queue.iter().zip(&session.queue_keys).enumerate() {
+        let (Some(track), Some(key)) = (by_id.get(id), key) else {
+            continue;
+        };
+        if !playable_local(track)
+            || !key.path.is_absolute()
+            || SessionTrack::of(track).as_ref() != Some(key)
+        {
+            continue;
+        }
+        if slot <= session.index {
+            index = tracks.len();
+            if slot == session.index {
+                seek = position_ms;
+            }
+        }
+        tracks.push(track.clone());
+    }
+    (tracks, index, seek)
 }
 
 /// True when a provider answer for `(key, attempt)` still belongs to the online
@@ -8675,7 +8788,12 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         IpcRequest::Status
     } else {
         IpcRequest::Enqueue {
-            paths: cli.paths.clone(),
+            // IPC is handled in another process, potentially in another cwd.
+            paths: cli
+                .paths
+                .iter()
+                .map(std::path::absolute)
+                .collect::<std::io::Result<_>>()?,
             play: true,
         }
     };
@@ -8908,6 +9026,7 @@ mod tests {
         paths.ensure().expect("paths");
         let saved = SessionState {
             queue: vec![11, 12, 13],
+            queue_keys: Vec::new(),
             index: 2,
             position_ms: 9_500,
             screen: Some("eq".to_string()),
@@ -8932,27 +9051,48 @@ mod tests {
     }
 
     #[test]
-    fn restored_queue_index_follows_the_current_track_id() {
-        fn track(id: i64) -> Track {
-            Track {
-                id: mm_core::TrackId(id),
-                ..Default::default()
-            }
-        }
-        // Queue [1,2,3] saved with 2 current; track 1 was deleted.
+    fn restored_queue_index_follows_the_verified_slot_and_never_transfers_a_seek() {
+        use mm_core::config::SessionTrack;
+        let dir = tempfile::tempdir().unwrap();
+        let track = |id| Track {
+            id: mm_core::TrackId(id),
+            ..Track::local(dir.path().join(format!("album.wav#cue={id:02}")))
+        };
+        let mut saved = SessionState {
+            queue: vec![1, 2, 3],
+            queue_keys: (1..=3).map(|id| SessionTrack::of(&track(id))).collect(),
+            index: 1,
+            position_ms: 4200,
+            ..Default::default()
+        };
+        let restore = |saved: &SessionState, ids: &[i64]| {
+            let by_id = ids.iter().map(|&id| (id, track(id))).collect();
+            verified_queue(saved, &by_id, saved.position_ms)
+        };
         assert_eq!(
-            restored_queue_index(&[1, 2, 3], 1, &[track(2), track(3)]),
-            0,
-            "a missing earlier track must not move the cursor to 3"
+            restore(&saved, &[1, 2, 3]),
+            (vec![track(1), track(2), track(3)], 1, 4200)
         );
-        // The current track itself is gone: the nearest earlier survivor wins.
         assert_eq!(
-            restored_queue_index(&[1, 2, 3], 2, &[track(1), track(2)]),
-            1
+            restore(&saved, &[2, 3]),
+            (vec![track(2), track(3)], 0, 4200)
         );
-        // Out-of-range and first-entry cases still clamp safely.
-        assert_eq!(restored_queue_index(&[4, 5], 9, &[track(4), track(5)]), 1);
-        assert_eq!(restored_queue_index(&[4, 5], 0, &[track(4), track(5)]), 0);
+        assert_eq!(restore(&saved, &[1, 3]), (vec![track(1), track(3)], 0, 0));
+        saved.queue_keys[1] = SessionTrack::of(&track(1));
+        assert_eq!(
+            restore(&saved, &[1, 2, 3]),
+            (vec![track(1), track(3)], 0, 0)
+        );
+        saved.index = 9;
+        assert_eq!(
+            restore(&saved, &[1, 2, 3]),
+            (vec![track(1), track(3)], 1, 0)
+        );
+        let old: SessionState =
+            serde_json::from_str(r#"{"queue":[1,2],"index":1,"positionMs":50000,"volume":0.4}"#)
+                .unwrap();
+        assert_eq!(old.volume, Some(0.4));
+        assert_eq!(restore(&old, &[1, 2]), (Vec::new(), 0, 0));
     }
 
     #[test]
@@ -9018,6 +9158,7 @@ mod tests {
     fn restore_plan_follows_the_config_flags() {
         let session = SessionState {
             queue: vec![4, 5],
+            queue_keys: Vec::new(),
             index: 1,
             position_ms: 4_200,
             screen: Some("queue".to_string()),
@@ -10912,3 +11053,7 @@ mod v050_app_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "playback_tests.rs"]
+mod playback_tests;
