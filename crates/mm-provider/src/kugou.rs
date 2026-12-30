@@ -4030,6 +4030,48 @@ mod login_tests {
     }
 
     #[test]
+    fn cloud_metadata_routes_comments_mv_and_likes_without_changing_the_stream_id() {
+        let mut provider = provider();
+        provider.set_auth(Some(auth()));
+        provider.client.mock_response = Some(|url, body| {
+            if url.contains("/mcomment/v1/cmtlist?") {
+                assert!(url.contains("mixsongid=789"));
+                return json!({"status":1,"list":[]});
+            }
+            let body: Value = serde_json::from_str(body).unwrap();
+            if url.contains("/kmr/v1/audio/mv?") {
+                assert_eq!(body["data"][0]["album_audio_id"], "789");
+                return json!({"status":1,"data":[]});
+            }
+            if url.contains("/v7/get_all_list?") {
+                return json!({"status":1,"data":{"info":[{"listid":2,"collection_id":"test","name":"我喜欢","is_def":2}]}});
+            }
+            assert!(url.contains("/cloudlist.service/v6/add_song?"));
+            assert_eq!(body["data"][0]["mixsongid"], 789);
+            assert_eq!(body["data"][0]["hash"], "abc123");
+            json!({"status":1})
+        });
+        let id = "cloud:123:456:789:abc123:artist: title.mp3";
+        let track = RemoteTrack {
+            id: id.into(),
+            ..Default::default()
+        };
+        provider.comments(id, CommentSort::Hot, 1, 30).unwrap();
+        provider.track_mvs(id).unwrap();
+        provider.set_track_liked(&track, true).unwrap();
+        assert_eq!(provider.to_track(&track).remote_id.as_deref(), Some(id));
+        assert!(
+            provider
+                .comments("cloud:1:2::abc123:name", CommentSort::Hot, 1, 30)
+                .is_err()
+        );
+        assert_eq!(
+            TrackId::decode("789|abc123||||55").unwrap().album_audio_id,
+            "789"
+        );
+    }
+
+    #[test]
     fn like_request_bodies_match_the_cloudlist_contract() {
         let account = auth();
         let track = RemoteTrack {

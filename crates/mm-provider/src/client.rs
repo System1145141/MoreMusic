@@ -57,6 +57,8 @@ pub enum SignMode {
 /// session with the clone instead of forking it.
 #[derive(Debug, Clone)]
 pub struct KugouClient {
+    #[cfg(test)]
+    pub(crate) mock_response: Option<fn(&str, &str) -> Value>,
     agent: ureq::Agent,
     cfg: ProviderSettings,
     platform: Platform,
@@ -84,6 +86,8 @@ impl KugouClient {
             }
         }
         Self {
+            #[cfg(test)]
+            mock_response: None,
             agent: builder.build().new_agent(),
             cfg: cfg.clone(),
             platform: cfg.platform,
@@ -485,6 +489,10 @@ impl KugouClient {
         body: Option<&str>,
         headers: &[(&str, &str)],
     ) -> Result<(u16, String), ProviderError> {
+        #[cfg(test)]
+        if let Some(mock) = self.mock_response {
+            return Ok((200, mock(url, body.unwrap_or_default()).to_string()));
+        }
         let mut last: Option<ProviderError> = None;
         for attempt in 0..2 {
             match self.request_once(url, router, body, headers) {

@@ -1343,11 +1343,20 @@ impl TrackId {
         .join("|")
     }
 
-    /// Parse a wire form, or accept a bare file hash.
+    /// Extract song metadata from an ordinary or cloud id. The original cloud
+    /// id is still required by the cloud tracker when opening the stream.
     pub fn decode(raw: &str) -> Option<Self> {
         let raw = raw.trim();
         if raw.is_empty() {
             return None;
+        }
+        if raw.starts_with(crate::v070::CLOUD_ID_PREFIX) {
+            let cloud = crate::v070::parse_cloud_track_id(raw)?;
+            return Some(Self {
+                album_audio_id: cloud.album_audio_id,
+                h128: cloud.hash,
+                ..Self::default()
+            });
         }
         if raw.contains(ID_SEP) {
             let parts: Vec<&str> = raw.split(ID_SEP).collect();
