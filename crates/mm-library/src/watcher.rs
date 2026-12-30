@@ -312,7 +312,11 @@ fn start(
     extensions: Option<Vec<String>>,
     debounce: Duration,
 ) -> Result<WatcherHandle> {
-    let existing: Vec<PathBuf> = roots.iter().filter(|r| r.exists()).cloned().collect();
+    let existing: Vec<PathBuf> = roots
+        .iter()
+        .map(|r| crate::scanner::lexical_abs(r))
+        .filter(|r| r.exists())
+        .collect();
     if existing.is_empty() {
         return Err(MError::other("没有可监视的目录"));
     }

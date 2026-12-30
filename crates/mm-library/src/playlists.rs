@@ -1,6 +1,6 @@
 //! Playlists, favorites, play history and ratings.
 
-use mm_core::{MError, Playlist, Result, SourceKind, Track, TrackId};
+use mm_core::{MError, Playlist, Result, Track, TrackId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::HISTORY_CAP;
@@ -153,18 +153,7 @@ impl Library {
         let rows = stmt.query_map(params![id], map_track).map_err(schema::db)?;
         let mut out = Vec::new();
         for row in rows {
-            let mut track = row.map_err(schema::db)?;
-            // `tracks` has no provider/remote_id columns; reconstruct the Kugou
-            // id from its synthetic `kugou:<id>` key so Enter/play routing can
-            // stream playlist items directly.
-            if track.source == SourceKind::Remote
-                && let Some(key) = track.path.as_deref().and_then(|p| p.to_str())
-                && let Some(remote_id) = key.strip_prefix("kugou:")
-                && !remote_id.is_empty()
-            {
-                track.provider = Some("kugou".to_string());
-                track.remote_id = Some(remote_id.to_string());
-            }
+            let track = row.map_err(schema::db)?;
             out.push(track);
         }
         Ok(out)

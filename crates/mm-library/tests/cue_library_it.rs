@@ -293,3 +293,73 @@ fn cue_pregap_and_index00_set_segment_boundaries_and_persist_pregap_ms() {
         1_000
     );
 }
+
+#[test]
+fn unreadable_cue_image_keeps_links_and_other_images_still_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).unwrap();
+    let image = music.join("a.wav");
+    write_wav(&image, 3);
+    write_wav(&music.join("b.wav"), 3);
+    let cue = music.join("album.cue");
+    let sheet = "FILE \"a.wav\" WAVE\n TRACK 01 AUDIO\n  INDEX 01 00:00:00\n TRACK 02 AUDIO\n  INDEX 01 00:01:00\nFILE \"b.wav\" WAVE\n TRACK 03 AUDIO\n  TITLE \"Third\"\n  INDEX 01 00:00:00\n";
+    std::fs::write(&cue, sheet).unwrap();
+    let mut lib = open_library(&dir.path().join("data"));
+    let mut settings = settings_for(&music);
+    settings.prune_missing = false;
+    lib.set_settings(settings);
+    lib.scan(&[], &|_| {}).unwrap();
+    let ids: Vec<_> = lib
+        .tracks(&mm_library::TrackQuery::new())
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.audio_path.as_ref() == Some(&image))
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let playlist = lib.create_playlist("cue").unwrap();
+    lib.add_to_playlist(playlist.id, &ids).unwrap();
+    for id in &ids {
+        lib.set_favorite(*id, true).unwrap();
+        lib.record_play(*id, 100).unwrap();
+    }
+    let check = |lib: &Library| {
+        assert_eq!(
+            lib.playlist_tracks(playlist.id)
+                .unwrap()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(lib.favorites().unwrap().len(), 2);
+        assert_eq!(lib.history(10).unwrap().len(), 2);
+    };
+    std::fs::write(&image, b"unreadable audio").unwrap();
+    std::fs::write(&cue, sheet.replace("Third", "Updated")).unwrap();
+    assert!(!lib.scan(&[], &|_| {}).unwrap().errors.is_empty());
+    check(&lib);
+    assert_eq!(lib.search("Updated", 5).unwrap().len(), 1);
+    let changes = mm_library::watcher::ChangeSet::from_events([
+        mm_library::watcher::WatchEvent::Changed(cue.clone()),
+        mm_library::watcher::WatchEvent::Changed(image.clone()),
+    ]);
+    let watched = lib.apply_changes(&changes).unwrap();
+    assert!(!watched.errors.is_empty());
+    assert_eq!(watched.removed, 0);
+    check(&lib);
+    std::fs::remove_file(&image).unwrap();
+    assert!(!lib.scan(&[], &|_| {}).unwrap().errors.is_empty());
+    check(&lib);
+    write_wav(&image, 3);
+    lib.ingest_path(&image).unwrap();
+    check(&lib);
+    std::fs::write(
+        &cue,
+        sheet.replace(" TRACK 02 AUDIO\n  INDEX 01 00:01:00\n", ""),
+    )
+    .unwrap();
+    lib.ingest_path(&cue).unwrap();
+    assert_eq!(lib.playlist_tracks(playlist.id).unwrap().len(), 1);
+}

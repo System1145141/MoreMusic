@@ -424,3 +424,55 @@ fn scans_five_thousand_files_within_gate() {
         "M3 gate is 3 minutes, took {elapsed:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn unreadable_subtree_is_preserved_while_confirmed_deletions_are_pruned() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, mut lib) = temp_library();
+    let root = dir.path().join("music");
+    let album = root.join("album");
+    std::fs::create_dir_all(&album).unwrap();
+    let kept = album.join("kept.wav");
+    let removed = root.join("gone.wav");
+    write_wav(&kept, 6);
+    write_wav(&removed, 6);
+    let roots = std::slice::from_ref(&root);
+    lib.scan(roots, &|_| {}).unwrap();
+    let id = lib.track_by_path(&kept).unwrap().unwrap().id;
+    let playlist = lib.create_playlist("test").unwrap();
+    lib.add_to_playlist(playlist.id, &[id]).unwrap();
+    lib.set_favorite(id, true).unwrap();
+    lib.record_play(id, 10).unwrap();
+    std::fs::remove_file(&removed).unwrap();
+    let mut settings = lib.settings().clone();
+    settings.prune_missing = false;
+    lib.set_settings(settings.clone());
+    assert_eq!(lib.scan(roots, &|_| {}).unwrap().removed, 0);
+    settings.prune_missing = true;
+    lib.set_settings(settings);
+
+    let perms = album.metadata().unwrap().permissions();
+    std::fs::set_permissions(&album, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = kept.try_exists().is_err();
+    let report = lib.scan(roots, &|_| {});
+    let manual = lib.prune_missing(roots);
+    let watched = lib.apply_changes(&mm_library::watcher::ChangeSet::from_events([
+        mm_library::watcher::WatchEvent::Removed(kept.clone()),
+    ]));
+    std::fs::set_permissions(&album, perms).unwrap();
+    let report = report.unwrap();
+    let watched = watched.unwrap();
+    assert_eq!(watched.removed, 0);
+    if denied {
+        assert!(!watched.errors.is_empty());
+        assert!(!report.errors.is_empty());
+    }
+    assert_eq!(report.removed, 1);
+    assert_eq!(manual.unwrap().removed, 0);
+    lib.scan(roots, &|_| {}).unwrap();
+    assert_eq!(lib.track_by_path(&kept).unwrap().unwrap().id, id);
+    assert!(lib.is_favorite(id).unwrap());
+    assert_eq!(lib.playlist_tracks(playlist.id).unwrap()[0].id, id);
+    assert_eq!(lib.history(5).unwrap()[0].id, id);
+}

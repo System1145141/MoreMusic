@@ -356,3 +356,28 @@ fn pure_tracker_deltas_persist_to_sqlite_consistently() {
     assert_eq!(stats.top_tracks_all[0].title, "在线歌曲");
     assert_eq!(stats.top_artists_all[0].key, "歌手");
 }
+
+#[test]
+fn imported_identity_survives_library_search_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::at(dir.path());
+    let mut lib = Library::open(&paths).unwrap();
+    let id = "789|abc123||||55";
+    let commit = lib
+        .commit_external_playlist(
+            &ExternalPlaylistTarget::CreateNamed("test".into()),
+            &[remote(id, "Ocean", "Artist")],
+        )
+        .unwrap();
+    drop(lib);
+    let lib = Library::open(&paths).unwrap();
+    for tracks in [
+        lib.playlist_tracks(commit.playlist_id).unwrap(),
+        lib.tracks(&mm_library::TrackQuery::new()).unwrap(),
+        lib.search("Ocean", 5).unwrap(),
+    ] {
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].provider.as_deref(), Some("kugou"));
+        assert_eq!(tracks[0].remote_id.as_deref(), Some(id));
+    }
+}

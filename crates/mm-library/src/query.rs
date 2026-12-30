@@ -191,6 +191,10 @@ pub(crate) struct StoredStat {
 /// Map one `TRACK_COLUMNS` row into a [Track].
 pub(crate) fn map_track(row: &Row<'_>) -> rusqlite::Result<Track> {
     let source: String = row.get(22)?;
+    let path: String = row.get(1)?;
+    let remote_id = path
+        .strip_prefix("kugou:")
+        .filter(|id| source == "remote" && !id.trim().is_empty());
     Ok(Track {
         id: TrackId(row.get(0)?),
         source: if source == "remote" {
@@ -198,9 +202,9 @@ pub(crate) fn map_track(row: &Row<'_>) -> rusqlite::Result<Track> {
         } else {
             SourceKind::Local
         },
-        path: Some(PathBuf::from(row.get::<_, String>(1)?)),
-        provider: None,
-        remote_id: None,
+        provider: remote_id.map(|_| "kugou".to_string()),
+        remote_id: remote_id.map(str::to_owned),
+        path: Some(PathBuf::from(path)),
         title: row.get(2)?,
         artist: row.get(3)?,
         album_artist: row.get(4)?,

@@ -85,20 +85,12 @@ pub fn relative_to(target: &Path, base_dir: &Path) -> PathBuf {
 
 fn entry_path(track: &Track, path: &Path, relative: bool) -> String {
     let raw = track.playback_path().unwrap_or_else(|| Path::new(""));
+    let target = crate::scanner::lexical_abs(raw);
     let chosen = if relative {
         let base = path.parent().unwrap_or_else(|| Path::new("."));
-        let abs_base = if base.is_absolute() {
-            base.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(base))
-                .unwrap_or_else(|_| base.to_path_buf())
-        };
-        relative_to(raw, &abs_base)
-    } else if raw.is_absolute() {
-        raw.to_path_buf()
+        relative_to(&target, &crate::scanner::lexical_abs(base))
     } else {
-        normalize_lexical(raw)
+        target
     };
     let text = chosen.to_string_lossy().into_owned();
     #[cfg(windows)]

@@ -13,7 +13,7 @@
 //!   overwrite each other.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use lofty::file::TaggedFileExt;
@@ -131,11 +131,15 @@ pub fn scan(
     settings: &LibrarySettings,
     progress: &dyn Fn(ScanProgress),
 ) -> Result<ScanReport> {
-    let roots: Vec<PathBuf> = if roots.is_empty() {
-        settings.roots.clone()
+    let requested_roots = if roots.is_empty() {
+        &settings.roots
     } else {
-        roots.to_vec()
+        roots
     };
+    let roots: Vec<_> = requested_roots
+        .iter()
+        .map(|root| lexical_abs(root))
+        .collect();
     let started_at = time::now_ms();
     let started = Instant::now();
     let covers_dir = lib.paths().covers_dir();
@@ -184,12 +188,18 @@ pub fn scan(
     let mut tx = conn.unchecked_transaction().map_err(schema::db)?;
     let mut pending = 0usize;
     let mut walked: Vec<PathBuf> = Vec::new();
+    let mut inaccessible = Vec::new();
 
-    for root in &roots {
-        if !root.exists() {
+    for (root, requested) in roots.iter().zip(requested_roots) {
+        if let Err(err) = root.metadata() {
+            inaccessible.push(root.clone());
             report.errors.push(ScanError {
                 path: root.clone(),
-                message: "目录不存在".to_string(),
+                message: if err.kind() == std::io::ErrorKind::NotFound {
+                    "目录不存在".to_string()
+                } else {
+                    format!("无法访问目录：{err}")
+                },
             });
             continue;
         }
@@ -202,11 +212,10 @@ pub fn scan(
                 None => break,
                 Some(Ok(entry)) => entry,
                 Some(Err(err)) => {
+                    let path = err.path().unwrap_or(root).to_path_buf();
+                    inaccessible.push(path.clone());
                     report.errors.push(ScanError {
-                        path: err
-                            .path()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(|| root.clone()),
+                        path,
                         message: err.to_string(),
                     });
                     continue;
@@ -226,20 +235,10 @@ pub fn scan(
             }
             let path = entry.path().to_path_buf();
             // A CUE image is represented by its virtual tracks, never as a
-            // second whole-file row. Drop a standalone row left from before the
-            // sheet appeared so the image is not listed twice.
+            // second whole-file row. Only retire that row after a successful read.
             if referenced_images.contains(&normalized_path_key(&path)) {
                 report.seen += 1;
                 report.skipped += 1;
-                if let Err(err) = tx.execute(
-                    "DELETE FROM tracks WHERE path = ?1 AND cue_path IS NULL",
-                    params![path.to_string_lossy().as_ref()],
-                ) {
-                    report.errors.push(ScanError {
-                        path: path.clone(),
-                        message: format!("清理 CUE 镜像单曲行失败：{err}"),
-                    });
-                }
                 maybe_progress(progress, &report, &path);
                 continue;
             }
@@ -251,6 +250,7 @@ pub fn scan(
             let meta = match entry.metadata() {
                 Ok(meta) => meta,
                 Err(err) => {
+                    inaccessible.push(path.clone());
                     report.errors.push(ScanError {
                         path: path.clone(),
                         message: err.to_string(),
@@ -261,6 +261,14 @@ pub fn scan(
             };
             let size = i64::try_from(meta.len()).unwrap_or(0);
             let mtime = modified_ns(&meta);
+
+            // Only an explicit re-scan in the old spelling supplies a candidate.
+            // Never search arbitrary relative rows by suffix or basename.
+            if requested.is_relative()
+                && let Ok(tail) = path.strip_prefix(root)
+            {
+                reconcile_scan_key(&tx, &requested.join(tail), &path, size, mtime)?;
+            }
 
             // Incremental skip: unchanged size and mtime means nothing to do.
             let key = path.to_string_lossy().to_string();
@@ -361,8 +369,11 @@ pub fn scan(
     // Prune only inside the roots we actually walked: files deleted while the
     // library was closed leave the rows behind, and nothing else may be touched.
     if settings.prune_missing && !walked.is_empty() {
-        match crate::library::prune_missing_conn(conn, &walked) {
-            Ok(pruned) => report.removed = pruned.removed,
+        match crate::library::prune_missing_conn(conn, &walked, &inaccessible) {
+            Ok(pruned) => {
+                report.removed = pruned.removed;
+                report.errors.extend(pruned.errors);
+            }
             Err(err) => report.errors.push(ScanError {
                 path: walked[0].clone(),
                 message: format!("清理缺失文件失败：{err}"),
@@ -517,6 +528,69 @@ fn has_windows_hidden_attribute(_entry: &walkdir::DirEntry) -> bool {
     false
 }
 
+/// Older scans stored the literal relative walk path. Require the original
+/// file stat as well as the same resolved file. If either is unavailable or
+/// has changed, keep the old row and all its links untouched.
+fn reconcile_scan_key(
+    tx: &rusqlite::Transaction<'_>,
+    legacy: &Path,
+    path: &Path,
+    size: i64,
+    mtime: i64,
+) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    if size == 0 || mtime == 0 {
+        return Ok(());
+    }
+    let find = |p: &Path| {
+        tx.query_row(
+            "SELECT id FROM tracks WHERE path = ?1 AND source = 'local' AND cue_path IS NULL
+         AND audio_path IS NULL AND file_size = ?2 AND mtime_ns = ?3",
+            params![p.to_string_lossy().as_ref(), size, mtime],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(schema::db)
+    };
+    let Some(old) = find(legacy)? else {
+        return Ok(());
+    };
+    let (Ok(a), Ok(b)) = (legacy.canonicalize(), path.canonicalize()) else {
+        return Ok(());
+    };
+    if a != b {
+        return Ok(());
+    }
+    let Some(current) = find(path)? else {
+        // The normal case: upgrade in place. A conflicting, unverified
+        // absolute row must not be overwritten.
+        tx.execute(
+            "UPDATE OR IGNORE tracks SET path = ?1 WHERE id = ?2",
+            params![path.to_string_lossy().as_ref(), old],
+        )
+        .map_err(schema::db)?;
+        return Ok(());
+    };
+
+    // A playlist import may already have created the absolute row. Keep its
+    // id and preserve every distinct playlist membership, order and play.
+    for sql in [
+        "UPDATE OR IGNORE playlist_items SET track_id = ?1 WHERE track_id = ?2",
+        "UPDATE OR IGNORE favorites SET track_id = ?1 WHERE track_id = ?2",
+        "UPDATE history SET track_id = ?1 WHERE track_id = ?2",
+        "UPDATE OR IGNORE track_lyrics SET track_id = ?1 WHERE track_id = ?2",
+        "UPDATE tracks SET rating = max(rating, (SELECT rating FROM tracks WHERE id = ?2)),
+            added_at = min(added_at, (SELECT added_at FROM tracks WHERE id = ?2)),
+            play_count = play_count + (SELECT play_count FROM tracks WHERE id = ?2)
+            WHERE id = ?1",
+    ] {
+        tx.execute(sql, params![current, old]).map_err(schema::db)?;
+    }
+    tx.execute("DELETE FROM tracks WHERE id = ?1", [old])
+        .map_err(schema::db)?;
+    Ok(())
+}
+
 /// Modification time in nanoseconds (0 when unavailable).
 fn modified_ns(meta: &std::fs::Metadata) -> i64 {
     meta.modified()
@@ -528,7 +602,7 @@ fn modified_ns(meta: &std::fs::Metadata) -> i64 {
 /// Read tags and stream properties into a [Track] (no database access).
 pub fn read_track(path: &Path, covers_dir: &Path) -> std::result::Result<Track, String> {
     let tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
-    let mut track = Track::local(path);
+    let mut track = Track::local(lexical_abs(path));
     track.format = path
         .extension()
         .and_then(|e| e.to_str())
@@ -650,25 +724,8 @@ pub fn is_cue_file(path: &Path) -> bool {
 }
 
 /// Absolute, lexically normalised path (never fails for missing files).
-fn lexical_abs(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::new())
-            .join(path)
-    };
-    let mut out = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+pub(crate) fn lexical_abs(path: &Path) -> PathBuf {
+    crate::playlist_import::absolute_base(path)
 }
 
 /// Stable comparison key for a filesystem path: canonical when it exists,
@@ -688,6 +745,8 @@ struct PlannedCue {
     items: Vec<(usize, PathBuf)>,
     /// Normalised paths of every image the sheet references (valid or not).
     referenced_images: Vec<PathBuf>,
+    /// Never infer removal of an old segment from an unreadable image.
+    failed_images: HashSet<PathBuf>,
 }
 
 /// Result of planning one CUE sheet: the plan (always present when the sheet
@@ -765,7 +824,7 @@ fn plan_cue_file(cue_path: &Path) -> CuePlanOutcome {
     let mut items = Vec::new();
     let mut referenced_images = Vec::new();
     let mut errors = Vec::new();
-    let mut reported_missing: HashSet<PathBuf> = HashSet::new();
+    let mut failed_images = HashSet::new();
     for (index, track) in sheet.tracks.iter().enumerate() {
         if !track.is_audio {
             continue;
@@ -776,6 +835,7 @@ fn plan_cue_file(cue_path: &Path) -> CuePlanOutcome {
             .and_then(|ext| ext.to_str())
             .is_some_and(mm_core::formats::is_decodable_extension);
         if !is_decodable {
+            failed_images.insert(image.clone());
             let ext = image
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -793,12 +853,18 @@ fn plan_cue_file(cue_path: &Path) -> CuePlanOutcome {
             });
             continue;
         }
-        if !image.is_file() {
-            if reported_missing.insert(image.clone()) {
+        if let Err(err) = image.metadata().and_then(|meta| {
+            if meta.is_file() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("不是文件"))
+            }
+        }) {
+            if failed_images.insert(image.clone()) {
                 errors.push(ScanError {
                     path: cue_path.to_path_buf(),
                     message: format!(
-                        "CUE 第 {} 轨的镜像文件不存在：{}",
+                        "CUE 第 {} 轨的镜像文件不存在或无法访问：{}（{err}）",
                         track.number,
                         image.display()
                     ),
@@ -818,6 +884,7 @@ fn plan_cue_file(cue_path: &Path) -> CuePlanOutcome {
             sheet,
             items,
             referenced_images,
+            failed_images,
         }),
         errors,
         warnings,
@@ -834,7 +901,7 @@ fn index_planned_cue(
 ) -> CueIndexOutcome {
     let mut outcome = CueIndexOutcome::default();
     let mut bases: HashMap<PathBuf, Option<Track>> = HashMap::new();
-    let mut failed_images: HashSet<PathBuf> = HashSet::new();
+    let mut failed_images = plan.failed_images.clone();
     let mut keep_keys: HashSet<String> = HashSet::new();
     let cue_text = plan.cue_path.to_string_lossy().to_string();
     for (index, image) in &plan.items {
@@ -863,6 +930,15 @@ fn index_planned_cue(
         virtual_track.path = Some(PathBuf::from(&key));
         match upsert_conn(conn, &mut virtual_track, now) {
             Ok(id) => {
+                if let Err(err) = conn.execute(
+                    "DELETE FROM tracks WHERE path = ?1 AND cue_path IS NULL AND source = 'local'",
+                    params![image.to_string_lossy().as_ref()],
+                ) {
+                    outcome.errors.push(ScanError {
+                        path: image.clone(),
+                        message: format!("清理 CUE 镜像单曲行失败：{err}"),
+                    });
+                }
                 if outcome.first_id.is_none() {
                     outcome.first_id = Some(id);
                 }
@@ -875,8 +951,9 @@ fn index_planned_cue(
         }
     }
     // Drop rows this sheet produced before that are no longer generated.
-    let existing: Vec<String> = {
-        let mut stmt = match conn.prepare("SELECT path FROM tracks WHERE cue_path = ?1") {
+    let existing: Vec<(String, String)> = {
+        let mut stmt = match conn.prepare("SELECT path, audio_path FROM tracks WHERE cue_path = ?1")
+        {
             Ok(stmt) => stmt,
             Err(err) => {
                 outcome.errors.push(ScanError {
@@ -886,7 +963,7 @@ fn index_planned_cue(
                 return outcome;
             }
         };
-        let rows = stmt.query_map(params![cue_text], |row| row.get::<_, String>(0));
+        let rows = stmt.query_map(params![cue_text], |row| Ok((row.get(0)?, row.get(1)?)));
         match rows {
             Ok(rows) => rows.filter_map(|row| row.ok()).collect(),
             Err(err) => {
@@ -898,8 +975,9 @@ fn index_planned_cue(
             }
         }
     };
-    for path in existing {
-        if !keep_keys.contains(&path)
+    for (path, image) in existing {
+        if !failed_images.contains(Path::new(&image))
+            && !keep_keys.contains(&path)
             && let Err(err) = conn.execute("DELETE FROM tracks WHERE path = ?1", params![path])
         {
             outcome.errors.push(ScanError {
@@ -1010,6 +1088,9 @@ pub fn index_cue_file(lib: &mut Library, cue_path: &Path) -> Result<Option<mm_co
     let tx = lib.conn().unchecked_transaction().map_err(schema::db)?;
     let result = index_planned_cue(&tx, &plan, &covers_dir, time::now_ms());
     tx.commit().map_err(schema::db)?;
+    if let Some(error) = errors.first().or_else(|| result.errors.first()) {
+        return Err(mm_core::MError::Other(error.message.clone()));
+    }
     Ok(result.first_id)
 }
 

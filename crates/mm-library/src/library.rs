@@ -19,6 +19,8 @@ pub const HISTORY_CAP: usize = 1000;
 /// What [Library::prune_missing] removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PruneReport {
+    /// Paths whose existence could not be determined. Their rows were retained.
+    pub errors: Vec<scanner::ScanError>,
     /// Rows deleted because their file is gone.
     pub removed: u64,
     /// `albums` rows deleted because no track references them any more.
@@ -35,10 +37,17 @@ impl PruneReport {
 
     /// One-line summary for the status bar.
     pub fn summary(&self) -> String {
-        format!(
+        let mut summary = format!(
             "清理完成：移除 {} 首、{} 张专辑、{} 位艺人",
             self.removed, self.albums, self.artists
-        )
+        );
+        if !self.errors.is_empty() {
+            summary.push_str(&format!(
+                "（无法访问 {} 个路径，已保留）",
+                self.errors.len()
+            ));
+        }
+        summary
     }
 }
 
@@ -603,7 +612,7 @@ impl Library {
     /// can never wipe a library. Returns what was removed.
     pub fn prune_missing(&mut self, roots: &[PathBuf]) -> Result<PruneReport> {
         let roots = self.resolved_roots(roots)?;
-        prune_missing_conn(&self.conn, &roots)
+        prune_missing_conn(&self.conn, &roots, &[])
     }
 
     /// Delete `albums`/`artists` rows that no track references any more.
@@ -619,6 +628,8 @@ impl Library {
     /// Returns `None` when the path is not an audio file this library indexes or
     /// is shorter than `min_duration_secs`.
     pub fn ingest_path(&mut self, path: &Path) -> Result<Option<TrackId>> {
+        let absolute = scanner::lexical_abs(path);
+        let path = absolute.as_path();
         if self.settings.ignore_hidden && scanner::is_hidden_path(path, &self.settings.roots) {
             return Ok(None);
         }
@@ -643,12 +654,6 @@ impl Library {
         // An image referenced by a sibling .cue is represented by that sheet:
         // refresh the sheet's virtual tracks and never create a standalone row.
         if let Some(cue) = scanner::cue_referencing_image(path) {
-            self.conn
-                .execute(
-                    "DELETE FROM tracks WHERE path = ?1 AND cue_path IS NULL",
-                    params![path.to_string_lossy().as_ref()],
-                )
-                .map_err(schema::db)?;
             return scanner::index_cue_file(self, &cue);
         }
         let covers_dir = self.paths.covers_dir();
@@ -697,83 +702,45 @@ impl Library {
     ) -> Result<IncrementalReport> {
         let mut report = IncrementalReport::default();
         for event in changes.events() {
-            let path = event.path().clone();
-            // A directory event (an album folder renamed, moved or removed)
-            // carries no file extension; the watcher drops directories, so the
-            // old path arrives here only through a rename/delete of a parent.
-            // Drop the stale rows of every file under it.
-            if !path.is_file() && !path.exists() {
-                let removed = remove_under(&self.conn, &path)?;
-                if removed > 0 {
-                    report.removed += u64::try_from(removed).unwrap_or(u64::MAX);
-                    continue;
-                }
-            }
-            // A renamed/moved directory now lives at this path: scan its tree
-            // like a scoped scan so the tracks under the new name appear.
-            if path.is_dir() {
-                match self.scan(std::slice::from_ref(&path), &|_| {}) {
-                    Ok(scan) => {
-                        report.indexed += scan.indexed;
-                        report.removed += scan.removed;
-                        report.skipped += scan.skipped;
-                        report.errors.extend(scan.errors);
-                        report.warnings.extend(scan.warnings);
+            let path = scanner::lexical_abs(event.path());
+            // The batch may include a delete followed by a recreate. Probe once,
+            // distinguishing a confirmed removal from a transient I/O error.
+            match path.metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let removed = remove_under(&self.conn, &path)?;
+                    let linked = self.remove_path(&path)?;
+                    report.removed += removed as u64 + u64::from(linked);
+                    if removed == 0 && !linked {
+                        report.skipped += 1;
                     }
-                    Err(err) => report.errors.push(scanner::ScanError {
-                        path: path.clone(),
-                        message: err.to_string(),
-                    }),
                 }
-                continue;
-            }
-            match event {
-                crate::watcher::WatchEvent::Added(_) | crate::watcher::WatchEvent::Changed(_) => {
-                    match self.ingest_path(&path) {
-                        Ok(Some(_)) => report.indexed += 1,
-                        Ok(None) if !path.is_file() => {
-                            // A rename/move reports the old path as a change;
-                            // it no longer exists, so drop its stale row instead
-                            // of leaving a dead entry behind.
-                            match self.remove_path(&path) {
-                                Ok(true) => report.removed += 1,
-                                Ok(false) => report.skipped += 1,
-                                Err(err) => report.errors.push(scanner::ScanError {
-                                    path,
-                                    message: err.to_string(),
-                                }),
-                            }
+                Err(err) => report.errors.push(scanner::ScanError {
+                    path,
+                    message: err.to_string(),
+                }),
+                Ok(meta) if meta.is_dir() => {
+                    match self.scan(std::slice::from_ref(&path), &|_| {}) {
+                        Ok(scan) => {
+                            report.indexed += scan.indexed;
+                            report.removed += scan.removed;
+                            report.skipped += scan.skipped;
+                            report.errors.extend(scan.errors);
+                            report.warnings.extend(scan.warnings);
                         }
-                        Ok(None) => report.skipped += 1,
                         Err(err) => report.errors.push(scanner::ScanError {
                             path,
                             message: err.to_string(),
                         }),
                     }
                 }
-                crate::watcher::WatchEvent::Removed(_) => {
-                    if path.is_file() {
-                        // Delete+recreate inside one debounce window: the file is
-                        // back, so index it again instead of dropping its row.
-                        match self.ingest_path(&path) {
-                            Ok(Some(_)) => report.indexed += 1,
-                            Ok(None) => report.skipped += 1,
-                            Err(err) => report.errors.push(scanner::ScanError {
-                                path,
-                                message: err.to_string(),
-                            }),
-                        }
-                    } else {
-                        match self.remove_path(&path) {
-                            Ok(true) => report.removed += 1,
-                            Ok(false) => report.skipped += 1,
-                            Err(err) => report.errors.push(scanner::ScanError {
-                                path,
-                                message: err.to_string(),
-                            }),
-                        }
-                    }
-                }
+                Ok(_) => match self.ingest_path(&path) {
+                    Ok(Some(_)) => report.indexed += 1,
+                    Ok(None) => report.skipped += 1,
+                    Err(err) => report.errors.push(scanner::ScanError {
+                        path,
+                        message: err.to_string(),
+                    }),
+                },
             }
         }
         if report.removed > 0 {
@@ -789,7 +756,11 @@ impl Library {
         } else {
             roots.to_vec()
         };
-        let existing: Vec<PathBuf> = roots.into_iter().filter(|root| root.exists()).collect();
+        let existing: Vec<PathBuf> = roots
+            .iter()
+            .map(|root| scanner::lexical_abs(root))
+            .filter(|root| root.exists())
+            .collect();
         if existing.is_empty() {
             return Err(MError::Other(
                 "没有可用的库根目录，已跳过清理（避免误删）".to_string(),
@@ -1099,7 +1070,11 @@ pub(crate) fn stored_stat(conn: &Connection, path: &str) -> Result<Option<Stored
 ///
 /// Roots that do not exist are ignored, so an unmounted drive never empties the
 /// library; when no root exists at all nothing is touched.
-pub(crate) fn prune_missing_conn(conn: &Connection, roots: &[PathBuf]) -> Result<PruneReport> {
+pub(crate) fn prune_missing_conn(
+    conn: &Connection,
+    roots: &[PathBuf],
+    inaccessible: &[PathBuf],
+) -> Result<PruneReport> {
     let existing: Vec<PathBuf> = roots.iter().filter(|root| root.exists()).cloned().collect();
     let mut report = PruneReport::default();
     if existing.is_empty() {
@@ -1124,25 +1099,36 @@ pub(crate) fn prune_missing_conn(conn: &Connection, roots: &[PathBuf]) -> Result
         }
         out
     };
-    let missing: Vec<i64> = candidates
-        .into_iter()
-        .filter(|(_, path, audio_path, cue_path)| {
-            let key = PathBuf::from(path);
-            // Virtual CUE tracks live at the synthetic key but exist while their
-            // image (and, when recorded, the .cue sheet) still does.
-            let in_roots = path_within(&key, &existing)
-                || cue_path
-                    .as_deref()
-                    .is_some_and(|cue| path_within(Path::new(cue), &existing));
-            let exists = match (audio_path.as_deref(), cue_path.as_deref()) {
-                (Some(audio), Some(cue)) => Path::new(audio).exists() && Path::new(cue).exists(),
-                (Some(audio), None) => Path::new(audio).exists(),
-                (None, _) => key.exists(),
-            };
-            in_roots && !exists
-        })
-        .map(|(id, _, _, _)| id)
-        .collect();
+    let mut missing = Vec::new();
+    for (id, key, audio, cue) in candidates {
+        let audio = Path::new(audio.as_deref().unwrap_or(&key));
+        let cue = cue.as_deref().map(Path::new);
+        let paths = std::iter::once(audio).chain(cue);
+        if !paths.clone().any(|path| path_within(path, &existing))
+            || paths.clone().any(|path| path_within(path, inaccessible))
+        {
+            continue;
+        }
+        // A missing component cannot justify deleting a virtual track if the
+        // other component could not be checked.
+        let mut gone = false;
+        for path in paths {
+            match path.try_exists() {
+                Ok(exists) => gone |= !exists,
+                Err(err) => {
+                    report.errors.push(scanner::ScanError {
+                        path: path.to_path_buf(),
+                        message: err.to_string(),
+                    });
+                    gone = false;
+                    break;
+                }
+            }
+        }
+        if gone {
+            missing.push(id);
+        }
+    }
 
     if !missing.is_empty() {
         let tx = conn.unchecked_transaction().map_err(schema::db)?;
@@ -1206,6 +1192,7 @@ pub(crate) fn prune_orphans_conn(conn: &Connection) -> Result<PruneReport> {
         )
         .map_err(schema::db)? as u64;
     Ok(PruneReport {
+        errors: Vec::new(),
         removed: 0,
         albums,
         artists,

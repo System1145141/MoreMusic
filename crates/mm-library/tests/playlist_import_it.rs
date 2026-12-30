@@ -368,3 +368,89 @@ fn parse_errors_are_chinese_and_missing_extension_is_rejected() {
     assert!(err.to_string().contains("无法读取播放列表文件"), "{err}");
     assert!(lib.playlists().expect("playlists").is_empty());
 }
+
+#[test]
+fn relative_scan_watch_and_playlist_roundtrip_share_the_absolute_key() {
+    let (dir, mut lib) = temp_library();
+    // Keep the process working directory unchanged for parallel tests.
+    let cwd = std::env::current_dir().unwrap();
+    let media = tempfile::tempdir_in(&cwd).unwrap();
+    let root = media.path().strip_prefix(&cwd).unwrap();
+    let song = root.join("album/demo.wav");
+    write_wav(&song, 6);
+    lib.scan(&[root.to_owned()], &|_| {}).unwrap();
+    let absolute = cwd.join(&song);
+    let original = lib.track_by_path(&absolute).unwrap().unwrap().id;
+    let playlist = lib.create_playlist("saved").unwrap();
+    lib.add_to_playlist(playlist.id, &[original]).unwrap();
+    lib.set_favorite(original, true).unwrap();
+    lib.record_play(original, 100).unwrap();
+    lib.scan(&[media.path().to_owned(), root.join("album/..")], &|_| {})
+        .unwrap();
+    assert_eq!(lib.ingest_path(&song).unwrap(), Some(original));
+    for (ext, relative) in [("m3u8", true), ("pls", true), ("pls", false)] {
+        let file = dir.path().join(format!("lists/roundtrip-{relative}.{ext}"));
+        lib.export_playlist_file(playlist.id, &file, relative)
+            .unwrap();
+        let imported = lib.import_playlist_file(&file).unwrap();
+        assert_eq!(
+            lib.playlist_tracks(imported.playlist.id).unwrap()[0].id,
+            original
+        );
+    }
+    assert_eq!(lib.count_tracks().unwrap(), 1);
+    assert!(lib.is_favorite(original).unwrap());
+    assert_eq!(lib.history(1).unwrap()[0].id, original);
+}
+
+#[test]
+fn verified_relative_rescan_preserves_links_and_leaves_ambiguous_paths_alone() {
+    let (_dir, mut lib) = temp_library();
+    let cwd = std::env::current_dir().unwrap();
+    let media = tempfile::tempdir_in(&cwd).unwrap();
+    let root = media.path().strip_prefix(&cwd).unwrap();
+    let mut ids = Vec::new();
+    for file in ["first.wav", "duplicate.wav", "changed.wav"] {
+        let song = root.join(file);
+        write_wav(&song, 6);
+        // Simulate the pre-upgrade scanner's raw key and stored stat.
+        ids.push(lib.upsert_track(&mut Track::local(song)).unwrap());
+    }
+    let abs_id = lib
+        .upsert_track(&mut Track::local(media.path().join("duplicate.wav")))
+        .unwrap();
+    let playlist = lib.create_playlist("legacy").unwrap();
+    lib.add_to_playlist(playlist.id, &ids).unwrap();
+    lib.set_favorite(ids[1], true).unwrap();
+    lib.set_rating(ids[1], 4).unwrap();
+    lib.record_play(ids[1], 100).unwrap();
+    lib.record_play(abs_id, 200).unwrap();
+    write_wav(&root.join("changed.wav"), 8);
+    lib.scan(&[root.to_owned()], &|_| {}).unwrap();
+    assert_eq!(
+        lib.track_by_path(&media.path().join("first.wav"))
+            .unwrap()
+            .unwrap()
+            .id,
+        ids[0]
+    );
+    assert_eq!(
+        lib.playlist_tracks(playlist.id)
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        [ids[0], abs_id, ids[2]]
+    );
+    assert!(lib.is_favorite(abs_id).unwrap());
+    assert_eq!(lib.get_track(abs_id).unwrap().unwrap().rating, 4);
+    assert_eq!(lib.history_entries(10).unwrap().len(), 2);
+    assert_eq!(
+        lib.track_by_path(&root.join("changed.wav"))
+            .unwrap()
+            .unwrap()
+            .id,
+        ids[2]
+    );
+    assert_eq!(lib.count_tracks().unwrap(), 4);
+}

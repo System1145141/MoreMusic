@@ -158,7 +158,7 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 /// Make `base_dir` absolute (using the process cwd when needed) and lexical.
-fn absolute_base(base_dir: &Path) -> PathBuf {
+pub(crate) fn absolute_base(base_dir: &Path) -> PathBuf {
     if base_dir.is_absolute() {
         normalize_lexical(base_dir)
     } else {
