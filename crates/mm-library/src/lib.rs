@@ -50,8 +50,8 @@ pub use playlist_import::{
 pub use query::{AlbumEntry, ArtistEntry, HistoryEntry, LibraryStats, ScanRecord, TrackQuery};
 pub use resume::{MAX_RESUME_BUCKETS, RESUME_BUCKETS_KV_KEY, ResumeBucket};
 pub use scanner::{
-    BATCH_SIZE, PROGRESS_EVERY, ScanError, ScanProgress, ScanReport, default_extensions,
-    read_track, scan,
+    BATCH_SIZE, PROGRESS_EVERY, ScanDetails, ScanError, ScanIssue, ScanIssueKind, ScanProgress,
+    ScanReport, default_extensions, read_track, scan,
 };
 pub use schema::SCHEMA_VERSION;
 pub use tags::{CoverEdit, LyricsEdit, TagEdit};

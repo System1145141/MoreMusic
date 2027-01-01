@@ -24,7 +24,20 @@ worker threads: library scan, tag parsing, provider HTTP, lyrics fetch
   `audio.exclusive` on, the stream comes from `mm-platform`'s WASAPI exclusive
   backend; a busy/unsupported device falls back to the cpal shared stream with
   a warning, and the status bar shows 独占/共享.
-- The DSP chain (`mm_dsp::Chain`) runs on the player thread, about 200 ms ahead
+- The feeder publishes whole stereo blocks. A short read silences the missing
+  tail and leaves any newly published frames for the next callback. CPAL
+  underruns keep the current device and decoder. On Linux the same recovery
+  applies to ALSA I/O errors from `snd_pcm_avail_delay`. The player waits for
+  a data callback for up to two device periods or 500 ms, whichever is longer.
+  Repeated errors without progress share one deadline. A disconnected device
+  or invalidated stream triggers immediate fallback to the default output.
+- The feeder normally queues 200 ms and reserves room for two device buffers
+  when that takes more, up to 96,000 stereo frames. A backend underrun or a
+  dry playback ring raises the target to at least 400 ms within that limit.
+  After 10 seconds without another underrun the extra audio drains naturally.
+  Waiting for more download data and draining the end of a track do not count
+  as missed refills. Playback time advances only for consumed audio frames.
+- The DSP chain (`mm_dsp::Chain`) runs on the player thread, normally 200 ms ahead
   of the audible position, so the 31 cascaded biquads and the FFT analysers
   never run in the callback. Playback speed is time-stretched before sample-rate
   conversion (`mm-audio::tempo`: WSOLA 0.5–2.0×, phase vocoder outside, 1.0×

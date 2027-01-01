@@ -25,7 +25,7 @@ presets, the share-code format and the plugin's quirks.
 
 | Check | Result |
 | --- | --- |
-| `cargo test --workspace` | **1326 passed, 0 failed, 7 ignored** (6 live-network tests in mm-provider and the 5 000-track perf gate) — measured 2026-12-27 for v0.7.0 on Rust **1.100.1** (2 new v0.7 live spikes run manually and passed). `mm-ui` alone has **364** lib tests, `mm-app` **173**, `mm-provider` **183** unit tests (+6 ignored) |
+| `cargo test --offline --locked --workspace -- --test-threads=2` | **1,383 passed, 0 failed, 7 ignored** on Linux with Rust **1.100.1** on 2027-01-01. The 5,000-file scan test passed separately. The six live Kugou tests were skipped. See the [12 regression checks](docs/v0.7.0-bug-handoff.md). |
 | `cargo clippy --workspace --all-targets -D warnings` | clean on Rust **1.100.1** and **1.101.0** (1.101.0 is the version CI/release workflows pin); `cargo fmt --all -- --check` clean on both |
 | `scripts/smoke.sh` | **passes headless without ffmpeg** (Python-generated WAV fixtures, `python3` fallback when `python` is absent): selftest, scan, EQ JSON round-trip, playlist `.m3u8`/`.pls` export → re-import round-trip and `--list-devices`; reference capture skipped unless `MOREMUSIC_SMOKE_AUDIO=1` on a real audio output device (CI `smoke` job runs it on pinned Rust 1.101.0) |
 | 31-band plugin parity | 5 golden tests against the plugin's own constants (frequencies, 35 presets, 23 effects, advanced defaults, JSON keys) |
@@ -58,7 +58,7 @@ Requires Rust 1.90+. Windows 10/11 is the primary target; Linux/macOS build from
 | Flag | Effect |
 | --- | --- |
 | `-h, --help` / `-V, --version` | print the option summary / version and exit |
-| `--scan [DIR...]` | index the given folders (or `library.roots`) and exit |
+| `--scan [DIR...]` | index the given folders (or `library.roots`), print changes and reasons for skips or failures, then exit |
 | `--play-online <QUERY or HASH>` | search Kugou, resolve the first hit, and play it headlessly from the growing cache file when the format allows (reports bytes-at-start and first-audio latency, then underruns) |
 | `--seconds N` | how long `--play-online` plays (default 8) |
 | `--fetch-lyric <QUERY or HASH>` | print the online lyrics of one track: a bare hash (or a full `TrackId` wire form) is fetched directly, anything else is searched and the first hit used. Prints the format, the matched title/artist and the duration difference, the line count and whether the timing is per word, then the first 20 lines. Exits 1 when there is nothing |
@@ -123,6 +123,32 @@ returns a URL. After logging in the provider unlocks the higher qualities the ac
 to (this path is not verified against a real member account). The player reports the *delivered* quality rather than the requested one, and shows
 `试听片段（N 秒）· 完整版需要会员` when the stream is shorter than the track.
 
+### Playback under CPU load
+
+After an underrun, MoreMusic temporarily buffers more audio and keeps the
+current output active while it recovers. If you still hear gaps under load,
+try increasing **设置 → 音频 → 缓冲 (ms)** from the default `40` to `80`
+(`audio.bufferMs` in `config.toml`). A larger device buffer can delay controls
+such as pause and seek.
+
+### Scanning a library
+
+Press `R` to add your first music folder or rescan configured folders. By default,
+the scanner skips audio files shorter than five seconds. To include short clips,
+set **设置 → 音乐库 → 最短时长 (秒)** to `0` (`library.minDurationSecs` in
+`config.toml`) and rescan.
+
+After a scan, press `F7` or choose **查看最近扫描报告** on Home. The report shows
+added, updated and removed tracks, the duration limit used for that scan, and up
+to ten examples per category. A duplicate means the same path was visited through
+overlapping folders. CUE segments count as tracks, even when they share one file.
+The latest report stays available until another scan finishes or the app exits.
+
+If a folder or CUE image is unreadable, restore access and rescan. The scanner
+keeps the affected tracks and their favourites, playlist entries and history.
+With `library.pruneMissing` enabled, confirmed missing files within scanned folders
+are still removed from the index.
+
 ## Keys
 
 | Key | Action |
@@ -135,17 +161,18 @@ to (this path is not verified against a real member account). The player reports
 | [ / ] | previous / next track (`n` / `p` are the rebindable next/prev defaults; screen-local `n`/`p` actions still take precedence) |
 | left / right | seek -/+ 5 s (now playing; with shift 30 s) |
 | + / - | volume |
-| m / s / r / t / f | mute / shuffle / repeat / theme / favourite |
+| m / s / r / t / f | mute / shuffle / repeat / theme / toggle favourite for the selected local track, including local search results |
 | R | with no music folders configured, ask for a folder to add; otherwise rescan (confirm); Settings `Shift-R` resets **all** settings (confirm) |
-| a / A | enqueue / insert right after the currently playing entry (shuffle puts it at the shuffle tail; the toast says so) |
+| F7 | open the latest scan report from this run, also available from Home. Use `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` or the mouse wheel to scroll, and `Esc`, `F7` or `✕` to close |
+| a / A | append the selected local track or insert it next, including from local search results. Shuffle puts it at the shuffle tail. During online playback, press Enter on a local track to switch to a local queue first. |
 | p | add the selected track to a playlist chosen from a picker (↑↓ or j/k, Enter; mouse-clickable) |
 | Enter / F2 | 自建歌单: open the selected playlist's tracks (or double-click the row) / rename the playlist; Esc returns to the playlist list |
-| d / J / K / o | remove (confirm; the queue asks too) / reorder the queue or an open playlist / cycle sort |
+| d / J / K / o | delete a selected playlist or remove a track from the open playlist or queue (all require confirmation) / reorder the queue or an open playlist / cycle sort |
 | x / X | library tracks tab: `x` toggles the “only unsupported-format legacy rows” filter; `X` opens the confirm dialog to remove those rows from the index only (files on disk are untouched) |
 | O | 自建歌单: export the selected or open playlist to `.m3u8`/`.pls` (default target `<config>/playlists-export/`) |
 | n / i / y | 自建歌单: create a playlist (`n`) / **import an M3U/M3U8/PLS file** (`i`, library and playlists screens; path dialog) / export a backup v2 JSON to `<config-dir>/backups/` (`y`; scrubbed settings + `library.roots` + playlists/favourites/history/ratings; v1 backups still restore in Settings) |
 | E | **tag editor modal** on the selected local track (title / artist / album / album artist / track no / year / genre / cover / embedded lyrics). `↑↓`/`j k` (or click) a row, `Enter` edits / confirms, `Ctrl+S` saves, `Esc` reverts an edit or closes; cover/lyrics fields: empty = keep, `-` = remove, otherwise a local PNG/JPEG path or lyric text. CUE virtual tracks and online tracks are rejected |
-| z / Z | rating +1 / −1 (both wrap around 0–5) |
+| z / Z | rating +1 / −1 for the selected local track, including local search results (both wrap around 0–5) |
 | / | search (online results: `n` / `p` page forward / back; `←`/`→` switch 综合/单曲/歌单/专辑/歌手/MV; `c`/`v`/`h`/`e` comments / MV / heart / enqueue on track hits) |
 | 1-9 | 推荐 / 探索发现 / 我最喜爱 / 本地音乐 / 播放历史 / 自建歌单 / 播放队列（浮窗） / 均衡器（浮窗） / 设置（浮窗） |
 | 0 / ? | help window (either key toggles it; `j`/`k`, `PgUp`/`PgDn`, `g`/`G`, Home/End scroll) |

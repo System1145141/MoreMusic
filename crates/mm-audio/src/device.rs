@@ -34,9 +34,9 @@
 //! Only the channel fan-out writes into the device buffer.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -142,9 +142,88 @@ impl OutputMode {
     }
 }
 
+/// Per-stream notifications. Only the player thread reads the clock.
+#[derive(Default)]
+struct StreamSignals {
+    xrun: AtomicBool,
+    recovery: AtomicU8,
+    failed: AtomicBool,
+}
+
+impl StreamSignals {
+    // A new burst must be distinguishable from an ongoing one even if both
+    // the successful callback and the next error arrive between player ticks.
+    const HEALTHY: u8 = 0;
+    const REPORTED: u8 = 1;
+    const TIMING: u8 = 2;
+
+    fn underrun(&self) {
+        if self
+            .recovery
+            .compare_exchange(
+                Self::HEALTHY,
+                Self::REPORTED,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            self.xrun.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn report(&self, err: cpal::Error, on_error: &dyn Fn(String)) {
+        use cpal::ErrorKind;
+        match err.kind() {
+            // CPAL re-primes the stream itself and reports a separate error
+            // if that fails. No need to reopen the decoder on an underrun.
+            ErrorKind::Xrun => self.underrun(),
+            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {}
+            // ALSA can report a burst of unclassified I/O errors from
+            // snd_pcm_avail_delay during recovery. Its worker keeps polling.
+            // Give it a chance to deliver audio before declaring the stream lost.
+            #[cfg(target_os = "linux")]
+            ErrorKind::BackendError
+                if err.message().is_some_and(|message| {
+                    message.contains("'snd_pcm_avail_delay'") && message.ends_with(" (5)'")
+                }) =>
+            {
+                self.underrun();
+            }
+            _ => {
+                if !self.failed.swap(true, Ordering::Relaxed) {
+                    on_error(format!("音频流错误：{err}"));
+                }
+            }
+        }
+    }
+
+    fn data_ready(&self) {
+        self.recovery.store(Self::HEALTHY, Ordering::Relaxed);
+    }
+
+    fn stalled(&self, since: &mut Option<Instant>, now: Instant, grace: Duration) -> bool {
+        match self.recovery.compare_exchange(
+            Self::REPORTED,
+            Self::TIMING,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => *since = Some(now),
+            Err(Self::TIMING) => return now.duration_since(*since.get_or_insert(now)) >= grace,
+            Err(_) => *since = None,
+        }
+        false
+    }
+}
+
 /// The opened backend: shared CPAL or WASAPI/ALSA exclusive from `mm-platform`.
 enum Backend {
-    Shared(cpal::Stream),
+    Shared {
+        stream: cpal::Stream,
+        signals: Arc<StreamSignals>,
+        error_since: Option<Instant>,
+    },
     Exclusive(mm_platform::ExclusiveStream),
 }
 
@@ -198,9 +277,43 @@ impl OutputStream {
         self.channels
     }
 
-    /// Buffer size in frames requested from the backend (0 = backend default).
+    /// Output buffer size in frames, using the accepted request when the backend
+    /// cannot report the negotiated size (0 = unknown).
     pub fn buffer_frames(&self) -> u32 {
         self.buffer_frames
+    }
+
+    /// Coalesce backend underruns until the player thread next refills the ring.
+    pub(crate) fn take_xrun(&self) -> bool {
+        match &self.backend {
+            Backend::Shared { signals, .. } => signals.xrun.swap(false, Ordering::Relaxed),
+            Backend::Exclusive(_) => false,
+        }
+    }
+
+    /// Only the player thread times recovery. A paused stream cannot provide
+    /// evidence of progress, so start a fresh interval when playback resumes.
+    pub(crate) fn backend_stalled(&mut self, now: Instant) -> bool {
+        let Backend::Shared {
+            signals,
+            error_since,
+            ..
+        } = &mut self.backend
+        else {
+            return false;
+        };
+        if self.paused.load(Ordering::Relaxed) {
+            *error_since = None;
+            return false;
+        }
+        let two_periods = Duration::from_secs_f64(
+            2.0 * f64::from(self.buffer_frames) / f64::from(self.sample_rate.max(1)),
+        );
+        signals.stalled(
+            error_since,
+            now,
+            two_periods.max(Duration::from_millis(500)),
+        )
     }
 
     /// Whether the stream is currently paused.
@@ -217,7 +330,7 @@ impl OutputStream {
     /// Start (or resume) the data callback. Returns `false` when the backend refused.
     pub fn resume(&self) -> bool {
         let resumed = match &self.backend {
-            Backend::Shared(stream) => match stream.play() {
+            Backend::Shared { stream, .. } => match stream.play() {
                 Ok(()) => true,
                 Err(err) => {
                     tracing::warn!("failed to resume output stream: {err}");
@@ -240,8 +353,13 @@ impl OutputStream {
 
     /// Pause the data callback. Returns `false` when the backend refused.
     pub fn pause(&self) -> bool {
+        // A newly opened ALSA output is still PREPARED. Pausing it before its
+        // first play (or pausing it again on close) can fail with EBADFD.
+        if self.is_paused() {
+            return true;
+        }
         let paused = match &self.backend {
-            Backend::Shared(stream) => match stream.pause() {
+            Backend::Shared { stream, .. } => match stream.pause() {
                 Ok(()) => true,
                 Err(err) => {
                     tracing::warn!("failed to pause output stream: {err}");
@@ -407,8 +525,8 @@ fn exclusive_fallback_warning(err: &mm_platform::ExclusiveError) -> String {
 /// block. The closure is taken out of its slot on the first callback; when the stream cannot be
 /// built it stays available for the automatic fallback to the default device.
 ///
-/// `on_error` receives asynchronous stream errors (device unplugged, xrun, invalidated stream) as
-/// human-readable Chinese messages; the player forwards them as `PlayerEvent::Error`.
+/// `on_error` receives asynchronous failures (device unplugged, invalidated stream) as
+/// human-readable Chinese messages. Recoverable backend notifications leave playback running.
 pub fn open_output_stream<F, E>(cfg: &OutputConfig, fill: F, on_error: E) -> MResult<OpenOutcome>
 where
     F: FnMut(&mut [f32]) + Send + 'static,
@@ -739,23 +857,33 @@ where
     };
     let scratch = usize::try_from(resolved.buffer_frames.unwrap_or(SCRATCH_FRAMES as u32))
         .unwrap_or(SCRATCH_FRAMES);
+    let signals = Arc::new(StreamSignals::default());
+    let report = {
+        let signals = Arc::clone(&signals);
+        let on_error = Arc::clone(on_error);
+        move |err| signals.report(err, on_error.as_ref())
+    };
     let stream = match build_stream(
         device,
         &stream_config,
         Arc::clone(shared),
-        Arc::clone(on_error),
+        Arc::clone(&signals),
+        report.clone(),
         scratch,
     ) {
         Ok(stream) => stream,
-        Err(err) if matches!(err.kind(), cpal::ErrorKind::UnsupportedConfig) => {
+        Err(err)
+            if err.kind() == cpal::ErrorKind::UnsupportedConfig
+                && resolved.buffer_frames.is_some() =>
+        {
             warnings.push(format!("设备拒绝了固定缓冲，改用后端默认缓冲（{err}）"));
-            let mut relaxed = stream_config;
-            relaxed.buffer_size = BufferSize::Default;
+            stream_config.buffer_size = BufferSize::Default;
             build_stream(
                 device,
-                &relaxed,
+                &stream_config,
                 Arc::clone(shared),
-                Arc::clone(on_error),
+                Arc::clone(&signals),
+                report,
                 scratch,
             )
             .map_err(|err| MError::Audio(format!("无法打开音频输出设备“{name}”：{err}")))?
@@ -766,9 +894,21 @@ where
             )));
         }
     };
+    let buffer_frames = stream
+        .buffer_size()
+        .ok()
+        .filter(|&n| n > 0)
+        .unwrap_or(match stream_config.buffer_size {
+            BufferSize::Fixed(frames) => frames,
+            BufferSize::Default => 0,
+        });
     let is_default = default_device_name().as_deref() == Some(name.as_str());
     Ok(OutputStream {
-        backend: Backend::Shared(stream),
+        backend: Backend::Shared {
+            stream,
+            signals,
+            error_since: None,
+        },
         info: DeviceInfo {
             name,
             is_default,
@@ -779,7 +919,7 @@ where
         mode: OutputMode::Shared,
         sample_rate,
         channels,
-        buffer_frames: resolved.buffer_frames.unwrap_or(0),
+        buffer_frames,
         paused: AtomicBool::new(true),
     })
 }
@@ -789,20 +929,26 @@ fn build_stream<F>(
     device: &cpal::Device,
     config: &StreamConfig,
     fill: Arc<Mutex<Option<F>>>,
-    on_error: Arc<dyn Fn(String) + Send + Sync>,
+    signals: Arc<StreamSignals>,
+    on_error: impl FnMut(cpal::Error) + Send + 'static,
     scratch_frames: usize,
 ) -> std::result::Result<cpal::Stream, cpal::Error>
 where
     F: FnMut(&mut [f32]) + Send + 'static,
 {
     let channels = usize::from(config.channels.max(1));
-    let scratch_frames = scratch_frames.clamp(64, 16_384);
+    let scratch_frames = if channels == 2 {
+        0
+    } else {
+        scratch_frames.clamp(64, 16_384)
+    };
     let mut scratch = vec![0.0_f32; scratch_frames * 2];
     let mut local: Option<F> = None;
     let mut taken = false;
     device.build_output_stream::<f32, _, _>(
         *config,
         move |data: &mut [f32], _info| {
+            signals.data_ready();
             if !taken {
                 // Once only: move the fill closure out of its slot, then never lock again.
                 let mut slot = match fill.lock() {
@@ -818,6 +964,11 @@ where
                 data.fill(0.0);
                 return;
             };
+            if channels == 2 {
+                data.fill(0.0);
+                closure(data);
+                return;
+            }
             let frames = data.len() / channels;
             let mut written = 0;
             while written < frames {
@@ -831,7 +982,7 @@ where
                 written += block_frames;
             }
         },
-        move |err| on_error(format!("音频流错误：{err}")),
+        on_error,
         Some(OPEN_TIMEOUT),
     )
 }
@@ -869,6 +1020,96 @@ pub fn interleave_to_device(stereo: &[f32], out: &mut [f32], channels: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_notifications_do_not_trigger_device_recovery() {
+        use cpal::ErrorKind;
+        let signals = StreamSignals::default();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let send = |message| tx.send(message).expect("listener");
+        signals.report(ErrorKind::RealtimeDenied.into(), &send);
+        signals.report(ErrorKind::DeviceChanged.into(), &send);
+        assert!(!signals.xrun.load(Ordering::Relaxed));
+        for _ in 0..10 {
+            signals.report(ErrorKind::Xrun.into(), &send);
+        }
+        assert!(signals.xrun.swap(false, Ordering::Relaxed));
+        assert!(rx.is_empty());
+
+        // A real failure immediately after an xrun must still reach the player.
+        for kind in [
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::StreamInvalidated,
+            ErrorKind::BackendError,
+        ] {
+            let signals = StreamSignals::default();
+            signals.report(ErrorKind::Xrun.into(), &send);
+            signals.report(kind.into(), &send);
+            signals.report(kind.into(), &send);
+            assert_eq!(rx.try_recv().unwrap(), format!("音频流错误：{kind}"));
+            assert!(rx.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alsa_error_bursts_allow_progress_but_cannot_extend_the_deadline() {
+        let signals = StreamSignals::default();
+        let report = || {
+            signals.report(
+                cpal::Error::with_message(
+                    cpal::ErrorKind::BackendError,
+                    "ALSA function 'snd_pcm_avail_delay' failed with error 'I/O error (5)'",
+                ),
+                &|_| panic!("premature fallback"),
+            )
+        };
+        let now = Instant::now();
+        let grace = Duration::from_millis(500);
+        let mut since = None;
+        report();
+        assert!(!signals.stalled(&mut since, now, grace));
+        signals.data_ready();
+        assert!(!signals.stalled(&mut since, now + grace, grace));
+        assert!(since.is_none());
+        for _ in 0..1_000 {
+            report();
+        }
+        assert!(signals.xrun.swap(false, Ordering::Relaxed));
+        assert!(!signals.stalled(&mut since, now + grace, grace));
+        report();
+        assert!(signals.stalled(&mut since, now + grace * 2, grace));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        signals.report(cpal::ErrorKind::DeviceNotAvailable.into(), &|e| {
+            tx.send(e).unwrap()
+        });
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn progress_between_polls_gives_the_next_underrun_its_own_deadline() {
+        let signals = StreamSignals::default();
+        let report = || {
+            signals.report(cpal::ErrorKind::Xrun.into(), &|_| {
+                panic!("unexpected fallback")
+            })
+        };
+        let now = Instant::now();
+        let grace = Duration::from_millis(500);
+        let mut since = None;
+        report();
+        assert!(!signals.stalled(&mut since, now, grace));
+        assert!(signals.xrun.swap(false, Ordering::Relaxed));
+        signals.data_ready();
+        report();
+        assert!(!signals.stalled(&mut since, now + grace, grace));
+        assert!(signals.xrun.swap(false, Ordering::Relaxed));
+        report();
+        assert!(signals.stalled(&mut since, now + grace * 2, grace));
+        assert!(!signals.xrun.load(Ordering::Relaxed));
+        signals.data_ready();
+        assert!(!signals.stalled(&mut since, now + grace * 3, grace));
+    }
 
     #[test]
     fn buffer_frames_clamp_to_the_documented_window() {

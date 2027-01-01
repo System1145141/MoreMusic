@@ -13,8 +13,8 @@
 //!
 //! The audio callback owns only the ring buffer's consumer side and a few atomics
 //! (gain, mute, frame counter, flush epoch). It never allocates, never locks and never logs, so
-//! the realtime path stays safe. The DSP chain runs on the player thread (`200 ms` ahead of the
-//! audible position), which keeps the callback free of 31 cascaded biquads and FFT work while
+//! the realtime path stays safe. The DSP chain normally runs `200 ms` ahead of playback on the
+//! player thread, which keeps the callback free of 31 cascaded biquads and FFT work while
 //! still producing the meters the spectrum widget needs. This is a documented deviation from the
 //! "chain inside the callback" wording in `docs/architecture.md`: the observable behaviour (audio
 //! is EQ'd, spectrum is pre/post EQ) is identical, and the callback is stricter than the contract
@@ -31,8 +31,8 @@
 //! ## Position bookkeeping
 //!
 //! The audible position is derived from the callback's frame counter, not from what the decoder
-//! has already produced, so the reported position always matches what the user hears (the ring
-//! buffer is `200` ms deep). `base_ms` + frames since `base_played` scaled by speed gives the
+//! has already produced, so changing the ring fill target does not move the playback clock.
+//! `base_ms` + frames since `base_played` scaled by speed gives the
 //! position; `base_played` is deliberately placed *ahead* of the counter when a new track starts
 //! behind already queued audio (gapless switch), so the new track reports `0` until its first
 //! sample is actually audible.
@@ -66,6 +66,9 @@ const RING_FRAMES: usize = 96_000;
 const BLOCK_FRAMES: usize = 512;
 /// How much audio the feeder keeps queued, in milliseconds.
 const TARGET_MS: u64 = 200;
+/// Absorb further scheduling delays for a short period after an underrun.
+const RECOVERY_TARGET_MS: u64 = 400;
+const RECOVERY_WINDOW: Duration = Duration::from_secs(10);
 /// Source frames decoded per decoder read.
 const DECODE_FRAMES: usize = 4_096;
 /// How far ahead of the end of the track the next decoder is opened (gapless).
@@ -78,13 +81,22 @@ const SPECTRUM_INTERVAL: Duration = Duration::from_millis(33);
 const GAIN_SMOOTHING: f32 = 0.002;
 /// Sanity clamp for the ring capacity computation.
 const MIN_TARGET_FRAMES: usize = 1_024;
-/// How long to wait for the callback to acknowledge a flush before assuming it is dead.
+/// Scheduling slack in addition to the device period for a flush acknowledgement.
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 /// Length of the built-in pause / resume / play / stop fade in milliseconds.
 pub const FADE_MS: u32 = 12;
 /// How long the player thread waits for the callback to finish a fade-out before pausing or
 /// flushing the stream anyway.
 const FADE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Some backends request two blocks back to back at startup or after an xrun.
+/// Cap both preroll and steady-state targets at the actual ring capacity.
+fn buffer_goal(rate: u32, ms: u64, device_frames: u32) -> usize {
+    let frames = u64::from(rate) * ms / 1_000;
+    frames
+        .max(2 * u64::from(device_frames))
+        .min(RING_FRAMES as u64) as usize
+}
 
 /// Equal-power crossfade gains for fade progress `t` (`0.0..=1.0`).
 ///
@@ -346,10 +358,8 @@ struct SharedOutput {
     frames_played: AtomicU64,
     /// Number of callbacks that ran dry.
     underruns: AtomicU64,
-    /// Set while the current source is a download that has not finished yet.
-    ///
-    /// A callback that runs dry because the file simply has not arrived yet is expected, not a
-    /// fault, so those short reads are not counted as underruns.
+    /// Suppress expected short reads during a stream seek or a wait for missing bytes.
+    /// A download that is still growing can already have plenty of playable audio.
     waiting_for_data: AtomicBool,
     /// Flush epoch requested by the player thread.
     flush_seq: AtomicU64,
@@ -1009,15 +1019,6 @@ impl Source {
         })
     }
 
-    /// True while this source is waiting for bytes the download has not delivered yet.
-    fn is_waiting_for_data(&self) -> bool {
-        self.seek_state.is_some()
-            || self
-                .stream
-                .as_ref()
-                .is_some_and(|progress| !progress.is_done())
-    }
-
     /// Duration of the source in milliseconds.
     fn duration_ms(&self) -> u64 {
         self.duration_ms
@@ -1409,6 +1410,8 @@ struct Player {
     base_played: u64,
     pending_device: Option<String>,
     flush_started: Option<Instant>,
+    last_underruns: u64,
+    extra_buffer_until: Option<Instant>,
     /// Set by `PlayerCommand::Shutdown`; makes `handle` return `true` so the
     /// main loop exits even while a `PlayerHandle` is still alive.
     shutdown_requested: bool,
@@ -1468,6 +1471,8 @@ impl Player {
             base_played: 0,
             pending_device: None,
             flush_started: None,
+            last_underruns: 0,
+            extra_buffer_until: None,
             shutdown_requested: false,
             reference_job: None,
             last_position: Instant::now(),
@@ -1606,15 +1611,18 @@ impl Player {
         // Drain chain notifications on EVERY player loop, including paused/stopped
         // loops and iterations where `produced == 0` (FIX-08 / FIX-09).
         self.drain_chain_notifications();
-        // A stream that has not finished can legitimately leave the ring empty: the callback must
-        // not count those short reads as underruns (see `SharedOutput::waiting_for_data`).
-        self.shared.waiting_for_data.store(
-            self.src.as_ref().is_some_and(Source::is_waiting_for_data),
-            Ordering::Relaxed,
-        );
-        if self.shared.stream_lost.swap(false, Ordering::Relaxed) {
+        if self.shared.stream_lost.swap(false, Ordering::Relaxed)
+            || self
+                .out
+                .as_mut()
+                .is_some_and(|out| out.backend_stalled(Instant::now()))
+        {
             self.recover_stream()?;
         }
+        self.shared.waiting_for_data.store(
+            self.stream_stalled || self.stream_seek_active() || self.pending_eof,
+            Ordering::Relaxed,
+        );
         if self.stream_seek_active() {
             self.pump_stream_seek()?;
         } else if self.state == PlaybackState::Playing {
@@ -1661,28 +1669,36 @@ impl Player {
             return Ok(());
         }
         if !self.flush_settled() {
-            // Give the callback a moment to drain; if it never acknowledges (device error, stream
-            // invalidated) treat the ring as empty instead of stalling playback forever.
-            let waited = self
-                .flush_started
-                .map(|started| started.elapsed())
-                .unwrap_or_default();
-            if waited < FLUSH_TIMEOUT {
-                return Ok(());
+            // Only a running callback can discard the previous track. Never
+            // publish new samples on top of it, even if the device is late.
+            if let Some(out) = &self.out
+                && out.is_paused()
+                && !out.resume()
+            {
+                return self.recover_stream();
             }
-            tracing::warn!("audio callback did not acknowledge a flush in time; dropping the ring");
-            self.shared.flush_ack.store(
-                self.shared.flush_seq.load(Ordering::Relaxed),
-                Ordering::Relaxed,
+            let period = Duration::from_secs_f64(
+                f64::from(self.device_buffer_frames()) / f64::from(self.device_rate.max(1)),
             );
-        }
-        let target = self.target_frames();
-        loop {
-            let queued = self.queued_frames();
-            if queued >= target {
-                break;
+            if self
+                .flush_started
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                >= FLUSH_TIMEOUT + period
+                && !self.flush_settled()
+            {
+                tracing::warn!("audio callback did not acknowledge flush, replacing output");
+                return self.recover_stream();
             }
-            let frames = BLOCK_FRAMES.min(target - queued);
+            return Ok(());
+        }
+        self.flush_started = None;
+        // Take one snapshot. Even if the callback consumes as fast as we decode,
+        // return to the command loop after this refill.
+        let target = self.target_frames(Instant::now());
+        let mut remaining = target.saturating_sub(self.queued_frames());
+        while remaining > 0 {
+            let frames = BLOCK_FRAMES.min(remaining);
             let mut block = std::mem::take(&mut self.block_mix);
             if block.len() < frames * 2 {
                 block.resize(frames * 2, 0.0);
@@ -1705,24 +1721,29 @@ impl Player {
             if produced > 0
                 && let Some(producer) = self.producer.as_mut()
             {
-                for sample in &block[..produced * 2] {
-                    if producer.push(*sample).is_err() {
-                        break;
-                    }
-                }
+                // Publish the whole block at once. The consumer can never see
+                // half of a stereo frame if the feeder is preempted.
+                producer
+                    .push_entire_slice(&block[..produced * 2])
+                    .map_err(|_| MError::Audio("音频缓冲区空间不足".to_string()))?;
             }
             self.block_mix = block;
             if produced < frames {
                 break;
             }
+            remaining -= produced;
         }
         self.resume_when_prerolled();
         Ok(())
     }
 
-    /// Frames that should be queued before the device stream is started (about 60 ms of preroll).
+    fn device_buffer_frames(&self) -> u32 {
+        self.out.as_ref().map_or(0, OutputStream::buffer_frames)
+    }
+
+    /// Queue at least 60 ms and enough for the device's initial requests.
     fn preroll_frames(&self) -> usize {
-        (self.device_rate as usize / 1_000 * 60).max(256)
+        buffer_goal(self.device_rate, 60, self.device_buffer_frames()).max(256)
     }
 
     /// Start the stream once enough audio is queued.
@@ -1732,7 +1753,7 @@ impl Player {
     /// produced yet. A source that is already exhausted counts as ready, so the last few frames of a
     /// short track still play.
     fn resume_when_prerolled(&mut self) {
-        if self.state != PlaybackState::Playing {
+        if self.state != PlaybackState::Playing || !self.flush_settled() {
             return;
         }
         let ready = self.queued_frames() >= self.preroll_frames()
@@ -2036,6 +2057,7 @@ impl Player {
     /// recoverable reads while still starved do not spam the UI.
     fn note_stream_stall(&mut self) {
         if !self.stream_stalled {
+            self.shared.waiting_for_data.store(true, Ordering::Relaxed);
             self.stream_stalled = true;
             let position_ms = self.position_ms() as u64;
             let duration_ms = self.duration_ms();
@@ -2055,6 +2077,7 @@ impl Player {
     fn clear_stream_stall(&mut self) {
         if self.stream_stalled {
             self.stream_stalled = false;
+            self.shared.waiting_for_data.store(false, Ordering::Relaxed);
             tracing::info!(
                 position_ms = self.position_ms() as u64,
                 "stream playback recovered after stall"
@@ -2082,8 +2105,8 @@ impl Player {
         if duration == 0 {
             // A container that cannot report a duration gives us no countdown.
             // The decoder reaching EOF is the only remaining signal: pre-open
-            // the next file then, while the ring still holds up to `TARGET_MS`
-            // of audio, instead of waiting for it to drain first.
+            // the next file then, while the ring still holds audio, instead
+            // of waiting for it to drain first.
             if reached_end {
                 self.prepare_next()?;
             }
@@ -2426,10 +2449,7 @@ impl Player {
                 if self.state == PlaybackState::Playing {
                     self.shared.open_gate(true);
                 }
-                self.shared.waiting_for_data.store(
-                    self.src.as_ref().is_some_and(Source::is_waiting_for_data),
-                    Ordering::Relaxed,
-                );
+                self.shared.waiting_for_data.store(false, Ordering::Relaxed);
                 self.emit_position();
                 Ok(true)
             }
@@ -2562,52 +2582,25 @@ impl Player {
 
     /// Ask the callback to drop everything queued before the next frame.
     ///
-    /// The callback only acknowledges a new epoch while it is running. When
-    /// the output stream is paused (after Stop, a failed load, or a seek while
-    /// paused) it cannot run, so waiting for the acknowledgement stalled the
-    /// next track for `FLUSH_TIMEOUT` and then pushed the new track on top of
-    /// the un-drained ring; the callback's next run then discarded both. A
-    /// paused stream is woken just long enough here to drain the ring and
-    /// acknowledge the epoch, then paused again.
+    /// Keep a paused device asleep. The first pump after resuming wakes it
+    /// and waits asynchronously for the callback to discard the old samples.
     fn request_flush(&mut self) {
+        self.last_underruns = self.shared.underruns.load(Ordering::Relaxed);
+        self.extra_buffer_until = None;
+        self.flush_started = None;
         if self.producer.is_none() {
             return;
         }
         if self.flush_settled() && self.queued_frames() == 0 {
-            self.flush_started = None;
             return;
         }
-        let paused = self.out.as_ref().is_some_and(|out| out.is_paused());
-        let epoch = self.shared.flush_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.flush_started = Some(Instant::now());
-        if !paused {
-            return;
-        }
-        // Wake the callback only to drain (the drain produces zeros, which
-        // must not be counted as an underrun).
-        let was_waiting = self.shared.waiting_for_data.swap(true, Ordering::Relaxed);
-        if let Some(out) = &self.out {
-            out.resume();
-        }
-        let deadline = Instant::now() + Duration::from_millis(50);
-        while self.shared.flush_ack.load(Ordering::Relaxed) < epoch && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_micros(200));
-        }
-        if let Some(out) = &self.out {
-            out.pause();
-        }
-        self.shared
-            .waiting_for_data
-            .store(was_waiting, Ordering::Relaxed);
-        if self.shared.flush_ack.load(Ordering::Relaxed) >= epoch {
-            self.flush_started = None;
-        }
+        self.shared.flush_seq.fetch_add(1, Ordering::Release);
     }
 
     /// True when the callback has applied every flush we asked for.
     fn flush_settled(&self) -> bool {
         self.shared.flush_seq.load(Ordering::Relaxed)
-            <= self.shared.flush_ack.load(Ordering::Relaxed)
+            <= self.shared.flush_ack.load(Ordering::Acquire)
     }
 
     /// Frames waiting in the ring.
@@ -2621,10 +2614,28 @@ impl Player {
         }
     }
 
-    /// How many frames the feeder keeps queued.
-    fn target_frames(&self) -> usize {
-        let frames = u64::from(self.device_rate) * TARGET_MS / 1_000;
-        (frames as usize).clamp(MIN_TARGET_FRAMES, RING_FRAMES / 2)
+    /// Raise the software target in place after a missed deadline. When the
+    /// window expires the surplus drains naturally, with no flush or seek.
+    fn target_frames(&mut self, now: Instant) -> usize {
+        let underruns = self.shared.underruns.load(Ordering::Relaxed);
+        let xrun = self.out.as_ref().is_some_and(OutputStream::take_xrun);
+        if xrun || underruns != self.last_underruns {
+            if self.extra_buffer_until.is_none_or(|until| now >= until) {
+                tracing::debug!(
+                    xrun,
+                    underruns,
+                    "audio underrun, buffering ahead on the current output"
+                );
+            }
+            self.last_underruns = underruns;
+            self.extra_buffer_until = Some(now + RECOVERY_WINDOW);
+        }
+        let target_ms = if self.extra_buffer_until.is_some_and(|until| now < until) {
+            RECOVERY_TARGET_MS
+        } else {
+            TARGET_MS
+        };
+        buffer_goal(self.device_rate, target_ms, self.device_buffer_frames()).max(MIN_TARGET_FRAMES)
     }
 
     /// Audible position in milliseconds (0 when nothing is loaded).
@@ -2732,9 +2743,6 @@ impl Player {
                     self.shared.flush_seq.load(Ordering::Relaxed),
                     Ordering::Relaxed,
                 );
-                // Streams are created stopped. The feeder resumes after preroll so the callback
-                // never runs on an empty ring right after a (re)open.
-                outcome.stream.pause();
                 let mode = if outcome.stream.is_exclusive() {
                     "独占"
                 } else {
@@ -3275,12 +3283,9 @@ impl Player {
             return Ok(());
         }
         let resuming_from_pause = self.state == PlaybackState::Paused;
-        if self
-            .src
-            .as_ref()
-            .map(|source| source.exhausted())
-            .unwrap_or(false)
-        {
+        // Read-ahead can exhaust the decoder while the last part of the
+        // track is still queued. Resume that tail before allowing a replay.
+        if self.src.as_ref().is_some_and(Source::exhausted) && self.queued_frames() == 0 {
             self.seek_ms(0)?;
         }
         self.state = PlaybackState::Playing;
@@ -3298,6 +3303,7 @@ impl Player {
             return;
         }
         self.close_gate_and_wait();
+        self.flush_started = None;
         self.state = PlaybackState::Paused;
         if let Some(out) = &self.out {
             out.pause();
@@ -3665,9 +3671,12 @@ fn build_callback(
     // envelope switches to the pause/resume duration (`pause_fade_ms`).
     let mut using_start_ramp = false;
     move |buffer: &mut [f32]| {
-        let epoch = shared.flush_seq.load(Ordering::Relaxed);
-        if epoch != shared.flush_ack.load(Ordering::Relaxed) {
-            while consumer.pop().is_ok() {}
+        let epoch = shared.flush_seq.load(Ordering::Acquire);
+        let flushing = epoch != shared.flush_ack.load(Ordering::Relaxed);
+        if flushing {
+            if let Ok(chunk) = consumer.read_chunk(consumer.slots()) {
+                chunk.commit_all();
+            }
             shared.flush_ack.store(epoch, Ordering::Release);
         }
         let rate = shared.sample_rate();
@@ -3711,68 +3720,40 @@ fn build_callback(
             1.0
         };
         let mut produced = 0usize;
-        let mut short = false;
-        let mut gated = false;
-        for frame in 0..frames {
-            let env = fade.next_value();
-            if gate_target <= 0.0 && env <= 0.0 {
-                gated = true;
-                break;
-            }
-            gain += (gain_target - gain) * GAIN_SMOOTHING;
-            if !gain.is_finite() {
-                gain = gain_target;
-            }
-            let left = match consumer.pop() {
-                Ok(sample) => sample,
-                Err(_) => {
-                    short = true;
+        // Both the ring capacity and every published block contain whole
+        // stereo frames. Each side of a wrapped chunk is therefore aligned.
+        let available = frames.min(consumer.slots() / 2);
+        if let Ok(chunk) = consumer.read_chunk(available * 2) {
+            let (first, second) = chunk.as_slices();
+            let (first, _) = first.as_chunks::<2>();
+            let (second, _) = second.as_chunks::<2>();
+            for &[left, right] in first.iter().chain(second) {
+                let env = fade.next_value();
+                if gate_target <= 0.0 && env <= 0.0 {
                     break;
                 }
-            };
-            let right = match consumer.pop() {
-                Ok(sample) => sample,
-                Err(_) => {
-                    short = true;
-                    break;
+                gain += (gain_target - gain) * GAIN_SMOOTHING;
+                if !gain.is_finite() {
+                    gain = gain_target;
                 }
-            };
-            let l = left * gain * env;
-            let r = right * gain * env;
-            buffer[frame * 2] = if l.is_finite() { l } else { 0.0 };
-            buffer[frame * 2 + 1] = if r.is_finite() { r } else { 0.0 };
-            produced += 1;
-        }
-        if short && gate_target <= 0.0 {
-            // The ring ran dry while fading out: silence is already reached, no click and no
-            // underrun (the pause/stop is deliberate).
-            fade.reset(0.0);
-            gated = true;
-        }
-        if gated {
-            buffer[produced * 2..].fill(0.0);
-            if produced > 0 {
-                shared
-                    .frames_played
-                    .fetch_add(produced as u64, Ordering::Relaxed);
+                let l = left * gain * env;
+                let r = right * gain * env;
+                buffer[produced * 2] = if l.is_finite() { l } else { 0.0 };
+                buffer[produced * 2 + 1] = if r.is_finite() { r } else { 0.0 };
+                produced += 1;
             }
-            shared.fade_zero_epoch.store(
-                shared.fade_close_seq.load(Ordering::Acquire),
-                Ordering::Release,
-            );
-            return;
+            // A fade-out can stop mid-block. Keep the rest for resume.
+            chunk.commit(produced * 2);
         }
-        if short {
-            if !shared.waiting_for_data.load(Ordering::Relaxed) {
+        if produced < frames {
+            if gate_target <= 0.0 {
+                fade.reset(0.0);
+            } else if !flushing && !shared.waiting_for_data.load(Ordering::Relaxed) {
                 shared.underruns.fetch_add(1, Ordering::Relaxed);
             }
-            // CPAL hands the same buffer back on the next callback, so the
-            // frames we did not fill must be cleared or the device replays the
-            // tail of the previous block. Dropping whatever is left in the ring
-            // also removes a stray half frame: consuming only the left sample of
-            // a frame right before a short read would swap L/R from then on.
+            // Silence only the missing tail. Audio published since the
+            // snapshot belongs to the next callback and must stay queued.
             buffer[produced * 2..].fill(0.0);
-            while consumer.pop().is_ok() {}
         }
         if produced > 0 {
             shared
@@ -4598,6 +4579,183 @@ mod tests {
         assert_eq!(shared.fade_target(), 1.0);
         shared.set_fade_target(-1.0);
         assert_eq!(shared.fade_target(), 0.0);
+    }
+
+    #[test]
+    fn buffer_goals_cover_large_device_requests_without_overfilling_the_ring() {
+        assert_eq!(buffer_goal(48_000, TARGET_MS, 0), 9_600);
+        assert_eq!(buffer_goal(48_000, TARGET_MS, 1_920), 9_600);
+        assert_eq!(buffer_goal(48_000, 60, 1_920), 3_840);
+        // A 500 ms period can be requested twice before the feeder next runs.
+        assert_eq!(buffer_goal(48_000, TARGET_MS, 24_000), 48_000);
+        assert_eq!(buffer_goal(192_000, TARGET_MS, 96_000), RING_FRAMES);
+        assert_eq!(buffer_goal(192_000, 60, u32::MAX), RING_FRAMES);
+    }
+
+    #[test]
+    fn feeder_absorbs_a_second_delay_without_skipping_or_restarting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("delayed.wav");
+        write_wav(&path, 2.0, 48_000, 440.0);
+        let (mut player, events) = player_for_test(dir.path());
+        player.queue.replace(vec![Track::local(path)]);
+        player.start_current().expect("start");
+        let (producer, consumer) = rtrb::RingBuffer::new(RING_FRAMES * 2);
+        player.producer = Some(producer);
+        let mut fill = build_callback(consumer, Arc::clone(&player.shared));
+        player.pump().expect("initial fill");
+        assert_eq!(player.queued_frames(), 9_600);
+        // No feeder work for 250 ms. Only 200 ms of real audio was played.
+        let mut block = [0.0; 480 * 2];
+        for _ in 0..25 {
+            fill(&mut block);
+        }
+        assert_eq!(player.shared.underruns.load(Ordering::Relaxed), 5);
+        assert_eq!(player.position_ms(), 200.0);
+        player.pump().expect("recover");
+        assert_eq!(player.queued_frames(), 19_200);
+        assert_eq!(player.position_ms(), 200.0);
+        // A longer scheduling delay now fits in the reserve.
+        for _ in 0..30 {
+            fill(&mut block);
+        }
+        assert_eq!(player.shared.underruns.load(Ordering::Relaxed), 5);
+        assert_eq!(player.position_ms(), 500.0);
+        player.pump().expect("refill");
+        assert_eq!(player.queued_frames(), 19_200);
+        let later = Instant::now() + RECOVERY_WINDOW;
+        assert_eq!(player.target_frames(later), 9_600);
+        assert_eq!(player.queued_frames(), 19_200, "no samples discarded");
+        assert!(!events.try_iter().any(|event| matches!(
+            event,
+            PlayerEvent::Warning(_) | PlayerEvent::Error(_) | PlayerEvent::Device(_)
+        )));
+    }
+
+    #[test]
+    fn paused_seek_waits_for_the_callback_before_refilling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("seek.wav");
+        write_wav(&path, 2.0, 48_000, 440.0);
+        let (mut player, _events) = player_for_test(dir.path());
+        player.queue.replace(vec![Track::local(path)]);
+        player.start_current().unwrap();
+        let (producer, consumer) = rtrb::RingBuffer::new(RING_FRAMES * 2);
+        player.producer = Some(producer);
+        let mut fill = build_callback(consumer, Arc::clone(&player.shared));
+        player.pump().unwrap();
+        player.pause();
+        player.seek_ms(1_000).unwrap();
+        assert!(!player.flush_settled());
+        assert!(
+            player.flush_started.is_none(),
+            "a pause cannot time out the flush"
+        );
+        player.play().unwrap();
+        player.pump().unwrap();
+        assert_eq!(player.queued_frames(), 9_600);
+        assert!(!player.flush_settled());
+        assert!(player.flush_started.is_some());
+        let mut block = [1.0; 960];
+        fill(&mut block);
+        assert_eq!(block, [0.0; 960]);
+        assert_eq!(player.position_ms(), 1_000.0);
+        assert!(player.flush_settled());
+        assert_eq!(player.queued_frames(), 0);
+        player.pump().unwrap();
+        fill(&mut block);
+        assert!(block.iter().any(|sample| sample.abs() > 0.01));
+        assert_eq!(player.position_ms(), 1_010.0);
+        assert_eq!(player.shared.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn next_while_paused_discards_only_the_previous_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.wav");
+        let second = dir.path().join("second.wav");
+        write_wav(&first, 2.0, 48_000, 220.0);
+        write_wav(&second, 2.0, 48_000, 880.0);
+        let (mut player, _events) = player_for_test(dir.path());
+        player
+            .queue
+            .replace(vec![Track::local(first), Track::local(second)]);
+        player.start_current().unwrap();
+        let (producer, consumer) = rtrb::RingBuffer::new(RING_FRAMES * 2);
+        player.producer = Some(producer);
+        let mut fill = build_callback(consumer, Arc::clone(&player.shared));
+        player.tick().unwrap();
+        let mut block = vec![0.0; 4_800 * 2];
+        fill(&mut block);
+        player.pause();
+        player.next_track().unwrap();
+        player.tick().unwrap();
+        assert_eq!(player.queue.current_index(), Some(1));
+        assert!(!player.flush_settled());
+        fill(&mut block);
+        assert!(block.iter().all(|sample| *sample == 0.0));
+        assert_eq!(player.position_ms(), 0.0);
+        player.tick().unwrap();
+        fill(&mut block);
+        let left: Vec<_> = block.iter().step_by(2).copied().collect();
+        let hz = dominant_hz(&left, 48_000, 150.0..1_000.0);
+        assert!(
+            (hz - 880.0).abs() < 5.0,
+            "expected second track, got {hz} Hz"
+        );
+        assert_eq!(player.position_ms(), 100.0);
+        assert_eq!(player.shared.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pause_during_buffered_tail_resumes_before_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tail.wav");
+        write_wav(&path, 0.3, 48_000, 440.0);
+        let (mut player, _events) = player_for_test(dir.path());
+        player.queue.replace(vec![Track::local(path)]);
+        player.start_current().expect("start");
+        let (producer, consumer) = rtrb::RingBuffer::new(RING_FRAMES * 2);
+        player.producer = Some(producer);
+        let mut fill = build_callback(consumer, Arc::clone(&player.shared));
+        player.shared.underruns.fetch_add(1, Ordering::Relaxed);
+        player.tick().expect("buffer to end");
+        assert!(player.pending_eof);
+        fill(&mut [0.0; 4_800 * 2]);
+        player.pause();
+        player.play().expect("resume");
+        assert!(player.flush_settled());
+        assert_eq!(player.position_ms(), 100.0);
+        assert_eq!(player.queued_frames(), 9_600);
+        fill(&mut [0.0; 9_600 * 2]);
+        player.tick().expect("finish");
+        assert_eq!(player.state, PlaybackState::Stopped);
+        player.play().expect("replay");
+        assert_eq!(player.position_ms(), 0.0);
+    }
+
+    #[test]
+    fn callback_keeps_stereo_pairs_across_wrap_and_flush() {
+        let (mut producer, consumer) = rtrb::RingBuffer::new(8);
+        let shared = Arc::new(SharedOutput::new());
+        shared.set_pause_fade_ms(0);
+        let mut fill = build_callback(consumer, Arc::clone(&shared));
+        let mut block = [0.0; 6];
+        producer.push_entire_slice(&[0.1, -0.1, 0.2, -0.2]).unwrap();
+        fill(&mut block);
+        assert_eq!(block, [0.1, -0.1, 0.2, -0.2, 0.0, 0.0]);
+        let wrapped = [0.3, -0.3, 0.4, -0.4, 0.5, -0.5];
+        producer.push_entire_slice(&wrapped).unwrap();
+        fill(&mut block);
+        assert_eq!(block, wrapped);
+        producer.push_entire_slice(&wrapped).unwrap();
+        shared.flush_seq.store(1, Ordering::Relaxed);
+        fill(&mut block);
+        assert_eq!(block, [0.0; 6]);
+        assert_eq!(shared.flush_ack.load(Ordering::Acquire), 1);
+        assert_eq!(producer.slots(), 8);
+        assert_eq!(shared.played(), 5);
+        assert_eq!(shared.underruns.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -5536,6 +5694,52 @@ mod v050_transition_integration_tests {
             out[frame * 2 + 1] = a[frame * 2 + 1] * o + b[frame * 2 + 1] * i;
         }
         out
+    }
+
+    #[test]
+    fn growing_stream_distinguishes_a_late_feeder_from_missing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = wav_bytes(3.0, 48_000, 440.0);
+        let published = 44 + 48_000 * 4 * 2;
+        let (track, progress, part) = partial_stream(dir.path(), "busy.wav.part", &all, published);
+        let (mut player, events) = player_for_test(dir.path());
+        player
+            .load_stream(track, Arc::clone(&progress), None)
+            .unwrap();
+        let (producer, consumer) = rtrb::RingBuffer::new(RING_FRAMES * 2);
+        player.producer = Some(producer);
+        let mut fill = build_callback(consumer, Arc::clone(&player.shared));
+        player.tick().unwrap();
+        assert_eq!(player.queued_frames(), 9_600);
+        // A missed refill with two seconds already downloaded is a CPU underrun.
+        let mut block = vec![0.0; 12_000 * 2];
+        fill(&mut block);
+        player.tick().unwrap();
+        assert!(!player.stream_stalled);
+        assert_eq!(player.shared.underruns.load(Ordering::Relaxed), 1);
+        assert_eq!(player.queued_frames(), 19_200);
+
+        // Once the decoder catches the writer, more silence is expected.
+        for _ in 0..12 {
+            fill(&mut block);
+            player.tick().unwrap();
+        }
+        assert!(player.stream_stalled);
+        assert_eq!(player.queued_frames(), 0);
+        assert_eq!(player.shared.underruns.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            events
+                .try_iter()
+                .filter(|e| matches!(e, PlayerEvent::StreamStalled { .. }))
+                .count(),
+            1
+        );
+        append_from(&part, &all, published);
+        progress.set_len(all.len() as u64);
+        player.tick().unwrap();
+        assert!(!player.stream_stalled);
+        assert!(!player.shared.waiting_for_data.load(Ordering::Relaxed));
+        assert_eq!(player.queued_frames(), 19_200);
     }
 
     #[test]

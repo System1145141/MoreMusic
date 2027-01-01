@@ -856,6 +856,15 @@ pub(crate) fn count_of(conn: &Connection, table: &str) -> Result<u64> {
 
 /// Insert or update a track inside an existing transaction.
 pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Result<TrackId> {
+    upsert_conn_with_status(conn, track, now).map(|(id, _)| id)
+}
+
+/// Insert or update a track and indicate whether a new row was added.
+pub(crate) fn upsert_conn_with_status(
+    conn: &Connection,
+    track: &mut Track,
+    now: i64,
+) -> Result<(TrackId, bool)> {
     let path = track.path.as_ref().ok_or_else(|| {
         MError::Unsupported("only local tracks can be stored in the library".to_string())
     })?;
@@ -918,7 +927,7 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
         track.play_count = u32::try_from(play_count).unwrap_or(0);
         cjk::reindex_track(conn, id, &track.title, &track.artist, &track.album)?;
         link_album_artist(conn, track)?;
-        return Ok(TrackId(id));
+        return Ok((TrackId(id), false));
     }
 
     conn.execute(
@@ -963,7 +972,7 @@ pub(crate) fn upsert_conn(conn: &Connection, track: &mut Track, now: i64) -> Res
     track.added_at = now;
     cjk::reindex_track(conn, id, &track.title, &track.artist, &track.album)?;
     link_album_artist(conn, track)?;
-    Ok(TrackId(id))
+    Ok((TrackId(id), true))
 }
 
 /// Maintain the `albums` and `artists` browse tables for one track.
@@ -1100,8 +1109,9 @@ pub(crate) fn prune_missing_conn(
         out
     };
     let mut missing = Vec::new();
-    for (id, key, audio, cue) in candidates {
-        let audio = Path::new(audio.as_deref().unwrap_or(&key));
+    for candidate in candidates {
+        let (_, key, audio, cue) = &candidate;
+        let audio = Path::new(audio.as_deref().unwrap_or(key));
         let cue = cue.as_deref().map(Path::new);
         let paths = std::iter::once(audio).chain(cue);
         if !paths.clone().any(|path| path_within(path, &existing))
@@ -1114,7 +1124,7 @@ pub(crate) fn prune_missing_conn(
         let mut gone = false;
         for path in paths {
             match path.try_exists() {
-                Ok(exists) => gone |= !exists,
+                Ok(exists) => gone |= !exists && path_within(path, &existing),
                 Err(err) => {
                     report.errors.push(scanner::ScanError {
                         path: path.to_path_buf(),
@@ -1126,15 +1136,21 @@ pub(crate) fn prune_missing_conn(
             }
         }
         if gone {
-            missing.push(id);
+            missing.push(candidate);
         }
     }
 
     if !missing.is_empty() {
         let tx = conn.unchecked_transaction().map_err(schema::db)?;
-        for id in &missing {
+        // The watcher can replace a row while the scan probes the filesystem.
+        // Never prune a different song that inherited a missing row's id.
+        for (id, key, audio, cue) in missing {
             report.removed += tx
-                .execute("DELETE FROM tracks WHERE id = ?1", params![id])
+                .execute(
+                    "DELETE FROM tracks WHERE id = ?1 AND path = ?2 AND source = 'local'
+                     AND audio_path IS ?3 AND cue_path IS ?4",
+                    params![id, key, audio, cue],
+                )
                 .map_err(schema::db)? as u64;
         }
         tx.commit().map_err(schema::db)?;
@@ -1238,6 +1254,36 @@ pub(crate) fn track_id_by_path(conn: &Connection, path: &str) -> Result<Option<T
 mod tests {
     use super::remove_under;
     use std::path::Path;
+
+    #[test]
+    fn prune_keeps_a_replacement_at_an_already_probed_id() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut lib = Library::open_in_memory(AppPaths::at(root)).unwrap();
+        for name in ["a.wav", "b.wav"] {
+            lib.upsert_track(&mut Track::local(root.join(name)))
+                .unwrap();
+        }
+        // Deterministically change the second candidate after both filesystem
+        // probes and before the second DELETE.
+        lib.conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER replace_candidate AFTER DELETE ON tracks WHEN OLD.id = 1
+             BEGIN
+                 UPDATE tracks SET path = 'replacement.wav' WHERE id = 2;
+                 INSERT INTO favorites (track_id, added_at) VALUES (2, 1);
+             END;",
+            )
+            .unwrap();
+        let report = lib.prune_missing(&[root.to_path_buf()]).unwrap();
+        assert_eq!(report.removed, 1);
+        assert!(lib.is_favorite(TrackId(2)).unwrap());
+        assert_eq!(
+            lib.get_track(TrackId(2)).unwrap().unwrap().path.as_deref(),
+            Some(Path::new("replacement.wav"))
+        );
+    }
 
     #[test]
     fn remove_unsupported_from_index_drops_only_undecodable_local_rows() {

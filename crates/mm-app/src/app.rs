@@ -3031,17 +3031,14 @@ impl App {
                 });
             }
             LibEvent::ScanDone(report) => {
-                let warning_part = if report.warnings.is_empty() {
-                    String::new()
-                } else {
-                    format!("，警告 {}", report.warnings.len())
-                };
-                self.toast(format!(
-                    "扫描完成：索引 {} 首，跳过 {}，错误 {}{warning_part}",
-                    report.indexed,
+                let message = format!(
+                    "扫描完成 · F7 查看报告 · 新增 {} · 更新 {} · 跳过 {} · 移除 {} · 错误 {}",
+                    report.added,
+                    report.updated,
                     report.skipped,
-                    report.errors.len()
-                ));
+                    report.removed,
+                    report.error_count()
+                );
                 for warning in report.warnings.iter().take(3) {
                     tracing::warn!(
                         path = %warning.path.display(),
@@ -3049,16 +3046,21 @@ impl App {
                         "library scan warning"
                     );
                 }
-                self.state.scan = None;
-                self.scan_started = None;
-                self.reload_library();
+                self.finish_scan(crate::view_map::scan_report_view(&report), message);
+            }
+            LibEvent::ScanFailed(error) => {
+                self.state.last_error = Some(error.clone());
+                let report = mm_ui::ScanReportView::new(vec![
+                    "扫描提前终止，已处理的曲目可能已写入曲库。".to_owned(),
+                    error,
+                    "请检查音乐目录与曲库数据库的访问权限和剩余磁盘空间，再重新扫描。".to_owned(),
+                ]);
+                self.finish_scan(report, "扫描失败 · F7 查看报告".to_owned());
             }
             LibEvent::Watch(event) => {
-                // The worker already wrote the batch to SQLite (`Cmd::WatchBatch`
-                // → `LibEvent::Indexed`); this per-path feed only drives the
-                // status line, so nothing is applied twice.
+                // Per-path notifications precede the database write. Refresh
+                // once when the worker reports the completed batch.
                 self.state.status = format!("{} {}", event.label(), event.path().display());
-                self.reload_library();
             }
             LibEvent::Indexed(report) => {
                 if !report.is_clean() {
@@ -3075,11 +3077,44 @@ impl App {
                         report.indexed, report.removed
                     ));
                 }
-                self.reload_library();
+                self.refresh_indexed_views();
             }
             LibEvent::Error(message) => {
                 self.state.last_error = Some(message.clone());
                 self.toast(message);
+            }
+        }
+    }
+
+    fn finish_scan(&mut self, mut report: mm_ui::ScanReportView, message: String) {
+        if self
+            .state
+            .scan_report
+            .as_ref()
+            .is_some_and(|report| report.is_open())
+        {
+            report.open();
+        }
+        self.state.scan_report = Some(report);
+        self.state.scan = None;
+        self.scan_started = None;
+        self.toast(message);
+        self.refresh_indexed_views();
+    }
+
+    // A scan can prune rows and SQLite can reuse their ids. Keep the visible
+    // search and playlist rows in sync with the library before the next key.
+    fn refresh_indexed_views(&mut self) {
+        self.reload_library();
+        self.reload_playlists();
+        if self.state.search.tab == SearchTab::Local
+            && (self.state.is_window_open(mm_ui::Screen::Search)
+                || self.state.active_screen() == mm_ui::Screen::Search)
+        {
+            let query = self.state.search.query.clone();
+            if let Err(err) = self.update_local_search(&query) {
+                self.state.set_search_results(Vec::new(), false);
+                tracing::warn!(%err, "cannot refresh local search after indexing");
             }
         }
     }
@@ -4081,7 +4116,10 @@ impl App {
             }
             Action::Rescan => {
                 if self.config.library.roots.is_empty() {
-                    self.state.open_dialog(DialogState::add_library_root(""));
+                    self.state.open_dialog(DialogState::add_library_root(
+                        "",
+                        self.config.library.min_duration_secs,
+                    ));
                 } else {
                     self.library.scan(self.config.library.roots.clone());
                     self.toast("开始扫描音乐库");
@@ -4209,12 +4247,18 @@ impl App {
             .map(PathBuf::from)
             .collect();
         if roots.is_empty() {
-            self.state.open_dialog(DialogState::add_library_root(raw));
+            self.state.open_dialog(DialogState::add_library_root(
+                raw,
+                self.config.library.min_duration_secs,
+            ));
             self.toast("请输入音乐目录");
             return;
         }
         if let Some(missing) = roots.iter().find(|path| !path.is_dir()) {
-            self.state.open_dialog(DialogState::add_library_root(raw));
+            self.state.open_dialog(DialogState::add_library_root(
+                raw,
+                self.config.library.min_duration_secs,
+            ));
             self.toast(format!("目录不存在：{}", missing.display()));
             return;
         }
@@ -4525,6 +4569,18 @@ impl App {
                 start,
                 position_ms,
             } => self.play_selection_queue(tracks, start, position_ms),
+            // The audio thread only holds the current cache file during online
+            // playback. Inserting a local track there would bypass the visible queue.
+            PlayerCommand::Enqueue(_)
+            | PlayerCommand::InsertNext(_)
+            | PlayerCommand::InsertAt { .. }
+                if self.remote_control_active()
+                    || self.ordinary_remote_queue_active()
+                    || self.fm.is_active()
+                    || self.brush.is_active() =>
+            {
+                self.toast("在线队列无法加入本地曲目，请先播放一首本地歌曲");
+            }
             PlayerCommand::Enqueue(tracks) => {
                 self.player.enqueue(without_partial(tracks));
             }
@@ -4633,7 +4689,7 @@ impl App {
                 Err(err) => self.toast(format!("创建歌单失败：{err}")),
             },
             LibraryAction::AddToPlaylist { track, playlist } => {
-                match self.library.add_to_playlist(playlist, track) {
+                match self.library.add_to_playlist_checked(playlist, track) {
                     Ok(()) => {
                         let playlist_id = playlist;
                         let name = self
@@ -4647,6 +4703,7 @@ impl App {
                             Some(name) => self.toast(format!("已加入歌单：{name}")),
                             None => self.toast("已加入歌单"),
                         }
+                        self.reload_playlists();
                     }
                     Err(err) => self.toast(format!("加入歌单失败：{err}")),
                 }
@@ -4705,7 +4762,7 @@ impl App {
                 Err(err) => self.toast(format!("导入歌单失败：{err}")),
             },
             LibraryAction::RemoveFromPlaylist { track, playlist } => {
-                match self.library.remove_from_playlist(playlist, track) {
+                match self.library.remove_from_playlist_checked(playlist, track) {
                     Ok(()) => {
                         self.toast("已从歌单移除");
                         self.reload_playlists();
@@ -4713,8 +4770,16 @@ impl App {
                     Err(err) => self.toast(format!("移除失败：{err}")),
                 }
             }
-            LibraryAction::MovePlaylistItem { playlist, from, to } => {
-                match self.library.move_playlist_item(playlist, from, to) {
+            LibraryAction::MovePlaylistItem {
+                playlist,
+                track,
+                from,
+                to,
+            } => {
+                match self
+                    .library
+                    .move_playlist_item_checked(playlist, track, from, to)
+                {
                     Ok(()) => {
                         self.reload_playlists();
                         self.toast("已调整歌单顺序");
@@ -4727,17 +4792,19 @@ impl App {
                     }
                 }
             }
-            LibraryAction::ToggleFavorite(track) => match self.library.toggle_favorite(track) {
-                Ok(state) => {
-                    self.toast(if state {
-                        "已收藏"
-                    } else {
-                        "已取消收藏"
-                    });
-                    self.reload_library();
+            LibraryAction::ToggleFavorite(track) => {
+                match self.library.toggle_favorite_checked(track) {
+                    Ok(state) => {
+                        self.toast(if state {
+                            "已收藏"
+                        } else {
+                            "已取消收藏"
+                        });
+                        self.reload_library();
+                    }
+                    Err(err) => self.toast(format!("收藏失败：{err}")),
                 }
-                Err(err) => self.toast(format!("收藏失败：{err}")),
-            },
+            }
             LibraryAction::DeletePlaylist(id) => match self.library.delete_playlist(id) {
                 Ok(()) => {
                     self.toast("歌单已删除");
@@ -4755,8 +4822,9 @@ impl App {
                 }
             }
             LibraryAction::SetRating { track, stars } => {
-                if let Err(err) = self.library.set_rating(track, stars) {
-                    self.toast(format!("评分失败：{err}"));
+                match self.library.set_rating_checked(track.clone(), stars) {
+                    Ok(()) => self.state.set_track_rating(&track, stars),
+                    Err(err) => self.toast(format!("评分失败：{err}")),
                 }
             }
             LibraryAction::ExportBackup => {
@@ -5806,28 +5874,37 @@ impl App {
     /// browser pane never loaded still hits. An empty query lists the library in
     /// the configured order — clearing the box never clears the database.
     fn search_local(&mut self, query: &str) {
-        let limit = LOCAL_SEARCH_LIMIT;
+        if let Err(err) = self.update_local_search(query) {
+            self.toast(format!("搜索失败：{err}"));
+            return;
+        }
+        let hits = self.state.search.results.len();
+        let suffix = if self.state.search.truncated {
+            format!("（仅显示前 {LOCAL_SEARCH_LIMIT} 条，继续输入可缩小范围）")
+        } else {
+            String::new()
+        };
+        if query.trim().is_empty() {
+            self.toast(format!("本地曲库：{hits} 首{suffix}"));
+        } else {
+            self.toast(format!("本地命中 {hits} 首{suffix}：{}", query.trim()));
+        }
+    }
+
+    /// Refresh results without replacing a scan or watcher notification.
+    fn update_local_search(&mut self, query: &str) -> mm_core::Result<()> {
         // Ask for one row beyond the cap so truncation is detectable instead of
         // silently reporting "200 hits" for a much larger result set.
-        match local_search(&self.library, query, limit + 1, self.config.ui.sort) {
-            Ok(mut tracks) => {
-                let truncated = tracks.len() > limit;
-                tracks.truncate(limit);
-                let hits = tracks.len();
-                self.state.set_search_results(tracks, truncated);
-                let suffix = if truncated {
-                    format!("（仅显示前 {limit} 条，继续输入可缩小范围）")
-                } else {
-                    String::new()
-                };
-                if query.trim().is_empty() {
-                    self.toast(format!("本地曲库：{hits} 首{suffix}"));
-                } else {
-                    self.toast(format!("本地命中 {hits} 首{suffix}：{}", query.trim()));
-                }
-            }
-            Err(err) => self.toast(format!("搜索失败：{err}")),
-        }
+        let mut tracks = local_search(
+            &self.library,
+            query,
+            LOCAL_SEARCH_LIMIT + 1,
+            self.config.ui.sort,
+        )?;
+        let truncated = tracks.len() > LOCAL_SEARCH_LIMIT;
+        tracks.truncate(LOCAL_SEARCH_LIMIT);
+        self.state.set_search_results(tracks, truncated);
+        Ok(())
     }
 
     fn reload_library(&mut self) {
@@ -8840,6 +8917,44 @@ mod tests {
         if let Some(dialog) = state.dialog.as_mut() {
             dialog.focus = dialog.button_count().saturating_sub(1);
         }
+    }
+
+    #[test]
+    fn scan_terminal_events_clear_progress_and_replace_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path());
+        paths.ensure().unwrap();
+        let mut config = Config::default();
+        config.provider.enabled = false;
+        config.library.watch = false;
+        let mut app = App::new(
+            &Cli::default(),
+            AppState::with_config(None, &config),
+            paths,
+            config.clone(),
+            &config,
+            EqSettings::default(),
+        )
+        .unwrap();
+
+        app.on_library_event(LibEvent::Scan(mm_library::ScanProgress::default()));
+        assert!(app.state.scan.is_some());
+        assert!(app.scan_started.is_some());
+        app.on_library_event(LibEvent::ScanDone(mm_library::ScanReport::default()));
+        assert!(app.state.scan.is_none());
+        assert!(app.scan_started.is_none());
+        let report = app.state.scan_report.as_mut().unwrap();
+        assert!(!report.is_open());
+        report.open();
+
+        app.on_library_event(LibEvent::Scan(mm_library::ScanProgress::default()));
+        app.on_library_event(LibEvent::ScanFailed("test scan failure".to_owned()));
+        assert!(app.state.scan.is_none());
+        assert!(app.scan_started.is_none());
+        assert!(app.state.scan_report.as_ref().unwrap().is_open());
+        assert_eq!(app.state.last_error.as_deref(), Some("test scan failure"));
+        assert!(app.state.toast.as_ref().unwrap().0.contains("扫描失败"));
+        app.shutdown();
     }
 
     #[test]

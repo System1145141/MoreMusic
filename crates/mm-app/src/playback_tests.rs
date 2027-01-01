@@ -1,5 +1,6 @@
 //! Playback regressions with a throwaway library and no service account.
 use super::*;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use mm_core::{PlaybackState, TrackId};
 use mm_ui::{LibraryTab, Screen};
 
@@ -32,6 +33,13 @@ fn fixture() -> (tempfile::TempDir, App) {
     // Pure dispatch tests inject events without using a sound device.
     app.player.shutdown();
     (dir, app)
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    let key = KeyEvent::new(code, KeyModifiers::NONE);
+    for action in mm_ui::handle_key(&mut app.state, key, &app.keymap) {
+        app.dispatch(action);
+    }
 }
 
 fn remote(id: &str) -> RemoteTrack {
@@ -120,7 +128,6 @@ fn stale_attempt_cannot_replace_a_retry_of_the_same_song() {
 
 #[test]
 fn library_enter_uses_the_selected_local_row_and_invalidates_online_work() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     for started in [false, true] {
         let (_dir, mut app) = fixture();
         app.play_remote_queue(vec![remote("A"), remote("B")], 0);
@@ -133,13 +140,7 @@ fn library_enter_uses_the_selected_local_row_and_invalidates_online_work() {
         app.state.set_tracks(vec![local(7), local(8)]);
         for selection in [0, 1, 0] {
             app.state.library.selection = selection;
-            for action in mm_ui::handle_key(
-                &mut app.state,
-                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                &app.keymap,
-            ) {
-                app.dispatch(action);
-            }
+            press(&mut app, KeyCode::Enter);
             assert!(app.current_remote_id.is_none() && app.pending_remote.is_none());
             assert_eq!(app.state.queue_selection, selection);
             assert_eq!(app.state.queue[selection].id, TrackId(7 + selection as i64));
@@ -147,6 +148,154 @@ fn library_enter_uses_the_selected_local_row_and_invalidates_online_work() {
         app.on_fetch_done(key, attempt, "A.wav".into(), None);
         assert!(app.remote_now.is_none());
         assert_eq!(app.state.queue, [local(7), local(8)]);
+    }
+}
+
+#[test]
+fn local_search_edits_only_the_selected_song_and_playlist_removal_is_explicit() {
+    let (dir, mut app) = fixture();
+    let add = |name: &str| {
+        app.library
+            .upsert(Track::local(dir.path().join(name)))
+            .unwrap()
+    };
+    let background = add("Alpha.wav");
+    let selected = add("Sunrise.wav");
+    let other = app.library.create_playlist("后台歌单").unwrap();
+    let target = app.library.create_playlist("目标歌单").unwrap();
+    for id in [background, selected] {
+        app.library.add_to_playlist(other, id).unwrap();
+    }
+    app.library.add_to_playlist(target, selected).unwrap();
+    app.library.toggle_favorite(background).unwrap();
+    app.refresh_indexed_views();
+    app.state.navigate(Screen::Library);
+    app.state.library.selection = app
+        .state
+        .library
+        .tracks
+        .iter()
+        .position(|track| track.id == background)
+        .unwrap();
+    press(&mut app, KeyCode::Char('d'));
+    assert!(!app.state.has_dialog());
+
+    press(&mut app, KeyCode::Char('/'));
+    for ch in "Sunrise".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.state.search.results.len(), 1);
+    assert_eq!(app.state.search.results[0].id, selected);
+    for ch in ['f', 'z', 'z', 'Z'] {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    let favorites = app.library.tracks(TrackQuery::new().favorites()).unwrap();
+    assert_eq!(favorites.len(), 2);
+    assert!(
+        favorites
+            .iter()
+            .any(|t| t.id == background && t.rating == 0)
+    );
+    assert!(favorites.iter().any(|t| t.id == selected && t.rating == 1));
+
+    app.state.navigate(Screen::Playlists);
+    app.open_playlist(target);
+    press(&mut app, KeyCode::Char('d'));
+    let message = &app.state.dialog().unwrap().message;
+    assert!(message.contains("目标歌单") && message.contains("Sunrise"));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.library.playlist_tracks(target).unwrap().is_empty());
+    assert_eq!(app.library.playlist_tracks(other).unwrap().len(), 2);
+
+    // The search window is still open behind the playlist. A rescan must
+    // drop the deleted hit even if SQLite assigns its id to a different row.
+    app.library.delete_track(selected).unwrap();
+    let replacement = app
+        .library
+        .upsert(Track::local(dir.path().join("Other.wav")))
+        .unwrap();
+    assert_eq!(selected, replacement);
+    app.on_library_event(LibEvent::ScanDone(mm_library::ScanReport::default()));
+    assert!(app.state.search.results.is_empty());
+    app.state.focus_tool_window(Screen::Search);
+    press(&mut app, KeyCode::Char('f'));
+    let favorites = app.library.tracks(TrackQuery::new().favorites()).unwrap();
+    assert_eq!(favorites.len(), 1);
+    assert_eq!(favorites[0].id, background);
+}
+
+#[test]
+fn stale_queue_search_and_dialog_cannot_edit_a_recycled_track_id() {
+    let (dir, mut app) = fixture();
+    let mut old = Track::local(dir.path().join("old.wav"));
+    old.id = app.library.upsert(old.clone()).unwrap();
+    let list = app.library.create_playlist("操作目标").unwrap();
+    app.library.add_to_playlist(list, old.id).unwrap();
+    app.refresh_indexed_views();
+    app.state.navigate(Screen::Playlists);
+    app.open_playlist(list);
+    press(&mut app, KeyCode::Char('d'));
+    assert!(app.state.dialog().unwrap().message.contains("old"));
+
+    // Simulate a completed database write before the UI receives ScanDone.
+    app.library.delete_track(old.id).unwrap();
+    let new_id = app
+        .library
+        .upsert(Track::local(dir.path().join("new.wav")))
+        .unwrap();
+    assert_eq!(old.id, new_id);
+    app.library.add_to_playlist(list, new_id).unwrap();
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.state.toast.as_ref().unwrap().0.contains("移除失败"));
+
+    app.state.open_tool_window(Screen::Search);
+    app.state.search.editing = false;
+    app.state.search.tab = SearchTab::Local;
+    app.state.set_search_results(vec![old.clone()], false);
+    press(&mut app, KeyCode::Char('z'));
+    assert!(app.state.toast.as_ref().unwrap().0.contains("评分失败"));
+
+    // A queue can outlive a full reload, even after stale search hits are gone.
+    app.on_library_event(LibEvent::ScanDone(mm_library::ScanReport::default()));
+    app.state.open_tool_window(Screen::Queue);
+    app.state.set_queue(vec![old]);
+    press(&mut app, KeyCode::Char('f'));
+    assert!(app.state.toast.as_ref().unwrap().0.contains("收藏失败"));
+
+    let tracks = app.library.tracks(TrackQuery::new()).unwrap();
+    let favorites = app.library.tracks(TrackQuery::new().favorites()).unwrap();
+    let playlist = app.library.playlist_tracks(list).unwrap();
+    assert_eq!(
+        (tracks[0].rating, favorites.len(), playlist.len()),
+        (0, 0, 1)
+    );
+    assert_eq!(playlist[0].title, "new");
+}
+
+#[test]
+fn local_enqueue_never_writes_to_the_hidden_online_cache_queue() {
+    let (_dir, mut app) = fixture();
+    app.play_remote_queue(vec![remote("A"), remote("B")], 0);
+    let before = app.state.queue.clone();
+    for command in [
+        PlayerCommand::Enqueue(vec![local(1)]),
+        PlayerCommand::InsertNext(vec![local(2)]),
+    ] {
+        app.state.toast = None;
+        app.on_player_command(command);
+        assert!(
+            app.state
+                .toast
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("在线队列无法加入本地曲目")
+        );
+        assert_eq!(app.state.queue, before);
+        assert_eq!(app.current_remote_id.as_deref(), Some("A"));
     }
 }
 
@@ -292,7 +441,6 @@ fn shuffle_round_trips_from_commands_settings_and_old_configs() {
         assert_eq!((disk.repeat, disk.shuffle), (repeat, shuffle));
         assert_eq!((app.state.repeat, app.state.shuffle), (repeat, shuffle));
     };
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     // The library binds r to refresh. Home uses the global repeat shortcut.
     app.state.navigate(Screen::Home);
     app.on_player_command(PlayerCommand::SetRepeat(RepeatMode::One));

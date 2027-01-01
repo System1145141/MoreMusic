@@ -1,6 +1,6 @@
 //! Playlists, favorites, play history and ratings.
 
-use mm_core::{MError, Playlist, Result, Track, TrackId};
+use mm_core::{MError, Playlist, Result, Track, TrackId, TrackTarget};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::HISTORY_CAP;
@@ -10,6 +10,33 @@ use crate::schema::{self, TRACK_COLUMN_COUNT, TRACK_COLUMNS};
 use crate::time;
 
 impl Library {
+    /// A scan writes through a separate connection. Check the original row
+    /// and apply the edit under the same write lock, including dialog actions.
+    pub(crate) fn edit_track<T>(
+        &mut self,
+        target: &TrackTarget,
+        edit: impl FnOnce(&Connection, TrackId) -> Result<T>,
+    ) -> Result<T> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(schema::db)?;
+        let current = tx
+            .query_row(
+                &format!("SELECT {TRACK_COLUMNS} FROM tracks t WHERE t.id = ?1"),
+                [target.id.0],
+                map_track,
+            )
+            .optional()
+            .map_err(schema::db)?;
+        if !current.as_ref().is_some_and(|track| target.matches(track)) {
+            return Err(MError::other("曲目已移除或变更，请重新选择"));
+        }
+        let result = edit(&tx, target.id)?;
+        tx.commit().map_err(schema::db)?;
+        Ok(result)
+    }
+
     // ------------------------------------------------------------ playlists
 
     /// Every playlist with its track count, ordered by name.
@@ -162,17 +189,7 @@ impl Library {
     /// Append tracks, skipping ones already present. Returns how many were added.
     pub fn add_to_playlist(&mut self, id: i64, tracks: &[TrackId]) -> Result<usize> {
         let tx = self.conn.transaction().map_err(schema::db)?;
-        if !playlist_exists(&tx, id)? {
-            return Err(MError::Other(format!("播放列表 {id} 不存在")));
-        }
-        let now = time::now_ms();
-        let mut added = 0usize;
-        for track in tracks {
-            if link_track(&tx, id, *track, now)? {
-                added += 1;
-            }
-        }
-        touch_playlist(&tx, id, now)?;
+        let added = add_to_playlist_conn(&tx, id, tracks)?;
         tx.commit().map_err(schema::db)?;
         Ok(added)
     }
@@ -180,16 +197,7 @@ impl Library {
     /// Remove tracks from a playlist. Returns how many rows were removed.
     pub fn remove_from_playlist(&mut self, id: i64, tracks: &[TrackId]) -> Result<usize> {
         let tx = self.conn.transaction().map_err(schema::db)?;
-        let mut removed = 0usize;
-        for track in tracks {
-            removed += tx
-                .execute(
-                    "DELETE FROM playlist_items WHERE playlist_id = ?1 AND track_id = ?2",
-                    params![id, track.0],
-                )
-                .map_err(schema::db)?;
-        }
-        touch_playlist(&tx, id, time::now_ms())?;
+        let removed = remove_from_playlist_conn(&tx, id, tracks)?;
         tx.commit().map_err(schema::db)?;
         Ok(removed)
     }
@@ -217,22 +225,7 @@ impl Library {
     /// `[D, C, A, B]`.
     pub fn reorder_playlist(&mut self, id: i64, ordered: &[TrackId]) -> Result<()> {
         let tx = self.conn.transaction().map_err(schema::db)?;
-        let current: Vec<TrackId> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT track_id FROM playlist_items WHERE playlist_id = ?1 \
-                     ORDER BY position, added_at, track_id",
-                )
-                .map_err(schema::db)?;
-            let rows = stmt
-                .query_map(params![id], |row| row.get::<_, i64>(0))
-                .map_err(schema::db)?;
-            let mut ids = Vec::new();
-            for row in rows {
-                ids.push(TrackId(row.map_err(schema::db)?));
-            }
-            ids
-        };
+        let current = playlist_ids(&tx, id)?;
         // Listed ids in the requested order (ignoring ids not in the playlist),
         // then the unlisted ones in their current order.
         let mut final_order: Vec<TrackId> = Vec::with_capacity(current.len());
@@ -246,73 +239,35 @@ impl Library {
                 final_order.push(track);
             }
         }
-        for (position, track) in final_order.iter().enumerate() {
-            tx.execute(
-                "UPDATE playlist_items SET position = ?3 \
-                 WHERE playlist_id = ?1 AND track_id = ?2",
-                params![id, track.0, position as i64],
-            )
-            .map_err(schema::db)?;
-        }
-        touch_playlist(&tx, id, time::now_ms())?;
-        tx.commit().map_err(schema::db)?;
-        Ok(())
+        write_order(&tx, id, &final_order)?;
+        tx.commit().map_err(schema::db)
     }
 
     /// Move one item inside a playlist (both indices are 0-based and clamped).
     pub fn move_playlist_item(&mut self, id: i64, from: usize, to: usize) -> Result<()> {
-        let mut ids: Vec<TrackId> = self
-            .playlist_tracks(id)?
-            .into_iter()
-            .map(|t| t.id)
-            .collect();
-        if from >= ids.len() {
-            return Ok(());
-        }
-        let to = to.min(ids.len().saturating_sub(1));
-        let item = ids.remove(from);
-        ids.insert(to, item);
-        self.reorder_playlist(id, &ids)
+        let tx = self.conn.transaction().map_err(schema::db)?;
+        move_playlist_item_conn(&tx, id, from, to, None)?;
+        tx.commit().map_err(schema::db)
     }
 
     // ------------------------------------------------------------ favorites
 
     /// Flip the favorite flag; returns the new state.
     pub fn toggle_favorite(&mut self, id: TrackId) -> Result<bool> {
-        let on = !self.is_favorite(id)?;
-        self.set_favorite(id, on)?;
+        let tx = self.conn.transaction().map_err(schema::db)?;
+        let on = toggle_favorite_conn(&tx, id)?;
+        tx.commit().map_err(schema::db)?;
         Ok(on)
     }
 
     /// Set the favorite flag explicitly; returns the new state.
     pub fn set_favorite(&mut self, id: TrackId, favorite: bool) -> Result<bool> {
-        if favorite {
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO favorites (track_id, added_at) VALUES (?1, ?2)",
-                    params![id.0, time::now_ms()],
-                )
-                .map_err(schema::db)?;
-        } else {
-            self.conn
-                .execute("DELETE FROM favorites WHERE track_id = ?1", params![id.0])
-                .map_err(schema::db)?;
-        }
-        Ok(favorite)
+        set_favorite_conn(&self.conn, id, favorite)
     }
 
     /// Is this track a favorite?
     pub fn is_favorite(&self, id: TrackId) -> Result<bool> {
-        let found: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT track_id FROM favorites WHERE track_id = ?1",
-                params![id.0],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(schema::db)?;
-        Ok(found.is_some())
+        is_favorite_conn(&self.conn, id)
     }
 
     /// Favorited tracks, most recently favorited first.
@@ -395,14 +350,132 @@ impl Library {
 
     /// Set a 0..=5 star rating (values above 5 are clamped).
     pub fn set_rating(&mut self, id: TrackId, rating: u8) -> Result<()> {
-        self.conn
+        set_rating_conn(&self.conn, id, rating)
+    }
+}
+
+pub(crate) fn add_to_playlist_conn(tx: &Connection, id: i64, tracks: &[TrackId]) -> Result<usize> {
+    if !playlist_exists(tx, id)? {
+        return Err(MError::Other(format!("播放列表 {id} 不存在")));
+    }
+    let now = time::now_ms();
+    let mut added = 0usize;
+    for track in tracks {
+        if link_track(tx, id, *track, now)? {
+            added += 1;
+        }
+    }
+    touch_playlist(tx, id, now)?;
+    Ok(added)
+}
+
+pub(crate) fn remove_from_playlist_conn(
+    tx: &Connection,
+    id: i64,
+    tracks: &[TrackId],
+) -> Result<usize> {
+    let mut removed = 0usize;
+    for track in tracks {
+        removed += tx
             .execute(
-                "UPDATE tracks SET rating = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id.0, rating.min(5) as i64, time::now_ms()],
+                "DELETE FROM playlist_items WHERE playlist_id = ?1 AND track_id = ?2",
+                params![id, track.0],
             )
             .map_err(schema::db)?;
-        Ok(())
     }
+    touch_playlist(tx, id, time::now_ms())?;
+    Ok(removed)
+}
+
+fn playlist_ids(tx: &Connection, id: i64) -> Result<Vec<TrackId>> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT track_id FROM playlist_items WHERE playlist_id = ?1 \
+             ORDER BY position, added_at, track_id",
+        )
+        .map_err(schema::db)?;
+    let rows = stmt
+        .query_map(params![id], |row| row.get::<_, i64>(0))
+        .map_err(schema::db)?;
+    let mut ids = Vec::new();
+    for row in rows {
+        ids.push(TrackId(row.map_err(schema::db)?));
+    }
+    Ok(ids)
+}
+
+fn write_order(tx: &Connection, id: i64, final_order: &[TrackId]) -> Result<()> {
+    for (position, track) in final_order.iter().enumerate() {
+        tx.execute(
+            "UPDATE playlist_items SET position = ?3 \
+             WHERE playlist_id = ?1 AND track_id = ?2",
+            params![id, track.0, position as i64],
+        )
+        .map_err(schema::db)?;
+    }
+    touch_playlist(tx, id, time::now_ms())
+}
+
+pub(crate) fn move_playlist_item_conn(
+    tx: &Connection,
+    id: i64,
+    from: usize,
+    to: usize,
+    expected: Option<TrackId>,
+) -> Result<()> {
+    let mut ids = playlist_ids(tx, id)?;
+    if let Some(expected) = expected
+        && (ids.get(from) != Some(&expected) || to >= ids.len())
+    {
+        return Err(MError::other("歌单顺序已变化，请重新选择曲目"));
+    }
+    if from >= ids.len() {
+        return Ok(());
+    }
+    let to = to.min(ids.len() - 1);
+    let item = ids.remove(from);
+    ids.insert(to, item);
+    write_order(tx, id, &ids)
+}
+
+fn set_favorite_conn(conn: &Connection, id: TrackId, favorite: bool) -> Result<bool> {
+    if favorite {
+        conn.execute(
+            "INSERT OR IGNORE INTO favorites (track_id, added_at) VALUES (?1, ?2)",
+            params![id.0, time::now_ms()],
+        )
+        .map_err(schema::db)?;
+    } else {
+        conn.execute("DELETE FROM favorites WHERE track_id = ?1", params![id.0])
+            .map_err(schema::db)?;
+    }
+    Ok(favorite)
+}
+
+fn is_favorite_conn(conn: &Connection, id: TrackId) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT track_id FROM favorites WHERE track_id = ?1",
+            params![id.0],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(schema::db)?;
+    Ok(found.is_some())
+}
+
+pub(crate) fn set_rating_conn(conn: &Connection, id: TrackId, rating: u8) -> Result<()> {
+    conn.execute(
+        "UPDATE tracks SET rating = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id.0, rating.min(5) as i64, time::now_ms()],
+    )
+    .map_err(schema::db)?;
+    Ok(())
+}
+
+pub(crate) fn toggle_favorite_conn(conn: &Connection, id: TrackId) -> Result<bool> {
+    let on = !is_favorite_conn(conn, id)?;
+    set_favorite_conn(conn, id, on)
 }
 
 /// Map a `playlists` row (see the queries above for the column order).

@@ -73,6 +73,8 @@ fn cue_sheet_indexes_virtual_tracks_and_hides_the_image_as_a_single() {
     let report =
         scanner::scan(&mut lib, std::slice::from_ref(&music), &settings, &|_| {}).expect("scan");
     assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!((report.seen, report.details.cue_images), (1, 1));
+    assert_eq!((report.added, report.updated, report.removed), (3, 0, 0));
 
     let tracks = lib.tracks(&mm_library::TrackQuery::new()).expect("tracks");
     assert_eq!(
@@ -129,6 +131,7 @@ fn cue_sheet_indexes_virtual_tracks_and_hides_the_image_as_a_single() {
     let report =
         scanner::scan(&mut lib, std::slice::from_ref(&music), &settings, &|_| {}).expect("rescan");
     assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!((report.added, report.updated, report.removed), (0, 3, 0));
     let tracks = lib.tracks(&mm_library::TrackQuery::new()).expect("tracks");
     assert_eq!(tracks.len(), 3);
     let mut after: Vec<i64> = tracks.iter().map(|t| t.id.0).collect();
@@ -142,6 +145,7 @@ fn cue_sheet_indexes_virtual_tracks_and_hides_the_image_as_a_single() {
     let report = scanner::scan(&mut lib, std::slice::from_ref(&music), &settings, &|_| {})
         .expect("scan after remove");
     assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!((report.added, report.updated, report.removed), (1, 0, 3));
     let tracks = lib.tracks(&mm_library::TrackQuery::new()).expect("tracks");
     assert_eq!(tracks.len(), 1);
     assert!(!tracks[0].is_virtual());
@@ -219,11 +223,7 @@ fn cue_with_an_unsupported_image_format_is_rejected_with_a_reason() {
     std::fs::create_dir_all(&music).expect("music");
     std::fs::write(music.join("image.ape"), b"not really ape").expect("ape");
     let cue = music.join("album.cue");
-    std::fs::write(
-        &cue,
-        "FILE \"image.ape\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n",
-    )
-    .expect("cue");
+    std::fs::write(&cue, CUE.replace("image.wav", "image.ape")).expect("cue");
     let mut lib = open_library(&dir.path().join("data"));
     let settings = settings_for(&music);
     let report =
@@ -236,12 +236,75 @@ fn cue_with_an_unsupported_image_format_is_rejected_with_a_reason() {
         "an unsupported image must be reported: {:?}",
         report.errors
     );
+    assert_eq!(report.details.unsupported_files, 1);
+    assert_eq!(report.errors.len(), 1);
     assert_eq!(
         lib.tracks(&mm_library::TrackQuery::new())
             .expect("tracks")
             .len(),
         0
     );
+}
+
+#[test]
+fn invalid_sheet_or_unreadable_replacement_keeps_cue_tracks_until_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).unwrap();
+    let image = music.join("image.wav");
+    let cue = music.join("album.cue");
+    write_wav(&image, 3);
+    std::fs::write(&cue, CUE).unwrap();
+    let mut lib = open_library(&dir.path().join("data"));
+    lib.set_settings(settings_for(&music));
+    lib.scan(&[], &|_| {}).unwrap();
+    let original = lib.tracks(&mm_library::TrackQuery::new()).unwrap()[0].id;
+    lib.set_favorite(original, true).unwrap();
+
+    std::fs::write(&cue, "FILE \"image.wav\" WAVE\n TRACK 01 AUDIO\n").unwrap();
+    let broken = lib.scan(&[], &|_| {}).unwrap();
+    assert_eq!(broken.details.cue_parse_errors, 1);
+    assert_eq!((broken.added, broken.removed), (0, 0));
+    assert_eq!(lib.count_tracks().unwrap(), 3);
+
+    std::fs::write(&cue, CUE.replace("image.wav", "wrong.wav")).unwrap();
+    let missing = lib.scan(&[], &|_| {}).unwrap();
+    assert_eq!(missing.details.access_errors, 1);
+    assert_eq!((missing.added, missing.removed), (0, 0));
+    assert!(lib.is_favorite(original).unwrap());
+    assert!(lib.ingest_path(&cue).is_err());
+    assert!(lib.is_favorite(original).unwrap());
+
+    std::fs::write(&cue, CUE).unwrap();
+    let restored = lib.scan(&[], &|_| {}).unwrap();
+    assert_eq!(
+        (restored.added, restored.updated, restored.removed),
+        (0, 3, 0)
+    );
+    assert!(lib.is_favorite(original).unwrap());
+}
+
+#[test]
+fn prune_only_confirms_missing_images_under_walked_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music");
+    let sheets = music.join("sheets");
+    std::fs::create_dir_all(&sheets).unwrap();
+    let image = music.join("image.wav");
+    let cue = sheets.join("album.cue");
+    write_wav(&image, 3);
+    std::fs::write(&cue, CUE.replace("image.wav", "../image.wav")).unwrap();
+    let mut lib = open_library(&dir.path().join("data"));
+    lib.set_settings(settings_for(&music));
+    lib.scan(&[], &|_| {}).unwrap();
+    std::fs::remove_file(&image).unwrap();
+    assert_eq!(lib.scan(&[sheets], &|_| {}).unwrap().removed, 0);
+    assert_eq!(lib.count_tracks().unwrap(), 3);
+    std::fs::write(&cue, "broken").unwrap();
+    assert_eq!(lib.scan(&[], &|_| {}).unwrap().removed, 0);
+    std::fs::write(&cue, CUE.replace("image.wav", "../image.wav")).unwrap();
+    assert_eq!(lib.scan(&[], &|_| {}).unwrap().removed, 3);
+    assert_eq!(lib.count_tracks().unwrap(), 0);
 }
 
 #[test]

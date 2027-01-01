@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use mm_core::{PlayerCommand, SearchHit, SortKey};
+use mm_core::{PlayerCommand, SearchHit, SortKey, TrackTarget};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::action::{
@@ -308,7 +308,12 @@ fn next_theme_key(current: &str) -> String {
     crate::theme::THEME_KEYS[index].to_string()
 }
 
-/// True when the key is one of the digits 1..=max (screen switches).
+fn in_playlist_detail(state: &AppState) -> bool {
+    state.active_screen() == Screen::Playlists
+        && state.library.tab == LibraryTab::Playlists
+        && state.library.playlist_open.is_some()
+}
+
 /// True when the active screen claims this key, so global bindings must not
 /// steal it (for example r is repeat globally but reload in the library).
 fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
@@ -348,8 +353,7 @@ fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
                 || key.code == KeyCode::F(2)
                 || key.code == KeyCode::Char('Z')
                 || matches!(key.code, KeyCode::Char('I'))
-                || (state.library.playlist_open.is_some()
-                    && matches!(key.code, KeyCode::Char('J' | 'K' | 'C')))
+                || (in_playlist_detail(state) && matches!(key.code, KeyCode::Char('J' | 'K' | 'C')))
                 || matches!(
                     ch,
                     Some('j' | 'k' | 'g' | 'a' | 'o' | 'z' | 'n' | 'p' | 'y' | 'r' | 'd')
@@ -428,6 +432,8 @@ fn screen_owns(state: &AppState, key: &KeyEvent) -> bool {
                 || enter
                 || arrows
                 || matches!(ch, Some('i'..='k'))
+                || (state.search.tab == SearchTab::Local
+                    && matches!(key.code, KeyCode::Char('a' | 'A' | 'z' | 'Z')))
                 || (state.search.tab == SearchTab::Online
                     && matches!(ch, Some('c' | 'v' | 'h' | 'e')))
         }
@@ -473,6 +479,23 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
     if state.dialog.is_some() {
         return dialog_key(state, key);
     }
+    if let Some(report) = state.scan_report.as_mut().filter(|report| report.is_open()) {
+        let page = crate::widgets::scan_report::page_height(state.viewport) as isize;
+        match key.code {
+            KeyCode::Esc => report.close(),
+            KeyCode::F(7) if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                report.close();
+            }
+            KeyCode::Up | KeyCode::Char('k') => report.scroll(-1),
+            KeyCode::Down | KeyCode::Char('j') => report.scroll(1),
+            KeyCode::PageUp => report.scroll(-page),
+            KeyCode::PageDown => report.scroll(page),
+            KeyCode::Home | KeyCode::Char('g') => report.jump_to(false),
+            KeyCode::End | KeyCode::Char('G') => report.jump_to(true),
+            _ => {}
+        }
+        return vec![Action::None];
+    }
     // External playlist import modal owns every key (typing `q` must insert a
     // letter, never open the quit dialog); a DialogState on top still wins above.
     if state.playlist_import.is_some() {
@@ -515,6 +538,12 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, keymap: &Keymap) -> Vec<A
         || (active == Screen::Account && state.account.editing != AccountField::None);
     if !editing && key.code == KeyCode::F(6) {
         return toggle_cast_picker(state);
+    }
+    if !editing && key.code == KeyCode::F(7) && key.modifiers.is_empty() {
+        if key.kind == KeyEventKind::Press {
+            state.open_scan_report();
+        }
+        return vec![Action::None];
     }
     if !editing && matches!(key.code, KeyCode::Char('[' | ']')) {
         return vec![Action::Player(match key.code {
@@ -648,12 +677,17 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
             vec![Action::SwitchTheme(next)]
         }
         "favorite" => {
-            let track = state.selected_track()?;
+            let Some(track) = state.selected_track_in_context() else {
+                return Some(vec![Action::None]);
+            };
             if track.source == mm_core::SourceKind::Remote {
-                state.set_toast("在线曲目请按 h 同步酷狗红心");
+                state.set_toast("请在在线搜索结果中选中这首歌，按 h 同步酷狗红心");
                 return Some(vec![Action::None]);
             }
-            vec![Action::Library(LibraryAction::ToggleFavorite(track.id))]
+            let Some(target) = TrackTarget::of(track) else {
+                return Some(vec![Action::None]);
+            };
+            vec![Action::Library(LibraryAction::ToggleFavorite(target))]
         }
         "search" => {
             let opened = state.ensure_tool_window(Screen::Search);
@@ -691,14 +725,7 @@ fn global_action(state: &mut AppState, action: &str) -> Option<Vec<Action>> {
             vec![Action::None]
         }
         "rescan" => {
-            // An empty library asks for a folder first; rescanning zero roots
-            // would only end in an unhelpful "indexed 0" toast.
-            let dialog = if state.config.library.roots.is_empty() {
-                crate::state::DialogState::add_library_root("")
-            } else {
-                crate::state::DialogState::rescan()
-            };
-            state.open_dialog(dialog);
+            state.prompt_scan();
             vec![Action::None]
         }
         _ => return None,
@@ -1433,7 +1460,7 @@ fn home_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             vec![Action::None]
         }
         KeyCode::Enter => {
-            let track = state.home.recent.get(state.home.selection).cloned();
+            let track = state.selected_track_in_context().cloned();
             match track {
                 Some(track) => crate::action::play_selection(state, track),
                 None => vec![Action::None],
@@ -1620,22 +1647,6 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     }
     let len = state.library.visible_len();
     let page = 10u32;
-    let remote_selected = state
-        .library
-        .selected_track()
-        .is_some_and(|track| track.source == mm_core::SourceKind::Remote);
-    let in_open_playlist = state.library.playlist_open.is_some();
-    let remote_blocked = if in_open_playlist {
-        // Remote rows persisted by external playlist import (M6-04) can be
-        // removed from the playlist (`d`); other actions stay guarded.
-        matches!(key.code, KeyCode::Char('p' | 'a' | 'A' | 'z' | 'Z'))
-    } else {
-        matches!(key.code, KeyCode::Char('d' | 'p' | 'a' | 'A' | 'z' | 'Z'))
-    };
-    if remote_selected && remote_blocked {
-        state.set_toast("在线曲目请在酷狗客户端操作");
-        return vec![Action::None];
-    }
     match key.code {
         KeyCode::Char('j') | KeyCode::Down => {
             state.library.selection = clamp_index(state.library.selection.saturating_add(1), len);
@@ -1678,47 +1689,26 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 None => vec![Action::None],
             }
         }
-        KeyCode::Char('d') => {
-            // The playlists tab acts on the playlist itself; a track row acts
-            // on that track and removes it from the playlist it came from.
-            let selected_playlist = state.playlist_at_selection();
-            if let Some((id, name)) = selected_playlist {
+        KeyCode::Char('d')
+            if state.active_screen() == Screen::Playlists
+                && state.library.tab == LibraryTab::Playlists =>
+        {
+            if let Some((id, name)) = state.playlist_at_selection() {
                 state.open_dialog(crate::state::DialogState::delete_playlist(id, &name));
-                return vec![Action::None];
+            } else if let Some(playlist) = state.library.playlist_open.as_ref()
+                && let Some(track) = state.selected_track_in_context()
+                && let Some(dialog) = crate::state::DialogState::remove_track(track, playlist)
+            {
+                state.open_dialog(dialog);
             }
-            match state.selected_track() {
-                Some(track) => {
-                    if state.library.playlists.is_empty() {
-                        state.set_toast("还没有播放列表 · 按 n 新建");
-                    } else {
-                        // Prefer the playlist under the cursor; the playlists
-                        // tab is handled above, other tabs fall back to the
-                        // first playlist the way they always have.
-                        let playlist = state
-                            .library
-                            .playlist_open
-                            .as_ref()
-                            .map(|open| open.id)
-                            .or_else(|| state.playlist_at_selection().map(|(id, _)| id))
-                            .or_else(|| state.library.playlists.first().map(|p| p.id))
-                            .unwrap_or(0);
-                        state.open_dialog(crate::state::DialogState::remove_track(
-                            track.id.0,
-                            playlist,
-                            &track.title,
-                        ));
-                    }
-                    vec![Action::None]
-                }
-                None => vec![Action::None],
-            }
+            vec![Action::None]
         }
-        KeyCode::Char('C') if state.library.playlist_open.is_some() => {
+        KeyCode::Char('C') if in_playlist_detail(state) => {
             // FIX-14: all context validation lives in the app; the keymap only
             // requests resuming the current page's bucket.
             vec![Action::Provider(ProviderAction::ResumeBucket)]
         }
-        KeyCode::Char('J') | KeyCode::Char('K') => {
+        KeyCode::Char('J' | 'K') if in_playlist_detail(state) => {
             // In an opened playlist J/K move the selected track down/up, like
             // the queue; elsewhere there is no open playlist to reorder.
             let delta = if matches!(key.code, KeyCode::Char('J')) {
@@ -1727,9 +1717,10 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 -1
             };
             match state.library.move_open_playlist_item(delta) {
-                Some((playlist, from, to)) => {
+                Some((playlist, track, from, to)) => {
                     vec![Action::Library(LibraryAction::MovePlaylistItem {
                         playlist,
+                        track,
                         from,
                         to,
                     })]
@@ -1737,52 +1728,12 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 None => vec![Action::None],
             }
         }
-        KeyCode::Char('a') => match state.library.selected_track_or_first().cloned() {
-            Some(track) => vec![Action::Player(PlayerCommand::Enqueue(vec![track]))],
-            None => vec![Action::None],
-        },
-        KeyCode::Char('A') => match state.library.selected_track_or_first().cloned() {
-            Some(track) => {
-                // `insert_next` lands right after the current entry, except
-                // under shuffle where it only appends to the shuffle tail —
-                // do not promise "next" there.
-                state.set_toast(if state.shuffle {
-                    "已插入队列（随机播放中，不保证下一首）"
-                } else {
-                    "已插入下一首"
-                });
-                vec![Action::Player(PlayerCommand::InsertNext(vec![track]))]
-            }
-            None => vec![Action::None],
-        },
+        KeyCode::Char('a' | 'A') => enqueue_selection(state, key.code == KeyCode::Char('A')),
         KeyCode::Char('o') => {
             state.library.next_sort();
             vec![Action::None]
         }
-        KeyCode::Char('z') => match state.selected_track() {
-            Some(track) => {
-                let stars = (track.rating + 1) % 6;
-                vec![Action::Library(LibraryAction::SetRating {
-                    track: track.id,
-                    stars,
-                })]
-            }
-            None => vec![Action::None],
-        },
-        KeyCode::Char('Z') => match state.selected_track() {
-            Some(track) => {
-                let stars = if track.rating == 0 {
-                    5
-                } else {
-                    track.rating - 1
-                };
-                vec![Action::Library(LibraryAction::SetRating {
-                    track: track.id,
-                    stars,
-                })]
-            }
-            None => vec![Action::None],
-        },
+        KeyCode::Char('z' | 'Z') => change_rating(state, key.code == KeyCode::Char('z')),
         KeyCode::F(2) => {
             if let Some((id, name)) = state.playlist_at_selection() {
                 state.open_dialog(crate::state::DialogState::rename_playlist(id, &name));
@@ -1796,21 +1747,19 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             vec![Action::None]
         }
         KeyCode::Char('p') => {
-            let track = state
-                .library
-                .selected_track_or_first()
-                .map(|track| track.id.0);
-            if let Some(track) = track {
-                if state.library.playlists.is_empty() {
+            if let Some(track) = state.library.selected_track_or_first() {
+                if track.source == mm_core::SourceKind::Remote {
+                    state.set_toast("在线曲目请在酷狗客户端操作");
+                } else if state.library.playlists.is_empty() {
                     state.set_toast("还没有播放列表 · 按 n 新建");
-                } else {
+                } else if let Some(target) = TrackTarget::of(track) {
                     let options: Vec<(i64, String)> = state
                         .library
                         .playlists
                         .iter()
                         .map(|playlist| (playlist.id, playlist.name.clone()))
                         .collect();
-                    state.open_dialog(crate::state::DialogState::pick_playlist(track, &options));
+                    state.open_dialog(crate::state::DialogState::pick_playlist(target, &options));
                 }
             }
             vec![Action::None]
@@ -1915,7 +1864,7 @@ fn library_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             vec![Action::None]
         }
         KeyCode::Left | KeyCode::Esc => {
-            if state.library.close_playlist() {
+            if in_playlist_detail(state) && state.library.close_playlist() {
                 return vec![Action::None];
             }
             // Only the 本地音乐 tab strip is a sub-level of this screen; the
@@ -1978,7 +1927,7 @@ fn search_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         }
         KeyCode::Enter => match state.search.tab {
             SearchTab::Local => {
-                let track = state.search.results.get(state.search.selection).cloned();
+                let track = state.selected_track_in_context().cloned();
                 match track {
                     Some(track) => crate::action::play_selection(state, track),
                     None => vec![Action::None],
@@ -1986,6 +1935,12 @@ fn search_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             }
             SearchTab::Online => search_open_selected(state),
         },
+        KeyCode::Char('z' | 'Z') if state.search.tab == SearchTab::Local => {
+            change_rating(state, key.code == KeyCode::Char('z'))
+        }
+        KeyCode::Char('a' | 'A') if state.search.tab == SearchTab::Local => {
+            enqueue_selection(state, key.code == KeyCode::Char('A'))
+        }
         KeyCode::Char('c' | 'v' | 'h' | 'e') if state.search.tab == SearchTab::Online => {
             context_track_action(state, key.code)
         }
@@ -2002,6 +1957,52 @@ fn search_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         }
         _ => vec![Action::None],
     }
+}
+
+fn enqueue_selection(state: &mut AppState, insert_next: bool) -> Vec<Action> {
+    // Only the library's grouped tabs resolve a group to its first track.
+    let selected = if state.active_screen() == Screen::Library {
+        state.library.selected_track_or_first()
+    } else {
+        state.selected_track_in_context()
+    };
+    let Some(track) = selected else {
+        return vec![Action::None];
+    };
+    if track.source == mm_core::SourceKind::Remote {
+        state.set_toast("在线曲目请在酷狗客户端操作");
+        return vec![Action::None];
+    }
+    let tracks = vec![track.clone()];
+    if insert_next {
+        state.set_toast(if state.shuffle {
+            "已插入队列（随机播放中，不保证下一首）"
+        } else {
+            "已插入下一首"
+        });
+        vec![Action::Player(PlayerCommand::InsertNext(tracks))]
+    } else {
+        vec![Action::Player(PlayerCommand::Enqueue(tracks))]
+    }
+}
+
+fn change_rating(state: &mut AppState, increase: bool) -> Vec<Action> {
+    let Some(track) = state.selected_track_in_context() else {
+        return vec![Action::None];
+    };
+    if track.source == mm_core::SourceKind::Remote {
+        state.set_toast("在线曲目请在酷狗客户端操作");
+        return vec![Action::None];
+    }
+    let Some(target) = TrackTarget::of(track) else {
+        return vec![Action::None];
+    };
+    let step = if increase { 1 } else { 5 };
+    let stars = (track.rating.min(5) + step) % 6;
+    vec![Action::Library(LibraryAction::SetRating {
+        track: target,
+        stars,
+    })]
 }
 
 /// Cycle the online search category and re-run the query when one is typed.
@@ -4445,8 +4446,88 @@ mod tests {
         let actions = handle_key(&mut state, key(KeyCode::Char('f')), &keymap);
         assert!(matches!(
             actions.as_slice(),
-            [Action::Library(LibraryAction::ToggleFavorite(found))] if *found == id
+            [Action::Library(LibraryAction::ToggleFavorite(found))] if found.id == id
         ));
+    }
+
+    #[test]
+    fn search_actions_target_the_focused_local_result() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        state.navigate(Screen::Library);
+        let selected_library = state.library.selected_track().unwrap().id;
+        let mut result = state
+            .library
+            .tracks
+            .iter()
+            .find(|track| track.id != selected_library)
+            .unwrap()
+            .clone();
+        result.rating = 5;
+        let id = result.id;
+        state.open_tool_window(Screen::Search);
+        state.search.editing = false;
+        state.search.tab = SearchTab::Local;
+        state.set_search_results(vec![result], false);
+
+        let favorite = key(KeyCode::Char('f'));
+        let actions = handle_key(&mut state, favorite, &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Library(LibraryAction::ToggleFavorite(found))] if found.id == id
+        ));
+        let actions = handle_key(&mut state, key(KeyCode::Char('z')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Library(LibraryAction::SetRating { track, stars: 0 })] if track.id == id
+        ));
+        let actions = handle_key(&mut state, key(KeyCode::Char('a')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Player(PlayerCommand::Enqueue(rows))] if rows.len() == 1 && rows[0].id == id
+        ));
+        let actions = handle_key(&mut state, key(KeyCode::Char('A')), &keymap);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Player(PlayerCommand::InsertNext(rows))] if rows.len() == 1 && rows[0].id == id
+        ));
+
+        state.search.tab = SearchTab::Online;
+        assert!(matches!(
+            handle_key(&mut state, favorite, &keymap).as_slice(),
+            [Action::None]
+        ));
+        state.search.tab = SearchTab::Local;
+        state.set_search_results(Vec::new(), false);
+        assert!(matches!(
+            handle_key(&mut state, favorite, &keymap).as_slice(),
+            [Action::None]
+        ));
+    }
+
+    #[test]
+    fn favourite_uses_the_focused_queue_row_and_ignores_non_track_views() {
+        let keymap = Keymap::default();
+        let mut state = state();
+        let favorite = |state: &mut AppState| handle_key(state, key(KeyCode::Char('f')), &keymap);
+        let row = state.library.tracks[1].clone();
+        state.library.history = vec![row.clone()];
+        state.navigate(Screen::History);
+        state.history_page = HistoryPage::Stats;
+        assert!(matches!(favorite(&mut state).as_slice(), [Action::None]));
+
+        state.navigate(Screen::Library);
+        state.open_tool_window(Screen::Queue);
+        state.set_queue(vec![row.clone(), mm_core::Track::local("new.wav")]);
+        state.queue_selection = 0;
+        assert!(matches!(
+            favorite(&mut state).as_slice(),
+            [Action::Library(LibraryAction::ToggleFavorite(target))] if target.matches(&row)
+        ));
+        state.queue_selection = 1;
+        assert!(matches!(favorite(&mut state).as_slice(), [Action::None]));
+        state.open_tool_window(Screen::Eq);
+        assert!(matches!(favorite(&mut state).as_slice(), [Action::None]));
     }
 
     fn eq_state_with_custom() -> AppState {
@@ -4718,7 +4799,7 @@ mod tests {
     }
 
     #[test]
-    fn library_d_asks_before_removing_a_track_from_a_playlist() {
+    fn library_d_leaves_playlists_untouched_from_a_track_row() {
         let keymap = Keymap::default();
         let mut state = state();
         state.navigate(Screen::Library);
@@ -4730,11 +4811,7 @@ mod tests {
         }];
         let actions = handle_key(&mut state, key(KeyCode::Char('d')), &keymap);
         assert!(matches!(actions.as_slice(), [Action::None]));
-        let dialog = state.dialog().expect("remove-track dialog");
-        assert!(matches!(
-            dialog.kind,
-            crate::state::DialogKind::RemoveTrack(_)
-        ));
+        assert!(!state.has_dialog());
     }
 
     #[test]
@@ -5355,10 +5432,12 @@ mod tests {
         let keymap = Keymap::default();
         let mut state = state();
         state.config.library.roots.clear();
+        state.config.library.min_duration_secs = 12;
         let actions = handle_key(&mut state, key(KeyCode::Char('R')), &keymap);
         assert!(matches!(actions.as_slice(), [Action::None]));
         let dialog = state.dialog().expect("folder dialog");
         assert_eq!(dialog.kind, DialogKind::AddLibraryRoot);
+        assert!(dialog.message.contains("短于 12 秒"));
         assert!(dialog.input.is_some(), "the dialog must ask for a folder");
     }
 
@@ -5366,7 +5445,8 @@ mod tests {
     fn folder_dialog_confirm_emits_the_typed_root() {
         let keymap = Keymap::default();
         let mut state = state();
-        state.open_dialog(crate::state::DialogState::add_library_root(""));
+        state.open_dialog(crate::state::DialogState::add_library_root("", 0));
+        assert!(state.dialog().unwrap().message.contains("没有最短时长限制"));
         for ch in "/music".chars() {
             handle_key(&mut state, key(KeyCode::Char(ch)), &keymap);
         }
@@ -5409,7 +5489,7 @@ mod tests {
         let dialog = state.dialog().expect("playlist picker");
         assert!(matches!(
             &dialog.kind,
-            DialogKind::PickPlaylist { track, .. } if *track == selected
+            DialogKind::PickPlaylist { track, .. } if track.id.0 == selected
         ));
         assert_eq!(dialog.options, ["喜欢", "夜跑"]);
 
@@ -5420,7 +5500,7 @@ mod tests {
             matches!(
                 actions.as_slice(),
                 [Action::Library(LibraryAction::AddToPlaylist { track, playlist: 7 })]
-                    if track.0 == selected
+                    if track.id.0 == selected
             ),
             "expected the second playlist: {actions:?}"
         );
@@ -5445,7 +5525,7 @@ mod tests {
         assert!(
             matches!(
                 actions.as_slice(),
-                [Action::Library(LibraryAction::SetRating { track, stars: 3 })] if track.0 == id
+                [Action::Library(LibraryAction::SetRating { track, stars: 3 })] if track.id.0 == id
             ),
             "Z must lower the rating: {actions:?}"
         );
@@ -5453,7 +5533,7 @@ mod tests {
         assert!(
             matches!(
                 actions.as_slice(),
-                [Action::Library(LibraryAction::SetRating { track, stars: 5 })] if track.0 == id
+                [Action::Library(LibraryAction::SetRating { track, stars: 5 })] if track.id.0 == id
             ),
             "z must raise the rating from {rating}: {actions:?}"
         );
@@ -5711,8 +5791,7 @@ mod tests {
     fn library_d_on_playlists_tab_deletes_the_selected_playlist() {
         let keymap = Keymap::default();
         let mut state = state();
-        state.navigate(Screen::Library);
-        state.library.tab = LibraryTab::Playlists;
+        state.navigate(Screen::Playlists);
         state.library.playlists = vec![
             mm_core::Playlist {
                 id: 3,
@@ -5815,12 +5894,14 @@ mod tests {
         let actions = handle_key(&mut state, key(KeyCode::Char('d')), &keymap);
         assert!(matches!(actions.as_slice(), [Action::None]));
         let dialog = state.dialog().expect("remove-from-playlist dialog");
-        assert_eq!(dialog.kind, DialogKind::RemoveTrack(track.id.0));
         assert_eq!(
-            dialog.playlist,
-            Some(7),
-            "the open playlist travels with the remove dialog"
+            dialog.kind,
+            DialogKind::RemoveTrack {
+                track: TrackTarget::of(&track).unwrap(),
+                playlist: 7,
+            }
         );
+        assert!(dialog.message.contains("夜跑"));
         state.close_dialog();
 
         let actions = handle_key(&mut state, key(KeyCode::Esc), &keymap);
@@ -5847,9 +5928,10 @@ mod tests {
             actions.as_slice(),
             [Action::Library(LibraryAction::MovePlaylistItem {
                 playlist: 7,
+                track,
                 from: 0,
                 to: 1
-            })]
+            })] if track.id.0 == ids[0]
         ));
         assert_eq!(state.library.selection, 1);
         let order: Vec<i64> = state
@@ -5868,9 +5950,10 @@ mod tests {
             actions.as_slice(),
             [Action::Library(LibraryAction::MovePlaylistItem {
                 playlist: 7,
+                track,
                 from: 1,
                 to: 0
-            })]
+            })] if track.id.0 == ids[0]
         ));
         assert_eq!(state.library.selection, 0);
         let order: Vec<i64> = state
@@ -5918,20 +6001,30 @@ mod tests {
     }
 
     #[test]
-    fn library_d_without_playlists_keeps_the_toast() {
+    fn library_keys_leave_a_background_open_playlist_untouched() {
         let keymap = Keymap::default();
         let mut state = state();
+        state.navigate(Screen::Playlists);
+        let tracks = state.library.tracks[..2].to_vec();
+        state
+            .library
+            .open_playlist(7, "夜跑".into(), tracks.clone(), 0);
         state.navigate(Screen::Library);
-        state.library.tab = LibraryTab::Tracks;
-        state.library.selection = 0;
-        state.library.playlists.clear();
-        let actions = handle_key(&mut state, key(KeyCode::Char('d')), &keymap);
-        assert!(matches!(actions.as_slice(), [Action::None]));
-        assert!(!state.has_dialog());
-        assert_eq!(
-            state.toast.as_ref().map(|(message, _)| message.as_str()),
-            Some("还没有播放列表 · 按 n 新建")
-        );
+
+        for (index, ch) in [(0, 'd'), (0, 'J'), (1, 'K'), (1, 'C')] {
+            state.library.selection = index;
+            let actions = handle_key(&mut state, key(KeyCode::Char(ch)), &keymap);
+            assert!(
+                matches!(actions.as_slice(), [Action::None]),
+                "{ch}: {actions:?}"
+            );
+            assert!(!state.has_dialog());
+            assert_eq!(state.library.playlist_open.as_ref().unwrap().tracks, tracks);
+            assert_eq!(state.library.selection, index);
+        }
+        handle_key(&mut state, key(KeyCode::Esc), &keymap);
+        assert_eq!(state.active_screen(), Screen::Playlists);
+        assert_eq!(state.library.playlist_open.unwrap().tracks, tracks);
     }
 
     #[test]
@@ -6031,6 +6124,10 @@ mod tests {
         state.search.results[0].remote_id = Some("789|abc123||||55".into());
         assert!(matches!(enter(&mut state).as_slice(),
             [Action::Provider(ProviderAction::PlayTrack(row))] if row.id == "789|abc123||||55"));
+        for ch in ['a', 'A', 'f', 'z', 'Z'] {
+            let actions = handle_key(&mut state, key(KeyCode::Char(ch)), &Keymap::default());
+            assert!(matches!(actions.as_slice(), [Action::None]));
+        }
     }
 
     #[test]

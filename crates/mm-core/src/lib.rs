@@ -49,7 +49,7 @@ pub use provider::{
 };
 pub use types::{
     NowPlaying, PlaybackState, Playlist, RepeatMode, ScriptVariant, SortKey, SourceKind, Track,
-    TrackId, cue_track_key, format_duration_ms,
+    TrackId, TrackTarget, cue_track_key, format_duration_ms,
 };
 
 /// Crate identity, reported by `moremusic --selftest`.

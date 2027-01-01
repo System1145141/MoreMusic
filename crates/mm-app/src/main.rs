@@ -879,18 +879,18 @@ fn scan_only(paths: &AppPaths, config: &Config, cli: &cli::Cli) -> anyhow::Resul
     })?;
     println!();
     println!(
-        "indexed {} · skipped {} · seen {} · errors {} · {} ms",
+        "indexed {} · skipped {} · seen {} · errors {} · {} ms · added {} · updated {} · removed {}",
         report.indexed,
         report.skipped,
         report.seen,
         report.errors.len(),
-        mm_library::now_ms().saturating_sub(report.started_at)
+        report.duration_ms,
+        report.added,
+        report.updated,
+        report.removed
     );
-    for error in report.errors.iter().take(10) {
-        println!("  ! {error:?}");
-    }
-    for warning in report.warnings.iter().take(10) {
-        println!("  ~ {warning:?}");
+    for row in view_map::scan_report_details(&report) {
+        println!("{row}");
     }
     println!("library now holds {} tracks", library.count_tracks()?);
     Ok(ExitCode::SUCCESS)

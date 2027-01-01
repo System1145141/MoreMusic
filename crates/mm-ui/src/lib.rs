@@ -43,6 +43,7 @@ pub use state::{
 };
 pub use theme::{StatusKind, THEME_KEYS, THEME_NAMES, Theme};
 pub use widgets::cover::CoverState;
+pub use widgets::scan_report::ScanReportView;
 
 /// Crate name.
 pub const CRATE: &str = "mm-ui";
@@ -128,6 +129,9 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     };
     if hint_visible && let Some(hint) = state.resume_hint.as_ref() {
         render_resume_hint(frame, body_area, hint, &theme);
+    }
+    if let Some(report) = state.scan_report.as_mut() {
+        widgets::scan_report::render(frame, area, report, &theme);
     }
     if let Some(dialog) = state.dialog.as_ref() {
         widgets::dialog::render(frame, area, dialog, &theme);

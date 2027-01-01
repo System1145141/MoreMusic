@@ -25,11 +25,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use mm_core::{AppPaths, Config, LibrarySettings, MError, Playlist, Result, Track, TrackId};
+use mm_core::{
+    AppPaths, Config, LibrarySettings, MError, Playlist, Result, Track, TrackId, TrackTarget,
+};
 
 use crate::backup::{ImportOutcome, RestoreReport};
 use crate::library::{IncrementalReport, Library, PruneReport};
 use crate::lyric_prefs::LyricChoiceRecord;
+use crate::playlists;
 use crate::query::{AlbumEntry, ArtistEntry, LibraryStats, TrackQuery};
 use crate::resume::ResumeBucket;
 use crate::scanner::{ScanProgress, ScanReport};
@@ -52,11 +55,13 @@ pub enum LibEvent {
     Scan(ScanProgress),
     /// A scan finished.
     ScanDone(ScanReport),
+    /// A scan failed before producing its final report.
+    ScanFailed(String),
     /// A debounced filesystem change.
     Watch(WatchEvent),
     /// A watched batch was written to the database.
     Indexed(IncrementalReport),
-    /// A background failure (scan/watch).
+    /// A background watcher failure.
     Error(String),
 }
 
@@ -264,6 +269,54 @@ impl LibraryHandle {
     /// Move one playlist item to a new index.
     pub fn move_playlist_item(&self, playlist: i64, from: usize, to: usize) -> Result<()> {
         self.request(move |lib| lib.move_playlist_item(playlist, from, to))
+    }
+
+    /// Apply a playlist choice only to the original track.
+    pub fn add_to_playlist_checked(&self, playlist: i64, target: TrackTarget) -> Result<()> {
+        self.request(move |lib| {
+            lib.edit_track(&target, |tx, id| {
+                playlists::add_to_playlist_conn(tx, playlist, &[id]).map(|_| ())
+            })
+        })
+    }
+
+    /// Confirm removal only if the selected row still belongs to the playlist.
+    pub fn remove_from_playlist_checked(&self, playlist: i64, target: TrackTarget) -> Result<()> {
+        self.request(move |lib| {
+            lib.edit_track(&target, |tx, id| {
+                if playlists::remove_from_playlist_conn(tx, playlist, &[id])? == 0 {
+                    return Err(MError::other("曲目已不在该歌单中，请重新选择"));
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// Reject a move if a rescan changed the song at the source index.
+    pub fn move_playlist_item_checked(
+        &self,
+        playlist: i64,
+        target: TrackTarget,
+        from: usize,
+        to: usize,
+    ) -> Result<()> {
+        self.request(move |lib| {
+            lib.edit_track(&target, |tx, id| {
+                playlists::move_playlist_item_conn(tx, playlist, from, to, Some(id))
+            })
+        })
+    }
+
+    /// Toggle a favorite from a possibly stale UI row.
+    pub fn toggle_favorite_checked(&self, target: TrackTarget) -> Result<bool> {
+        self.request(move |lib| lib.edit_track(&target, playlists::toggle_favorite_conn))
+    }
+
+    /// Rate the track that was selected when the key was pressed.
+    pub fn set_rating_checked(&self, target: TrackTarget, stars: u8) -> Result<()> {
+        self.request(move |lib| {
+            lib.edit_track(&target, |tx, id| playlists::set_rating_conn(tx, id, stars))
+        })
     }
 
     /// Import a .m3u / .m3u8 / .pls file as a new local playlist.
@@ -521,7 +574,8 @@ impl LibraryHandle {
         })
     }
 
-    /// Start a scan; progress arrives as [LibEvent::Scan] / [LibEvent::ScanDone].
+    /// Start a scan; progress arrives as [LibEvent::Scan], followed by
+    /// [LibEvent::ScanDone] or [LibEvent::ScanFailed].
     pub fn scan(&self, roots: Vec<PathBuf>) {
         let _ = self.fire(Cmd::Scan(roots));
     }
@@ -573,7 +627,7 @@ fn run(
 ) {
     let mut watch_stop: Option<Arc<AtomicBool>> = None;
     let mut watch_thread: Option<JoinHandle<()>> = None;
-    let scan_running = Arc::new(AtomicBool::new(false));
+    let mut scan_running = false;
     let mut pending_scan: Option<Vec<PathBuf>> = None;
     while let Ok(cmd) = cmds.recv() {
         match cmd {
@@ -583,23 +637,23 @@ fn run(
                 let _ = reply.send(());
             }
             Cmd::Scan(roots) => {
-                if scan_running.load(Ordering::SeqCst) {
+                if scan_running {
                     pending_scan = Some(roots);
                 } else {
-                    start_scan(&lib, roots, &events, &cmd_tx, &scan_running, Duration::ZERO);
+                    scan_running = start_scan(&lib, roots, &events, &cmd_tx, Duration::ZERO);
                 }
             }
             Cmd::ScanFinished => {
-                if let Some(roots) = pending_scan.take() {
-                    start_scan(&lib, roots, &events, &cmd_tx, &scan_running, Duration::ZERO);
-                }
+                scan_running = pending_scan
+                    .take()
+                    .is_some_and(|roots| start_scan(&lib, roots, &events, &cmd_tx, Duration::ZERO));
             }
             #[cfg(test)]
             Cmd::TestScan { roots, delay } => {
-                if scan_running.load(Ordering::SeqCst) {
+                if scan_running {
                     pending_scan = Some(roots);
                 } else {
-                    start_scan(&lib, roots, &events, &cmd_tx, &scan_running, delay);
+                    scan_running = start_scan(&lib, roots, &events, &cmd_tx, delay);
                 }
             }
             Cmd::WatchBatch(changes) => match lib.apply_changes(&changes) {
@@ -681,16 +735,13 @@ fn start_scan(
     roots: Vec<PathBuf>,
     events: &Sender<LibEvent>,
     cmd_tx: &Sender<Cmd>,
-    running: &Arc<AtomicBool>,
     delay: Duration,
-) {
+) -> bool {
     let paths = lib.paths().clone();
     let settings = lib.settings().clone();
     let events = events.clone();
     let fail_events = events.clone();
     let cmds = cmd_tx.clone();
-    let flag = Arc::clone(running);
-    flag.store(true, Ordering::SeqCst);
     let spawned = std::thread::Builder::new()
         .name("mm-library-scan".to_string())
         .spawn(move || {
@@ -703,20 +754,19 @@ fn start_scan(
                     let _ = events.try_send(LibEvent::Scan(progress));
                 })
             });
-            match result {
-                Ok(report) => {
-                    let _ = events.try_send(LibEvent::ScanDone(report));
-                }
-                Err(err) => {
-                    let _ = events.try_send(LibEvent::Error(err.to_string()));
-                }
-            }
-            flag.store(false, Ordering::SeqCst);
+            let terminal = match result {
+                Ok(report) => LibEvent::ScanDone(report),
+                Err(err) => LibEvent::ScanFailed(err.to_string()),
+            };
+            let _ = events.try_send(terminal);
             let _ = cmds.send(Cmd::ScanFinished);
         });
-    if let Err(err) = spawned {
-        running.store(false, Ordering::SeqCst);
-        let _ = fail_events.try_send(LibEvent::Error(format!("无法启动扫描线程：{err}")));
+    match spawned {
+        Ok(_) => true,
+        Err(err) => {
+            let _ = fail_events.try_send(LibEvent::ScanFailed(format!("无法启动扫描线程：{err}")));
+            false
+        }
     }
 }
 
@@ -808,6 +858,41 @@ mod tests {
     }
 
     #[test]
+    fn checked_playlist_edits_require_the_original_track_and_position() {
+        let (_dir, paths) = temp_paths();
+        let (lib, _events) = LibraryWorker::spawn(&paths, LibrarySettings::default()).unwrap();
+        let list = lib.create_playlist("selected").unwrap();
+        let mut first = track("a", "A");
+        first.id = lib.upsert(first.clone()).unwrap();
+        let target = TrackTarget::of(&first).unwrap();
+        lib.add_to_playlist_checked(list, target.clone()).unwrap();
+        let second = lib.upsert(track("b", "B")).unwrap();
+        lib.add_to_playlist(list, second).unwrap();
+        lib.move_playlist_item_checked(list, target.clone(), 0, 1)
+            .unwrap();
+        assert!(
+            lib.move_playlist_item_checked(list, target.clone(), 0, 1)
+                .is_err()
+        );
+        let rows = lib.playlist_tracks(list).unwrap();
+        assert_eq!((rows[0].id, rows[1].id), (second, first.id));
+
+        lib.remove_from_playlist_checked(list, target.clone())
+            .unwrap();
+        assert!(
+            lib.remove_from_playlist_checked(list, target.clone())
+                .is_err()
+        );
+        // An edited CUE may keep the same synthetic path and id but point
+        // to a different sheet. Its old picker must no longer apply.
+        first.cue_path = Some("changed.cue".into());
+        assert_eq!(lib.upsert(first.clone()).unwrap(), first.id);
+        assert!(lib.add_to_playlist_checked(list, target).is_err());
+        assert_eq!(lib.playlist_tracks(list).unwrap().len(), 1);
+        lib.shutdown();
+    }
+
+    #[test]
     fn playlist_crud_through_the_handle() {
         let (_dir, paths) = temp_paths();
         let (lib, _events) =
@@ -876,6 +961,39 @@ mod tests {
         assert!(progress >= 1, "at least one progress event");
         assert_eq!(report.indexed, 1);
         assert_eq!(lib.count(TrackQuery::new()).expect("count"), 1);
+        lib.shutdown();
+    }
+
+    #[test]
+    fn failed_scan_reports_failure_and_allows_a_retry() {
+        let (dir, paths) = temp_paths();
+        let music = dir.path().join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        write_wav(&music.join("retry.wav"), 6);
+        let (lib, events) = LibraryWorker::spawn(&paths, LibrarySettings::default()).unwrap();
+        // Force a fatal scan setup error without relying on OS permissions.
+        let covers = paths.covers_dir();
+        std::fs::remove_dir(&covers).unwrap();
+        std::fs::write(&covers, b"not a directory").unwrap();
+        lib.scan(vec![music.clone()]);
+        let timeout = Duration::from_secs(10);
+        assert!(matches!(
+            events.recv_timeout(timeout).unwrap(),
+            LibEvent::ScanFailed(message) if !message.is_empty()
+        ));
+
+        std::fs::remove_file(covers).unwrap();
+        lib.scan(vec![music]);
+        loop {
+            match events.recv_timeout(timeout).unwrap() {
+                LibEvent::Scan(_) => continue,
+                LibEvent::ScanDone(report) => {
+                    assert_eq!(report.added, 1);
+                    break;
+                }
+                event => panic!("unexpected retry event {event:?}"),
+            }
+        }
         lib.shutdown();
     }
 

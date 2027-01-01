@@ -16,14 +16,15 @@ use mm_core::presets::{BUILTIN_PRESETS, EFFECT_DEFS};
 use crate::action::{
     Action, CastAction, LibraryAction, LoginAction, PlaylistImportAction, ProviderAction,
 };
+use crate::screens::home as home_screen;
 use crate::screens::lyrics as lyrics_screen;
 use crate::screens::now_playing as now_playing_screen;
 use crate::screens::online as online_screen;
 use crate::screens::search as search_screen;
 use crate::state::{
     AccountTab, AdvancedKey, AppState, CommentFloor, EqTab, HistoryPage, LibraryTab, MvModal,
-    OnlineTab, PlaylistImportFocus, PlaylistImportStage, QUICK_ACTIONS, RecommendKind, Screen,
-    SearchTab, clamp_index, now_ms, online_split_left, scroll_window,
+    OnlineTab, PlaylistImportFocus, PlaylistImportStage, RecommendKind, Screen, SearchTab,
+    clamp_index, now_ms, online_split_left, scroll_window,
 };
 use crate::widgets;
 use crate::widgets::{
@@ -186,6 +187,10 @@ pub enum Target {
     CastClose,
     /// Device row in the DLNA cast picker modal.
     CastDeviceRow(usize),
+    /// Scrollable library scan report.
+    ScanReport,
+    /// Close (`✕`) button of the library scan report.
+    ScanReportClose,
 }
 
 /// Transient mouse state kept on AppState.
@@ -251,6 +256,16 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
     let mut map = Vec::new();
     if area.width < 30 || area.height < 8 {
         return map;
+    }
+    if state.dialog.is_none() && state.scan_report_open() {
+        return vec![
+            (area, Target::Blocked),
+            (widgets::scan_report::rect(area), Target::ScanReport),
+            (
+                widgets::scan_report::close_rect(area),
+                Target::ScanReportClose,
+            ),
+        ];
     }
 
     let bar_rows = player_bar::bar_height(area.height);
@@ -455,6 +470,23 @@ pub fn build_hit_map(area: Rect, state: &AppState) -> Vec<(Rect, Target)> {
 pub fn handle_mouse(state: &mut AppState, event: MouseEvent) -> Vec<Action> {
     let map = build_hit_map(state.viewport, state);
     let hit = hit_at(&map, event.column, event.row);
+    if state.dialog.is_none()
+        && let Some(report) = state.scan_report.as_mut().filter(|report| report.is_open())
+    {
+        match (event.kind, hit.map(|(_, target)| target)) {
+            (MouseEventKind::Down(MouseButton::Left), Some(Target::ScanReportClose)) => {
+                report.close();
+            }
+            (MouseEventKind::ScrollDown, Some(Target::ScanReport | Target::ScanReportClose)) => {
+                report.scroll(3);
+            }
+            (MouseEventKind::ScrollUp, Some(Target::ScanReport | Target::ScanReportClose)) => {
+                report.scroll(-3);
+            }
+            _ => {}
+        }
+        return vec![Action::None];
+    }
     match event.kind {
         MouseEventKind::Down(MouseButton::Left) => press(state, hit, event),
         MouseEventKind::Up(MouseButton::Left) => release(state, event),
@@ -761,7 +793,11 @@ fn press(state: &mut AppState, hit: Option<(Rect, Target)>, event: MouseEvent) -
             state.mouse.drag = Some(Drag::Volume { rect });
             set_volume(state, rect, event.column)
         }
-        Target::Status | Target::DialogInput | Target::Dialog => vec![Action::None],
+        Target::Status
+        | Target::DialogInput
+        | Target::Dialog
+        | Target::ScanReport
+        | Target::ScanReportClose => vec![Action::None],
         Target::HelpPanel => help_click(state),
         Target::Blocked => {
             // Outside-click closes the top import/cast modal (when no DialogState
@@ -1150,7 +1186,10 @@ fn select_row(state: &mut AppState, pane: Pane, index: usize) {
                 }
             }
         }
-        Pane::Search | Pane::SearchOnline => state.search.selection = index,
+        Pane::Search | Pane::SearchOnline => {
+            state.search.editing = false;
+            state.search.selection = index;
+        }
         Pane::Home => state.home.selection = index,
         Pane::Lyrics => state.lyrics_selection = index,
         Pane::Settings => state.settings.row = index,
@@ -1392,14 +1431,12 @@ fn activate(state: &mut AppState, target: Target) -> Vec<Action> {
 /// Activate one of the Home quick actions (the same actions their displayed
 /// keys trigger).
 fn quick_action(state: &mut AppState, index: usize) -> Vec<Action> {
-    match QUICK_ACTIONS.get(index).map(|(id, _)| *id) {
+    match home_screen::quick_actions(state)
+        .get(index)
+        .map(|(id, _)| *id)
+    {
         Some("rescan") => {
-            let dialog = if state.config.library.roots.is_empty() {
-                crate::state::DialogState::add_library_root("")
-            } else {
-                crate::state::DialogState::rescan()
-            };
-            state.open_dialog(dialog);
+            state.prompt_scan();
             vec![Action::None]
         }
         Some("eq") => {
@@ -1426,6 +1463,10 @@ fn quick_action(state: &mut AppState, index: usize) -> Vec<Action> {
             } else {
                 Action::None
             }]
+        }
+        Some("scanReport") => {
+            state.open_scan_report();
+            vec![Action::None]
         }
         _ => vec![Action::None],
     }
@@ -2115,9 +2156,11 @@ fn push_home(map: &mut Vec<(Rect, Target)>, state: &AppState, main: Rect) {
     } else {
         body
     };
-    let (actions, recent) = split_top(left, 6.min(left.height));
+    let (actions, recent) = home_screen::action_panes(left, state);
     let actions_inner = widgets::inner(actions);
-    let action_count = QUICK_ACTIONS.len().min(usize::from(actions_inner.height));
+    let action_count = home_screen::quick_actions(state)
+        .len()
+        .min(usize::from(actions_inner.height));
     for index in 0..action_count {
         map.push((
             Rect::new(
@@ -2801,6 +2844,30 @@ mod tests {
     }
 
     #[test]
+    fn clicking_a_local_result_moves_focus_from_input_to_that_track() {
+        let mut state = AppState::demo();
+        state.navigate(Screen::Library);
+        state.library.selection = 0;
+        state.open_tool_window(Screen::Search);
+        state.search.tab = SearchTab::Local;
+        state.search.editing = true;
+        state.set_search_results(state.library.tracks[..2].to_vec(), false);
+        let id = state.search.results[1].id;
+        draw(&mut state, 120, 40);
+
+        click(
+            &mut state,
+            Target::ListRow {
+                pane: Pane::Search,
+                index: 1,
+            },
+        );
+        assert!(!state.search.editing);
+        assert_eq!(state.selected_track_in_context().unwrap().id, id);
+        assert_eq!(state.library.selection, 0);
+    }
+
+    #[test]
     fn mouse_queue_jump_and_imported_search_selection_preserve_the_target() {
         let mut state = AppState::demo();
         state.online.brush.active = true;
@@ -3055,7 +3122,8 @@ mod tests {
     fn chooser_option_click_selects_and_confirm_uses_the_selection() {
         let mut state = AppState::demo();
         let options = vec![(3, "喜欢".to_string()), (7, "夜跑".to_string())];
-        state.open_dialog(DialogState::pick_playlist(99, &options));
+        let target = mm_core::TrackTarget::of(&state.library.tracks[0]).unwrap();
+        state.open_dialog(DialogState::pick_playlist(target.clone(), &options));
         draw(&mut state, 80, 24);
 
         let actions = click(&mut state, Target::DialogOption(1));
@@ -3071,7 +3139,7 @@ mod tests {
                 [Action::Library(crate::action::LibraryAction::AddToPlaylist {
                     track,
                     playlist: 7
-                })] if track.0 == 99
+                })] if *track == target
             ),
             "confirm must add to the selected playlist: {actions:?}"
         );

@@ -54,21 +54,26 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
 
 fn render_main(frame: &mut Frame, area: Rect, state: &AppState) {
     let theme = state.theme;
-    let (actions, recent) = vsplit(area, 6.min(area.height));
+    let (actions, recent) = action_panes(area, state);
     let inner = pane(frame, actions, "快捷操作", false, &theme);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for (index, (action, label)) in QUICK_ACTIONS.iter().enumerate() {
+    for (index, &(action, label)) in quick_actions(state).iter().enumerate() {
         if index >= usize::from(inner.height) {
             break;
         }
-        let label = if *action == "rescan" && state.config.library.roots.is_empty() {
+        let label = if action == "rescan" && state.config.library.roots.is_empty() {
             "添加音乐目录"
         } else {
-            *label
+            label
+        };
+        let key = if action == "scanReport" {
+            "F7".to_string()
+        } else {
+            state.key_label_for(action)
         };
         lines.push(Line::from(vec![
             Span::styled(
-                format!(" {:<8}", state.key_label_for(action)),
+                format!(" {key:<8}"),
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
@@ -78,6 +83,16 @@ fn render_main(frame: &mut Frame, area: Rect, state: &AppState) {
     }
     frame.render_widget(Paragraph::new(lines), inner);
     render_recent(frame, recent, state);
+}
+
+pub(crate) fn quick_actions(state: &AppState) -> &'static [(&'static str, &'static str)] {
+    // The last shortcut only appears once there is a report to open.
+    let count = QUICK_ACTIONS.len() - usize::from(state.scan_report.is_none());
+    &QUICK_ACTIONS[..count]
+}
+
+pub(crate) fn action_panes(area: Rect, state: &AppState) -> (Rect, Rect) {
+    vsplit(area, quick_actions(state).len() as u16 + 2)
 }
 
 fn render_recent(frame: &mut Frame, area: Rect, state: &AppState) {

@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use mm_core::{PlayerCommand, RemoteTrack, TrackId};
+use mm_core::{PlayerCommand, RemoteTrack, TrackTarget};
 
 use crate::state::{ImportConflictPolicy, ImportSourceKind, Screen, SettingsSection};
 
@@ -253,23 +253,24 @@ pub enum LibraryAction {
     /// Create an empty playlist with this name.
     CreatePlaylist(String),
     /// Append a track to a playlist.
-    AddToPlaylist { track: TrackId, playlist: i64 },
+    AddToPlaylist { track: TrackTarget, playlist: i64 },
     /// Remove a track from a playlist (the track itself stays in the library).
-    RemoveFromPlaylist { track: TrackId, playlist: i64 },
+    RemoveFromPlaylist { track: TrackTarget, playlist: i64 },
     /// Move one playlist item (0-based positions) to another row.
     MovePlaylistItem {
         playlist: i64,
+        track: TrackTarget,
         from: usize,
         to: usize,
     },
     /// Toggle the favourite flag and return the new state via `Track` events.
-    ToggleFavorite(TrackId),
+    ToggleFavorite(TrackTarget),
     /// Delete a playlist (the dialog has already asked for confirmation).
     DeletePlaylist(i64),
     /// Rename a playlist (the dialog has already gathered the new name).
     RenamePlaylist { id: i64, name: String },
     /// Set the star rating, 0..=5.
-    SetRating { track: TrackId, stars: u8 },
+    SetRating { track: TrackTarget, stars: u8 },
     /// Import a .m3u / .m3u8 / .pls playlist file as a new local playlist.
     ImportPlaylist(PathBuf),
     /// Export one local playlist to `.m3u8`/`.pls`; `None` path uses the default export dir.

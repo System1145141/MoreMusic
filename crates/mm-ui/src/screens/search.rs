@@ -159,6 +159,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             label: "打开/播放",
         },
     ];
+    let favorite;
     if state.search.tab == SearchTab::Online {
         hints.push(widgets::Hint {
             key: "←→",
@@ -168,6 +169,22 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             key: "n/p",
             label: "翻页",
         });
+    } else if !state.search.editing {
+        favorite = state.key_label_for("favorite");
+        hints.extend([
+            widgets::Hint {
+                key: &favorite,
+                label: "收藏",
+            },
+            widgets::Hint {
+                key: "z/Z",
+                label: "评分",
+            },
+            widgets::Hint {
+                key: "a/A",
+                label: "入队/插播",
+            },
+        ]);
     }
     hints.push(widgets::Hint {
         key: "Esc",

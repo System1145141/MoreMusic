@@ -26,6 +26,33 @@ impl std::fmt::Display for TrackId {
     }
 }
 
+/// The database row and library identity a user saw when requesting an edit.
+/// A queue entry or an open dialog can outlive the row's numeric id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackTarget {
+    pub id: TrackId,
+    pub key: crate::config::SessionTrack,
+}
+
+impl TrackTarget {
+    pub fn of(track: &Track) -> Option<Self> {
+        if !track.id.is_persisted() {
+            return None;
+        }
+        Some(Self {
+            id: track.id,
+            key: crate::config::SessionTrack::of(track)?,
+        })
+    }
+
+    pub fn matches(&self, track: &Track) -> bool {
+        self.id == track.id
+            && self.key.source == track.source
+            && Some(&self.key.path) == track.path.as_ref()
+            && self.key.cue_path == track.cue_path
+    }
+}
+
 /// Where a track's audio comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

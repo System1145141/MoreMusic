@@ -470,8 +470,9 @@ mod tests {
 
     #[test]
     fn chooser_renders_options_and_click_rows() {
+        let target = mm_core::TrackTarget::of(&crate::AppState::demo().library.tracks[0]).unwrap();
         let mut dialog =
-            DialogState::pick_playlist(9, &[(3, "喜欢".to_string()), (7, "夜跑".to_string())]);
+            DialogState::pick_playlist(target, &[(3, "喜欢".to_string()), (7, "夜跑".to_string())]);
         dialog.option = 1;
         let text = draw(&dialog, 80, 24);
         assert!(text.contains("加入播放列表"), "{text}");
@@ -490,7 +491,7 @@ mod tests {
 
     #[test]
     fn folder_dialog_keeps_its_input_and_prefilled_text() {
-        let dialog = DialogState::add_library_root("/home/me/Music");
+        let dialog = DialogState::add_library_root("/home/me/Music", 5);
         assert_eq!(dialog.kind, crate::state::DialogKind::AddLibraryRoot);
         assert_eq!(
             dialog.input.as_ref().map(|edit| edit.buffer.as_str()),
@@ -498,6 +499,7 @@ mod tests {
         );
         let text = draw(&dialog, 80, 24);
         assert!(text.contains("音乐目录"), "{text}");
+        assert!(text.contains("短于5秒"), "{text}");
         assert!(text.contains("保存并扫描"), "{text}");
     }
 

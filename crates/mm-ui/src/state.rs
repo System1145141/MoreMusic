@@ -15,7 +15,8 @@ use mm_core::{
     EFFECT_DEFS, EQ_BAND_COUNT, EQ_FREQUENCIES, EffectsSettings, EqSettings, LyricLine, LyricWord,
     Lyrics, MvDetail, MvSummary, NowPlaying, PlaybackState, PlayerCommand, PlayerEvent, Playlist,
     PlaylistDetail, ProviderAccount, RankList, RemoteTrack, RepeatMode, ScriptVariant,
-    SearchCategory, SearchHit, SortKey, SpectrumFrame, Track, TrackId, TruePeakSettings,
+    SearchCategory, SearchHit, SortKey, SpectrumFrame, Track, TrackId, TrackTarget,
+    TruePeakSettings,
 };
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
@@ -569,12 +570,15 @@ impl LibraryView {
     }
 
     /// Move the selected row of the open playlist by `delta` rows (+1 down,
-    /// -1 up), returning `(playlist_id, from, to)` when it actually moved.
+    /// -1 up), returning the playlist, track and both indices on success.
     ///
     /// The local copy is reordered immediately so the list redraws without
     /// waiting for the database round-trip; `mm-app` persists the same indices
-    /// through the library crate's `move_playlist_item` and reloads the view.
-    pub fn move_open_playlist_item(&mut self, delta: i32) -> Option<(i64, usize, usize)> {
+    /// through the library crate's `move_playlist_item_checked` and reloads the view.
+    pub fn move_open_playlist_item(
+        &mut self,
+        delta: i32,
+    ) -> Option<(i64, TrackTarget, usize, usize)> {
         let open = self.playlist_open.as_mut()?;
         let len = open.tracks.len();
         if len < 2 {
@@ -590,10 +594,11 @@ impl LibraryView {
             return None;
         }
         let playlist = open.id;
+        let track = TrackTarget::of(&open.tracks[from])?;
         let item = open.tracks.remove(from);
         open.tracks.insert(to, item);
         self.selection = to;
-        Some((playlist, from, to))
+        Some((playlist, track, from, to))
     }
 
     /// Leave an open playlist and return to its row in the playlist list.
@@ -807,7 +812,7 @@ pub struct LibraryStats {
     pub playtime_ms: u64,
 }
 
-/// Quick actions listed on the home screen: (configurable action id, label).
+/// Quick actions listed on the home screen: (action id, label).
 /// The Home renderer turns the id into the current key label and the mouse
 /// handler runs the same action as that key.
 pub const QUICK_ACTIONS: &[(&str, &str)] = &[
@@ -815,6 +820,7 @@ pub const QUICK_ACTIONS: &[(&str, &str)] = &[
     ("eq", "打开均衡器"),
     ("search", "搜索音乐"),
     ("help", "查看快捷键"),
+    ("scanReport", "查看最近扫描报告"),
 ];
 
 /// Home screen state.
@@ -4496,8 +4502,8 @@ pub enum DialogKind {
     DeletePlaylist(i64),
     /// Rename one playlist by id.
     RenamePlaylist(i64),
-    /// Remove one track from the current playlist.
-    RemoveTrack(i64),
+    /// Remove one track from the playlist that opened the dialog.
+    RemoveTrack { track: TrackTarget, playlist: i64 },
     /// Remove unsupported-format rows from the library index only.
     RemoveUnsupported,
     /// Start a library rescan.
@@ -4521,7 +4527,10 @@ pub enum DialogKind {
     /// Ask for library folders to scan (also used on first run).
     AddLibraryRoot,
     /// Pick which playlist a track joins.
-    PickPlaylist { track: i64, playlists: Vec<i64> },
+    PickPlaylist {
+        track: TrackTarget,
+        playlists: Vec<i64>,
+    },
     /// Remove one entry from the play queue.
     RemoveQueueEntry(usize),
     /// Save the current EQ as a custom preset with a typed name.
@@ -4555,9 +4564,6 @@ pub struct DialogState {
     pub focus: usize,
     /// Optional text field shown above the buttons.
     pub input: Option<TextEdit>,
-    /// Playlist the dialog acts on, when it is about one playlist's contents
-    /// (`remove_track`); carried into [`DialogConfirm::RemoveTrack`].
-    pub playlist: Option<i64>,
     /// Selectable rows for chooser dialogs (the playlist picker).
     pub options: Vec<String>,
     /// Focused option row.
@@ -4579,7 +4585,6 @@ impl DialogState {
             buttons,
             focus: 0,
             input: None,
-            playlist: None,
             options: Vec::new(),
             option: 0,
         }
@@ -4645,20 +4650,17 @@ impl DialogState {
         )
     }
 
-    /// The track removal confirmation.
-    ///
-    /// `playlist_id` is the playlist the row was removed from; the caller resolves
-    /// it (the playlists tab knows its own selection), so the confirm payload never
-    /// has to guess with `playlists.first()`.
-    pub fn remove_track(track_id: i64, playlist_id: i64, title: &str) -> Self {
-        let mut dialog = Self::new(
-            DialogKind::RemoveTrack(track_id),
+    /// Confirm removal of a track from an open playlist.
+    pub fn remove_track(track: &Track, playlist: &PlaylistOpen) -> Option<Self> {
+        Some(Self::new(
+            DialogKind::RemoveTrack {
+                track: TrackTarget::of(track)?,
+                playlist: playlist.id,
+            },
             "移出播放列表",
-            format!("将「{title}」移出当前播放列表？"),
+            format!("将「{}」移出歌单「{}」？", track.title, playlist.name),
             vec!["取消".to_string(), "移出".to_string()],
-        );
-        dialog.playlist = Some(playlist_id);
-        dialog
+        ))
     }
 
     /// The rescan confirmation.
@@ -4818,11 +4820,15 @@ impl DialogState {
 
     /// Ask for library folders to scan. `initial` is prefilled when the user
     /// reopens the dialog after a path typo.
-    pub fn add_library_root(initial: &str) -> Self {
+    pub fn add_library_root(initial: &str, min_duration_secs: u32) -> Self {
+        let duration_hint = match min_duration_secs {
+            0 => "没有最短时长限制。".to_owned(),
+            seconds => format!("将跳过短于 {seconds} 秒的音频，可在「设置 → 音乐库」调整。"),
+        };
         let mut dialog = Self::new(
             DialogKind::AddLibraryRoot,
             "添加音乐目录",
-            "输入音乐文件夹路径，多个目录用 ; 分隔。保存后会立即扫描并开启目录监视。",
+            format!("多个目录用 ; 分隔，保存后立即扫描。\n{duration_hint}"),
             vec!["取消".to_string(), "保存并扫描".to_string()],
         );
         dialog.input = Some(TextEdit::new(None, "音乐目录", initial));
@@ -4831,7 +4837,7 @@ impl DialogState {
     }
 
     /// Choose which playlist a track joins.
-    pub fn pick_playlist(track: i64, playlists: &[(i64, String)]) -> Self {
+    pub fn pick_playlist(track: TrackTarget, playlists: &[(i64, String)]) -> Self {
         let mut dialog = Self::new(
             DialogKind::PickPlaylist {
                 track,
@@ -4956,7 +4962,7 @@ pub enum DialogConfirm {
     /// Rename one playlist (the dialog has collected the new name).
     RenamePlaylist { id: i64, name: String },
     /// Remove one track from a playlist (the track itself stays in the library).
-    RemoveTrack { track: i64, playlist: i64 },
+    RemoveTrack { track: TrackTarget, playlist: i64 },
     /// Remove unsupported-format rows from the library index only.
     RemoveUnsupported,
     /// Start a library rescan.
@@ -4982,7 +4988,7 @@ pub enum DialogConfirm {
     /// Save these library roots and start scanning them.
     AddLibraryRoot(String),
     /// Add a track to a chosen playlist.
-    AddToPlaylist { track: i64, playlist: i64 },
+    AddToPlaylist { track: TrackTarget, playlist: i64 },
     /// Remove the queue entry at this index.
     RemoveQueueEntry(usize),
     /// Save the current EQ as a custom preset with this name.
@@ -5011,7 +5017,7 @@ impl DialogConfirm {
             }
             DialogConfirm::RemoveTrack { track, playlist } => {
                 vec![Action::Library(LibraryAction::RemoveFromPlaylist {
-                    track: TrackId(track),
+                    track,
                     playlist,
                 })]
             }
@@ -5046,7 +5052,7 @@ impl DialogConfirm {
             DialogConfirm::AddLibraryRoot(value) => vec![Action::AddLibraryRoot(value)],
             DialogConfirm::AddToPlaylist { track, playlist } => {
                 vec![Action::Library(LibraryAction::AddToPlaylist {
-                    track: TrackId(track),
+                    track,
                     playlist,
                 })]
             }
@@ -5707,6 +5713,8 @@ pub struct AppState {
     pub sleep_deadline_ms: Option<u64>,
     /// Running scan, when any.
     pub scan: Option<ScanProgress>,
+    /// The last scan result, available until the next scan finishes.
+    pub scan_report: Option<crate::ScanReportView>,
     /// Help overlay visible.
     pub help_visible: bool,
     /// Cover art of the current track.
@@ -5808,6 +5816,7 @@ impl Default for AppState {
             status: String::new(),
             sleep_deadline_ms: None,
             scan: None,
+            scan_report: None,
             help_visible: false,
             cover: None,
             theme: Theme::default(),
@@ -6425,6 +6434,15 @@ impl AppState {
         self.dialog = Some(dialog);
     }
 
+    /// Ask for folders on first use or confirm a rescan of configured folders.
+    pub(crate) fn prompt_scan(&mut self) {
+        self.open_dialog(if self.config.library.roots.is_empty() {
+            DialogState::add_library_root("", self.config.library.min_duration_secs)
+        } else {
+            DialogState::rescan()
+        });
+    }
+
     /// The open dialog, if any.
     pub fn dialog(&self) -> Option<&DialogState> {
         self.dialog.as_ref()
@@ -6463,7 +6481,7 @@ impl AppState {
     /// is not focused, or a required text field is empty); the dialog stays open
     /// and a toast explains why.
     pub fn take_dialog_confirm(&mut self) -> Option<DialogConfirm> {
-        let (kind, input, button_count, focused_confirm, dialog_playlist, option, option_count) = {
+        let (kind, input, button_count, focused_confirm, option, option_count) = {
             let dialog = self.dialog.as_ref()?;
             (
                 dialog.kind.clone(),
@@ -6474,7 +6492,6 @@ impl AppState {
                     .unwrap_or_default(),
                 dialog.button_count(),
                 dialog.is_confirm(),
-                dialog.playlist,
                 dialog.option,
                 dialog.options.len(),
             )
@@ -6494,12 +6511,9 @@ impl AppState {
                 }
                 DialogConfirm::RenamePlaylist { id, name: value }
             }
-            DialogKind::RemoveTrack(id) => DialogConfirm::RemoveTrack {
-                track: id,
-                // The playlist travels with the dialog: `remove_track` took it from
-                // the caller instead of guessing with `playlists.first()`.
-                playlist: dialog_playlist.unwrap_or(0),
-            },
+            DialogKind::RemoveTrack { track, playlist } => {
+                DialogConfirm::RemoveTrack { track, playlist }
+            }
             DialogKind::RemoveUnsupported => DialogConfirm::RemoveUnsupported,
             DialogKind::Rescan => DialogConfirm::Rescan,
             DialogKind::Logout => DialogConfirm::Logout,
@@ -6648,6 +6662,48 @@ impl AppState {
     /// The selected library track.
     pub fn selected_track(&self) -> Option<Track> {
         self.library.selected_track().cloned()
+    }
+
+    /// The track row selected by the active page or tool window.
+    pub(crate) fn selected_track_in_context(&self) -> Option<&Track> {
+        match self.active_screen() {
+            Screen::Home => self.home.recent.get(self.home.selection),
+            Screen::History if self.history_page == HistoryPage::Stats => None,
+            Screen::Library | Screen::Favorites | Screen::History | Screen::Playlists => {
+                self.library.selected_track()
+            }
+            Screen::Search if self.search.tab == SearchTab::Local => {
+                self.search.results.get(self.search.selection)
+            }
+            Screen::Queue => self.queue.get(self.queue_selection),
+            _ => None,
+        }
+    }
+
+    /// Reflect a persisted rating in every visible copy of the local track.
+    pub fn set_track_rating(&mut self, target: &TrackTarget, stars: u8) {
+        let playlist_tracks = self
+            .library
+            .playlist_open
+            .iter_mut()
+            .flat_map(|open| &mut open.tracks);
+        for track in self
+            .library
+            .tracks
+            .iter_mut()
+            .chain(playlist_tracks)
+            .chain(&mut self.library.favorites)
+            .chain(&mut self.library.liked_tracks)
+            .chain(&mut self.library.history)
+            .chain(&mut self.home.recent)
+            .chain(&mut self.home.favourites)
+            .chain(&mut self.search.results)
+            .chain(&mut self.queue)
+            .chain(&mut self.now.track)
+            .filter(|track| target.matches(track))
+        {
+            track.rating = stars.min(5);
+        }
     }
 
     /// Index of `id` in the play queue.
@@ -6897,6 +6953,23 @@ impl AppState {
             self.library.history.truncate(500);
         }
         self.refresh_home();
+    }
+
+    pub(crate) fn scan_report_open(&self) -> bool {
+        self.scan_report
+            .as_ref()
+            .is_some_and(crate::ScanReportView::is_open)
+    }
+
+    pub(crate) fn open_scan_report(&mut self) {
+        if let Some(report) = self.scan_report.as_mut() {
+            report.open();
+            self.mouse.press = None;
+            self.mouse.drag = None;
+            self.mouse.last_click = None;
+        } else {
+            self.set_toast("本次运行还没有扫描报告");
+        }
     }
 
     /// Display label for one of the configurable global bindings.
@@ -8223,18 +8296,72 @@ mod tests {
             name: "喜欢".to_string(),
             ..Default::default()
         }];
-        state.open_dialog(DialogState::remove_track(42, 9, "发如雪"));
+        let track = Track {
+            id: TrackId(42),
+            title: "发如雪".into(),
+            ..Track::local("song.wav")
+        };
+        let playlist = PlaylistOpen {
+            id: 9,
+            name: "夜跑".into(),
+            ..PlaylistOpen::default()
+        };
+        state.open_dialog(DialogState::remove_track(&track, &playlist).unwrap());
         state.dialog.as_mut().expect("dialog").focus = 1;
         assert!(
             matches!(
                 state.take_dialog_confirm(),
                 Some(DialogConfirm::RemoveTrack {
-                    track: 42,
+                    track: target,
                     playlist: 9
-                })
+                }) if target.matches(&track)
             ),
             "the confirm payload must use the playlist the dialog was opened from"
         );
+    }
+
+    #[test]
+    fn rating_updates_the_local_track_in_search_and_playlist_views() {
+        let mut state = AppState::default();
+        let local = Track {
+            id: TrackId(7),
+            rating: 2,
+            ..Track::local("current.wav")
+        };
+        let unrelated = Track {
+            id: TrackId(8),
+            rating: 1,
+            ..Track::default()
+        };
+        let remote = Track {
+            id: local.id,
+            source: mm_core::SourceKind::Remote,
+            ..Track::default()
+        };
+        state.library.tracks = vec![local.clone()];
+        state
+            .library
+            .open_playlist(5, "夜跑".into(), vec![local.clone()], 0);
+        state.search.results = vec![local.clone(), unrelated, remote];
+        state.home.recent = vec![local.clone()];
+        let stale = Track {
+            id: local.id,
+            ..Track::local("old.wav")
+        };
+        state.set_queue(vec![local.clone(), stale]);
+        state.set_now_track(Some(local.clone()));
+
+        state.set_track_rating(&TrackTarget::of(&local).unwrap(), 4);
+        assert_eq!(state.queue[1].rating, 0);
+
+        assert_eq!(state.library.tracks[0].rating, 4);
+        assert_eq!(state.library.playlist_open.unwrap().tracks[0].rating, 4);
+        assert_eq!(state.search.results[0].rating, 4);
+        assert_eq!(state.search.results[1].rating, 1);
+        assert_eq!(state.search.results[2].rating, 0);
+        assert_eq!(state.home.recent[0].rating, 4);
+        assert_eq!(state.queue[0].rating, 4);
+        assert_eq!(state.now.track.unwrap().rating, 4);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use mm_core::{AppPaths, LibrarySettings, SortKey, Track, TrackId};
-use mm_library::{Library, TrackQuery};
+use mm_library::{Library, ScanIssueKind, TrackQuery};
 
 /// Open a library rooted at a fresh temp directory.
 fn temp_library() -> (tempfile::TempDir, Library) {
@@ -368,6 +368,61 @@ fn scanner_indexes_wav_and_collects_errors() {
 }
 
 #[test]
+fn scan_report_counts_changes_and_bounds_examples_by_category() {
+    let (dir, mut lib) = temp_library();
+    let music = dir.path().join("music");
+    let album = music.join("album");
+    std::fs::create_dir_all(&album).unwrap();
+    let kept = album.join("kept.wav");
+    let gone = music.join("gone.wav");
+    write_wav(&kept, 6);
+    write_wav(&gone, 6);
+    for i in 0..12 {
+        write_wav(&music.join(format!("short-{i}.wav")), 1);
+    }
+    for file in ["unsupported.APE", "excluded.mp3", "notes.txt"] {
+        std::fs::write(music.join(file), b"ignored contents").unwrap();
+    }
+    std::fs::write(music.join("broken.wav"), b"not audio").unwrap();
+    lib.set_settings(LibrarySettings {
+        extensions: vec!["wav".to_owned()],
+        min_duration_secs: 5,
+        prune_missing: true,
+        ..LibrarySettings::default()
+    });
+
+    let first = lib.scan(&[music.clone(), album], &|_| {}).unwrap();
+    assert_eq!((first.added, first.updated, first.removed), (2, 0, 0));
+    assert_eq!((first.seen, first.indexed, first.skipped), (18, 2, 15));
+    assert_eq!(first.min_duration_secs, 5);
+    assert_eq!(first.details.short_files, 12);
+    assert_eq!(first.details.duplicate_files, 1);
+    assert_eq!(first.details.unsupported_files, 1);
+    assert_eq!(first.details.excluded_files, 1);
+    assert_eq!(first.details.read_errors, 1);
+    assert_eq!(first.error_count(), 1);
+    assert_eq!(
+        first
+            .details
+            .examples
+            .iter()
+            .filter(|item| item.kind == ScanIssueKind::ShortFile)
+            .count(),
+        10
+    );
+    assert!(first.details.examples.iter().any(|item| {
+        item.kind == ScanIssueKind::UnsupportedFormat && item.path.ends_with("unsupported.APE")
+    }));
+
+    let original = lib.track_by_path(&kept).unwrap().unwrap().id;
+    write_wav(&kept, 7);
+    std::fs::remove_file(gone).unwrap();
+    let second = lib.scan(&[music], &|_| {}).unwrap();
+    assert_eq!((second.added, second.updated, second.removed), (0, 1, 1));
+    assert_eq!(lib.track_by_path(&kept).unwrap().unwrap().id, original);
+}
+
+#[test]
 fn stats_and_kv_round_trip() {
     let (_dir, mut lib) = temp_library();
     let mut t = track(Path::new("C:/Music/s.flac"), "S", "A", "B", 60_000);
@@ -467,6 +522,13 @@ fn unreadable_subtree_is_preserved_while_confirmed_deletions_are_pruned() {
     if denied {
         assert!(!watched.errors.is_empty());
         assert!(!report.errors.is_empty());
+        assert!(
+            report
+                .details
+                .examples
+                .iter()
+                .any(|item| { item.kind == ScanIssueKind::AccessError && item.path == album })
+        );
     }
     assert_eq!(report.removed, 1);
     assert_eq!(manual.unwrap().removed, 0);

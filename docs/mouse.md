@@ -34,7 +34,7 @@ Terminals smaller than 30x8 produce an empty hit map.
 
 ### Modality
 
-A dialog, the tag editor modal, the online comments/MV modals or the in-place help overlay owns
+A dialog, the scan report, the tag editor modal, the online comments/MV modals or the in-place help overlay owns
 every click and wheel event while it is open. When any is open the map ends with a full-frame
 `Target::Blocked` beneath the overlay's own targets,
 so anything the modal does not claim itself (sidebar rows, tabs, lists, the status bar) lands on
@@ -50,11 +50,12 @@ the blocker and is ignored — it can never reach the screen underneath.
 | click a comments modal row / double-click it | select the comment / open its floor replies and request page 1 |
 | click an MV modal row / double-click it | select the MV / load its metadata detail |
 | click outside the comments or MV modal | close that modal (`Target::Blocked`) |
-| click a Home quick action | run the same action as its displayed key (folder/rescan prompt, EQ, search, help) |
+| click a Home quick action | run the same action as its displayed key (folder/rescan prompt, EQ, search, help, or latest scan report after a scan) |
+| wheel over the scan report / click `✕` | scroll the report / close it |
 | click a chooser option (playlist picker) | select that playlist; click 添加 (or press Enter) to confirm |
 | click the player-bar cover or title | open the merged now-playing page |
 | click the player-bar loop glyph | cycle 顺序 → 列表循环 → 单曲循环 → 随机 (`r` walks the same cycle) |
-| click list row | select it |
+| click list row | select it. Clicking a search result also moves keyboard focus out of the text field. |
 | double-click list row (within 400 ms) | activate it exactly like Enter: play the queue entry, jump to a queue row, open a playlist/album, play an online/search result |
 | click a lyric line | select it, seek to its timestamp and leave follow mode (manual browsing) |
 | click / drag EQ band slider | set that band's gain from the vertical position (=6..-6 dB, 0.5 dB steps); dragging keeps updating |

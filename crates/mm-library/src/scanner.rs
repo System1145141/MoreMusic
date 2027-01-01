@@ -13,6 +13,8 @@
 //!   overwrite each other.
 
 use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -24,9 +26,9 @@ use rusqlite::Connection;
 use rusqlite::params;
 use walkdir::WalkDir;
 
-use crate::cue::{CueSheet, parse_cue_file};
+use crate::cue::{CueSheet, parse_cue_bytes, parse_cue_file};
 use crate::hash::sha1_hex;
-use crate::library::{Library, stored_stat, upsert_conn};
+use crate::library::{Library, stored_stat, upsert_conn_with_status};
 use crate::lyrics_index::{delete_lyrics_conn, ensure_lyrics_indexed_conn, index_lyrics_conn};
 use crate::schema;
 use crate::time;
@@ -49,7 +51,7 @@ pub const DEFAULT_EXTENSIONS: &[&str] = mm_core::formats::DECODABLE_EXTENSIONS;
 pub struct ScanProgress {
     /// Audio files visited so far.
     pub seen: u64,
-    /// Files inserted or updated.
+    /// Track rows inserted or updated, including CUE segments.
     pub indexed: u64,
     /// Files skipped (unchanged, too short or unsupported).
     pub skipped: u64,
@@ -68,6 +70,96 @@ pub struct ScanError {
     pub message: String,
 }
 
+/// Why a file was skipped or could not be indexed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanIssueKind {
+    /// The audio is below the configured minimum duration.
+    ShortFile,
+    /// The decoder cannot play the file's format.
+    UnsupportedFormat,
+    /// The audio format is playable but disabled in the scan settings.
+    ExcludedFormat,
+    /// The indexed file has the same size and modification time.
+    UnchangedFile,
+    /// A previous scan root already covered this path.
+    DuplicateFile,
+    /// A CUE sheet represents this image as individual tracks.
+    CueImage,
+    /// A file or directory could not be reached or opened.
+    AccessError,
+    /// The audio file could not be read or parsed.
+    ReadError,
+    /// A CUE sheet could be read but not parsed.
+    CueParseError,
+    /// A database operation failed during indexing or cleanup.
+    IndexError,
+}
+
+/// One example for a scan detail category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanIssue {
+    /// Category used to group the issue in the report.
+    pub kind: ScanIssueKind,
+    /// File or directory affected by this issue.
+    pub path: PathBuf,
+    /// Human-readable explanation for this example.
+    pub message: String,
+}
+
+/// Full counts and bounded per-category examples from a scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanDetails {
+    /// Files shorter than the configured minimum duration.
+    pub short_files: u64,
+    /// Unsupported formats encountered during the scan.
+    pub unsupported_files: u64,
+    /// Playable files excluded by the extension settings.
+    pub excluded_files: u64,
+    /// Files skipped because their indexed metadata is current.
+    pub unchanged_files: u64,
+    /// Repeated visits to the same path through overlapping roots.
+    pub duplicate_files: u64,
+    /// Image files represented by virtual CUE tracks.
+    pub cue_images: u64,
+    /// Failures to access a path, including directory traversal errors.
+    pub access_errors: u64,
+    /// Failures while reading audio files, including CUE images.
+    pub read_errors: u64,
+    /// Malformed CUE sheets.
+    pub cue_parse_errors: u64,
+    /// Database failures during indexing or cleanup.
+    pub index_errors: u64,
+    /// First examples in each category, in scan order.
+    pub examples: Vec<ScanIssue>,
+}
+
+const SCAN_EXAMPLES_PER_KIND: u64 = 10;
+
+impl ScanDetails {
+    fn record(&mut self, kind: ScanIssueKind, path: &Path, message: impl FnOnce() -> String) {
+        let count = match kind {
+            ScanIssueKind::ShortFile => &mut self.short_files,
+            ScanIssueKind::UnsupportedFormat => &mut self.unsupported_files,
+            ScanIssueKind::ExcludedFormat => &mut self.excluded_files,
+            ScanIssueKind::UnchangedFile => &mut self.unchanged_files,
+            ScanIssueKind::DuplicateFile => &mut self.duplicate_files,
+            ScanIssueKind::CueImage => &mut self.cue_images,
+            ScanIssueKind::AccessError => &mut self.access_errors,
+            ScanIssueKind::ReadError => &mut self.read_errors,
+            ScanIssueKind::CueParseError => &mut self.cue_parse_errors,
+            ScanIssueKind::IndexError => &mut self.index_errors,
+        };
+        *count += 1;
+        if *count <= SCAN_EXAMPLES_PER_KIND {
+            self.examples.push(ScanIssue {
+                kind,
+                path: path.to_path_buf(),
+                message: message(),
+            });
+        }
+    }
+}
+
 /// Result of one scan run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanReport {
@@ -75,12 +167,20 @@ pub struct ScanReport {
     pub roots: Vec<PathBuf>,
     /// Audio files visited.
     pub seen: u64,
-    /// Files inserted or updated.
+    /// Track rows inserted or updated, including CUE segments.
     pub indexed: u64,
+    /// Newly inserted track rows, including CUE segments.
+    pub added: u64,
+    /// Existing track rows refreshed, including CUE segments.
+    pub updated: u64,
     /// Files skipped.
     pub skipped: u64,
-    /// Tracks deleted because their file is gone (only inside the walked roots).
+    /// Track rows removed during the scan, including obsolete CUE rows.
     pub removed: u64,
+    /// Minimum file duration applied during this run, in seconds.
+    pub min_duration_secs: u32,
+    /// Categories and examples for the skips and errors.
+    pub details: ScanDetails,
     /// Every per-file failure, in walk order.
     pub errors: Vec<ScanError>,
     /// Non-fatal warnings, in walk order (for example a CUE sheet decoded
@@ -105,6 +205,22 @@ impl ScanReport {
         self.errors.is_empty()
     }
 
+    fn record_error(&mut self, kind: ScanIssueKind, path: PathBuf, message: String) {
+        self.details.record(kind, &path, || message.clone());
+        self.errors.push(ScanError { path, message });
+    }
+
+    fn record_skip(&mut self, kind: ScanIssueKind, path: &Path, message: impl FnOnce() -> String) {
+        self.skipped += 1;
+        self.details.record(kind, path, message);
+    }
+
+    fn record_write(&mut self, added: bool) {
+        self.indexed += 1;
+        self.added += u64::from(added);
+        self.updated += u64::from(!added);
+    }
+
     /// One-line summary for logs and the status bar.
     pub fn summary(&self) -> String {
         let warning_part = if self.warnings.is_empty() {
@@ -113,9 +229,10 @@ impl ScanReport {
             format!("，警告 {}", self.warnings.len())
         };
         format!(
-            "扫描完成：{} 个文件，新增/更新 {}，跳过 {}，移除 {}，错误 {}{warning_part}（{:.1}s）",
+            "扫描完成：{} 个文件，新增 {}，更新 {}，跳过 {}，移除 {}，错误 {}{warning_part}（{:.1}s）",
             self.seen,
-            self.indexed,
+            self.added,
+            self.updated,
             self.skipped,
             self.removed,
             self.errors.len(),
@@ -162,25 +279,69 @@ pub fn scan(
     let mut report = ScanReport {
         roots: roots.clone(),
         started_at,
+        min_duration_secs: settings.min_duration_secs,
         ..ScanReport::default()
     };
     let extensions = normalised_extensions(settings);
+    let mut inaccessible = Vec::new();
 
-    // CUE sheets: discover them up front so (a) their image files are skipped as
-    // standalone tracks and (b) the virtual tracks can be (re)indexed after the
-    // audio walk. A broken sheet is reported like any other scan error and never
-    // aborts the scan.
-    let mut cue_plans: Vec<PlannedCue> = Vec::new();
+    // Index CUE sheets before the audio walk. An incomplete sheet must
+    // suppress standalone imports of both its current and previous images.
     let mut referenced_images: HashSet<PathBuf> = HashSet::new();
+    let mut cue_plans = Vec::new();
+    let mut incomplete_sheets = Vec::new();
     for cue_path in find_cue_files(&roots, settings) {
         let outcome = plan_cue_file(&cue_path);
-        report.errors.extend(outcome.errors);
+        for issue in outcome.errors {
+            report.record_error(issue.kind, issue.path, issue.message);
+        }
         report.warnings.extend(outcome.warnings);
         if let Some(plan) = outcome.plan {
-            for image in &plan.referenced_images {
-                referenced_images.insert(image.clone());
-            }
+            referenced_images.extend(plan.referenced_images.iter().cloned());
             cue_plans.push(plan);
+        } else {
+            inaccessible.push(cue_path.clone());
+            incomplete_sheets.push(cue_path);
+        }
+    }
+    if !cue_plans.is_empty() {
+        let now = time::now_ms();
+        let tx = conn.unchecked_transaction().map_err(schema::db)?;
+        for plan in &cue_plans {
+            let outcome = index_planned_cue(&tx, plan, &covers_dir, now);
+            if plan.incomplete || !outcome.errors.is_empty() {
+                incomplete_sheets.push(plan.cue_path.clone());
+            }
+            report.added += outcome.added;
+            report.updated += outcome.updated;
+            report.indexed += outcome.added + outcome.updated;
+            report.removed += outcome.removed;
+            for issue in outcome.errors {
+                if matches!(
+                    issue.kind,
+                    ScanIssueKind::AccessError | ScanIssueKind::ReadError
+                ) {
+                    inaccessible.push(issue.path.clone());
+                }
+                report.record_error(issue.kind, issue.path, issue.message);
+            }
+        }
+        tx.commit().map_err(schema::db)?;
+    }
+    if !incomplete_sheets.is_empty() {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT audio_path FROM tracks WHERE cue_path = ?1 AND audio_path IS NOT NULL")
+            .map_err(schema::db)?;
+        for cue_path in incomplete_sheets {
+            let images = stmt
+                .query_map([cue_path.to_string_lossy().as_ref()], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(schema::db)?;
+            for image in images {
+                referenced_images
+                    .insert(normalized_path_key(Path::new(&image.map_err(schema::db)?)));
+            }
         }
     }
 
@@ -188,19 +349,20 @@ pub fn scan(
     let mut tx = conn.unchecked_transaction().map_err(schema::db)?;
     let mut pending = 0usize;
     let mut walked: Vec<PathBuf> = Vec::new();
-    let mut inaccessible = Vec::new();
+    let mut visited = HashSet::new();
 
     for (root, requested) in roots.iter().zip(requested_roots) {
         if let Err(err) = root.metadata() {
             inaccessible.push(root.clone());
-            report.errors.push(ScanError {
-                path: root.clone(),
-                message: if err.kind() == std::io::ErrorKind::NotFound {
+            report.record_error(
+                ScanIssueKind::AccessError,
+                root.clone(),
+                if err.kind() == ErrorKind::NotFound {
                     "目录不存在".to_string()
                 } else {
                     format!("无法访问目录：{err}")
                 },
-            });
+            );
             continue;
         }
         walked.push(root.clone());
@@ -214,10 +376,7 @@ pub fn scan(
                 Some(Err(err)) => {
                     let path = err.path().unwrap_or(root).to_path_buf();
                     inaccessible.push(path.clone());
-                    report.errors.push(ScanError {
-                        path,
-                        message: err.to_string(),
-                    });
+                    report.record_error(ScanIssueKind::AccessError, path, err.to_string());
                     continue;
                 }
             };
@@ -234,27 +393,71 @@ pub fn scan(
                 continue;
             }
             let path = entry.path().to_path_buf();
-            // A CUE image is represented by its virtual tracks, never as a
-            // second whole-file row. Only retire that row after a successful read.
-            if referenced_images.contains(&normalized_path_key(&path)) {
-                report.seen += 1;
-                report.skipped += 1;
+            let Some(extension) = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase)
+            else {
+                continue;
+            };
+            let supported = mm_core::formats::DECODABLE_EXTENSIONS.contains(&extension.as_str());
+            let unsupported_reason = mm_core::formats::unsupported_reason(&extension);
+            if !supported && unsupported_reason.is_none() {
+                continue;
+            }
+            report.seen += 1;
+            if roots.len() > 1 && !visited.insert(path.clone()) {
+                // A relative spelling can still identify a legacy database
+                // row even if a different root already visited this file.
+                if requested.is_relative()
+                    && let Ok(tail) = path.strip_prefix(root)
+                    && let Ok(meta) = entry.metadata()
+                {
+                    report.removed += reconcile_scan_key(
+                        &tx,
+                        &requested.join(tail),
+                        &path,
+                        i64::try_from(meta.len()).unwrap_or(0),
+                        modified_ns(&meta),
+                    )?;
+                }
+                report.record_skip(ScanIssueKind::DuplicateFile, &path, || {
+                    "已通过其他扫描目录处理".to_string()
+                });
                 maybe_progress(progress, &report, &path);
                 continue;
             }
-            if !has_supported_extension(&path, &extensions) {
+            // A CUE image is represented by its virtual tracks, never as a
+            // second whole-file row. Only retire that row after a successful read.
+            if !referenced_images.is_empty()
+                && referenced_images.contains(&normalized_path_key(&path))
+            {
+                report.record_skip(ScanIssueKind::CueImage, &path, || {
+                    "CUE 引用的镜像，跳过整轨入库".to_string()
+                });
+                maybe_progress(progress, &report, &path);
+                continue;
+            }
+            if let Some(reason) = unsupported_reason {
+                report.record_skip(ScanIssueKind::UnsupportedFormat, &path, || {
+                    reason.to_string()
+                });
+                maybe_progress(progress, &report, &path);
+                continue;
+            }
+            if !extensions.contains(&extension) {
+                report.record_skip(ScanIssueKind::ExcludedFormat, &path, || {
+                    format!("扩展名 {extension} 未启用")
+                });
+                maybe_progress(progress, &report, &path);
                 continue;
             }
 
-            report.seen += 1;
             let meta = match entry.metadata() {
                 Ok(meta) => meta,
                 Err(err) => {
                     inaccessible.push(path.clone());
-                    report.errors.push(ScanError {
-                        path: path.clone(),
-                        message: err.to_string(),
-                    });
+                    report.record_error(ScanIssueKind::AccessError, path.clone(), err.to_string());
                     maybe_progress(progress, &report, &path);
                     continue;
                 }
@@ -267,7 +470,8 @@ pub fn scan(
             if requested.is_relative()
                 && let Ok(tail) = path.strip_prefix(root)
             {
-                reconcile_scan_key(&tx, &requested.join(tail), &path, size, mtime)?;
+                report.removed +=
+                    reconcile_scan_key(&tx, &requested.join(tail), &path, size, mtime)?;
             }
 
             // Incremental skip: unchanged size and mtime means nothing to do.
@@ -282,31 +486,30 @@ pub fn scan(
                         && let Err(err) =
                             ensure_lyrics_indexed_conn(&tx, &key, &path, time::now_ms())
                     {
-                        report.errors.push(ScanError {
-                            path: path.clone(),
-                            message: format!("内嵌歌词索引失败：{err}"),
-                        });
+                        report.record_error(
+                            ScanIssueKind::IndexError,
+                            path.clone(),
+                            format!("内嵌歌词索引失败：{err}"),
+                        );
                     }
-                    report.skipped += 1;
+                    report.record_skip(ScanIssueKind::UnchangedFile, &path, || {
+                        "大小和修改时间未变化".to_string()
+                    });
                     maybe_progress(progress, &report, &path);
                     continue;
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    report.errors.push(ScanError {
-                        path: path.clone(),
-                        message: err.to_string(),
-                    });
+                    report.record_error(ScanIssueKind::IndexError, path.clone(), err.to_string());
                 }
             }
 
-            let mut track = match read_track(&path, &covers_dir) {
+            let mut track = match read_track_with_error(&path, &covers_dir) {
                 Ok(track) => track,
-                Err(message) => {
-                    report.errors.push(ScanError {
-                        path: path.clone(),
-                        message,
-                    });
+                Err(err) => {
+                    let (kind, message) = audio_error(&err);
+                    inaccessible.push(path.clone());
+                    report.record_error(kind, path.clone(), message);
                     maybe_progress(progress, &report, &path);
                     continue;
                 }
@@ -314,15 +517,17 @@ pub fn scan(
             if settings.min_duration_secs > 0
                 && track.duration_ms < u64::from(settings.min_duration_secs) * 1000
             {
-                report.skipped += 1;
+                report.record_skip(ScanIssueKind::ShortFile, &path, || {
+                    format!("{:.3} 秒，低于最短时长", track.duration_ms as f64 / 1000.0)
+                });
                 maybe_progress(progress, &report, &path);
                 continue;
             }
 
             let now = time::now_ms();
-            match upsert_conn(&tx, &mut track, now) {
-                Ok(track_id) => {
-                    report.indexed += 1;
+            match upsert_conn_with_status(&tx, &mut track, now) {
+                Ok((track_id, added)) => {
+                    report.record_write(added);
                     pending += 1;
                     // Changed/new file: refresh or drop the embedded-lyrics cache
                     // so a file edit can never leave stale lyrics behind.
@@ -332,16 +537,16 @@ pub fn scan(
                         delete_lyrics_conn(&tx, track_id.0)
                     };
                     if let Err(err) = lyric_result {
-                        report.errors.push(ScanError {
-                            path: path.clone(),
-                            message: format!("内嵌歌词索引失败：{err}"),
-                        });
+                        report.record_error(
+                            ScanIssueKind::IndexError,
+                            path.clone(),
+                            format!("内嵌歌词索引失败：{err}"),
+                        );
                     }
                 }
-                Err(err) => report.errors.push(ScanError {
-                    path: path.clone(),
-                    message: err.to_string(),
-                }),
+                Err(err) => {
+                    report.record_error(ScanIssueKind::IndexError, path.clone(), err.to_string())
+                }
             }
             if pending >= BATCH_SIZE {
                 tx.commit().map_err(schema::db)?;
@@ -353,31 +558,21 @@ pub fn scan(
     }
     tx.commit().map_err(schema::db)?;
 
-    // Index (or refresh) the virtual tracks of every discovered CUE sheet.
-    if !cue_plans.is_empty() {
-        let now = time::now_ms();
-        let tx = conn.unchecked_transaction().map_err(schema::db)?;
-        for plan in &cue_plans {
-            let outcome = index_planned_cue(&tx, plan, &covers_dir, now);
-            report.indexed += outcome.indexed as u64;
-            report.seen += outcome.indexed as u64;
-            report.errors.extend(outcome.errors);
-        }
-        tx.commit().map_err(schema::db)?;
-    }
-
     // Prune only inside the roots we actually walked: files deleted while the
     // library was closed leave the rows behind, and nothing else may be touched.
     if settings.prune_missing && !walked.is_empty() {
         match crate::library::prune_missing_conn(conn, &walked, &inaccessible) {
             Ok(pruned) => {
-                report.removed = pruned.removed;
-                report.errors.extend(pruned.errors);
+                report.removed += pruned.removed;
+                for err in pruned.errors {
+                    report.record_error(ScanIssueKind::AccessError, err.path, err.message);
+                }
             }
-            Err(err) => report.errors.push(ScanError {
-                path: walked[0].clone(),
-                message: format!("清理缺失文件失败：{err}"),
-            }),
+            Err(err) => report.record_error(
+                ScanIssueKind::IndexError,
+                walked[0].clone(),
+                format!("清理缺失文件失败：{err}"),
+            ),
         }
     }
 
@@ -396,15 +591,13 @@ pub fn scan(
     )
     .map_err(schema::db)?;
 
-    let mut done = ScanProgress {
+    progress(ScanProgress {
         seen: report.seen,
         indexed: report.indexed,
         skipped: report.skipped,
         errors: report.errors.len() as u64,
         current: None,
-    };
-    done.current = None;
-    progress(done);
+    });
     tracing::info!(
         seen = report.seen,
         indexed = report.indexed,
@@ -537,10 +730,10 @@ fn reconcile_scan_key(
     path: &Path,
     size: i64,
     mtime: i64,
-) -> Result<()> {
+) -> Result<u64> {
     use rusqlite::OptionalExtension;
     if size == 0 || mtime == 0 {
-        return Ok(());
+        return Ok(0);
     }
     let find = |p: &Path| {
         tx.query_row(
@@ -553,13 +746,13 @@ fn reconcile_scan_key(
         .map_err(schema::db)
     };
     let Some(old) = find(legacy)? else {
-        return Ok(());
+        return Ok(0);
     };
     let (Ok(a), Ok(b)) = (legacy.canonicalize(), path.canonicalize()) else {
-        return Ok(());
+        return Ok(0);
     };
     if a != b {
-        return Ok(());
+        return Ok(0);
     }
     let Some(current) = find(path)? else {
         // The normal case: upgrade in place. A conflicting, unverified
@@ -569,7 +762,7 @@ fn reconcile_scan_key(
             params![path.to_string_lossy().as_ref(), old],
         )
         .map_err(schema::db)?;
-        return Ok(());
+        return Ok(0);
     };
 
     // A playlist import may already have created the absolute row. Keep its
@@ -587,8 +780,8 @@ fn reconcile_scan_key(
         tx.execute(sql, params![current, old]).map_err(schema::db)?;
     }
     tx.execute("DELETE FROM tracks WHERE id = ?1", [old])
-        .map_err(schema::db)?;
-    Ok(())
+        .map(|removed| removed as u64)
+        .map_err(schema::db)
 }
 
 /// Modification time in nanoseconds (0 when unavailable).
@@ -601,7 +794,30 @@ fn modified_ns(meta: &std::fs::Metadata) -> i64 {
 
 /// Read tags and stream properties into a [Track] (no database access).
 pub fn read_track(path: &Path, covers_dir: &Path) -> std::result::Result<Track, String> {
-    let tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
+    read_track_with_error(path, covers_dir).map_err(|err| audio_error(&err).1)
+}
+
+fn audio_error(err: &lofty::error::FileParseError) -> (ScanIssueKind, String) {
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && io.kind() == ErrorKind::PermissionDenied
+        {
+            return (ScanIssueKind::AccessError, io.to_string());
+        }
+        source = cause.source();
+    }
+    let message = err
+        .source()
+        .map_or_else(|| err.to_string(), |cause| format!("{err}：{cause}"));
+    (ScanIssueKind::ReadError, message)
+}
+
+fn read_track_with_error(
+    path: &Path,
+    covers_dir: &Path,
+) -> std::result::Result<Track, lofty::error::FileParseError> {
+    let tagged = lofty::read_from_path(path)?;
     let mut track = Track::local(lexical_abs(path));
     track.format = path
         .extension()
@@ -745,8 +961,8 @@ struct PlannedCue {
     items: Vec<(usize, PathBuf)>,
     /// Normalised paths of every image the sheet references (valid or not).
     referenced_images: Vec<PathBuf>,
-    /// Never infer removal of an old segment from an unreadable image.
-    failed_images: HashSet<PathBuf>,
+    /// One or more images could not be validated during planning.
+    incomplete: bool,
 }
 
 /// Result of planning one CUE sheet: the plan (always present when the sheet
@@ -754,7 +970,7 @@ struct PlannedCue {
 /// per-track errors.
 struct CuePlanOutcome {
     plan: Option<PlannedCue>,
-    errors: Vec<ScanError>,
+    errors: Vec<ScanIssue>,
     warnings: Vec<ScanError>,
 }
 
@@ -800,14 +1016,26 @@ fn find_cue_files(roots: &[PathBuf], settings: &LibrarySettings) -> Vec<PathBuf>
 /// Parse one sheet and validate its image files (without touching the DB).
 fn plan_cue_file(cue_path: &Path) -> CuePlanOutcome {
     let cue_abs = lexical_abs(cue_path);
-    let sheet = match parse_cue_file(cue_path) {
+    let sheet = std::fs::read(cue_path)
+        .map_err(|err| {
+            (
+                ScanIssueKind::AccessError,
+                format!("无法读取 CUE 文件：{err}"),
+            )
+        })
+        .and_then(|bytes| {
+            parse_cue_bytes(&bytes)
+                .map_err(|err| (ScanIssueKind::CueParseError, format!("CUE 解析失败：{err}")))
+        });
+    let sheet = match sheet {
         Ok(sheet) => sheet,
-        Err(err) => {
+        Err((kind, message)) => {
             return CuePlanOutcome {
                 plan: None,
-                errors: vec![ScanError {
+                errors: vec![ScanIssue {
+                    kind,
                     path: cue_path.to_path_buf(),
-                    message: format!("CUE 解析失败：{err}"),
+                    message,
                 }],
                 warnings: Vec::new(),
             };
@@ -830,6 +1058,13 @@ fn plan_cue_file(cue_path: &Path) -> CuePlanOutcome {
             continue;
         }
         let image = resolve_cue_image(&cue_abs, &track.file);
+        if failed_images.contains(&image) {
+            continue;
+        }
+        let key = normalized_path_key(&image);
+        if !referenced_images.contains(&key) {
+            referenced_images.push(key);
+        }
         let is_decodable = image
             .extension()
             .and_then(|ext| ext.to_str())
@@ -843,7 +1078,8 @@ fn plan_cue_file(cue_path: &Path) -> CuePlanOutcome {
             let detail = mm_core::formats::unsupported_reason(&ext)
                 .map(|reason| format!("（{reason}）"))
                 .unwrap_or_default();
-            errors.push(ScanError {
+            errors.push(ScanIssue {
+                kind: ScanIssueKind::UnsupportedFormat,
                 path: cue_path.to_path_buf(),
                 message: format!(
                     "CUE 第 {} 轨的镜像格式不支持解码：{}（{ext}）{detail}",
@@ -860,21 +1096,17 @@ fn plan_cue_file(cue_path: &Path) -> CuePlanOutcome {
                 Err(std::io::Error::other("不是文件"))
             }
         }) {
-            if failed_images.insert(image.clone()) {
-                errors.push(ScanError {
-                    path: cue_path.to_path_buf(),
-                    message: format!(
-                        "CUE 第 {} 轨的镜像文件不存在或无法访问：{}（{err}）",
-                        track.number,
-                        image.display()
-                    ),
-                });
-            }
+            failed_images.insert(image.clone());
+            errors.push(ScanIssue {
+                kind: ScanIssueKind::AccessError,
+                path: cue_path.to_path_buf(),
+                message: format!(
+                    "CUE 第 {} 轨的镜像文件不存在或无法访问：{}（{err}）",
+                    track.number,
+                    image.display()
+                ),
+            });
             continue;
-        }
-        let key = normalized_path_key(&image);
-        if !referenced_images.contains(&key) {
-            referenced_images.push(key);
         }
         items.push((index, image));
     }
@@ -884,7 +1116,7 @@ fn plan_cue_file(cue_path: &Path) -> CuePlanOutcome {
             sheet,
             items,
             referenced_images,
-            failed_images,
+            incomplete: !errors.is_empty(),
         }),
         errors,
         warnings,
@@ -901,21 +1133,23 @@ fn index_planned_cue(
 ) -> CueIndexOutcome {
     let mut outcome = CueIndexOutcome::default();
     let mut bases: HashMap<PathBuf, Option<Track>> = HashMap::new();
-    let mut failed_images = plan.failed_images.clone();
     let mut keep_keys: HashSet<String> = HashSet::new();
     let cue_text = plan.cue_path.to_string_lossy().to_string();
     for (index, image) in &plan.items {
         let track = &plan.sheet.tracks[*index];
         if !bases.contains_key(image) {
-            let base = match read_track(image, covers_dir) {
+            let base = match read_track_with_error(image, covers_dir) {
                 Ok(track) => Some(track),
-                Err(message) => {
-                    if failed_images.insert(image.clone()) {
-                        outcome.errors.push(ScanError {
-                            path: plan.cue_path.clone(),
-                            message: format!("读取 CUE 镜像失败（{}）：{message}", image.display()),
-                        });
-                    }
+                Err(err) => {
+                    let (kind, message) = audio_error(&err);
+                    outcome.errors.push(ScanIssue {
+                        kind,
+                        path: image.clone(),
+                        message: format!(
+                            "读取 CUE 镜像失败（{}）：{message}",
+                            plan.cue_path.display()
+                        ),
+                    });
                     None
                 }
             };
@@ -928,62 +1162,76 @@ fn index_planned_cue(
         keep_keys.insert(key.clone());
         let mut virtual_track = virtual_track_from_cue(base, plan, track, image);
         virtual_track.path = Some(PathBuf::from(&key));
-        match upsert_conn(conn, &mut virtual_track, now) {
-            Ok(id) => {
-                if let Err(err) = conn.execute(
+        match upsert_conn_with_status(conn, &mut virtual_track, now) {
+            Ok((id, added)) => {
+                match conn.execute(
                     "DELETE FROM tracks WHERE path = ?1 AND cue_path IS NULL AND source = 'local'",
                     params![image.to_string_lossy().as_ref()],
                 ) {
-                    outcome.errors.push(ScanError {
+                    Ok(removed) => outcome.removed += removed as u64,
+                    Err(err) => outcome.errors.push(ScanIssue {
+                        kind: ScanIssueKind::IndexError,
                         path: image.clone(),
                         message: format!("清理 CUE 镜像单曲行失败：{err}"),
-                    });
+                    }),
                 }
                 if outcome.first_id.is_none() {
                     outcome.first_id = Some(id);
                 }
-                outcome.indexed += 1;
+                outcome.added += u64::from(added);
+                outcome.updated += u64::from(!added);
             }
-            Err(err) => outcome.errors.push(ScanError {
+            Err(err) => outcome.errors.push(ScanIssue {
+                kind: ScanIssueKind::IndexError,
                 path: plan.cue_path.clone(),
                 message: format!("写入 CUE 虚拟曲目失败：{err}"),
             }),
         }
     }
-    // Drop rows this sheet produced before that are no longer generated.
-    let existing: Vec<(String, String)> = {
-        let mut stmt = match conn.prepare("SELECT path, audio_path FROM tracks WHERE cue_path = ?1")
-        {
+    // An edited FILE line can point at a new, unreadable image. Matching
+    // only that path would drop *all* links to the old image. Refresh healthy
+    // tracks above, but defer stale-segment cleanup until the sheet succeeds.
+    if plan.incomplete || !outcome.errors.is_empty() {
+        return outcome;
+    }
+    let existing: Vec<String> = {
+        let mut stmt = match conn.prepare("SELECT path FROM tracks WHERE cue_path = ?1") {
             Ok(stmt) => stmt,
             Err(err) => {
-                outcome.errors.push(ScanError {
+                outcome.errors.push(ScanIssue {
+                    kind: ScanIssueKind::IndexError,
                     path: plan.cue_path.clone(),
                     message: err.to_string(),
                 });
                 return outcome;
             }
         };
-        let rows = stmt.query_map(params![cue_text], |row| Ok((row.get(0)?, row.get(1)?)));
+        let rows = stmt
+            .query_map(params![cue_text], |row| row.get(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<_>>());
         match rows {
-            Ok(rows) => rows.filter_map(|row| row.ok()).collect(),
+            Ok(rows) => rows,
             Err(err) => {
-                outcome.errors.push(ScanError {
+                outcome.errors.push(ScanIssue {
+                    kind: ScanIssueKind::IndexError,
                     path: plan.cue_path.clone(),
                     message: err.to_string(),
                 });
-                Vec::new()
+                return outcome;
             }
         }
     };
-    for (path, image) in existing {
-        if !failed_images.contains(Path::new(&image))
-            && !keep_keys.contains(&path)
-            && let Err(err) = conn.execute("DELETE FROM tracks WHERE path = ?1", params![path])
-        {
-            outcome.errors.push(ScanError {
+    for path in existing {
+        if keep_keys.contains(&path) {
+            continue;
+        }
+        match conn.execute("DELETE FROM tracks WHERE path = ?1", params![path]) {
+            Ok(removed) => outcome.removed += removed as u64,
+            Err(err) => outcome.errors.push(ScanIssue {
+                kind: ScanIssueKind::IndexError,
                 path: plan.cue_path.clone(),
                 message: format!("清理过期 CUE 虚拟曲目失败：{err}"),
-            });
+            }),
         }
     }
     outcome
@@ -992,9 +1240,11 @@ fn index_planned_cue(
 /// Metrics/errors of indexing one CUE sheet.
 #[derive(Debug, Default)]
 struct CueIndexOutcome {
-    indexed: usize,
+    added: u64,
+    updated: u64,
+    removed: u64,
     first_id: Option<mm_core::TrackId>,
-    errors: Vec<ScanError>,
+    errors: Vec<ScanIssue>,
 }
 
 /// Build the `Track` row of one CUE virtual track from the image's base tags.

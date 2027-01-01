@@ -12,6 +12,7 @@ pub mod player_bar;
 pub mod playlist_import;
 pub mod progress;
 pub mod qr;
+pub(crate) mod scan_report;
 pub mod sidebar;
 pub mod spectrum;
 pub mod status_bar;
@@ -107,15 +108,15 @@ pub fn put_str(buf: &mut Buffer, x: u16, y: u16, text: &str, style: Style) {
 }
 
 /// One key/label hint pair, e.g. ("空格", "播放/暂停").
-pub struct Hint {
+pub struct Hint<'a> {
     /// Key name.
-    pub key: &'static str,
+    pub key: &'a str,
     /// What it does.
     pub label: &'static str,
 }
 
 /// Render hints as spans with the key in the accent colour.
-pub fn hint_spans(hints: &[Hint], theme: &Theme) -> Vec<Span<'static>> {
+pub fn hint_spans(hints: &[Hint<'_>], theme: &Theme) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     for (i, hint) in hints.iter().enumerate() {
         if i > 0 {
